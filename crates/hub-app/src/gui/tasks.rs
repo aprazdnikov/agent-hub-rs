@@ -2267,13 +2267,14 @@ mod tests {
         }
         let project = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
+        let root = hub_telegram::paths::workspace_root(project.path()).unwrap();
         let mut book = hub_core::tasks::TaskBook::default();
-        let id = book.create(project.path().into(), "qwen", "Чат", "Работай").unwrap();
+        let id = book.create(root.as_path().into(), "qwen", "Чат", "Работай").unwrap();
         book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
         let topics = store.path().join("topics.json");
         std::fs::write(topics.with_extension("tasks.json"), book.encode().unwrap()).unwrap();
         let mut view = TasksView {
-            scope: Some((None, project.path().into(), BackendKind::Qwen)),
+            scope: Some((None, root.as_path().into(), BackendKind::Qwen)),
             local_mode: Some(true),
             tasks: book.tasks().to_vec(),
             focused: Some(id),

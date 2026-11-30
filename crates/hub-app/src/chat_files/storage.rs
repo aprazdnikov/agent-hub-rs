@@ -489,7 +489,9 @@ mod platform {
 
     impl Dir {
         pub(super) fn root(path: &Path) -> io::Result<Self> {
-            let file = open(path, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ)?;
+            // Renaming a completed upload opens its parent with FILE_ADD_SUBDIRECTORY.
+            // Share writes for that operation, while keeping the directory pinned against rename.
+            let file = open(path, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
             if !file.metadata()?.is_dir() {
                 return Err(io::Error::new(ErrorKind::NotADirectory, "Ожидался каталог"));
             }

@@ -904,19 +904,20 @@ fn result_file_survives_project_removal_and_reopening_task_store() {
 async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
     use hub_core::tasks::messages::Change;
     let project = tempfile::tempdir().unwrap();
+    let root = hub_telegram::paths::workspace_root(project.path()).unwrap();
+    let cwd = root.as_path();
     let mut book = TaskBook::default();
-    let id = book.create(project.path().into(), "qwen", "Очередь", "Первый шаг").unwrap();
+    let id = book.create(cwd.into(), "qwen", "Очередь", "Первый шаг").unwrap();
     let service = Arc::new(TaskService::new(Box::new(Store(book))));
     let runtime = SharedRuntime::new(Runtime::new(
         service.clone(),
         Arc::new(Fake),
         Arc::new(crate::git::LocalGitRunner),
     ));
-    let settings =
-        Arc::new(hub_core::settings::Draft::default().execution(project.path()).unwrap());
+    let settings = Arc::new(hub_core::settings::Draft::default().execution(cwd).unwrap());
     let mut request = Request::StartChecked { id, revision: 1, next: None, rules_revision: 0 };
     for round in 1..=2 {
-        runtime.dispatch(project.path(), request.clone(), settings.clone()).unwrap();
+        runtime.dispatch(cwd, request.clone(), settings.clone()).unwrap();
         let live = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(live) = runtime.snapshot().filter(|live| live.interaction.is_some()) {
