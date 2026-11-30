@@ -3,6 +3,10 @@
 use eframe::egui::{self, Color32, FontId, Stroke, TextStyle, Theme};
 
 pub fn configure(ctx: &egui::Context) {
+    // The bundled monospace face provides arrows used in prose, e.g. branch → main.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".into());
+    ctx.set_fonts(fonts);
     kylig_icons::install(ctx);
     ctx.set_theme(egui::ThemePreference::System);
     for theme in [Theme::Light, Theme::Dark] {

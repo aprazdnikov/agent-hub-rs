@@ -1,0 +1,128 @@
+#![cfg(test)]
+use hub_core::{
+    settings::AgentRoles,
+    tasks::{RunState, TaskBook, messages::Change, queue::Origin},
+};
+use jiff::Timestamp;
+
+fn running() -> TaskBook {
+    let mut book = TaskBook::default();
+    let id = book.create(std::env::temp_dir(), "qwen", "Очередь", "Начало").unwrap();
+    book.begin(id, 1, None, Timestamp::UNIX_EPOCH, &AgentRoles::default()).unwrap();
+    book
+}
+fn change(book: &mut TaskBook, change: Change) {
+    book.change_messages(1, book.get(1).unwrap().revision, change).unwrap();
+}
+fn add(book: &mut TaskBook, value: &str) {
+    change(book, Change::Add { text: value.into(), rules_revision: 0, origin: None });
+}
+fn finish(book: &mut TaskBook, state: RunState) {
+    let run = book.get(1).unwrap().runs.last().unwrap().id;
+    book.finish(1, run, state, Timestamp::UNIX_EPOCH).unwrap();
+}
+fn reopen(book: &TaskBook) -> TaskBook {
+    TaskBook::decode(&book.encode().unwrap()).unwrap()
+}
+fn dispatch(book: &mut TaskBook) {
+    let task = book.get(1).unwrap();
+    let revision = task.revision;
+    let step = task.queued_step().unwrap().to_owned();
+    book.claim_queue(1, revision).unwrap();
+    book.begin(1, revision, Some(&step), Timestamp::UNIX_EPOCH, &AgentRoles::default()).unwrap();
+}
+
+#[test]
+fn edits_are_durable_and_successful_attempts_consume_one_message_each() {
+    let mut book = running();
+    for text in ["А", "Б", "В"] {
+        add(&mut book, text);
+    }
+    assert!(book.next_queued(true).is_none());
+    let stale = book.get(1).unwrap().revision;
+    change(&mut book, Change::Move { from: 2, to: 0 });
+    change(&mut book, Change::Edit { index: 0, text: "Новый В".into() });
+    assert!(book.change_messages(1, stale, Change::Remove(0)).is_err());
+    change(&mut book, Change::Remove(1));
+    finish(&mut book, RunState::Completed);
+    let mut book = reopen(&book);
+    assert_eq!(book.get(1).unwrap().queued_step(), Some("Новый В"));
+    change(&mut book, Change::Edit { index: 0, text: "В с правкой".into() });
+    dispatch(&mut book);
+    assert!(book.next_queued(true).is_none());
+    finish(&mut book, RunState::Completed);
+    dispatch(&mut book);
+    finish(&mut book, RunState::Completed);
+    let task = book.get(1).unwrap();
+    assert!(task.messages.is_empty());
+    assert!(task.queue.is_none());
+    assert_eq!(
+        task.runs.iter().map(|r| (r.step.as_str(), r.queued_message)).collect::<Vec<_>>(),
+        [("Начало", false), ("В с правкой", true), ("Б", true)]
+    );
+}
+
+#[test]
+fn failure_stop_and_restart_preserve_pending_steps_until_explicit_resume() {
+    for state in [RunState::Failed, RunState::Interrupted, RunState::Running] {
+        let mut book = running();
+        add(&mut book, "Отправится один раз");
+        add(&mut book, "После проверки");
+        if state == RunState::Running {
+            assert!(book.recover());
+        } else {
+            finish(&mut book, state);
+        }
+        let mut book = reopen(&book);
+        assert!(book.next_queued(true).is_none());
+        change(&mut book, Change::Resume { rules_revision: 0 });
+        let revision = book.get(1).unwrap().revision;
+        book.claim_queue(1, revision).unwrap();
+        let mut book = reopen(&book);
+        assert!(book.next_queued(true).is_none()); // An interrupted preflight needs review.
+        change(&mut book, Change::Resume { rules_revision: 0 });
+        dispatch(&mut book);
+        let mut book = reopen(&book);
+        assert!(book.recover());
+        assert!(book.next_queued(true).is_none());
+        let task = book.get(1).unwrap();
+        assert_eq!(task.messages.len(), 1);
+        assert_eq!(task.messages[0].text, "После проверки");
+    }
+}
+
+#[test]
+fn scheduled_head_keeps_its_topic_and_checks_the_original_rule_revision() {
+    let mut book = running();
+    let origin = Origin { chat: -10, thread: 1, user: None };
+    change(
+        &mut book,
+        Change::Add { text: "Следующий".into(), rules_revision: 0, origin: Some(origin) },
+    );
+    finish(&mut book, RunState::Completed);
+    assert!(book.next_queued(false).is_none());
+    assert_eq!(book.next_queued(true).unwrap().1.origin, Some(origin));
+    book.set_rules(std::env::temp_dir(), 0, true, "Обновлённые правила").unwrap();
+    let revision = book.get(1).unwrap().revision;
+    assert!(book.claim_queue(1, revision).is_err());
+    book.pause_queue(1, revision, "Проверьте правила").unwrap();
+    change(&mut book, Change::Resume { rules_revision: 1 });
+    assert_eq!(book.detach_topic_queue(&origin), 1);
+    assert!(book.next_queued(false).is_some());
+    dispatch(&mut book);
+}
+
+#[test]
+fn the_final_check_controls_the_next_message_after_a_repair() {
+    use hub_core::tasks::workflow::CheckResult;
+    for passed_after_repair in [true, false] {
+        let mut book = running();
+        add(&mut book, "Проверь итог");
+        let report = book.workflow_report_mut(1, 1).unwrap();
+        for passed in [false, passed_after_repair] {
+            report.checks.push(CheckResult { passed, output: "проверка".into() });
+        }
+        finish(&mut book, RunState::Completed);
+        assert_eq!(book.next_queued(true).is_some(), passed_after_repair);
+    }
+}

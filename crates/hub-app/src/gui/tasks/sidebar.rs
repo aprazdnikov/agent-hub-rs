@@ -708,6 +708,35 @@ impl TasksView {
         self.select_project_task(project, id, tab);
     }
 
+    pub(in crate::gui) fn open_notification(
+        &mut self,
+        target: crate::notifications::TaskTarget,
+        snapshot: &Snapshot,
+    ) {
+        if self.local_mode == Some(false)
+            && self.resolved_scope(snapshot).is_none_or(|scope| scope.1 != target.project)
+        {
+            self.local_mode = Some(true);
+        }
+        self.navigate(&target.project, Some(target.id), Tab::Chat);
+        let scope = self.resolved_scope(snapshot);
+        self.set_scope(scope);
+        self.refreshed = None;
+        self.notification_target = Some(target);
+    }
+
+    pub(super) fn resolve_notification(&mut self) {
+        let Some(target) = &self.notification_target else { return };
+        let Some(task) =
+            self.tasks.iter().find(|task| task.project == target.project && task.id == target.id)
+        else {
+            return;
+        };
+        self.sidebar.archive = task.archived;
+        self.result_view.open_notification(task, target.destination);
+        self.notification_target = None;
+    }
+
     fn apply_navigation(&mut self, intent: &Intent) -> Result<Option<SidebarAction>, String> {
         let path = match intent {
             Intent::Chat(p, _) | Intent::Memory(p) | Intent::Rules(p) | Intent::New(Some(p)) => p,

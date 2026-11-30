@@ -1,7 +1,9 @@
 //! Durable task state. Starting a model is deliberately outside this module.
 use crate::domain::BackendKind;
 use crate::settings::AgentRoles;
+pub mod activity;
 pub mod git;
+pub mod messages;
 pub mod queue;
 pub mod workflow;
 use jiff::Timestamp;
@@ -162,6 +164,8 @@ impl ResultFile {
 pub struct Run {
     pub id: u32,
     pub step: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued_message: bool,
     pub state: RunState,
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -184,6 +188,8 @@ pub struct Run {
     pub workflow: Option<workflow::WorkflowPreset>,
     #[serde(default, skip_serializing_if = "workflow::WorkflowReport::is_empty")]
     pub workflow_report: workflow::WorkflowReport,
+    #[serde(default, skip_serializing_if = "activity::History::is_empty")]
+    pub activity: activity::History,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,6 +246,7 @@ pub struct Task {
     pub archived: bool,
     pub git: Option<git::Preparation>,
     pub queue: Option<queue::Entry>,
+    pub messages: Vec<messages::Message>,
     pub isolated: bool,
     pub memory: Option<bool>,
 }
@@ -256,6 +263,7 @@ impl Serialize for Task {
                 + usize::from(self.archived)
                 + usize::from(self.git.is_some())
                 + usize::from(self.queue.is_some())
+                + usize::from(!self.messages.is_empty())
                 + usize::from(self.isolated)
                 + usize::from(self.memory.is_some()),
         )?;
@@ -277,6 +285,9 @@ impl Serialize for Task {
         }
         if let Some(queue) = &self.queue {
             fields.serialize_field("queue", queue)?;
+        }
+        if !self.messages.is_empty() {
+            fields.serialize_field("messages", &self.messages)?;
         }
         if let Some(memory) = self.memory {
             fields.serialize_field("memory", &memory)?;
@@ -307,6 +318,8 @@ struct StoredTask {
     #[serde(default)]
     queue: Option<queue::Entry>,
     #[serde(default)]
+    messages: Vec<messages::Message>,
+    #[serde(default)]
     isolated: bool,
     #[serde(default)]
     memory: Option<bool>,
@@ -335,6 +348,7 @@ impl From<StoredTask> for Task {
             archived: raw.archived,
             git: raw.git,
             queue: raw.queue,
+            messages: raw.messages,
             isolated: raw.isolated,
             memory: raw.memory,
         }
@@ -535,18 +549,24 @@ impl TaskBook {
         }
         Ok(book)
     }
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        self.validate()?;
+    fn size_limit(&self) -> usize {
         // Each live attempt needs its own space to publish a terminal state while its
         // neighbour is still running. Waiting intents may need a diagnostic before launch.
         let active = self.tasks.iter().filter(|task| task.active()).count();
         let waiting = self
             .tasks
             .iter()
-            .filter(|task| task.queue.as_ref().is_some_and(|entry| entry.error.is_none()))
+            .filter(|task| {
+                !task.messages.is_empty()
+                    || task.queue.as_ref().is_some_and(|entry| entry.error.is_none())
+            })
             .count();
         let limit = if active == 0 { MAX_READ_BYTES } else { MAX_FILE_BYTES - active * 1024 };
-        let limit = limit - waiting * 3072;
+        limit - waiting * 3072
+    }
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        let limit = self.size_limit();
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         if bytes.len() <= limit {
             return Ok(bytes);
@@ -602,7 +622,7 @@ impl TaskBook {
                 || BackendKind::parse(&task.backend).is_none()
                 || !text(&task.title, 256)
                 || !text(&task.prompt, MAX_PROMPT)
-                || task.runs.len() > 32
+                || !task.valid_messages()
                 || (task.active()
                     && (task.archived
                         || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)))
@@ -610,6 +630,9 @@ impl TaskBook {
                 return Err("Некорректная запись задачи".into());
             }
             for (index, run) in task.runs.iter().enumerate() {
+                if !run.activity.valid() {
+                    return Err("Некорректный журнал попытки".into());
+                }
                 run.workflow_report.validate()?;
                 if let Some(preset) = &run.workflow {
                     preset.validate()?;
@@ -687,6 +710,7 @@ impl TaskBook {
             archived: false,
             git: None,
             queue: None,
+            messages: Vec::new(),
             isolated: false,
             memory: None,
         });
@@ -697,6 +721,9 @@ impl TaskBook {
         let task = self.get_mut(id)?;
         if task.revision != revision {
             return Err("Задача изменилась. Обновите карточку перед изменением.".into());
+        }
+        if task.chat_scheduled() {
+            return Err("Сначала приостановите очередь сообщений.".into());
         }
         if task.active() {
             return Err("Дождитесь завершения задачи или остановите её.".into());
@@ -835,6 +862,10 @@ impl TaskBook {
         if task.queue.as_ref().is_some_and(|q| q.error.is_none()) {
             return Err("Сначала снимите задачу с очереди.".into());
         }
+        let queued_message = task.chat_scheduled();
+        if !task.messages.is_empty() && (!queued_message || task.queued_step() != next) {
+            return Err("Сначала запустите или очистите очередь сообщений.".into());
+        }
         let step = task.next_step(next)?.to_owned();
         let id = u32::try_from(task.runs.len() + 1).map_err(|e| e.to_string())?;
         task.revision.checked_add(2).ok_or("Лимит ревизий: нет места для завершения попытки")?;
@@ -844,11 +875,15 @@ impl TaskBook {
         {
             git.message.clear();
         }
+        if queued_message {
+            task.messages.remove(0);
+        }
         task.queue = None;
         let workflow = project_rules.effective_workflow(roles).map(std::borrow::Cow::into_owned);
         task.runs.push(Run {
             id,
             step,
+            queued_message,
             state: RunState::Running,
             result: String::new(),
             diff: String::new(),
@@ -858,6 +893,7 @@ impl TaskBook {
             rules: (project_rules.revision != 0).then_some(project_rules),
             workflow,
             workflow_report: workflow::WorkflowReport::default(),
+            activity: activity::History::default(),
             started_at: Some(now),
             finished_at: None,
         });
@@ -930,6 +966,7 @@ impl TaskBook {
         if state == RunState::Running {
             return Err("Нужно конечное состояние запуска".into());
         }
+        let position = self.next_queue_position().ok();
         let task = self.active(id, run)?;
         task.revision = task.revision.checked_add(1).ok_or("Лимит ревизий")?;
         task.status = TaskStatus::NeedsReview;
@@ -939,6 +976,14 @@ impl TaskBook {
             if last.result.is_empty() && last.diagnostic.is_empty() {
                 last.diagnostic = "Запуск завершён без сохранённого текста ответа.".into();
             }
+        }
+        if state == RunState::Completed
+            && task.runs.last().is_some_and(|last| {
+                last.workflow_report.checks.last().is_none_or(|check| check.passed)
+            })
+            && let Some(position) = position
+        {
+            task.schedule_message(position);
         }
         Ok(())
     }

@@ -29,8 +29,12 @@ impl Worker {
     ) -> Result<RunState, String> {
         let cwd = flow.session.cwd.as_path();
         for round in 1..=2 {
-            self.status(&format!("Проверка {round}: {}", flow.preset.command));
+            let status = format!("Проверка {round}: {}", flow.preset.command);
+            self.activity.send_modify(|activity| activity.check(&status, round));
+            self.display_status(&status);
+            self.service.access(Access::Internal, |book, _| attempt.save_activity(book))?;
             let checked = actions::run(&flow.preset.command, cwd, self.cancel.clone()).await;
+            self.activity.send_modify(super::Activity::end_stage);
             let passed = checked.status == ProcessStatus::Completed(Some(0));
             let repairable =
                 matches!(checked.status, ProcessStatus::Completed(Some(code)) if code != 0);
@@ -46,7 +50,7 @@ impl Worker {
                 book.workflow_report_mut(attempt.id, attempt.run)?
                     .checks
                     .push(CheckResult { passed, output: log.clone() });
-                Ok(())
+                attempt.save_activity(book)
             })?;
             if self.cancel.is_cancelled() || interrupted {
                 return Ok(RunState::Interrupted);
@@ -78,7 +82,9 @@ impl Worker {
                         .last()
                         .is_none_or(|run| run.workflow_report.review.is_empty())
                 {
-                    self.set_review(attempt, "Ревьюер завершился без текста заключения.")?;
+                    let message = "Ревьюер завершился без текста заключения.";
+                    self.activity.send_modify(|activity| activity.error(message));
+                    self.set_review(attempt, message)?;
                     return Ok(RunState::Failed);
                 }
                 return Ok(state);

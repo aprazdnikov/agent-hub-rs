@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod atomic;
 pub mod autostart;
+mod chat_files;
 pub mod cli;
 pub mod config;
 pub mod connector;
@@ -13,6 +14,7 @@ pub mod gui;
 pub mod install_mode;
 pub mod instance;
 pub mod logging;
+pub mod notifications;
 pub mod secrets;
 pub mod speech;
 pub mod supervisor;

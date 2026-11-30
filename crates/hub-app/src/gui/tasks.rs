@@ -7,14 +7,21 @@ use hub_core::{
     tasks::{Task, TaskFilter, TaskStatus},
 };
 use hub_telegram::hub::tasks::{Request, Snapshot as TaskSnapshot};
+mod attachments;
 mod attention;
 pub(super) use attention::attention_count;
 mod context;
+mod drafts;
 mod git;
 mod local;
+mod markdown;
+mod message_queue;
+mod quote;
 mod result;
 mod rules;
+mod search;
 mod sidebar;
+mod unread;
 mod workspace;
 pub(super) use sidebar::{SidebarAction, check_memory_project, configured_project_root};
 use std::{
@@ -25,6 +32,12 @@ use std::{
 use tokio::sync::oneshot;
 
 type Scope = (Option<TopicKey>, PathBuf, BackendKind);
+
+/// The next unsent draft stays in the composer while scheduled turns advance.
+fn only_queued_turns_since(task: &Task, run: u32) -> bool {
+    task.runs.last().is_some_and(|latest| latest.id > run)
+        && task.runs.iter().filter(|attempt| attempt.id > run).all(|attempt| attempt.queued_message)
+}
 
 /// The shared roles as currently saved: an inherited project is described by them.
 fn shared_roles(snapshot: &Snapshot) -> AgentRoles {
@@ -48,6 +61,9 @@ fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> 
         }
         Request::Status { .. } => ("Меняем статус задачи…", "Статус задачи изменён."),
         Request::Queue { .. } => ("Ставим задачу в очередь…", "Задача поставлена в очередь."),
+        Request::Messages { .. } => {
+            ("Сохраняем очередь сообщений…", "Очередь сообщений обновлена.")
+        }
         Request::Unqueue { .. } => ("Снимаем задачу с очереди…", "Задача снята с очереди."),
         Request::Archive { archived: true, .. } => {
             ("Переносим задачу в архив…", "Задача в архиве.")
@@ -79,9 +95,11 @@ fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> 
     })
 }
 enum Effect {
-    List,
+    List { complete: bool },
     Edit,
     SaveRules,
+    MessageAdded(u64, String),
+    MessageEdited(u64),
     Delete(u64),
     Create { start_with_rules: Option<u64>, open: bool },
     StartAfterPrompt { id: u64, rules_revision: u64, review: bool },
@@ -113,6 +131,7 @@ pub struct TasksView {
     page: Page,
     rules_back: Page,
     focused: Option<u64>,
+    notification_target: Option<crate::notifications::TaskTarget>,
     confirm_delete: Option<(u64, u64)>,
     local_mode: Option<bool>,
     local_panel: local::Panel,
@@ -128,9 +147,13 @@ pub struct TasksView {
     refreshed: Option<Instant>,
     title: String,
     prompt: String,
-    next: BTreeMap<u64, String>,
+    file_picker: attachments::Picker,
+    image_previews: attachments::Previews,
+    upload_store: Option<PathBuf>,
+    new_files: Vec<crate::chat_files::Imported>,
+    drafts: drafts::Drafts,
+    message_editor: Option<message_queue::Editor>,
     prompt_drafts: BTreeMap<(PathBuf, u64), PromptDraft>,
-    parked_drafts: BTreeMap<(PathBuf, u64), (Task, String)>,
     assignees: BTreeMap<u64, (u64, BackendKind)>,
     error: Option<String>,
     read_error: Option<String>,
@@ -148,6 +171,7 @@ struct Availability {
 }
 #[derive(Clone, Copy)]
 enum QueueBlock {
+    PickingFiles,
     SavePrompt,
     NeedStep,
     RulesDirty,
@@ -156,6 +180,7 @@ enum QueueBlock {
 impl QueueBlock {
     fn label(self) -> &'static str {
         match self {
+            Self::PickingFiles => attachments::WAITING,
             Self::SavePrompt => "Сохраните поручение в чате перед постановкой в очередь.",
             Self::NeedStep => {
                 "Чтобы поставить продолжение в очередь, введите следующий шаг в чате (до 16 КиБ)."
@@ -165,53 +190,25 @@ impl QueueBlock {
         }
     }
 }
-// Changing the executor or memory policy preserves the message being composed.
-// Normalize legacy ownership on copies so future Run fields participate in equality too.
-fn only_execution_preferences_changed(old: &Task, new: &Task) -> bool {
-    if new.revision <= old.revision || (old.backend == new.backend && old.memory == new.memory) {
-        return false;
-    }
-    let mut before = old.clone();
-    let mut after = new.clone();
-    for run in &mut before.runs {
-        run.backend.get_or_insert_with(|| old.backend.clone());
-    }
-    for run in &mut after.runs {
-        run.backend.get_or_insert_with(|| new.backend.clone());
-    }
-    before.revision = after.revision;
-    before.backend.clone_from(&after.backend);
-    before.memory = after.memory;
-    before == after
-}
-fn only_git_diagnostic_changed(old: &Task, new: &Task) -> bool {
-    if new.revision <= old.revision {
-        return false;
-    }
-    let mut before = old.clone();
-    let (Some(previous), Some(current)) = (&mut before.git, &new.git) else { return false };
-    previous.message.clone_from(&current.message);
-    before.revision = new.revision;
-    before == *new
-}
-fn draft_matches(old: &Task, new: &Task) -> bool {
-    old.id == new.id
-        && old.project == new.project
-        && (old.revision == new.revision
-            || old.runs.last().is_some_and(|run| {
-                run.state == hub_core::tasks::RunState::Running
-                    && new.runs.last().is_some_and(|last| last.id == run.id)
-            })
-            || only_execution_preferences_changed(old, new)
-            || only_git_diagnostic_changed(old, new))
-}
 impl TasksView {
+    pub(in crate::gui) fn set_upload_store(&mut self, topics: PathBuf) {
+        self.upload_store = Some(topics);
+    }
+
+    pub(in crate::gui) fn load_drafts(&mut self, path: PathBuf) {
+        self.drafts = drafts::Drafts::open(path);
+    }
+
+    pub(in crate::gui) fn autosave(&mut self, ctx: &egui::Context) {
+        self.drafts.autosave(ctx);
+    }
+
     fn open_rules(&mut self) {
         self.rules_back = std::mem::replace(&mut self.page, Page::Rules);
     }
 
     fn mutation_pending(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| !matches!(p.effect, Effect::List))
+        self.pending.as_ref().is_some_and(|p| !matches!(p.effect, Effect::List { .. }))
     }
     fn availability(&self, task: &Task, backend: BackendKind, topic_running: bool) -> Availability {
         let edit = !self.mutation_pending() && !self.git_busy && !task.active();
@@ -228,7 +225,20 @@ impl TasksView {
     fn request(&mut self, request: Request, send: &mut impl FnMut(Command)) {
         let Some(scope) = self.scope.clone() else { return };
         let effect = match request {
-            Request::List | Request::Search { .. } => Effect::List,
+            Request::Messages {
+                id,
+                change: hub_core::tasks::messages::Change::Add { ref text, .. },
+                ..
+            } => Effect::MessageAdded(id, text.clone()),
+            Request::Messages {
+                id,
+                change: hub_core::tasks::messages::Change::Edit { .. },
+                ..
+            } => Effect::MessageEdited(id),
+            Request::List => Effect::List { complete: false },
+            Request::Search { filter, ref query } => {
+                Effect::List { complete: filter == TaskFilter::All && query.is_empty() }
+            }
             Request::SaveRules { .. } | Request::SaveProjectRules { .. } => Effect::SaveRules,
             Request::Delete { id, .. } => Effect::Delete(id),
             Request::Create { .. } => Effect::Create { start_with_rules: None, open: true },
@@ -243,7 +253,9 @@ impl TasksView {
         effect: Effect,
         send: &mut impl FnMut(Command),
     ) {
-        if self.mutation_pending() || (matches!(effect, Effect::List) && self.pending.is_some()) {
+        if self.mutation_pending()
+            || (matches!(effect, Effect::List { .. }) && self.pending.is_some())
+        {
             return;
         }
         // A user action supersedes a background read. Mutations retain their original
@@ -256,7 +268,7 @@ impl TasksView {
         } else {
             send(Command::LocalTasks { project, backend, request, reply });
         }
-        if !matches!(effect, Effect::List) {
+        if !matches!(effect, Effect::List { .. }) {
             self.error = None;
             self.notice = None;
         }
@@ -281,16 +293,17 @@ impl TasksView {
         let snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                if current && matches!(pending.effect, Effect::List) {
+                if current && matches!(pending.effect, Effect::List { .. }) {
                     self.read_error = Some(error);
                 } else if current {
                     self.error = Some(error);
-                } else if !matches!(pending.effect, Effect::List) {
+                } else if !matches!(pending.effect, Effect::List { .. }) {
                     self.error = Some(format!("{} · {error}", pending.scope.1.display()));
                 }
                 return;
             }
         };
+        self.drafts.observe(&pending.scope.1, &snapshot.tasks, &pending.effect);
         let saved_task = snapshot
             .tasks
             .iter()
@@ -311,6 +324,9 @@ impl TasksView {
             }
         }
         match pending.effect {
+            Effect::MessageEdited(id) if current && self.focused == Some(id) => {
+                self.message_editor = None;
+            }
             Effect::Create { start_with_rules, open } => {
                 let Some((id, revision)) = saved_task else {
                     self.error = Some("Сервис не вернул созданную задачу. Обновите проект.".into());
@@ -363,14 +379,13 @@ impl TasksView {
         } else {
             self.rules.observe(snapshot.rules);
         }
-        let tasks = if matches!(effect, Effect::List) {
+        let tasks = if matches!(effect, Effect::List { .. }) {
             snapshot.tasks
         } else {
             let mut merged = self.tasks.clone();
             if let Effect::Delete(id) = effect {
                 merged.retain(|task| task.id != *id);
                 self.git_branches.remove(id);
-                self.next.remove(id);
             }
             for task in snapshot.tasks {
                 if let Some(old) = merged.iter_mut().find(|old| old.id == task.id) {
@@ -381,25 +396,6 @@ impl TasksView {
             }
             merged
         };
-        self.next.retain(|id, _| {
-            self.tasks
-                .iter()
-                .find(|old| old.id == *id)
-                .is_some_and(|old| tasks.iter().any(|new| draft_matches(old, new)))
-        });
-        for task in &tasks {
-            if let Some((old, draft)) = self.parked_drafts.remove(&(task.project.clone(), task.id))
-                && draft_matches(&old, task)
-            {
-                self.next.insert(task.id, draft);
-            }
-        }
-        if matches!(effect, Effect::List)
-            && let Some((_, project, _)) = &self.scope
-        {
-            // A full read also tells us which tasks were deleted while the project was closed.
-            self.parked_drafts.retain(|(path, _), _| path != project);
-        }
         self.prompt_drafts.retain(|(path, id), draft| {
             if self.scope.as_ref().is_none_or(|scope| scope.1 != *path) {
                 return true;
@@ -407,7 +403,7 @@ impl TasksView {
             match tasks.iter().find(|task| task.id == *id) {
                 Some(task) => task.runs.is_empty() && draft.text != task.prompt,
                 None => {
-                    !matches!(effect, Effect::List)
+                    !matches!(effect, Effect::List { .. })
                         && !matches!(effect,Effect::Delete(removed) if removed == id)
                 }
             }
@@ -416,11 +412,15 @@ impl TasksView {
             tasks.iter().any(|task| task.id == *id && task.revision == *revision)
         });
         self.tasks = tasks;
+        if matches!(effect, Effect::List { complete: true }) {
+            self.resolve_notification();
+        }
     }
     pub(in crate::gui) fn take_inbox_return(&mut self) -> bool {
         std::mem::take(&mut self.inbox_return)
     }
     pub(in crate::gui) fn leave_review(&mut self) {
+        self.notification_target = None;
         self.review_from_inbox = false;
         self.inbox_return = false;
         self.reworking = None;
@@ -438,12 +438,7 @@ impl TasksView {
         let same_project =
             self.scope.as_ref().zip(scope.as_ref()).is_some_and(|(old, new)| old.1 == new.1);
         if !same_project {
-            for task in std::mem::take(&mut self.tasks) {
-                if let Some(draft) = self.next.remove(&task.id).filter(|text| !text.is_empty()) {
-                    self.parked_drafts.insert((task.project.clone(), task.id), (task, draft));
-                }
-            }
-            self.next.clear();
+            self.tasks.clear();
             self.confirm_delete = None;
             self.git_branches.clear();
             self.git_busy = false;
@@ -453,8 +448,10 @@ impl TasksView {
         if !same_project && self.scope.is_some() {
             self.title.clear();
             self.prompt.clear();
+            self.new_files.clear();
         }
         self.scope = scope;
+        self.file_picker = attachments::Picker::default();
         self.error = None;
         self.read_error = None;
         if !self.mutation_pending() {
@@ -484,6 +481,18 @@ impl TasksView {
         ui.scope(|ui| {
             ui.set_width(ui.available_width());
             self.feedback(ui);
+            if let Some(target) = &self.notification_target {
+                if self.scope.is_some() && self.refreshed.is_none() {
+                    ui.add(kylig_ui::ProgressRing::indeterminate().size(22.0));
+                } else {
+                    ui.weak(format!(
+                        "Задача #{} недоступна в проекте {}.",
+                        target.id,
+                        target.project.display()
+                    ));
+                }
+                return;
+            }
             if self.page == Page::Rules
                 && let Some((_, project, _)) = self.scope.clone()
             {
@@ -595,7 +604,13 @@ impl TasksView {
             });
         }
         self.confirmation(ui, self.scope.as_ref().map(|scope| scope.1.as_path()));
-        if let Some(error) = self.error.as_ref().or(self.read_error.as_ref()) {
+        if let Some(error) = self
+            .error
+            .as_ref()
+            .or(self.file_picker.error())
+            .or(self.read_error.as_ref())
+            .or(self.drafts.error.as_ref())
+        {
             egui::ScrollArea::vertical()
                 .id_salt("task_error")
                 .min_scrolled_height(0.0)
@@ -785,7 +800,9 @@ impl TasksView {
             return Vec::new();
         }
         let first = task.runs.is_empty();
-        let block = if first && next != task.prompt {
+        let block = if self.file_picker.pending() {
+            Some(QueueBlock::PickingFiles)
+        } else if first && next != task.prompt {
             Some(QueueBlock::SavePrompt)
         } else if next.trim().is_empty() || next.len() > 16384 {
             Some(QueueBlock::NeedStep)
@@ -858,7 +875,13 @@ impl TasksView {
         next: &str,
     ) -> Option<&'static str> {
         let first = task.runs.is_empty();
-        if task.runs.last().is_some_and(|run| run.state == hub_core::tasks::RunState::Running) {
+        if self.file_picker.pending() {
+            Some(attachments::WAITING)
+        } else if task
+            .runs
+            .last()
+            .is_some_and(|run| run.state == hub_core::tasks::RunState::Running)
+        {
             Some("Агент работает. Следующее сообщение можно отправить после завершения.")
         } else if self.local_context() && self.local_block == LocalBlock::Job {
             Some(
@@ -1043,7 +1066,9 @@ mod tests {
             selected: Some(key),
             tasks: book.tasks().to_vec(),
             focused: Some(id),
-            refreshed: Some(Instant::now()),
+            // Render against the supplied snapshot for the duration of the UI test.
+            // Slow frames must not inject an unrelated periodic list request.
+            refreshed: Some(Instant::now() + Duration::from_secs(3600)),
             ..Default::default()
         };
         (book, id, snapshot, view)
@@ -1057,6 +1082,98 @@ mod tests {
             && bytes[2] == b':'
             && bytes[3].is_ascii_digit()
             && bytes[4].is_ascii_digit()
+    }
+
+    #[test]
+    fn notification_opens_the_named_result_including_an_archived_earlier_attempt() {
+        use crate::notifications::{Destination, TaskTarget};
+        let (mut book, id, snapshot, mut view) = review_fixture();
+        let project = book.get(id).unwrap().project.clone();
+        let ctx = egui::Context::default();
+        for expected in [result::Tab::Summary, result::Tab::History] {
+            view.open_notification(
+                TaskTarget { project: project.clone(), id, destination: Destination::Run(1) },
+                &snapshot,
+            );
+            let mut commands = Vec::new();
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            let Some(Command::LocalTasks { reply, .. }) = commands.pop() else {
+                panic!("reload notification target")
+            };
+            reply
+                .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+                .unwrap();
+            let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            assert_eq!(view.focused, Some(id));
+            assert_eq!(view.result_view.tab(book.get(id).unwrap()), expected);
+            assert!(labels(&output).contains(&"Ответ агента"));
+            if expected == result::Tab::History {
+                assert!(view.sidebar.archived());
+                assert!(!labels(&output).contains(&"Поздний результат"));
+                break;
+            }
+            let run = book
+                .begin(
+                    id,
+                    book.get(id).unwrap().revision,
+                    Some("Повтор"),
+                    ts(),
+                    &hub_core::settings::AgentRoles::default(),
+                )
+                .unwrap();
+            book.record(id, run, "Поздний результат").unwrap();
+            book.finish(id, run, RunState::Completed, ts()).unwrap();
+            book.set_archived(id, book.get(id).unwrap().revision, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn notification_shows_the_pending_decision_and_never_substitutes_an_unrelated_task() {
+        use crate::local_execution::{Interaction, Kind, Live};
+        use crate::notifications::{Destination, TaskTarget};
+        let (book, id, mut snapshot, mut view) = review_fixture();
+        let project = book.get(id).unwrap().project.clone();
+        // A formerly selected Telegram topic must not prevent opening a local request.
+        view.local_mode = Some(false);
+        snapshot.bot = BotStatus::Stopped;
+        snapshot.local = Some(Live {
+            project: project.clone(),
+            id,
+            token: uuid::Uuid::new_v4(),
+            run: Some(1),
+            active: true,
+            status: String::new(),
+            interaction: Some(Interaction {
+                id: uuid::Uuid::new_v4(),
+                kind: Kind::Permission(hub_core::domain::ToolRequest {
+                    tool: "чтение".into(),
+                    summary: "Прочитать файл".into(),
+                }),
+            }),
+        });
+        let ctx = egui::Context::default();
+        for target in [id, id + 1] {
+            view.open_notification(
+                TaskTarget { project: project.clone(), id: target, destination: Destination::Chat },
+                &snapshot,
+            );
+            let mut commands = Vec::new();
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            let Some(Command::LocalTasks { reply, .. }) = commands.pop() else {
+                panic!("reload notification target")
+            };
+            reply
+                .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+                .unwrap();
+            let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            assert_eq!(view.focused, Some(target));
+            if target == id {
+                assert!(labels(&output).contains(&"Разрешить один раз"));
+            } else {
+                assert!(labels(&output).iter().any(|label| label.contains("недоступна")));
+                assert!(!labels(&output).contains(&"Разрешить один раз"));
+            }
+        }
     }
 
     fn has_clock(labels: &[&str]) -> bool {
@@ -1134,6 +1251,89 @@ mod tests {
     }
 
     #[test]
+    fn new_replies_preserve_history_position_and_jump_to_the_first_unread() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        let template = view.tasks[0].runs[0].clone();
+        let run = |id| hub_core::tasks::Run {
+            id,
+            result: format!("Ответ номер {id:02}"),
+            ..template.clone()
+        };
+        view.tasks[0].runs = (1..=15).map(run).collect();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut commands = vec![];
+        let mut frame = |view: &mut TasksView, events| {
+            input_frame(&ctx, view, &snapshot, events, &mut commands)
+        };
+        let visible = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let pos = text.galley.rect.translate(text.pos.to_vec2()).center();
+                    shape.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            })
+        };
+        frame(&mut view, vec![]);
+        frame(&mut view, vec![]);
+        view.tasks[0].runs.push(run(16));
+        frame(&mut view, vec![]);
+        let bottom = frame(&mut view, vec![]);
+        let pos =
+            visible(&bottom, "Ответ номер 16").expect("new reply follows a reader at the bottom");
+        assert!(!labels(&bottom).iter().any(|s| s.starts_with("К новым сообщениям")));
+        frame(
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 4000.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..24 {
+            frame(&mut view, vec![]);
+        }
+        let history = frame(&mut view, vec![]);
+        let original = visible(&history, "Ответ номер 01").expect("wheel reached old messages");
+        let mut waiting = run(17);
+        waiting.result.clear();
+        waiting.state = RunState::Running;
+        view.tasks[0].runs.push(waiting);
+        let empty = frame(&mut view, vec![]);
+        assert!(!labels(&empty).iter().any(|s| s.starts_with("К новым сообщениям")));
+        view.tasks[0].runs[16] = run(17);
+        let mut last = run(18);
+        last.step = "Следующая строка\n".repeat(80);
+        view.tasks[0].runs.push(last);
+        frame(&mut view, vec![]);
+        let incoming = frame(&mut view, vec![]);
+        let current = visible(&incoming, "Ответ номер 01").expect("still reading the same reply");
+        assert!((original.y - current.y).abs() < 1.0);
+        assert!(labels(&incoming).contains(&"К новым сообщениям (2)"));
+        click_text(&ctx, &mut view, &snapshot, "К новым сообщениям (2)", &mut commands);
+        for _ in 0..3 {
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        }
+        let jumped = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(visible(&jumped, "Ответ номер 17").is_some());
+        assert!(visible(&jumped, "Ответ номер 18").is_none());
+        assert!(labels(&jumped).contains(&"К новым сообщениям (1)"));
+        click_text(&ctx, &mut view, &snapshot, "К новым сообщениям (1)", &mut commands);
+        for _ in 0..3 {
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        }
+        let read = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(visible(&read, "Ответ номер 18").is_some());
+        assert!(!labels(&read).iter().any(|s| s.starts_with("К новым сообщениям")));
+    }
+
+    #[test]
     fn user_and_agent_messages_use_opposite_edges_on_both_layouts() {
         for width in [400.0, 1000.0] {
             let (_, _, snapshot, mut view) = review_fixture();
@@ -1148,6 +1348,48 @@ mod tests {
                 user.left() > agent.left() + 36.0 && user.right() < width,
                 "{width}pt viewport, user {user:?}, agent {agent:?}"
             );
+        }
+    }
+
+    #[test]
+    fn chat_card_keeps_header_conversation_and_composer_in_one_reading_column() {
+        for width in [420.0, 1400.0, 2202.0] {
+            let (_, _, snapshot, mut view) = review_fixture();
+            let mut task = view.tasks[0].clone();
+            task.runs[0].result = "Длинный ответ с подробностями о проверке изменений. ".repeat(10);
+            let ctx = egui::Context::default();
+            crate::gui::configure_theme(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0));
+            let render = |view: &mut TasksView| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        view.card(ui, &task, BackendKind::Qwen, &snapshot, &mut |_| {});
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let _ = render(&mut view);
+            let out = render(&mut view);
+            let question = text_rect_containing(&out, "Исходный вопрос").unwrap();
+            let answer = text_rect_containing(&out, "Длинный ответ").unwrap();
+            let title = text_rect_containing(&out, "Проверка чата").unwrap();
+            let editor = text_rect_containing(&out, "Сообщение агенту").unwrap();
+            assert!((editor.left() - title.left()).abs() < 26.0);
+            assert!((answer.left() - title.left()).abs() < 26.0);
+            assert!((answer.center().x - screen.center().x).abs() < 32.0);
+            assert!(screen.contains_rect(question) && screen.contains_rect(answer));
+            if width > 1000.0 {
+                assert!((820.0..1000.0).contains(&answer.width()));
+                assert!(question.right() - title.left() < 1000.0);
+            } else {
+                assert!(answer.width() > width - 70.0);
+            }
+            view.result_view.select(result::Tab::Summary, Some(task.id));
+            let review = render(&mut view);
+            let review_title = text_rect_containing(&review, "Проверка чата").unwrap();
+            assert!((title.left() - review_title.left()).abs() < 1.0);
         }
     }
 
@@ -1171,6 +1413,364 @@ mod tests {
                 |copy| time.right() < copy.left() && time.y_range().intersects(copy.y_range())
             )),
             "timestamps sit beside the copy action in the right-hand group: {clocks:?} {copies:?}"
+        );
+    }
+
+    mod quote_navigation {
+        include!("tasks/quote/navigation_tests.rs");
+    }
+
+    fn drag_selection(
+        text: &str,
+        selected: &str,
+        render: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+    ) {
+        drag_occurrence(text, selected, 0, 0, render);
+    }
+
+    fn drag_occurrence(
+        text: &str,
+        selected: &str,
+        label_index: usize,
+        occurrence: usize,
+        render: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+    ) {
+        render(vec![]);
+        let out = render(vec![]);
+        let shape = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) if label.galley.text() == text => Some(label),
+                _ => None,
+            })
+            .nth(label_index)
+            .expect("visible text to select");
+        let start = text[..text.match_indices(selected).nth(occurrence).unwrap().0].chars().count();
+        let at = |index| {
+            shape.galley.pos_from_cursor(egui::text::CCursor::new(index)).center()
+                + shape.pos.to_vec2()
+        };
+        let from = at(start);
+        let to = at(start + selected.chars().count());
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        render(vec![egui::Event::PointerMoved(to)]);
+        render(vec![button(to, false)]);
+        render(vec![]);
+    }
+
+    #[test]
+    fn quoting_selected_prose_or_code_appends_to_the_current_draft() {
+        let code = "class Example {\n    int x;\n    int y;\n}";
+        for (body, text, selected, quote) in [
+            ("До **Нужная фраза** после.".to_owned(), "Нужная фраза", "фраза", "> фраза\n\n"),
+            (
+                format!("```java\n{code}\n```"),
+                code,
+                "    int x;\n    int y;",
+                ">     int x;\n>     int y;\n\n",
+            ),
+        ] {
+            let (_, _, snapshot, mut view) = review_fixture();
+            view.tasks[0].runs[0].result = body;
+            view.drafts.set(&view.tasks[0], "Мой комментарий".to_owned());
+            let ctx = egui::Context::default();
+            let mut commands = vec![];
+            drag_selection(text, selected, &mut |events| {
+                input_frame(&ctx, &mut view, &snapshot, events, &mut commands)
+            });
+            click_text(&ctx, &mut view, &snapshot, "Цитировать выделенное", &mut commands);
+            input_frame(
+                &ctx,
+                &mut view,
+                &snapshot,
+                vec![egui::Event::Text("Уточни".into())],
+                &mut commands,
+            );
+            let draft = view.drafts.get(&view.tasks[0]).unwrap();
+            assert!(draft.starts_with("Мой комментарий\n\n> [↩ Ответ · 1](#quote-"));
+            assert!(draft.ends_with(&format!("\n>\n{quote}Уточни")), "{draft:?}");
+            assert!(commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn quoted_follow_up_recovers_after_closing_and_clears_after_confirmed_send_in_another_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chat-drafts.json");
+        let (mut book, id, snapshot, mut view) = review_fixture();
+        view.load_drafts(file.clone());
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        drag_selection("Ответ агента", "Ответ", &mut |events| {
+            input_frame(&ctx, &mut view, &snapshot, events, &mut commands)
+        });
+        click_text(&ctx, &mut view, &snapshot, "Цитировать выделенное", &mut commands);
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("Поясни".into())],
+            &mut commands,
+        );
+        let text = view.drafts.get(&view.tasks[0]).unwrap().to_owned();
+        assert!(text.contains("> Ответ") && text.ends_with("Поясни"));
+        // Closing before the next autosave must still persist the most recent input.
+        drop(view);
+        let (_, _, _, mut reopened) = review_fixture();
+        reopened.load_drafts(file.clone());
+        reopened.tasks.clear();
+        reopened.refreshed = None;
+        let ctx = egui::Context::default();
+        input_frame(&ctx, &mut reopened, &snapshot, vec![], &mut commands);
+        let Some(Command::Tasks { request: Request::Search { .. }, reply, .. }) = commands.pop()
+        else {
+            panic!("initial project read")
+        };
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        let out = input_frame(&ctx, &mut reopened, &snapshot, vec![], &mut commands);
+        assert_eq!(reopened.drafts.get(&reopened.tasks[0]), Some(text.as_str()));
+        assert!(labels(&out).contains(&text.as_str()));
+        click_text(&ctx, &mut reopened, &snapshot, "Отправить", &mut commands);
+        let Some(Command::Tasks { reply, .. }) = commands.pop() else { panic!("send") };
+        reply.send(Err("Занято".into())).unwrap();
+        reopened.update(&mut |_| {});
+        assert_eq!(reopened.drafts.get(&reopened.tasks[0]), Some(text.as_str()));
+        click_text(&ctx, &mut reopened, &snapshot, "Отправить", &mut commands);
+        let Some(Command::Tasks { request: Request::StartChecked { revision, .. }, reply, .. }) =
+            commands.pop()
+        else {
+            panic!("retry")
+        };
+        reopened.set_scope(Some((None, dir.path().to_owned(), BackendKind::Codex)));
+        book.begin(id, revision, Some(&text), ts(), &AgentRoles::default()).unwrap();
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        reopened.update(&mut |_| {});
+        drop(reopened);
+        let saved = drafts::Drafts::open(file);
+        assert_eq!(saved.get(book.get(id).unwrap()), None);
+    }
+
+    #[test]
+    fn an_oversize_quote_keeps_the_draft_and_does_not_follow_a_task_switch() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        let draft = "я".repeat(8190);
+        view.drafts.set(&view.tasks[0], draft.clone());
+        let ctx = egui::Context::default();
+        let mut commands = vec![];
+        drag_selection("Ответ агента", "Ответ", &mut |events| {
+            input_frame(&ctx, &mut view, &snapshot, events, &mut commands)
+        });
+        click_text(&ctx, &mut view, &snapshot, "Цитировать выделенное", &mut commands);
+        assert_eq!(view.drafts.get(&view.tasks[0]), Some(draft.as_str()));
+        assert!(commands.is_empty());
+
+        let mut other = view.tasks[0].clone();
+        other.id += 1;
+        view.focused = Some(other.id);
+        view.tasks.push(other);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(labels(&out).contains(&"Ответ агента"));
+        assert!(!labels(&out).contains(&"Цитировать выделенное"));
+    }
+
+    #[test]
+    fn selecting_the_draft_does_not_offer_to_quote_it() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        view.drafts.set(&view.tasks[0], "Мой комментарий".into());
+        let ctx = egui::Context::default();
+        let mut commands = vec![];
+        let mut render = |events| input_frame(&ctx, &mut view, &snapshot, events, &mut commands);
+        drag_selection("Мой комментарий", "комментарий", &mut render);
+        assert!(!labels(&render(vec![])).contains(&"Цитировать выделенное"));
+    }
+
+    #[test]
+    fn chat_find_cycles_visible_matches_and_reveals_java_code() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        let run = &mut view.tasks[0].runs[0];
+        run.step = "Проверь [Java](https://example.org/java)".into();
+        let code = "public class Example {\n    // java\n    String name = \"Java\";\n}";
+        run.result = format!("## Ответ\n\n1. Первый\n2. Второй\n3. Третий\n\n```java\n{code}\n```");
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        let mut render = |events| input_frame(&ctx, &mut view, &snapshot, events, &mut commands);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        render(vec![]);
+        render(vec![key(egui::Key::F, egui::Modifiers::COMMAND)]);
+        let out = render(vec![egui::Event::Text("java".into())]);
+        assert!(labels(&out).contains(&"1 из 3"));
+        let out = render(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(labels(&out).contains(&"2 из 3"));
+        assert!(labels(&out).contains(&"Свернуть"));
+        let galley = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) if label.galley.text() == code => Some(&label.galley),
+                _ => None,
+            })
+            .expect("visible Java block");
+        let color_at = |fragment: &str| {
+            let offset = code.find(fragment).unwrap();
+            galley
+                .job
+                .sections
+                .iter()
+                .find(|section| section.byte_range.contains(&egui::text::ByteIndex(offset)))
+                .expect("highlighted section")
+                .format
+                .color
+        };
+        assert_ne!(color_at("public"), color_at("//"));
+        assert_ne!(color_at("//"), color_at("\"Java"));
+        let out = render(vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)]);
+        assert!(labels(&out).contains(&"1 из 3"));
+        let out = render(vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)]);
+        assert!(labels(&out).contains(&"3 из 3"));
+        let out = render(vec![egui::Event::Text("xyz".into())]);
+        assert!(labels(&out).contains(&"Нет совпадений"));
+        render(vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!labels(&render(vec![])).contains(&"Нет совпадений"));
+    }
+
+    #[test]
+    fn chat_find_buttons_render_installed_icons_and_navigate_by_click() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        view.tasks[0].runs[0].step = "проверка, ещё проверка".into();
+        let ctx = egui::Context::default();
+        crate::gui::configure_theme(&ctx);
+        let mut commands = Vec::new();
+        input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        view.result_view.search.open();
+        input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let out = input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("пров".into())],
+            &mut commands,
+        );
+        assert!(labels(&out).contains(&"1 из 2"));
+        for glyph in [kylig_icons::ARROW_UP, kylig_icons::ARROW_DOWN, kylig_icons::X] {
+            let font = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == glyph => {
+                        Some(&text.galley.job.sections.first()?.format.font_id)
+                    }
+                    _ => None,
+                })
+                .expect("search button paints an icon");
+            assert_eq!(font.family, kylig_icons::Weight::Regular.family());
+            assert!(ctx.fonts_mut(|fonts| fonts.has_glyphs(font, glyph)));
+        }
+        for (icon, count) in
+            [(kylig_icons::ARROW_DOWN, "2 из 2"), (kylig_icons::ARROW_UP, "1 из 2")]
+        {
+            click_text(&ctx, &mut view, &snapshot, icon, &mut commands);
+            let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            assert!(labels(&out).contains(&count));
+        }
+        click_text(&ctx, &mut view, &snapshot, kylig_icons::X, &mut commands);
+        assert!(!view.result_view.search.is_open());
+    }
+
+    #[test]
+    fn chat_find_scrolls_to_an_offscreen_match_across_attempts() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        let mut later = view.tasks[0].runs[0].clone();
+        later.id += 1;
+        later.step = "Метка во втором поручении".into();
+        view.tasks[0].runs.push(later);
+        let mut lines: Vec<_> = (0..80).map(|n| format!("- Элемент {n}")).collect();
+        lines[40] = "- Метка в середине списка".into();
+        view.tasks[0].runs[0].result = lines.join("\n");
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut commands = vec![];
+        let mut render = |events| input_frame(&ctx, &mut view, &snapshot, events, &mut commands);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        render(vec![]);
+        render(vec![key(egui::Key::F, egui::Modifiers::COMMAND)]);
+        render(vec![egui::Event::Text("метка".into())]);
+        for (count, visible) in
+            [("1 из 2", "Метка в середине списка"), ("2 из 2", "Метка во втором поручении")]
+        {
+            render(vec![]);
+            let out = render(vec![]);
+            assert!(labels(&out).contains(&count));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == visible && shape.clip_rect.contains(text.galley.rect.translate(text.pos.to_vec2()).center())
+            )), "{visible} should be inside the transcript viewport");
+            render(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        }
+    }
+
+    #[test]
+    fn collapsed_markdown_copies_the_complete_highlighted_block() {
+        let (_, _, snapshot, mut view) = review_fixture();
+        let code = "fn main() {\n    // пример\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    dbg!(x, y, z);\n}";
+        view.tasks[0].runs[0].result = format!("## Пример\n\n```rust\n{code}\n```");
+        let ctx = egui::Context::default();
+        let mut commands = vec![];
+        input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(labels(&out).contains(&"Пример"));
+        assert!(labels(&out).contains(&"Развернуть"));
+        let galley = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) if label.galley.text() == code => Some(&label.galley),
+                _ => None,
+            })
+            .expect("rendered Rust block");
+        assert!(
+            galley.job.sections.windows(2).any(|pair| pair[0].format.color != pair[1].format.color)
+        );
+        let copy = text_rect_containing(&out, "🗐").expect("code copy action").center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: copy,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::PointerMoved(copy), press(true)],
+            &mut commands,
+        );
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![press(false)], &mut commands);
+        assert!(
+            out.platform_output.commands.iter().any(
+                |command| matches!(command, egui::OutputCommand::CopyText(text) if text == code)
+            )
         );
     }
 
@@ -1259,6 +1859,101 @@ mod tests {
     }
 
     #[test]
+    fn running_status_has_clearance_above_the_composer_at_the_end_of_long_chats() {
+        for (width, height) in [(1440.0, 760.0), (640.0, 360.0)] {
+            let (_, _, snapshot, mut view) = review_fixture();
+            let run = &mut view.tasks[0].runs[0];
+            run.state = RunState::Running;
+            run.result.clear();
+            run.step = "Строка поручения\n".repeat(100);
+            let ctx = egui::Context::default();
+            crate::gui::configure_theme(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            workspace_frame(&ctx, &mut view, &snapshot, screen);
+            let out = workspace_frame(&ctx, &mut view, &snapshot, screen);
+            let status = text_rect_containing(&out, "Агент выполняет поручение…").unwrap();
+            let (ring, clip) = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Circle(circle)
+                        if circle.stroke.width > 0.0
+                            && status.y_range().contains(circle.center.y) =>
+                    {
+                        Some((s.shape.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("visible progress ring");
+            let row = ring.union(status);
+            assert!(
+                clip.expand(1.0).contains_rect(row),
+                "clipped status at {width}×{height}: {row:?} in {clip:?}"
+            );
+            let gap =
+                composer_rect(&out, ctx.global_style().visuals.panel_fill).top() - row.bottom();
+            assert!(
+                gap >= 12.0,
+                "only {gap} pt between status and composer at {width}×{height}, status {row:?}, clip {clip:?}"
+            );
+        }
+    }
+
+    fn composer_rect(output: &egui::FullOutput, panel_fill: egui::Color32) -> egui::Rect {
+        let mut frames = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.fill == panel_fill
+                    && (rect.stroke.width - 1.0).abs() < 0.01
+                    && rect.corner_radius == egui::CornerRadius::same(12) =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        });
+        let frame = frames.next().expect("composer frame");
+        assert!(frames.next().is_none(), "exactly one composer frame");
+        frame
+    }
+
+    #[test]
+    fn running_composer_shows_the_entire_hint_at_wide_and_narrow_widths() {
+        for (width, height, wraps, draft) in [
+            (1440.0, 760.0, false, ""),
+            (640.0, 360.0, false, ""),
+            (640.0, 360.0, false, "1\n2\n3\n4\n5\n6\n7\n8\n9"),
+            (400.0, 580.0, true, ""),
+        ] {
+            let (_, _, snapshot, mut view) = review_fixture();
+            view.tasks[0].runs[0].state = RunState::Running;
+            view.drafts.set(&view.tasks[0], draft.into());
+            let ctx = egui::Context::default();
+            crate::gui::configure_theme(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            workspace_frame(&ctx, &mut view, &snapshot, screen);
+            let out = workspace_frame(&ctx, &mut view, &snapshot, screen);
+            let (hint, clip) = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text().starts_with("Агент работает.") =>
+                    {
+                        Some((text, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("running composer hint");
+            let rect = hint.galley.rect.translate(hint.pos.to_vec2());
+            assert!(clip.contains_rect(rect), "hint at {width}×{height}: {rect:?} in {clip:?}");
+            assert!(
+                clip.bottom() - rect.bottom() >= 4.0,
+                "hint padding at {width}×{height}: {rect:?} in {clip:?}"
+            );
+            assert_eq!(hint.galley.rows.len() > 1, wraps);
+        }
+    }
+
+    #[test]
     fn composer_field_grows_with_text_up_to_eight_lines() {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
@@ -1269,19 +1964,7 @@ mod tests {
         let body_font = style.text_styles.get(&egui::TextStyle::Body).cloned().expect("body font");
         let composer_height = |view: &mut TasksView, commands: &mut Vec<Command>| {
             let output = input_frame(&ctx, view, &snapshot, vec![], commands);
-            let mut frames = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == panel_fill
-                        && (rect.stroke.width - 1.0).abs() < 0.01
-                        && rect.corner_radius == egui::CornerRadius::same(12) =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            });
-            let frame = frames.next().expect("composer frame");
-            assert!(frames.next().is_none(), "exactly one composer frame");
-            frame.height()
+            composer_rect(&output, panel_fill).height()
         };
         click_text(&ctx, &mut view, &snapshot, "Сообщение агенту…", &mut commands);
         let one = composer_height(&mut view, &mut commands);
@@ -1377,7 +2060,7 @@ mod tests {
             &mut commands,
         );
         assert_eq!(
-            view.next.get(&id).map(String::as_str),
+            view.drafts.get(&view.tasks[0]),
             Some("Проверьте итог"),
             "tab {:?}, focus {:?}, rework {:?}",
             view.result_view.tab(&view.tasks[0]),
@@ -1414,7 +2097,7 @@ mod tests {
             view.update(&mut |c| commands.push(c));
             assert_eq!(view.take_inbox_return(), succeeds);
             if !succeeds {
-                assert_eq!(view.next.get(&id), next.as_ref());
+                assert_eq!(view.drafts.get(&view.tasks[0]), next.as_deref());
             }
         }
     }
@@ -1504,6 +2187,238 @@ mod tests {
             ..Default::default()
         };
         (snapshot, view)
+    }
+
+    #[test]
+    fn attachment_picker_is_available_in_new_tasks_and_followups() {
+        let ctx = egui::Context::default();
+        crate::gui::configure_theme(&ctx);
+        let (_, _, chat_snapshot, chat) = review_fixture();
+        for (snapshot, mut view) in [new_task_topic_form(), (chat_snapshot, chat)] {
+            let mut commands = Vec::new();
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            assert!(labels(&out).contains(&kylig_icons::PAPERCLIP));
+        }
+    }
+
+    #[test]
+    fn pasting_text_and_an_image_into_a_new_task_keeps_both() {
+        let project = tempfile::tempdir().unwrap();
+        let mut view = TasksView { page: Page::New, local_mode: Some(true), ..Default::default() };
+        view.local_project.choose(project.path());
+        let snapshot = Snapshot::default();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        let image = egui::ColorImage::filled([4, 3], egui::Color32::YELLOW);
+        click_text(&ctx, &mut view, &snapshot, "Первая строка поручения", &mut commands);
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::PasteImage(image.clone().into())],
+            &mut commands,
+        );
+        assert!(!view.file_picker.pending() && view.prompt.is_empty());
+        click_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            "Опишите задачу и условия готовности",
+            &mut commands,
+        );
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Paste("Снимок".into()), egui::Event::PasteImage(image.into())],
+            &mut commands,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.file_picker.pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        }
+        let (body, files) = crate::chat_files::split(&view.prompt);
+        assert_eq!(body, "Снимок");
+        assert_eq!(files.len(), 1, "{:?}", view.file_picker.error());
+        assert_eq!(std::path::Path::new(files[0].name()).extension().unwrap(), "png");
+        loop {
+            let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            if output.shapes.iter().any(|s| s.shape.texture_id() != egui::TextureId::default()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "thumbnail did not render");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dropping_files_into_a_running_chat_keeps_order_and_records_ownership() {
+        #[derive(Debug)]
+        struct LocalFile(PathBuf);
+        impl egui::DroppedFile for LocalFile {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Err("Use the local path".into())
+            }
+        }
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().into(), "qwen", "Чат", "Работай").unwrap();
+        book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
+        let topics = store.path().join("topics.json");
+        std::fs::write(topics.with_extension("tasks.json"), book.encode().unwrap()).unwrap();
+        let mut view = TasksView {
+            scope: Some((None, project.path().into(), BackendKind::Qwen)),
+            local_mode: Some(true),
+            tasks: book.tasks().to_vec(),
+            focused: Some(id),
+            refreshed: Some(Instant::now() + Duration::from_secs(3600)),
+            upload_store: Some(topics.clone()),
+            ..Default::default()
+        };
+        view.local_project.choose(project.path());
+        let snapshot = Snapshot::default();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        for name in ["one.txt", "two.csv"] {
+            let path = store.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    dropped_files: vec![std::sync::Arc::new(LocalFile(path))],
+                    ..Default::default()
+                },
+                |ui| view.show(ui, &snapshot, &mut |command| commands.push(command)),
+            );
+            out.textures_delta.clear();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.file_picker.pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        }
+        let (_, files) = crate::chat_files::split(view.drafts.get(book.get(id).unwrap()).unwrap());
+        let names: Vec<_> = files.iter().map(crate::chat_files::Upload::name).collect();
+        assert_eq!(names, ["one.txt", "two.csv"]);
+        let owners = std::fs::read_to_string(topics.with_extension("uploads.json")).unwrap();
+        assert!(names.iter().all(|name| owners.contains(name)));
+    }
+
+    fn attached_files(names: &[&str]) -> (tempfile::TempDir, Vec<crate::chat_files::Upload>) {
+        let project = tempfile::tempdir().unwrap();
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = project.path().join(name);
+                std::fs::write(&path, "example").unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let imported = crate::chat_files::pick_batch(project.path(), &paths, &[]).unwrap();
+        let uploads = imported.files().to_vec();
+        imported.accept();
+        (project, uploads)
+    }
+
+    #[test]
+    fn file_only_new_task_uses_first_filename_for_launch_and_save() {
+        let (_project, files) = attached_files(&["отчёт.txt", "table.csv"]);
+        for button in ["Начать задачу", "Сохранить черновик"] {
+            let (snapshot, mut view) = new_task_topic_form();
+            let ctx = egui::Context::default();
+            crate::gui::configure_theme(&ctx);
+            view.prompt = crate::chat_files::compose("", &files);
+            let mut commands = Vec::new();
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            let text = labels(&out);
+            assert!(text.contains(&"отчёт.txt") && text.contains(&"table.csv"), "{text:?}");
+            assert!(text.contains(&"Опишите задачу и условия готовности"));
+            click_text(&ctx, &mut view, &snapshot, button, &mut commands);
+            let Some(Command::Tasks { request: Request::Create { title, prompt }, .. }) =
+                commands.pop()
+            else {
+                panic!("file-only create via {button}");
+            };
+            assert_eq!(title, "отчёт.txt");
+            assert_eq!(crate::chat_files::split(&prompt), ("", files.clone()));
+        }
+    }
+
+    #[test]
+    fn editing_a_saved_file_only_prompt_preserves_its_files() {
+        let (_project, files) = attached_files(&["report.txt"]);
+        let (id, snapshot, mut view) = draft_telegram_fixture();
+        view.tasks[0].prompt = crate::chat_files::compose("", &files);
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Что поручить агенту?", &mut commands);
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("Проверь отчёт".into())],
+            &mut commands,
+        );
+        click_text(&ctx, &mut view, &snapshot, "Сохранить", &mut commands);
+        let Some(Command::Tasks { request: Request::EditPrompt { id: saved, prompt, .. }, .. }) =
+            commands.pop()
+        else {
+            panic!("save prompt");
+        };
+        assert_eq!(saved, id);
+        assert_eq!(crate::chat_files::split(&prompt), ("Проверь отчёт", files));
+    }
+
+    #[test]
+    fn removing_one_file_preserves_the_other_in_a_file_only_followup() {
+        let (_project, files) = attached_files(&["remove.txt", "keep.csv"]);
+        let (_, id, snapshot, mut view) = review_fixture();
+        let ctx = egui::Context::default();
+        crate::gui::configure_theme(&ctx);
+        view.drafts.set(&view.tasks[0], crate::chat_files::compose("", &files));
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, kylig_icons::X, &mut commands);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let text = labels(&out);
+        assert!(!text.contains(&"remove.txt"));
+        assert!(text.contains(&"keep.csv") && text.contains(&"Сообщение агенту…"));
+        click_text(&ctx, &mut view, &snapshot, "Отправить", &mut commands);
+        let Some(Command::Tasks {
+            request: Request::StartChecked { id: sent, next: Some(message), .. },
+            ..
+        }) = commands.pop()
+        else {
+            panic!("file-only followup");
+        };
+        assert_eq!(sent, id);
+        assert_eq!(crate::chat_files::split(&message), ("", files[1..].to_vec()));
+    }
+
+    #[test]
+    fn attachment_list_keeps_the_editor_and_send_action_visible_in_a_small_workspace() {
+        let (_project, files) =
+            attached_files(&["long-file-name.csv"; crate::chat_files::MAX_FILES]);
+        let (_, _, snapshot, mut view) = review_fixture();
+        view.drafts.set(&view.tasks[0], crate::chat_files::compose("", &files));
+        for (width, height) in [(640.0, 360.0), (400.0, 580.0)] {
+            let ctx = egui::Context::default();
+            crate::gui::configure_theme(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            workspace_frame(&ctx, &mut view, &snapshot, screen);
+            let out = workspace_frame(&ctx, &mut view, &snapshot, screen);
+            for label in ["Сообщение агенту…", "long-file-name.csv", "Отправить"]
+            {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label && shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())))),
+                    "missing or clipped {label} at {width}×{height}");
+            }
+        }
     }
 
     #[test]
@@ -1760,8 +2675,8 @@ mod tests {
             .send(Ok(TaskSnapshot { tasks: other_book.tasks().to_vec(), ..Default::default() }))
             .unwrap();
         input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
-        assert!(view.next[&other_id].is_empty());
-        view.next.insert(other_id, "Черновик B".into());
+        assert!(view.drafts.get(&view.tasks[0]).is_none());
+        view.drafts.set(&view.tasks[0], "Черновик B".into());
         view.navigate(&project, Some(id), result::Tab::Chat);
         input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
         let Command::LocalTasks { reply, .. } = commands.pop().unwrap() else {
@@ -1771,7 +2686,7 @@ mod tests {
             .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
             .unwrap();
         let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
-        assert_eq!(view.next[&id], "Черновик A");
+        assert_eq!(view.drafts.get(&view.tasks[0]).unwrap(), "Черновик A");
         assert!(labels(&output).contains(&"Черновик A"));
         assert!(!labels(&output).contains(&"Черновик B"));
     }
@@ -1921,25 +2836,30 @@ mod tests {
         assert!(labels(&out).contains(&"Память включена · общие настройки"));
     }
 
+    fn workspace_frame(
+        ctx: &egui::Context,
+        view: &mut TasksView,
+        snapshot: &Snapshot,
+        screen: egui::Rect,
+    ) -> egui::FullOutput {
+        let mut out =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                egui::Panel::top("app_navigation").exact_size(48.0).show(ui, |_| {});
+                view.show_workspace(ui, snapshot, &mut |_| {});
+            });
+        out.textures_delta.clear();
+        out
+    }
+
     #[test]
     fn transcript_stays_above_pinned_controls_in_small_windows() {
         for (width, height) in [(960.0, 640.0), (640.0, 360.0)] {
             let (_, _, snapshot, mut view) = review_fixture();
             let ctx = egui::Context::default();
             crate::gui::configure_theme(&ctx);
-            view.next.insert(1, "Черновик сообщения".into());
+            view.drafts.set(&view.tasks[0], "Черновик сообщения".into());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
-            let render = |view: &mut TasksView| {
-                let mut out = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                    |ui| {
-                        egui::Panel::top("app_navigation").exact_size(48.0).show(ui, |_| {});
-                        view.show_workspace(ui, &snapshot, &mut |_| {});
-                    },
-                );
-                out.textures_delta.clear();
-                out
-            };
+            let render = |view: &mut TasksView| workspace_frame(&ctx, view, &snapshot, screen);
             let _ = render(&mut view);
             let baseline = render(&mut view);
             let bounds = |out: &egui::FullOutput, label: &str| {
@@ -2124,7 +3044,7 @@ mod tests {
             tasks: book.tasks().to_vec(),
             ..Default::default()
         };
-        view.next.insert(id, "Продолжить после проверки результатов".into());
+        view.drafts.set(&view.tasks[0], "Продолжить после проверки результатов".into());
         book.note_git(id, 5, "Выбрана другая ветка").unwrap();
         let mut commands = Vec::new();
         view.request(Request::List, &mut |command| commands.push(command));
@@ -2137,10 +3057,7 @@ mod tests {
             }))
             .unwrap();
         view.update(&mut |c| commands.push(c));
-        assert_eq!(
-            view.next.get(&id).map(String::as_str),
-            Some("Продолжить после проверки результатов")
-        );
+        assert_eq!(view.drafts.get(&view.tasks[0]), Some("Продолжить после проверки результатов"));
     }
     #[test]
     fn ready_git_task_can_be_prepared_again_with_a_new_branch_before_first_run() {
@@ -2539,7 +3456,7 @@ mod tests {
         };
         let mut commands = Vec::new();
         let draft = "Второй вопрос";
-        view.next.insert(id, draft.into());
+        view.drafts.set(&view.tasks[0], draft.into());
         click_text(&ctx, &mut view, &snapshot, draft, &mut commands);
         input_frame(
             &ctx,
@@ -2566,7 +3483,7 @@ mod tests {
         assert_eq!(next.as_deref(), Some(draft));
         reply.send(Err("Сервис занят".into())).unwrap();
         view.update(&mut |c| commands.push(c));
-        assert_eq!(view.next[&id], draft);
+        assert_eq!(view.drafts.get(&view.tasks[0]).unwrap(), draft);
         click_text(&ctx, &mut view, &snapshot, "Отправить", &mut commands);
         let Command::Tasks { reply, .. } = commands.pop().unwrap() else { panic!("retry") };
         let run = book
@@ -2591,9 +3508,9 @@ mod tests {
             })
             .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(view.next[&id].is_empty());
+        assert!(view.drafts.get(&view.tasks[0]).is_none());
         assert!(view.tasks[0].active());
-        view.next.insert(id, "Черновик во время работы".into());
+        view.drafts.set(&view.tasks[0], "Черновик во время работы".into());
         view.request(Request::List, &mut |command| commands.push(command));
         let Command::Tasks { reply, .. } = commands.pop().unwrap() else { panic!("refresh") };
         book.finish(id, run, RunState::Completed, ts()).unwrap();
@@ -2601,7 +3518,7 @@ mod tests {
             .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
             .unwrap();
         view.update(&mut |c| commands.push(c));
-        assert_eq!(view.next[&id], "Черновик во время работы");
+        assert_eq!(view.drafts.get(&view.tasks[0]).unwrap(), "Черновик во время работы");
     }
 
     #[test]
@@ -2675,14 +3592,25 @@ mod tests {
         );
     }
     #[test]
-    fn changing_task_memory_preserves_the_composer_draft() {
-        let mut book = hub_core::tasks::TaskBook::default();
-        let id = book.create(test_project(), "codex", "Task", "Read").unwrap();
-        let before = book.get(id).unwrap().clone();
-        book.set_memory(id, before.revision, Some(true)).unwrap();
-        assert!(only_execution_preferences_changed(&before, book.get(id).unwrap()));
-        book.set_status(id, before.revision + 1, TaskStatus::Deferred).unwrap();
-        assert!(!only_execution_preferences_changed(&before, book.get(id).unwrap()));
+    fn changing_task_memory_preserves_the_composer_draft_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("drafts.json");
+        let (mut book, id, _, mut view) = review_fixture();
+        let task = book.get(id).unwrap();
+        view.load_drafts(file.clone());
+        view.drafts.set(task, "Уточнение".into());
+        drop(view);
+        let file_text = std::fs::read_to_string(&file).unwrap();
+        assert!(file_text.contains("Уточнение"));
+        assert!(!file_text.contains("Исходный вопрос") && !file_text.contains("Ответ агента"));
+        book.set_memory(id, task.revision, Some(true)).unwrap();
+        let mut restored = drafts::Drafts::open(file);
+        restored.observe(&test_project(), book.tasks(), &Effect::Edit);
+        let updated = book.get(id).unwrap();
+        assert_eq!(restored.get(updated), Some("Уточнение"));
+        book.set_status(id, updated.revision, TaskStatus::Deferred).unwrap();
+        restored.observe(&test_project(), book.tasks(), &Effect::Edit);
+        assert_eq!(restored.get(book.get(id).unwrap()), None);
     }
     #[test]
     fn transfer_preserves_typed_step_across_same_project_topic_and_assignment() {
@@ -2706,7 +3634,7 @@ mod tests {
             refreshed: Some(Instant::now()),
             ..Default::default()
         };
-        view.next.insert(id, "Проверить результат".into());
+        view.drafts.set(&view.tasks[0], "Проверить результат".into());
         let mut original = topic(key);
         original.session.backend = BackendKind::Codex;
         let snapshot = Snapshot {
@@ -2723,11 +3651,15 @@ mod tests {
             vec![egui::Event::Text("новый шаг ".into())],
             &mut commands,
         );
-        let draft = view.next[&id].clone();
+        let draft = view.drafts.get(&view.tasks[0]).unwrap().to_owned();
         assert!(draft.contains("новый шаг"));
         view.selected = Some(receiving);
         input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
-        assert_eq!(view.next.get(&id), Some(&draft), "same-project topic change lost the step");
+        assert_eq!(
+            view.drafts.get(&view.tasks[0]),
+            Some(draft.as_str()),
+            "same-project topic change lost the step"
+        );
         let Command::Tasks { reply, .. } = commands.pop().unwrap() else { panic!("refresh") };
         reply
             .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..TaskSnapshot::default() }))
@@ -2750,10 +3682,12 @@ mod tests {
             }))
             .unwrap();
         view.update(&mut |c| commands.push(c));
-        assert_eq!(view.next.get(&id), Some(&draft), "assignment lost the step");
-        assert!(
-            view.tasks[0].preview(view.next.get(&id).map(String::as_str)).unwrap().contains(&draft)
+        assert_eq!(
+            view.drafts.get(&view.tasks[0]),
+            Some(draft.as_str()),
+            "assignment lost the step"
         );
+        assert!(view.tasks[0].preview(view.drafts.get(&view.tasks[0])).unwrap().contains(&draft));
     }
     #[test]
     fn transfer_button_is_explicit_and_failed_assignment_keeps_previous_agent() {
@@ -3093,21 +4027,24 @@ mod tests {
         let key = TopicKey { chat: ChatId(-100), thread: ThreadId(7) };
         let mut book = hub_core::tasks::TaskBook::default();
         let id = book.create(test_project(), "qwen", "Task", "First").unwrap();
+        book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
+        book.finish(id, 1, RunState::Completed, ts()).unwrap();
         let mut view = TasksView {
             scope: Some((Some(key), test_project(), BackendKind::Qwen)),
             tasks: book.tasks().to_vec(),
             ..Default::default()
         };
-        view.next.insert(id, "Old continuation".into());
+        view.drafts.set(&view.tasks[0], "Old continuation".into());
         let mut commands = Vec::new();
         view.request(Request::List, &mut |command| commands.push(command));
         let Command::Tasks { reply, .. } = commands.pop().unwrap() else { panic!("task request") };
-        book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
+        book.begin(id, 3, Some("New step"), ts(), &hub_core::settings::AgentRoles::default())
+            .unwrap();
         reply
             .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..TaskSnapshot::default() }))
             .unwrap();
         view.update(&mut |c| commands.push(c));
-        assert!(!view.next.contains_key(&id), "a different revision needs a new step");
+        assert!(view.drafts.get(&view.tasks[0]).is_none(), "a different revision needs a new step");
     }
 
     fn local_running_fixture() -> (uuid::Uuid, Snapshot, TasksView) {
@@ -3140,6 +4077,73 @@ mod tests {
         };
         view.local_project.choose(&project);
         (token, snapshot, view)
+    }
+
+    #[test]
+    fn active_composer_queues_multiple_messages_and_clears_only_after_acknowledgement() {
+        let (_, snapshot, mut view) = local_running_fixture();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let project = view.tasks[0].project.clone();
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project, "qwen", "Тест", "Первый шаг").unwrap();
+        book.begin(id, 1, None, ts(), &AgentRoles::default()).unwrap();
+        let mut commands = Vec::new();
+        for text in ["Проверить счёт", "Запустить тесты"] {
+            view.drafts.set(&view.tasks[0], text.into());
+            click_text(&ctx, &mut view, &snapshot, "В очередь", &mut commands);
+            let Some(Command::LocalTasks {
+                request: Request::Messages { id, revision, change },
+                reply,
+                ..
+            }) = commands.pop()
+            else {
+                panic!("expected a queued follow-up");
+            };
+            assert_eq!(view.drafts.get(&view.tasks[0]), Some(text));
+            book.change_messages(id, revision, change).unwrap();
+            reply
+                .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+                .unwrap();
+            view.update(&mut |command| commands.push(command));
+            assert!(view.drafts.get(&view.tasks[0]).is_none());
+        }
+        assert_eq!(view.tasks[0].messages.len(), 2);
+        click_text(&ctx, &mut view, &snapshot, "В очереди · 2", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "Проверить счёт", &mut commands);
+        let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(output.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Сохранить сообщение")
+        ));
+    }
+
+    #[test]
+    fn chat_shows_latest_action_and_expands_earlier_steps_of_this_run() {
+        let (token, mut snapshot, mut view) = local_running_fixture();
+        let activity = snapshot.task_activity.entry(token).or_default();
+        activity.record("Read · Cargo.toml");
+        activity.record("Bash · cargo check");
+        snapshot.task_activity.entry(uuid::Uuid::new_v4()).or_default().record("Другой запуск");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut commands = Vec::new();
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let texts = labels(&out);
+        assert!(texts.contains(&"Bash · cargo check"));
+        assert!(!texts.contains(&"Read · Cargo.toml"));
+        click_text(&ctx, &mut view, &snapshot, "Этапы работы (2)", &mut commands);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let texts = labels(&out);
+        assert!(texts.contains(&"Read · Cargo.toml"));
+        assert!(!texts.contains(&"Другой запуск"));
+        snapshot.task_activity.get_mut(&token).unwrap().record("Edit · src/main.rs");
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let texts = labels(&out);
+        assert!(texts.contains(&"Этапы работы (3)") && texts.contains(&"Read · Cargo.toml"));
+        assert!(texts.contains(&"Edit · src/main.rs"));
+        snapshot.local.as_mut().unwrap().run = Some(2);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(!labels(&out).contains(&"Edit · src/main.rs"));
     }
 
     #[test]
@@ -3479,6 +4483,7 @@ mod tests {
     fn queued_task_unqueues_from_header() {
         let (id, snapshot, mut view) = draft_telegram_fixture();
         view.tasks[0].queue = Some(hub_core::tasks::queue::Entry {
+            chat: false,
             sequence: 1,
             revision: view.tasks[0].revision,
             rules_revision: 1,

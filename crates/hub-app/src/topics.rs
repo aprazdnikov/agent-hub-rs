@@ -1,8 +1,11 @@
 //! `topics.json`, in the format shared with the Python version.
 
+use crate::chat_files::{Upload, ownership::Ownership};
+use crate::notifications::Notifications;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use hub_core::projects::RecentProjects;
 use hub_core::tasks::service::TaskStorage;
@@ -47,17 +50,41 @@ pub fn load_recent_projects(topics_path: &Path) -> Result<RecentProjects, StoreE
 
 pub struct FileTopics {
     path: PathBuf,
+    notifications: Notifications,
 }
+
+// The picker runs off the UI thread. Serialize its ownership write and the
+// task commit so a late selection cannot resurrect a deleted task's uploads.
+static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 impl FileTopics {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, notifications: Notifications::default() }
     }
-}
 
-impl TaskStorage for FileTopics {
-    fn load_tasks(&mut self) -> Result<hub_core::tasks::TaskBook, String> {
+    pub(crate) fn with_notifications(mut self, notifications: Notifications) -> Self {
+        self.notifications = notifications;
+        self
+    }
+    pub(crate) fn remember_uploads(
+        &self,
+        project: &Path,
+        id: u64,
+        files: &[Upload],
+    ) -> Result<(), String> {
+        let _guard = UPLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let book = self.read_tasks()?;
+        let task = book.get(id)?;
+        if task.project != project {
+            return Err("Проект задачи изменился.".into());
+        }
+        let mut ownership = Ownership::load(&self.path).map_err(|e| upload_error(&e))?;
+        ownership.remember(task, files.iter().cloned());
+        ownership.save().map_err(|e| upload_error(&e))
+    }
+
+    fn read_tasks(&self) -> Result<hub_core::tasks::TaskBook, String> {
         use std::io::Read;
         let path = self.path.with_extension("tasks.json");
         let metadata = match fs::symlink_metadata(&path) {
@@ -78,17 +105,45 @@ impl TaskStorage for FileTopics {
             .map_err(|e| e.to_string())?;
         hub_core::tasks::TaskBook::decode(&bytes)
     }
+}
+
+fn upload_error(e: &io::Error) -> String {
+    format!("Не удалось обновить список вложений задач: {e}")
+}
+
+impl TaskStorage for FileTopics {
+    fn load_tasks(&mut self) -> Result<hub_core::tasks::TaskBook, String> {
+        let _guard = UPLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let book = self.read_tasks()?;
+        if self.path.with_extension("tasks.json").is_file()
+            && let Err(error) = Ownership::load(&self.path).and_then(|mut ownership| {
+                ownership.remember_saved_drafts(&book)?;
+                ownership.finish(&book)
+            })
+        {
+            tracing::warn!(%error, "Не удалось завершить очистку вложений задач");
+        }
+        Ok(book)
+    }
     fn save_tasks(&mut self, book: &hub_core::tasks::TaskBook) -> Result<(), String> {
         // Refuse to replace a corrupt/unknown sidecar, including external edits since startup.
-        let previous = self.load_tasks()?;
+        let _guard = UPLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = self.read_tasks()?;
         let path = self.path.with_extension("tasks.json");
-        write_atomic(&path, &book.encode()?)
-            .map_err(|e| format!("Не удалось сохранить задачи: {e}"))?;
+        let bytes = book.encode()?;
+        let mut ownership = Ownership::load(&self.path).map_err(|e| upload_error(&e))?;
+        ownership.before_save(&previous, book);
+        ownership.save().map_err(|e| upload_error(&e))?;
+        write_atomic(&path, &bytes).map_err(|e| format!("Не удалось сохранить задачи: {e}"))?;
         #[cfg(unix)]
         fs::File::open(path.parent().ok_or("Нет каталога задач")?)
             .and_then(|directory| directory.sync_all())
             .map_err(|e| format!("Запись задач могла сохраниться, но её долговечность не подтверждена: {e}. Перезапустите бота перед повтором."))?;
-        if previous.tasks().len() > book.tasks().len() {
+        self.notifications.saved(&previous, book);
+        if let Err(error) = ownership.finish(book) {
+            tracing::warn!(%error, "Не удалось подтвердить очистку вложений задач");
+        }
+        if previous.tasks().iter().any(|task| book.get(task.id).is_err()) {
             let root = self.path.with_file_name("task-files");
             purge_deleted_files(&root, &previous, book);
         }

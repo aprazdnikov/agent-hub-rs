@@ -129,7 +129,7 @@ pub(super) fn bubble(ui: &egui::Ui, user: bool) -> egui::Frame {
         .fill(fill)
         .stroke(ui.visuals().window_stroke)
         .corner_radius(corners)
-        .inner_margin(egui::Margin::symmetric(13, 8))
+        .inner_margin(egui::Margin::symmetric(16, 10))
 }
 
 #[cfg(test)]
@@ -232,7 +232,7 @@ mod tests {
         configure(&ctx);
         let used = [
             '…', '›', '‹', '√', '⏵', '⏹', '!', '?', '·', '№', '⌘', '«', '»', '–', '—', '•', '○',
-            '„', '“',
+            '„', '“', '←', '→', '⇒', '⇄',
         ];
         let drawn: String = used.iter().copied().collect();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

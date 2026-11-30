@@ -1,0 +1,88 @@
+use hub_core::tasks::activity::History;
+use std::{collections::VecDeque, sync::Arc, time::Instant};
+
+/// Recent public events for a single desktop run, shared by successive GUI snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    live: Arc<VecDeque<String>>,
+    history: Arc<History>,
+    stage_started: Option<Instant>,
+}
+
+impl Activity {
+    const LIMIT: usize = History::LIMIT;
+
+    pub(crate) fn record(&mut self, text: &str) {
+        let preview = hub_core::render::truncate(text.trim(), History::LABEL_CHARS);
+        let line = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            return;
+        }
+        let steps = Arc::make_mut(&mut self.live);
+        if steps.len() == Self::LIMIT {
+            steps.pop_front();
+        }
+        steps.push_back(line);
+    }
+
+    #[must_use]
+    pub fn steps(&self) -> &VecDeque<String> {
+        &self.live
+    }
+
+    pub(super) fn history(&self) -> Arc<History> {
+        self.history.clone()
+    }
+
+    pub(super) fn stage(&mut self, text: &str) {
+        self.end_stage();
+        self.record(text);
+        Arc::make_mut(&mut self.history).stage(text);
+        self.stage_started = Some(Instant::now());
+    }
+
+    pub(super) fn check(&mut self, text: &str, round: u8) {
+        self.end_stage();
+        self.record(text);
+        Arc::make_mut(&mut self.history).check(round);
+        self.stage_started = Some(Instant::now());
+    }
+
+    pub(super) fn tool(&mut self, text: &str) {
+        self.record(text);
+        Arc::make_mut(&mut self.history).tool(text);
+    }
+
+    pub(super) fn error(&mut self, text: &str) {
+        self.record(text);
+        Arc::make_mut(&mut self.history).error(text);
+    }
+
+    pub(super) fn end_stage(&mut self) {
+        if let Some(started) = self.stage_started.take() {
+            Arc::make_mut(&mut self.history).end_stage(started.elapsed());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retains_recent_single_line_previews_and_keeps_published_snapshots_stable() {
+        let mut activity = Activity::default();
+        activity.record("первый");
+        let snapshot = activity.clone();
+        for n in 1..Activity::LIMIT {
+            activity.record(&n.to_string());
+        }
+        activity.record(&format!("Bash\n  {}", "ж".repeat(512)));
+        assert_eq!(snapshot.steps().front().unwrap(), "первый");
+        assert_eq!(activity.steps().len(), Activity::LIMIT);
+        assert_eq!(activity.steps().front().unwrap(), "1");
+        let latest = activity.steps().back().unwrap();
+        assert!(latest.starts_with("Bash ж") && latest.ends_with('…'));
+        assert!(latest.chars().count() <= 180);
+    }
+}

@@ -1,8 +1,9 @@
 //! Chat, result review and execution parameters for the selected durable task.
 use super::{
     Availability, BackendKind, Command, Effect, LocalBlock, Page, QueueBlock, Request, Rework,
-    Scope, Snapshot, Task, TaskStatus, TasksView, result,
+    Scope, Snapshot, Task, TaskStatus, TasksView, attachments, quote, result,
 };
+use crate::chat_files::{self, Upload};
 use crate::gui::{
     look::{agent_title, topic_url},
     theme::{Tone, primary_button, tone_colors},
@@ -11,15 +12,18 @@ use eframe::egui;
 use egui::{Align, Layout, RichText};
 use hub_core::tasks::RunState;
 
+const CHAT_COLUMN_WIDTH: f32 = 976.0;
+
 fn project_name(project: &std::path::Path) -> std::borrow::Cow<'_, str> {
     project.file_name().unwrap_or(project.as_os_str()).to_string_lossy()
 }
 
-fn task_title(title: &str, prompt: &str) -> String {
+fn task_title(title: &str, body: &str, files: &[Upload]) -> String {
     if !title.trim().is_empty() {
         return title.trim().to_owned();
     }
-    let line = prompt.trim().lines().next().unwrap_or_default();
+    let line =
+        body.trim().lines().next().or_else(|| files.first().map(Upload::name)).unwrap_or_default();
     line.char_indices()
         .take(70)
         .take_while(|(i, c)| i + c.len_utf8() <= 256)
@@ -118,10 +122,13 @@ fn scroll_body(
     id: &str,
     stick_to_bottom: bool,
     contents: impl FnOnce(&mut egui::Ui),
-) {
+) -> Option<bool> {
     let rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-    if rect.is_positive() {
-        ui.scope(|ui| {
+    if !rect.is_positive() {
+        return None;
+    }
+    let output = ui
+        .scope(|ui| {
             ui.set_clip_rect(rect);
             egui::ScrollArea::vertical()
                 .id_salt(id)
@@ -129,9 +136,12 @@ fn scroll_body(
                 .min_scrolled_height(0.0)
                 .max_height(rect.height())
                 .stick_to_bottom(stick_to_bottom)
-                .show(ui, contents);
-        });
-    }
+                .show(ui, contents)
+        })
+        .inner;
+    Some(
+        output.content_size.y - output.state.clamped_offset().y <= output.inner_rect.height() + 1.0,
+    )
 }
 
 fn shortcut(ui: &mut egui::Ui, editor: egui::Id) -> bool {
@@ -140,35 +150,60 @@ fn shortcut(ui: &mut egui::Ui, editor: egui::Id) -> bool {
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
 }
 
+fn focus_end_of_draft(ui: &egui::Ui, editor: egui::Id, draft: &str) {
+    let end = egui::text::CCursor::new(draft.chars().count());
+    let mut state = egui::TextEdit::load_state(ui.ctx(), editor).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+    state.store(ui.ctx(), editor);
+    ui.memory_mut(|m| m.request_focus(editor));
+}
+
 // Composer frame from chat.html: 1px border, radius 12, surface fill, mockup padding.
 const COMPOSER_FRAME_MARGIN: egui::Margin = egui::Margin::symmetric(12, 9);
 // Spec «Чат задачи»: below this chat height bubbles, the header and composer switch to compact.
 const COMPACT_CHAT_HEIGHT: f32 = 360.0;
-const COMPOSER_FRAME_EXTRA: f32 = 20.0; // Both vertical margins and frame borders
 const COMPOSER_FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
 
-fn ui_font(ui: &egui::Ui, style: &egui::TextStyle) -> egui::FontId {
-    ui.style()
-        .text_styles
-        .get(style)
-        .cloned()
-        .unwrap_or_else(|| egui::FontId::proportional(ui.text_style_height(style)))
+fn composer_footer(
+    ui: &mut egui::Ui,
+    blocked: Option<&str>,
+    waiting: bool,
+    footer_id: egui::Id,
+    previous_height: Option<f32>,
+    field_bottom: f32,
+    bottom: f32,
+) {
+    if let Some(note) =
+        blocked.filter(|reason| *reason != "Введите сообщение агенту.").or_else(|| {
+            waiting.then_some(
+                "Агент работает. Следующее сообщение из очереди отправится после завершения шага.",
+            )
+        })
+    {
+        ui.add(egui::Label::new(RichText::new(note).small().weak()).wrap()).on_hover_text(note);
+    }
+    if let Some(footer_height) = previous_height {
+        ui.add_space(3.0);
+        // In a short window the editor scrolls while the actions and hint stay visible.
+        // Their combined height depends on wrapping and the current theme.
+        let measured = ui.min_rect().bottom() - field_bottom;
+        ui.data_mut(|data| data.insert_temp(footer_id, measured));
+        if (measured - footer_height).abs() > 0.5 && ui.min_rect().bottom() > bottom + 0.5 {
+            ui.ctx().request_discard("task composer footer changed height");
+        }
+    }
 }
-
-// Height of the composer field for a draft at a known width: the wrapped galley
-// between one and eight body lines plus the field's inner margins, matching the
-// ScrollArea clamp in `message_field`.
-fn composer_field_height(ui: &egui::Ui, draft: &str, width: f32) -> f32 {
-    let body_line = ui.text_style_height(&egui::TextStyle::Body);
-    let job = egui::text::LayoutJob::simple(
-        draft.to_owned(),
-        ui_font(ui, &egui::TextStyle::Body),
-        egui::Color32::PLACEHOLDER,
-        width.max(48.0),
-    );
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    (galley.size().y + 2.0 * f32::from(COMPOSER_FIELD_MARGIN.top))
-        .clamp(body_line + 8.0, body_line * 8.0 + 8.0)
+fn composer_frame(ui: &egui::Ui, editor: egui::Id) -> egui::Frame {
+    let stroke = if ui.memory(|m| m.has_focus(editor)) {
+        ui.visuals().selection.stroke
+    } else {
+        ui.visuals().window_stroke
+    };
+    egui::Frame::new()
+        .fill(ui.visuals().panel_fill)
+        .stroke(stroke)
+        .corner_radius(12.0)
+        .inner_margin(COMPOSER_FRAME_MARGIN)
 }
 
 fn task_heading(ui: &mut egui::Ui, task: &Task) {
@@ -179,6 +214,17 @@ struct ComposerGuards {
     dirty: bool,
     conflict: bool,
     blocked: Option<&'static str>,
+}
+
+impl ComposerGuards {
+    fn save_button(&self, ui: &mut egui::Ui, text: &str, editable: bool) -> bool {
+        let enabled = self.dirty
+            && !self.conflict
+            && editable
+            && !text.trim().is_empty()
+            && text.len() <= 16384;
+        ui.add_enabled(enabled, kylig_ui::Button::new("Сохранить").ghost()).clicked()
+    }
 }
 
 impl TasksView {
@@ -211,6 +257,7 @@ impl TasksView {
         self.context_controls(ui, snapshot, true);
         let scope = self.resolved_scope(snapshot);
         self.set_scope(scope.clone());
+        self.file_picker.retain(attachments::Target::New);
         self.refresh(send);
         let creating =
             self.pending.as_ref().is_some_and(|p| matches!(p.effect, Effect::Create { .. }));
@@ -218,9 +265,11 @@ impl TasksView {
         let submit = ui
             .data(|data| data.get_temp::<egui::Id>(editor_key))
             .is_some_and(|editor| shortcut(ui, editor));
+        let (body, mut files) = chat_files::split(&self.prompt);
+        let mut body = body.to_owned();
         let response = ui.add_enabled(
             !creating,
-            kylig_ui::TextArea::new(&mut self.prompt)
+            kylig_ui::TextArea::new(&mut body)
                 .id_salt(("task_create_prompt", scope.as_ref().map(|s| &s.1)))
                 .label("Что поручить агенту")
                 .placeholder("Опишите задачу и условия готовности")
@@ -229,6 +278,15 @@ impl TasksView {
                 .width(ui.available_width()),
         );
         ui.data_mut(|data| data.insert_temp(editor_key, response.id));
+        attachments::file_list(
+            ui,
+            &mut files,
+            !creating,
+            scope.as_ref().map(|s| s.1.as_path()),
+            &mut self.image_previews,
+        );
+        self.new_files.retain(|copy| copy.files().iter().any(|file| files.contains(file)));
+        self.prompt = chat_files::compose(&body, &files);
         ui.add_enabled(
             !creating,
             kylig_ui::TextField::new(&mut self.title)
@@ -237,16 +295,29 @@ impl TasksView {
                 .width(ui.available_width())
                 .placeholder("Первая строка поручения"),
         );
-        let title = task_title(&self.title, &self.prompt);
+        let title = task_title(&self.title, &body, &files);
         let valid = !self.prompt.trim().is_empty()
             && !title.is_empty()
             && title.len() <= 256
             && self.prompt.len() <= 16384;
-        let save = scope.is_some() && valid && !self.mutation_pending();
-        let blocked = self.create_block(scope.as_ref(), snapshot, &title);
-        let start = save && blocked.is_none();
-        let choice = ui
+        let (choice, blocked) = ui
             .horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!creating, |ui| {
+                    self.file_picker.button(
+                        ui,
+                        scope.as_ref().map(|s| s.1.as_path()),
+                        self.upload_store.as_deref(),
+                        attachments::Target::New,
+                        &files,
+                        response.id,
+                    );
+                });
+                let save = scope.is_some()
+                    && valid
+                    && !self.mutation_pending()
+                    && !self.file_picker.pending();
+                let blocked = self.create_block(scope.as_ref(), snapshot, &title);
+                let start = save && blocked.is_none();
                 let launch = primary_button(ui, start, "Начать задачу")
                     .on_disabled_hover_text(blocked.unwrap_or_default())
                     .clicked()
@@ -257,13 +328,16 @@ impl TasksView {
                 if scope.is_some() && ui.link("Правила проекта").clicked() {
                     self.open_rules();
                 }
-                (launch || save_draft).then_some(launch)
+                ((launch || save_draft).then_some(launch), blocked)
             })
             .inner;
         if let Some(reason) = blocked {
             ui.small(reason);
         }
         if let (Some(start), Some(scope)) = (choice, scope) {
+            // The creation request now owns these paths, even if the view closes
+            // before the backend confirms the write.
+            self.new_files.drain(..).for_each(chat_files::Imported::accept);
             self.dispatch(
                 scope,
                 Request::Create { title, prompt: self.prompt.clone() },
@@ -273,6 +347,9 @@ impl TasksView {
                 },
                 send,
             );
+        }
+        if let Some(batch) = self.file_picker.poll(&mut self.prompt) {
+            self.new_files.extend(batch.individual());
         }
     }
 
@@ -286,6 +363,8 @@ impl TasksView {
     ) -> Option<&'static str> {
         if scope.is_none() {
             Some("Выберите каталог проекта или тему Telegram.")
+        } else if self.file_picker.pending() {
+            Some(attachments::WAITING)
         } else if self.prompt.len() > 16384 {
             Some("Сократите поручение до 16 КиБ.")
         } else if title.len() > 256 {
@@ -317,22 +396,37 @@ impl TasksView {
     ) {
         let Some(scope) = self.scope.as_ref() else { return };
         let available = self.availability(task, backend, topic_running(scope, snapshot));
+        self.file_picker.retain_task(task);
         let key = (task.project.clone(), task.id);
         let mut next = if task.runs.is_empty() {
             self.prompt_drafts
                 .get(&key)
                 .map_or_else(|| task.prompt.clone(), |draft| draft.text.clone())
         } else {
-            self.next.remove(&task.id).unwrap_or_default()
+            self.drafts.get(task).unwrap_or_default().to_owned()
         };
         ui.push_id((&task.project, task.id), |ui| {
-            if self.review_from_inbox && ui.link("Во входящие").clicked() {
-                self.leave_review();
-                self.inbox_return = true;
+            let mut bounds = ui.available_rect_before_wrap();
+            if bounds.width() > CHAT_COLUMN_WIDTH {
+                bounds.min.x = (bounds.center().x - CHAT_COLUMN_WIDTH * 0.5).round();
+                bounds.max.x = bounds.min.x + CHAT_COLUMN_WIDTH;
             }
-            self.chat_header(ui, task, &available, next.as_str(), snapshot, send);
-            match self.result_view.tab(task) {
-                result::Tab::Chat => self.chat(ui, task, &available, &mut next, snapshot, send),
+            let tab = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+                    if self.review_from_inbox && ui.link("Во входящие").clicked() {
+                        self.leave_review();
+                        self.inbox_return = true;
+                    }
+                    self.chat_header(ui, task, &available, next.as_str(), snapshot, send);
+                    let tab = self.result_view.tab(task);
+                    if tab == result::Tab::Chat {
+                        self.chat(ui, task, &available, &mut next, snapshot, send);
+                    }
+                    tab
+                })
+                .inner;
+            match tab {
+                result::Tab::Chat => {}
                 result::Tab::Parameters => {
                     egui::ScrollArea::vertical().id_salt("task_parameters").show(ui, |ui| {
                         self.parameters(ui, task, &available, &next, snapshot, send);
@@ -345,6 +439,9 @@ impl TasksView {
                 | result::Tab::History => self.review(ui, task, &mut next, &available, send),
             }
         });
+        if let Some(batch) = self.file_picker.poll(&mut next) {
+            batch.accept();
+        }
         if task.runs.is_empty() {
             if next == task.prompt {
                 self.prompt_drafts.remove(&key);
@@ -358,7 +455,7 @@ impl TasksView {
                     .text = next;
             }
         } else {
-            self.next.insert(task.id, next);
+            self.drafts.set(task, next);
         }
     }
 
@@ -395,23 +492,13 @@ impl TasksView {
         // On wide screens the header has a result tab. Keep the shortcut with the
         // composer only when the compact header hides those tabs.
         let inline_result = has_result && compact && !needs_answer;
-        let management =
-            task.archived || task.queue.is_some() || task.status == TaskStatus::Deferred;
+        let management = task.archived
+            || (task.queue.is_some() && !task.chat_scheduled())
+            || task.status == TaskStatus::Deferred;
         let locked = management || task.status == TaskStatus::Accepted;
-        let composer_height = if locked {
-            if management { 42.0 } else { 0.0 }
-        } else if needs_answer {
-            (ui.available_height() * 0.60).clamp(130.0, 380.0)
-        } else {
-            let field = composer_field_height(ui, next, ui.available_width() - 28.0);
-            let actions = kylig_ui::ButtonOptions::default().height;
-            field
-                + actions
-                + COMPOSER_FRAME_EXTRA
-                + ui.spacing().item_spacing.y * 4.0
-                + ui.text_style_height(&egui::TextStyle::Small)
-                + 8.0
-        };
+        if !locked && !needs_answer && !task.runs.is_empty() && !self.mutation_pending() {
+            quote::activate(ui);
+        }
         let draft = task.runs.is_empty() && !locked && !needs_answer;
         if draft {
             let key = (task.project.clone(), task.id);
@@ -437,44 +524,126 @@ impl TasksView {
             self.composer(ui, task, available, next, false, send);
             return;
         }
-        if composer_height > 0.0 {
-            egui::Panel::bottom(ui.scope_id().with("composer"))
-                .exact_size(composer_height)
-                .frame(egui::Frame::NONE)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    if management {
-                        if ui.add(kylig_ui::Button::new("Управление задачей")).clicked()
-                        {
-                            self.result_view.select(result::Tab::Parameters, Some(task.id));
-                        }
-                    } else if needs_answer {
-                        egui::ScrollArea::vertical()
-                            .id_salt("chat_decision")
-                            .show(ui, |ui| self.local_panels(ui, snapshot, send));
-                    } else {
-                        self.composer(ui, task, available, next, inline_result, send);
+        let mut history_rect = ui.available_rect_before_wrap();
+        if management || !locked {
+            let available_height = ui.available_height().max(0.0);
+            let panel = egui::Panel::bottom(ui.scope_id().with("composer")).resizable(false);
+            let panel = if management {
+                panel.exact_size(42.0)
+            } else if needs_answer {
+                panel.exact_size((available_height * 0.60).clamp(130.0, 380.0))
+            } else {
+                panel.default_size(available_height)
+            };
+            panel.frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
+                let panel_height = ui.available_height();
+                if !locked && !needs_answer {
+                    ui.set_max_height(available_height);
+                }
+                ui.add_space(6.0);
+                if management {
+                    if ui.add(kylig_ui::Button::new("Управление задачей")).clicked()
+                    {
+                        self.result_view.select(result::Tab::Parameters, Some(task.id));
                     }
-                });
+                } else if needs_answer {
+                    egui::ScrollArea::vertical().id_salt("chat_decision").show(ui, |ui| {
+                        self.local_panels(ui, snapshot, send);
+                        self.message_queue(ui, task, send);
+                        ui.collapsing(
+                            "Добавить сообщение в очередь",
+                            |ui| {
+                                self.composer(ui, task, available, next, false, send);
+                            },
+                        );
+                    });
+                } else {
+                    if task.active() {
+                        history_rect.max.y = ui.next_widget_position().y - 12.0;
+                    }
+                    self.message_queue(ui, task, send);
+                    self.composer(ui, task, available, next, inline_result, send);
+                    // The bottom panel anchors its previous content height. Relayout
+                    // before painting when text wraps or the controls change height.
+                    if (ui.min_size().y.min(available_height) - panel_height).abs() > 0.5 {
+                        ui.ctx().request_discard("task composer changed height");
+                    }
+                }
+            });
         }
-        scroll_body(ui, "task_chat", true, |ui| {
+        let history_rect = history_rect.intersect(ui.available_rect_before_wrap());
+        if history_rect.is_positive() {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(history_rect), |ui| {
+                ui.shrink_clip_rect(history_rect);
+                self.chat_history(ui, task, needs_answer, snapshot);
+            });
+        }
+    }
+
+    fn chat_history(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        needs_answer: bool,
+        snapshot: &Snapshot,
+    ) {
+        if !task.runs.is_empty() {
+            self.result_view.search_bar(ui, task);
+        }
+        let jump = self.result_view.unread.navigation(ui, &task.runs);
+        let at_bottom = scroll_body(ui, "task_chat", !self.result_view.search.is_open(), |ui| {
             if task.runs.is_empty() {
                 ui.add(egui::Label::new(&task.prompt).selectable(true).wrap());
             } else {
-                result::View::transcript(ui, task, &mut self.result_view);
-                if task.active() && !needs_answer {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(kylig_ui::ProgressRing::indeterminate().size(18.0));
-                        ui.label(
-                            self.selected_live(snapshot)
-                                .filter(|live| live.active)
-                                .map_or("Агент выполняет поручение…", |live| live.status.as_str()),
-                        );
-                    });
+                result::View::transcript(ui, task, &mut self.result_view, jump);
+                if task.active() {
+                    self.running_activity(ui, task, needs_answer, snapshot);
                 }
             }
         });
+        if let Some(at_bottom) = at_bottom {
+            self.result_view.unread.scrolled(ui, at_bottom);
+        }
+    }
+
+    fn running_activity(
+        &self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        needs_answer: bool,
+        snapshot: &Snapshot,
+    ) {
+        let live = self
+            .selected_live(snapshot)
+            .filter(|live| live.active && live.run == task.runs.last().map(|run| run.id));
+        let steps = live
+            .and_then(|live| snapshot.task_activity.get(&live.token))
+            .map(crate::local_execution::Activity::steps);
+        if let (Some(live), Some(steps)) = (live, steps.filter(|s| s.len() > 1)) {
+            egui::CollapsingHeader::new(format!("Этапы работы ({})", steps.len()))
+                .id_salt(("task_activity", live.token))
+                .show(ui, |ui| {
+                    for step in steps.iter().take(steps.len() - 1) {
+                        ui.add(egui::Label::new(RichText::new(step).small()).wrap());
+                    }
+                });
+        }
+        let latest = steps.and_then(|steps| steps.back()).map(String::as_str);
+        if !needs_answer || latest.is_some() {
+            ui.horizontal(|ui| {
+                if !needs_answer {
+                    ui.add(kylig_ui::ProgressRing::indeterminate().size(18.0));
+                }
+                ui.add(
+                    egui::Label::new(
+                        latest
+                            .or_else(|| live.map(|l| l.status.as_str()))
+                            .unwrap_or("Агент выполняет поручение…"),
+                    )
+                    .wrap(),
+                );
+            });
+        }
     }
 
     fn chat_header(
@@ -669,6 +838,9 @@ impl TasksView {
         let first = task.runs.is_empty();
         let offers = if queued { Vec::new() } else { self.queue_offer(task, next) };
         let _ = ui.menu_button("…", |ui| {
+            if !first && ui.button("Найти в чате").clicked() {
+                self.result_view.search.open();
+            }
             if ui.button("Параметры задачи").clicked() {
                 self.result_view.select(result::Tab::Parameters, Some(task.id));
             }
@@ -751,6 +923,22 @@ impl TasksView {
                 .is_some_and(|draft| draft.original != task.prompt);
         let blocked = if conflict {
             Some("Сравните изменения поручения в чате.")
+        } else if self.queue_composer(task, available, backend) {
+            if self.file_picker.pending() {
+                Some(attachments::WAITING)
+            } else if self.mutation_pending() || self.git_busy {
+                Some("Дождитесь завершения текущего изменения.")
+            } else if self.rules.dirty() {
+                Some("Сохраните правила проекта перед постановкой в очередь.")
+            } else if next.trim().is_empty() {
+                Some("Введите сообщение агенту.")
+            } else if next.len() > 16384 {
+                Some("Сообщение должно помещаться в 16 КиБ.")
+            } else if task.runs.len() + task.messages.len() >= 32 {
+                Some("Исчерпан лимит 32 попыток задачи с учётом очереди.")
+            } else {
+                None
+            }
         } else if task.queue.is_some() {
             Some("Задача в очереди. Управление — в параметрах.")
         } else {
@@ -774,46 +962,69 @@ impl TasksView {
             && task.queue.is_none()
             && !task.archived
             && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
-        let button = if first { "Запустить" } else { "Отправить" };
-        let before = self.composer_guards(task, available, backend, next);
+        let enqueue = self.queue_composer(task, available, backend);
+        let button = if first {
+            "Запустить"
+        } else if enqueue {
+            "В очередь"
+        } else {
+            "Отправить"
+        };
+        let editable = (!first || can_edit_prompt) && !self.mutation_pending();
+        let (body, mut files) = chat_files::split(next);
+        let mut body = body.to_owned();
         let editor = ui.make_persistent_id("task_message");
-        let focused = ui.memory(|m| m.has_focus(editor));
-        let frame = egui::Frame::new()
-            .fill(ui.visuals().panel_fill)
-            .stroke(if focused {
-                ui.visuals().selection.stroke
-            } else {
-                ui.visuals().window_stroke
-            })
-            .corner_radius(12.0)
-            .inner_margin(COMPOSER_FRAME_MARGIN);
-        let (send_clicked, save_clicked, submit) = frame
+        let footer_id = editor.with("footer_height");
+        let footer_height = ui.data(|data| data.get_temp::<f32>(footer_id)).unwrap_or_default();
+        let bottom = ui.max_rect().bottom();
+        let (send_message, save_clicked, blocked, field_bottom) = composer_frame(ui, editor)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let submit = self.message_field(ui, editor, task, next, !first || can_edit_prompt);
+                let quoted = !first && editable && quote::button(ui, &mut body, &files);
+                let max_height = (bottom - ui.next_widget_position().y - footer_height).max(0.0);
+                let submit = self.message_field(ui, editor, task, &mut body, editable, max_height);
+                let field_bottom = ui.min_rect().bottom();
+                if quoted {
+                    focus_end_of_draft(ui, editor, &body);
+                }
+                attachments::file_list(
+                    ui,
+                    &mut files,
+                    editable,
+                    Some(&task.project),
+                    &mut self.image_previews,
+                );
+                *next = chat_files::compose(&body, &files);
                 ui.separator();
-                let (launch, saved) = ui
+                let (launch, saved, blocked) = ui
                     .horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(editable, |ui| {
+                            self.file_picker.button(
+                                ui,
+                                Some(&task.project),
+                                self.upload_store.as_deref(),
+                                attachments::Target::task(task),
+                                &files,
+                                editor,
+                            );
+                        });
+                        // The field and file controls have applied this frame's edits.
+                        let guards = self.composer_guards(task, available, backend, next);
                         let launch = ui
                             .add_enabled(
-                                before.blocked.is_none(),
+                                guards.blocked.is_none(),
                                 kylig_ui::Button::new(button)
                                     .icon(kylig_icons::PAPER_PLANE_TILT)
                                     .primary(),
                             )
-                            .on_disabled_hover_text(before.blocked.unwrap_or_default())
+                            .on_disabled_hover_text(guards.blocked.unwrap_or_default())
                             .clicked();
                         let saved = first
-                            && ui
-                                .add_enabled(
-                                    before.dirty
-                                        && can_edit_prompt
-                                        && !before.conflict
-                                        && !next.trim().is_empty()
-                                        && next.len() <= 16384,
-                                    kylig_ui::Button::new("Сохранить").ghost(),
-                                )
-                                .clicked();
+                            && guards.save_button(
+                                ui,
+                                next,
+                                can_edit_prompt && !self.file_picker.pending(),
+                            );
                         if inline_result && ui.button("Результат").clicked() {
                             self.result_view.select(result::Tab::Summary, Some(task.id));
                         }
@@ -821,40 +1032,29 @@ impl TasksView {
                             egui::Modifiers::COMMAND,
                             egui::Key::Enter,
                         )));
-                        (launch, saved)
+                        (launch || (submit && guards.blocked.is_none()), saved, guards.blocked)
                     })
                     .inner;
-                (launch, saved, submit)
+                (launch, saved, blocked, field_bottom)
             })
             .inner;
-        let after = self.composer_guards(task, available, backend, next);
-        // A click can land in the same frame as the field changed the draft,
-        // so the fresh guards decide whether the save and the send actually fire.
-        if save_clicked
-            && after.dirty
-            && can_edit_prompt
-            && !after.conflict
-            && !next.trim().is_empty()
-            && next.len() <= 16384
-        {
+        if save_clicked {
             self.request(
                 Request::EditPrompt { id: task.id, revision: task.revision, prompt: next.clone() },
                 send,
             );
         }
-        if let Some(note) = after.blocked.filter(|reason| *reason != "Введите сообщение агенту.")
-        {
-            ui.add_sized(
-                [ui.available_width(), ui.spacing().interact_size.y],
-                egui::Label::new(RichText::new(note).small().weak()).halign(Align::Min).wrap(),
-            )
-            .on_hover_text(note);
-        }
-        if after.blocked.is_none()
-            && (send_clicked || submit)
-            && let Some(scope) = self.scope.clone()
-        {
-            self.start_message(scope, task, next, send);
+        composer_footer(
+            ui,
+            blocked,
+            enqueue && task.active(),
+            footer_id,
+            (!first).then_some(footer_height),
+            field_bottom,
+            bottom,
+        );
+        if send_message && let Some(scope) = self.scope.clone() {
+            self.start_message(scope, task, next, enqueue, send);
         }
     }
 
@@ -863,8 +1063,21 @@ impl TasksView {
         scope: Scope,
         task: &Task,
         next: &str,
+        enqueue: bool,
         send: &mut impl FnMut(Command),
     ) {
+        if enqueue {
+            self.change_queue(
+                task,
+                hub_core::tasks::messages::Change::Add {
+                    text: next.to_owned(),
+                    rules_revision: self.rules.saved.revision,
+                    origin: None,
+                },
+                send,
+            );
+            return;
+        }
         let first = task.runs.is_empty();
         let dirty = first && next != task.prompt;
         let review = self.reworking.as_ref().is_some_and(|r| r.task == task.id);
@@ -899,13 +1112,14 @@ impl TasksView {
         task: &Task,
         next: &mut String,
         editable: bool,
+        available_height: f32,
     ) -> bool {
         let submit = shortcut(ui, editor);
         let max_height = ui.text_style_height(&egui::TextStyle::Body) * 8.0 + 8.0;
         egui::ScrollArea::vertical()
             .id_salt("message_field")
             .min_scrolled_height(0.0)
-            .max_height(max_height)
+            .max_height(max_height.min(available_height))
             .show(ui, |ui| {
                 let hint = if self.reworking.as_ref().is_some_and(|r| r.task == task.id) {
                     "Что нужно доработать?"
@@ -915,7 +1129,7 @@ impl TasksView {
                     "Сообщение агенту…"
                 };
                 let field = ui.add_enabled(
-                    editable && !self.mutation_pending(),
+                    editable,
                     egui::TextEdit::multiline(next)
                         .id(editor)
                         .desired_width(f32::INFINITY)
@@ -1010,7 +1224,7 @@ impl TasksView {
                     .wrap()
                     .selectable(true),
             );
-            let step = task.queue.as_ref().and_then(|q| q.next.as_deref()).unwrap_or(next);
+            let step = task.queued_step().unwrap_or(next);
             if !task.runs.is_empty() && !step.trim().is_empty() {
                 ui.add(egui::Label::new(step).wrap().selectable(true));
             }
@@ -1129,7 +1343,7 @@ impl TasksView {
         if self.result_view.tab(task) == result::Tab::Chat {
             return;
         }
-        scroll_body(ui, "review_body", false, |ui| {
+        let _ = scroll_body(ui, "review_body", false, |ui| {
             if result::View::review_run(task).is_none() {
                 ui.weak("Сохранённых попыток пока нет.");
             }

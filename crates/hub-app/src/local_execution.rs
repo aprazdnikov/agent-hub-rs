@@ -1,8 +1,10 @@
 //! One desktop operation, independent of Telegram transport. No automatic replay.
+mod activity;
 mod channel;
 mod files;
 mod shared;
 mod workflow;
+pub use activity::Activity;
 use channel::Channel;
 pub use channel::{Answer, Interaction, Kind};
 use futures::future::BoxFuture;
@@ -70,6 +72,7 @@ impl Executor for CliExecutor {
 pub use hub_telegram::execution::{Control, Live};
 struct Job {
     token: Uuid,
+    activity: watch::Receiver<Activity>,
     cancel: CancellationToken,
     channel: Arc<Channel>,
     task: tokio::task::JoinHandle<()>,
@@ -178,7 +181,12 @@ impl Runtime {
             Request::RunQueued { id, revision } => {
                 let book = self.service.read()?;
                 let q = book.get(id)?.queue.as_ref().ok_or("Задача снята с очереди")?;
-                (id, revision, q.rules_revision, Action::Start(q.next.clone()))
+                (
+                    id,
+                    revision,
+                    q.rules_revision,
+                    Action::Start(book.get(id)?.queued_step().map(str::to_owned)),
+                )
             }
             Request::StartChecked { id, revision, next, rules_revision } => {
                 (id, revision, rules_revision, Action::Start(next))
@@ -251,16 +259,21 @@ impl Runtime {
         let cancel = CancellationToken::new();
         let channel = Arc::new(Channel::new(settings.timeouts.approval, cancel.clone()));
         self.retain_completed();
+        let preparing = "Подготовка запуска…";
+        let mut activity = Activity::default();
+        activity.stage(preparing);
+        let (activity_tx, activity_rx) = watch::channel(activity);
         self.view.send_replace(Some(Live {
             token,
             project: project.to_path_buf(),
             id,
             run: None,
             active: true,
-            status: "Подготовка запуска…".into(),
+            status: preparing.into(),
             interaction: None,
         }));
         let worker = Worker {
+            activity: activity_tx,
             service: self.service.clone(),
             executor: self.executor.clone(),
             git: self.git.clone(),
@@ -285,16 +298,9 @@ impl Runtime {
                     Ok(())
                 });
             }
-            worker.channel.close();
-            worker.view.send_modify(|view| {
-                if let Some(view) = view {
-                    view.active = false;
-                    view.status = outcome.unwrap_or_else(|error| error);
-                    view.interaction = None;
-                }
-            });
+            worker.finish(outcome);
         });
-        self.job = Some(Job { token, cancel, channel, task: job });
+        self.job = Some(Job { token, activity: activity_rx, cancel, channel, task: job });
         Ok(())
     }
 }
@@ -303,6 +309,7 @@ enum Action {
     Start(Option<String>),
 }
 struct Worker {
+    activity: watch::Sender<Activity>,
     service: Arc<TaskService>,
     executor: Arc<dyn Executor>,
     git: Arc<dyn GitRunner>,
@@ -343,23 +350,60 @@ enum Output {
 }
 struct Attempt {
     service: Arc<TaskService>,
+    activity: watch::Sender<Activity>,
     id: u64,
     run: u32,
     finished: bool,
 }
+impl Attempt {
+    fn save_activity(&self, book: &mut hub_core::tasks::TaskBook) -> Result<(), String> {
+        book.record_activity(self.id, self.run, &self.activity.borrow().history())
+    }
+
+    fn finish(&self, book: &mut hub_core::tasks::TaskBook, state: RunState) -> Result<(), String> {
+        self.activity.send_modify(Activity::end_stage);
+        book.finish_with_activity(
+            self.id,
+            self.run,
+            state,
+            Timestamp::now(),
+            &self.activity.borrow().history(),
+        )
+    }
+}
 impl Drop for Attempt {
     fn drop(&mut self) {
         if !self.finished
-            && let Err(error) = self.service.access(Access::Internal, |book, _| {
-                book.finish(self.id, self.run, RunState::Interrupted, Timestamp::now())
-            })
+            && let Err(error) = self
+                .service
+                .access(Access::Internal, |book, _| self.finish(book, RunState::Interrupted))
         {
             tracing::error!(%error,"cannot finalize desktop attempt");
         }
     }
 }
 impl Worker {
+    fn finish(&self, outcome: Result<String, String>) {
+        self.channel.close();
+        self.view.send_modify(|view| {
+            if let Some(view) = view {
+                view.active = false;
+                view.status = outcome.unwrap_or_else(|error| error);
+                view.interaction = None;
+            }
+        });
+    }
+
+    fn note(&self, text: &str) {
+        self.activity.send_modify(|activity| activity.record(text));
+    }
+
     fn status(&self, status: &str) {
+        self.activity.send_modify(|activity| activity.stage(status));
+        self.display_status(status);
+    }
+
+    fn display_status(&self, status: &str) {
         self.view.send_modify(|view| {
             if let Some(view) = view {
                 view.status = status.into();
@@ -375,31 +419,9 @@ impl Worker {
         rules_revision: u64,
         lease: hub_core::tasks::service::BusyLease,
     ) -> Result<String, String> {
-        if let Action::Prepare(_) = action {
-            let preparation = task.git.clone().ok_or("Нет параметров Git")?;
-            self.status("Подготовка Git…");
-            let result = self
-                .git
-                .run(
-                    hub_telegram::git::Request {
-                        project: task.project.clone(),
-                        preparation,
-                        verify_only: false,
-                        continuation: false,
-                    },
-                    self.cancel.clone(),
-                )
-                .await;
-            let message = result.as_ref().map_or_else(Clone::clone, |_| {
-                "Ветка подготовлена. Запустите задачу отдельной кнопкой.".into()
-            });
-            self.service.access(Access::Internal, |book, _| {
-                book.finish_git(task.id, task.revision, result)
-            })?;
-            return Ok(message);
-        }
-        let Action::Start(next) = action else {
-            return Err("Неверная операция".into());
+        let next = match action {
+            Action::Start(next) => next,
+            Action::Prepare(_) => return self.prepare_git(&task).await,
         };
         if self.service.read()?.rules(&task.project).git.is_some() {
             self.status("Проверка Git перед запуском…");
@@ -435,17 +457,17 @@ impl Worker {
         if self.cancel.is_cancelled() {
             return Err("Запуск остановлен до начала работы агента.".into());
         }
-        let (run, prompt, workflow) = self.service.access(Access::Internal, |book, _| {
+        let (run, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if book.rules(&task.project).revision != rules_revision {
                 return Err("Правила изменились. Проверьте контекст.".into());
             }
             let text = book
                 .get(task.id)?
                 .preview_with_rules(next.as_deref(), &book.rules(&task.project))?;
-            let prompt = Prompt::new(text, vec![]).ok_or("Пустое поручение")?;
             let roles = settings.roles;
             let now = Timestamp::now();
             let run = book.begin(task.id, task.revision, next.as_deref(), now, &roles)?;
+            book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
             let workflow = book
@@ -453,14 +475,20 @@ impl Worker {
                 .effective_workflow(&settings.roles)
                 .filter(|preset| preset.implementer == session.backend)
                 .map(std::borrow::Cow::into_owned);
-            Ok((run, prompt, workflow))
+            Ok((run, text, workflow))
         })?;
         self.view.send_modify(|view| {
             if let Some(view) = view {
                 view.run = Some(run);
             }
         });
-        let attempt = Attempt { service: self.service.clone(), id: task.id, run, finished: false };
+        let mut attempt = Attempt {
+            service: self.service.clone(),
+            activity: self.activity.clone(),
+            id: task.id,
+            run,
+            finished: false,
+        };
         self.channel
             .files
             .set(Arc::new(files::FileTarget {
@@ -476,7 +504,70 @@ impl Worker {
             // the attempt marks it interrupted before any Git or CLI work.
             return Ok(RunState::Interrupted.label().into());
         }
+        let step = next.as_deref().unwrap_or(&task.prompt);
+        let prompt = self.prepare_prompt(&task.project, &session, step, text, &mut attempt).await?;
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
+    }
+
+    async fn prepare_git(&self, task: &Task) -> Result<String, String> {
+        let preparation = task.git.clone().ok_or("Нет параметров Git")?;
+        self.status("Подготовка Git…");
+        let result = self
+            .git
+            .run(
+                hub_telegram::git::Request {
+                    project: task.project.clone(),
+                    preparation,
+                    verify_only: false,
+                    continuation: false,
+                },
+                self.cancel.clone(),
+            )
+            .await;
+        let message = result.as_ref().map_or_else(Clone::clone, |_| {
+            "Ветка подготовлена. Запустите задачу отдельной кнопкой.".into()
+        });
+        self.service
+            .access(Access::Internal, |book, _| book.finish_git(task.id, task.revision, result))?;
+        Ok(message)
+    }
+
+    async fn prepare_prompt(
+        &self,
+        project: &Path,
+        session: &TopicSession,
+        step: &str,
+        text: String,
+        attempt: &mut Attempt,
+    ) -> Result<Prompt, String> {
+        // Only the current user's step can attach images. Rules, old replies and
+        // quoted conversation in the assembled model prompt are ordinary text.
+        let (_, uploads) = crate::chat_files::split(step);
+        if !uploads.is_empty() {
+            self.status("Подготовка вложений…");
+        }
+        let images =
+            crate::chat_files::images_for_step(project, session.cwd.as_path(), uploads).await;
+        if self.cancel.is_cancelled() {
+            return Err(RunState::Interrupted.label().into());
+        }
+        let images = match images {
+            Ok(images) => images,
+            Err(message) => {
+                self.activity.send_modify(|activity| activity.error(&message));
+                self.service.access(Access::Internal, |book, _| {
+                    book.unavailable(
+                        attempt.id,
+                        attempt.run,
+                        &hub_core::render::truncate(&message, 128),
+                    )?;
+                    attempt.finish(book, RunState::Failed)
+                })?;
+                attempt.finished = true;
+                return Err(message);
+            }
+        };
+        Prompt::new(text, images).ok_or_else(|| "Пустое поручение".into())
     }
 
     async fn execute_attempt(
@@ -525,6 +616,7 @@ impl Worker {
                 )
                 .await?;
         }
+        self.status("Сохранение результата…");
         let diff = crate::task_diff::capture(cwd, baseline.as_deref()).await;
         if let Err(error) = self
             .service
@@ -533,7 +625,7 @@ impl Worker {
             tracing::warn!(%error, "Не удалось сохранить изменения попытки");
         }
         let checkpoint = self.service.access(Access::Internal, |book, _| {
-            book.finish(attempt.id, attempt.run, state, Timestamp::now())?;
+            attempt.finish(book, state)?;
             let task = book.get(attempt.id)?;
             let run = task.runs.last().ok_or("Нет попытки задачи")?;
             let passed = run.workflow_report.checks.iter().filter(|check| check.passed).count();
@@ -589,12 +681,25 @@ impl Worker {
         tokio::pin!(future);
         let mut state = RunState::Failed;
         let mut events_open = true;
+        let mut saved_history = None;
+        let mut checkpoint = tokio::time::interval(Duration::from_secs(2));
+        checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 ()=self.cancel.cancelled()=>{
                     let _=tokio::time::timeout(Duration::from_secs(10),&mut future).await;
                     return Ok(RunState::Interrupted);
+                },
+                _=checkpoint.tick()=>{
+                    // One write per interval while events change, none while waiting for input.
+                    let history = self.activity.borrow().history();
+                    if !saved_history.as_ref().is_some_and(|saved| Arc::ptr_eq(saved, &history)) {
+                        self.service.access(Access::Internal, |book, _| {
+                            book.record_activity(attempt.id, attempt.run, &history)
+                        })?;
+                        saved_history = Some(history);
+                    }
                 },
                 event=received.recv(), if events_open=>{
                     if let Some(event)=event {self.event(event,attempt,&mut state,output)?;} else {events_open=false;}
@@ -612,23 +717,21 @@ impl Worker {
         output: Output,
     ) -> Result<(), String> {
         match event {
-            AgentEvent::AssistantText(text) if matches!(output, Output::Review) => {
-                if text.trim().is_empty() || text.len() > 65536 {
-                    self.set_review(attempt, "")?;
-                } else {
-                    self.set_review(attempt, &text)?;
-                }
-            }
             AgentEvent::AssistantText(text) => {
+                self.note(&text);
+                let valid = !text.trim().is_empty() && text.len() <= 65536;
+                if matches!(output, Output::Review) {
+                    return self.set_review(attempt, if valid { &text } else { "" });
+                }
                 self.service.access(Access::Internal, |book, _| {
-                    if text.trim().is_empty() || text.len() > 65536 {
+                    if valid {
+                        book.record(attempt.id, attempt.run, &text)
+                    } else {
                         book.unavailable(
                             attempt.id,
                             attempt.run,
                             "Ответ пуст или превышает 64 КиБ; текст не обрезан.",
                         )
-                    } else {
-                        book.record(attempt.id, attempt.run, &text)
                     }
                 })?;
             }
@@ -641,7 +744,13 @@ impl Worker {
             }
             AgentEvent::Failed(error) => {
                 *state = RunState::Failed;
-                self.status(&error.chars().take(512).collect::<String>());
+                let error = if error.trim().is_empty() {
+                    "Агент завершился с ошибкой без подробностей."
+                } else {
+                    &error
+                };
+                self.activity.send_modify(|activity| activity.error(error));
+                self.display_status(&hub_core::render::truncate(error, 512));
                 if matches!(output, Output::Review) {
                     return self.set_review(
                         attempt,
@@ -656,16 +765,25 @@ impl Worker {
                     )
                 })?;
             }
-            AgentEvent::BackgroundAbandoned(_) => {
+            AgentEvent::BackgroundAbandoned(tasks) => {
                 *state = RunState::Interrupted;
+                self.activity.send_modify(|activity| {
+                    activity.error(&format!("Фоновые задачи не завершены: {}", tasks.len()));
+                });
             }
             AgentEvent::TurnStarted => {
                 *state = RunState::Failed;
             }
-            AgentEvent::ToolCall(_)
-            | AgentEvent::SessionStarted(_)
-            | AgentEvent::BackgroundChanged(_)
-            | AgentEvent::Quota(_) => {}
+            AgentEvent::ToolCall(call) => {
+                let label = if call.summary.trim().is_empty() {
+                    call.tool
+                } else {
+                    format!("{} · {}", call.tool, call.summary)
+                };
+                self.activity.send_modify(|activity| activity.tool(&label));
+            }
+            AgentEvent::BackgroundChanged(count) => self.note(&format!("Фоновых задач: {count}")),
+            AgentEvent::SessionStarted(_) | AgentEvent::Quota(_) => {}
         }
         Ok(())
     }

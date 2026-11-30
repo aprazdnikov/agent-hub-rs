@@ -13,8 +13,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 directories.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, features = ["clipboard", "links"] }
 egui.workspace = true
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark", "regex", "better_syntax_highlighting"] }
+egui_commonmark_backend = { version = "0.26", default-features = false }
 futures.workspace = true
 hub-claude.workspace = true
 hub-codex.workspace = true
@@ -26,10 +28,15 @@ hub-core.workspace = true
 hub-agent.workspace = true
 hub-memory.workspace = true
 hub-telegram.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jiff.workspace = true
 keyring.workspace = true
 kylig-icons.workspace = true
 kylig-ui.workspace = true
+# Share the zbus 5 desktop connection stack with the tray and system theme.
+notify-rust = "~4.18.2"
+png = "0.18"
+pulldown-cmark.workspace = true
 process-wrap = { version = "10.0.1", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
 reqwest = { workspace = true, features = ["multipart"] }
 rfd.workspace = true
@@ -43,12 +50,14 @@ tokio = { workspace = true, features = ["io-util", "net", "macros", "process", "
 tokio-util.workspace = true
 toml.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+# Restrict links opened by eframe to HTTP(S).
+webbrowser = { version = "1", features = ["hardened"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+nix = { version = "0.31", default-features = false, features = ["fs", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }

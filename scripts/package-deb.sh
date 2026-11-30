@@ -38,6 +38,7 @@ Name=Agent Hub
 Comment=Manage AI agent sessions
 Exec=/usr/bin/agent-hub
 Icon=agent-hub
+X-GNOME-UsesNotifications=true
 Terminal=false
 Categories=Development;Utility;
 DESKTOP

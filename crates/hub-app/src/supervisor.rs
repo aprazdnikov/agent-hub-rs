@@ -1,9 +1,11 @@
 //! The core behind the window: owns the live settings and the bot, applies commands from the
 //! window, and publishes what the window shows.
 
+use crate::notifications::Notifications;
 use hub_codex::protocol::CodexAuth;
 use hub_core::domain::{BackendKind, ChatId};
 use hub_qwen::backend::QwenAuth;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,6 +124,7 @@ pub struct Snapshot {
     pub bot: BotStatus,
     pub local: Option<crate::local_execution::Live>,
     pub local_jobs: Vec<crate::local_execution::Live>,
+    pub task_activity: HashMap<uuid::Uuid, crate::local_execution::Activity>,
     pub chat_access: Option<hub_telegram::telegram::ChatAccess>,
     pub outbox: OutboxStatus,
     pub diagnostics: DiagnosticStatus,
@@ -142,6 +145,7 @@ impl Default for Snapshot {
             bot: BotStatus::Unconfigured,
             local: None,
             local_jobs: Vec::new(),
+            task_activity: HashMap::new(),
             chat_access: None,
             outbox: OutboxStatus::Unknown,
             diagnostics: DiagnosticStatus::Idle,
@@ -267,6 +271,7 @@ struct Bot {
 
 pub struct Supervisor<C: Connector> {
     connector: C,
+    notifications: Notifications,
     store: Option<Box<dyn SettingsStore>>,
     save_guard: Option<Arc<crate::instance::InstanceLock>>,
     saving: Option<tokio::task::JoinHandle<SaveJob>>,
@@ -453,6 +458,7 @@ impl<C: Connector> Supervisor<C> {
             home,
             settings_load_error,
             settings,
+            notifications: Notifications::default(),
             bot: None,
             connecting: None,
             views: None,
@@ -465,6 +471,12 @@ impl<C: Connector> Supervisor<C> {
             snapshot,
             repaint,
         }
+    }
+
+    #[must_use]
+    pub fn with_notifications(mut self, notifications: Notifications) -> Self {
+        self.notifications = notifications;
+        self
     }
 
     pub async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
@@ -545,9 +557,19 @@ impl<C: Connector> Supervisor<C> {
                 }
                 let local = self.local.as_ref().ok().and_then(|local| local.snapshot());
                 let jobs = self.local.as_ref().map(|r| r.snapshots()).unwrap_or_default();
-                if local != self.state.local || jobs != self.state.local_jobs {
+                let activity = self.local.as_ref().map(|r| r.activities()).unwrap_or_default();
+                if local != self.state.local
+                    || jobs != self.state.local_jobs
+                    || activity != self.state.task_activity
+                {
+                    self.notifications.requests(
+                        &self.state.local_jobs,
+                        &jobs,
+                        self.state.task_index.as_deref().unwrap_or_default(),
+                    );
                     self.state.local_jobs = jobs;
                     self.state.local = local;
+                    self.state.task_activity = activity;
                     self.publish();
                 }
             }
@@ -602,6 +624,8 @@ impl<C: Connector> Supervisor<C> {
     fn finish_diagnostic(&mut self, report: crate::diagnostics::Report) {
         self.diagnostic_read = None;
         self.state.diagnostics = DiagnosticStatus::Complete(report);
+        self.notifications
+            .send("Диагностика завершена", "Результаты доступны в настройках.".into());
         self.publish();
     }
 

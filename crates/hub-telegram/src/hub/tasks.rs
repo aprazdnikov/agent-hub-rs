@@ -37,6 +37,11 @@ pub struct Snapshot {
 }
 #[derive(Clone, Debug)]
 pub enum Request {
+    Messages {
+        id: u64,
+        revision: u64,
+        change: hub_core::tasks::messages::Change,
+    },
     Memory {
         id: u64,
         revision: u64,
@@ -496,7 +501,13 @@ impl<A: Agents> Hub<A> {
         mut request: Request,
     ) -> Result<Snapshot, String> {
         let session = self.task_context(key, &request)?;
-        if let Request::Queue { origin, id, .. } = &mut request {
+        if let Request::Queue { origin, id, .. }
+        | Request::Messages {
+            id,
+            change: hub_core::tasks::messages::Change::Add { origin, .. },
+            ..
+        } = &mut request
+        {
             if self.execution.is_none() {
                 return Err("Очередь требует общего исполнителя приложения.".into());
             }

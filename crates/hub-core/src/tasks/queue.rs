@@ -13,6 +13,8 @@ pub struct Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat: bool,
     pub sequence: u64,
     pub revision: u64,
     pub rules_revision: u64,
@@ -22,7 +24,15 @@ pub struct Entry {
     /// Filled before side effects. An interrupted preflight requires an explicit requeue.
     pub error: Option<String>,
 }
+const CLAIMED: &str = "Запуск принят. Если приложение остановилось, проверьте рабочий каталог и повторно поставьте задачу в очередь.";
+
 impl Entry {
+    /// A claim is persisted ahead of preflight so that a restart cannot replay it.
+    #[must_use]
+    pub fn claimed(&self) -> bool {
+        self.error.as_deref() == Some(CLAIMED)
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.sequence != 0
             && self.revision != 0
@@ -41,6 +51,16 @@ impl Task {
     }
 }
 impl TaskBook {
+    pub(super) fn next_queue_position(&self) -> Result<u64, String> {
+        self.tasks()
+            .iter()
+            .filter_map(|t| t.queue.as_ref().map(|q| q.sequence))
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "Лимит очереди".into())
+    }
+
     pub fn enqueue(
         &mut self,
         id: u64,
@@ -50,7 +70,8 @@ impl TaskBook {
         origin: Option<Origin>,
     ) -> Result<(), String> {
         let task = self.get(id)?;
-        if task.queue.is_some()
+        if !task.messages.is_empty()
+            || task.queue.is_some()
             || task.active()
             || task.revision != revision
             || task.archived
@@ -66,18 +87,12 @@ impl TaskBook {
             return Err("Для обязательной подготовки ветки используйте обычную очередь.".into());
         }
         task.preview_with_rules(next.as_deref(), &rules)?;
-        let sequence = self
-            .tasks()
-            .iter()
-            .filter_map(|t| t.queue.as_ref().map(|q| q.sequence))
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("Лимит очереди")?;
+        let sequence = self.next_queue_position()?;
         let revision = revision.checked_add(1).ok_or("Лимит ревизий")?;
         let task = self.get_mut(id)?;
         task.revision = revision;
         task.queue = Some(Entry {
+            chat: false,
             sequence,
             revision,
             rules_revision: rules.revision,
@@ -118,7 +133,7 @@ impl TaskBook {
             .as_mut()
             .filter(|q| q.revision == revision && q.error.is_none() && task.revision == revision)
             .ok_or("Очередь изменилась")?;
-        q.error = Some("Запуск принят. Если приложение остановилось, проверьте рабочий каталог и повторно поставьте задачу в очередь.".into());
+        q.error = Some(CLAIMED.into());
         task.isolated = q.isolated;
         Ok(())
     }
@@ -139,6 +154,7 @@ impl TaskBook {
     pub fn detach_topic_queue(&mut self, origin: &Origin) -> usize {
         let mut detached = 0;
         for task in &mut self.tasks {
+            task.detach_messages(origin);
             // Only the origin is touched; status, revision and sequence are preserved.
             if let Some(entry) = &mut task.queue
                 && entry

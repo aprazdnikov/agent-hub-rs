@@ -8,6 +8,19 @@ use uuid::Uuid;
 /// The second lane is available only when both workers use separate worktrees.
 pub struct SharedRuntime(Mutex<Option<Vec<Runtime>>>);
 impl SharedRuntime {
+    pub(crate) fn activities(&self) -> std::collections::HashMap<Uuid, super::Activity> {
+        self.access(|lanes| {
+            lanes
+                .iter()
+                .filter_map(|lane| {
+                    let job = lane.job.as_ref()?;
+                    Some((job.token, job.activity.borrow().clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn new(runtime: Runtime) -> Self {
         let second =

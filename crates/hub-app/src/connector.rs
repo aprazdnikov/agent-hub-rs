@@ -1,6 +1,7 @@
 //! Starts the real bot: checks the workspace, topics and agent CLI, connects to Telegram,
 //! then runs the hub and the update listener.
 
+use crate::notifications::Notifications;
 use futures::future::join_all;
 use hub_codex::backend::{ProbeError, probe_auth};
 use hub_codex::protocol::CodexAuth;
@@ -234,9 +235,18 @@ pub struct TelegramConnector {
 impl TelegramConnector {
     #[must_use]
     pub fn new(home: PathBuf, topics: PathBuf) -> Self {
+        Self::with_notifications(home, topics, Notifications::default())
+    }
+
+    #[must_use]
+    pub fn with_notifications(
+        home: PathBuf,
+        topics: PathBuf,
+        notifications: Notifications,
+    ) -> Self {
         let results = Arc::new(crate::results::FileResults::new(&topics));
         let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(
-            FileTopics::new(topics.clone()),
+            FileTopics::new(topics.clone()).with_notifications(notifications),
         )));
         Self {
             execution: std::sync::Mutex::new(None),

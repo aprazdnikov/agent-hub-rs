@@ -1,4 +1,5 @@
 //! Task review tabs and annotations against the saved patch of a particular attempt.
+use super::{markdown, quote, search::ChatSearch};
 use crate::gui::theme::{self, Tone, bubble, chip, tone_colors};
 use eframe::egui;
 use hub_core::tasks::{Run, RunState, Task};
@@ -28,6 +29,10 @@ pub(super) struct View {
     preview: Option<FilePreview>,
     auto_previewed: bool,
     expanded: BTreeSet<u32>,
+    markdown: markdown::Cache,
+    pub(super) search: ChatSearch,
+    unavailable_quote: Option<u32>,
+    pub(super) unread: super::unread::UnreadReplies,
     /// The «…» menu landed on Parameters and wants the next-run context open; consumed there.
     context_open: bool,
 }
@@ -113,8 +118,35 @@ fn read_preview(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 impl View {
+    pub(super) fn open_notification(
+        &mut self,
+        task: &Task,
+        destination: crate::notifications::Destination,
+    ) {
+        use crate::notifications::Destination;
+        let tab = match destination {
+            Destination::Chat => Tab::Chat,
+            Destination::Parameters => Tab::Parameters,
+            Destination::Run(id) => match task.runs.iter().find(|run| run.id == id) {
+                Some(run) if task.runs.last().is_some_and(|last| last.id != id) => {
+                    self.select(Tab::History, Some(task.id));
+                    self.history_attempt = Some(run.id);
+                    return;
+                }
+                Some(run) if matches!(run.state, RunState::Failed | RunState::Interrupted) => {
+                    Tab::Checks
+                }
+                Some(_) => Tab::Summary,
+                None => Tab::Chat,
+            },
+        };
+        self.select(tab, Some(task.id));
+    }
+
     pub(super) fn select(&mut self, tab: Tab, task: Option<u64>) {
-        *self = Self { task, tab, ..Default::default() };
+        self.markdown.clear_viewers();
+        *self =
+            Self { task, tab, markdown: std::mem::take(&mut self.markdown), ..Default::default() };
     }
     /// Called right after `select`, which resets the flag; records the one-shot request.
     pub(super) fn request_context_open(&mut self) {
@@ -162,7 +194,7 @@ impl View {
                 ui.set_min_width(ui.available_width());
                 match self.tab {
                     Tab::Summary => {
-                        summary(ui, run);
+                        summary(ui, run, &mut self.markdown);
                         None
                     }
                     Tab::Changes => self.changes(ui, task, run, next, editable),
@@ -246,19 +278,22 @@ impl View {
             ui.strong(caption(latest));
         }
         let attempt = task.runs.iter().find(|run| run.id == id).unwrap_or(latest);
-        ui.push_id(attempt.id, |ui| {
+        ui.push_id((task.id, attempt.id), |ui| {
             ui.small(attempt.state.label());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.weak("Поручение");
                 copy_button(ui, &attempt.step, "Скопировать поручение");
             });
-            ui.add(egui::Label::new(&attempt.step).selectable(true).wrap());
+            markdown::show(ui, &mut self.markdown, &attempt.step);
             if let Some(described) = attempt.described_rules() {
                 ui.label(described);
             }
+            history_activity(ui, attempt);
             if !attempt.diagnostic.is_empty() {
-                ui.colored_label(ui.visuals().error_fg_color, &attempt.diagnostic);
+                ui.collapsing("Диагностика попытки", |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, &attempt.diagnostic);
+                });
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -267,18 +302,16 @@ impl View {
                     copy_button(ui, &attempt.result, "Скопировать результат");
                 }
             });
-            ui.add(
-                egui::Label::new(if attempt.result.is_empty() {
-                    "Сохранённого ответа нет"
-                } else {
-                    &attempt.result
-                })
-                .wrap()
-                .selectable(true),
-            );
+            if attempt.result.is_empty() {
+                ui.label("Сохранённого ответа нет");
+            } else {
+                markdown::show(ui, &mut self.markdown, &attempt.result);
+            }
             self.files(ui, attempt);
             if !attempt.workflow_report.is_empty() {
-                report(ui, attempt);
+                ui.collapsing("Отчёт проверки и ревью", |ui| {
+                    report(ui, attempt);
+                });
             }
             if !attempt.diff.is_empty() {
                 ui.collapsing("Сохранённые изменения", |ui| {
@@ -287,12 +320,56 @@ impl View {
             }
         });
     }
-    pub(super) fn transcript(ui: &mut egui::Ui, task: &Task, view: &mut Self) {
+    pub(super) fn search_bar(&mut self, ui: &mut egui::Ui, task: &Task) {
+        self.search.show(ui, task, &mut self.markdown, &mut self.expanded);
+    }
+    fn message(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        run: u32,
+        user: bool,
+        text: &str,
+        paint: bool,
+    ) {
+        let message = quote::Message { task: task.id, run, user };
+        let links =
+            if user && text.contains("> [↩ ") { quote::destinations(text) } else { Vec::new() };
+        for url in &links {
+            self.markdown.viewer().add_link_hook(*url);
+        }
+        quote::body(ui, &mut self.markdown, message, text, paint, |ui, cache| {
+            ui.scope(|ui| {
+                if !(paint && self.search.highlight(ui, cache, run, user, text)) {
+                    markdown::show(ui, cache, text);
+                }
+            })
+            .response
+            .rect
+        });
+        for url in links {
+            if self.markdown.viewer().remove_link_hook(url) == Some(true) && paint {
+                let target = quote::Link::parse(url).and_then(|link| link.resolve(task, run));
+                self.unavailable_quote = if let Some((target, range)) = target {
+                    self.search.reveal_quote(&mut self.markdown, &mut self.expanded, target, range);
+                    ui.ctx().request_repaint();
+                    None
+                } else {
+                    Some(run)
+                };
+            }
+        }
+        if user && self.unavailable_quote == Some(run) {
+            ui.weak("Исходный фрагмент изменён или недоступен");
+        }
+    }
+    pub(super) fn transcript(ui: &mut egui::Ui, task: &Task, view: &mut Self, jump: Option<u32>) {
         ui.add_space(8.0);
         for run in &task.runs {
-            ui.push_id((run.id, "user"), |ui| user_bubble(ui, &run.step, run.started_at));
+            ui.push_id((run.id, "user"), |ui| user_bubble(ui, task, run, view));
             ui.add_space(6.0);
-            ui.push_id((run.id, "agent"), |ui| agent_bubble(ui, task, run, view));
+            let reply = ui.push_id((run.id, "agent"), |ui| agent_bubble(ui, task, run, view));
+            view.unread.reply(ui, run.id, reply.response.rect, jump);
             ui.add_space(6.0);
         }
     }
@@ -459,8 +536,6 @@ impl View {
         step
     }
 }
-// Agent answers longer than this many lines start collapsed in the chat (design spec «Чат задачи»).
-const RESULT_CLAMP_LINES: usize = 8;
 // Height of the transparent→surface band fading the clamped body into the bubble (mockup: 26px).
 const RESULT_FADE_HEIGHT: f32 = 26.0;
 
@@ -508,7 +583,14 @@ fn time_text(ui: &mut egui::Ui, ts: Option<Timestamp>) {
 /// Measure with an independent child UI so measuring never adds a blank row to the transcript.
 fn chat_bubble(ui: &mut egui::Ui, user: bool, mut contents: impl FnMut(&mut egui::Ui, bool)) {
     let row = ui.available_rect_before_wrap();
-    let cap = (row.width() * if user { 0.76 } else { 0.84 }).min(600.0);
+    // Leave at least 340 points for the question when the pane has room.
+    let width = row.width();
+    let cap = if user {
+        let indent = (width * 0.19).min((width - 340.0).max(16.0));
+        (width - indent).max(1.0)
+    } else {
+        width.max(1.0)
+    };
     let mut measure = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("bubble_measure")
@@ -516,7 +598,7 @@ fn chat_bubble(ui: &mut egui::Ui, user: bool, mut contents: impl FnMut(&mut egui
             .max_rect(egui::Rect::from_min_size(row.min, egui::vec2(cap, f32::INFINITY))),
     );
     contents(&mut measure, false);
-    let width = measure.min_rect().width().max(150.0).min(cap);
+    let width = measure.min_rect().width().ceil().max(150.0).min(cap);
     let left = if user { row.right() - width } else { row.left() };
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
@@ -551,13 +633,28 @@ fn copy_button(ui: &mut egui::Ui, text: &str, label: &str) {
     }
 }
 
-fn user_bubble(ui: &mut egui::Ui, step: &str, started_at: Option<Timestamp>) {
-    chat_bubble(ui, true, |ui, flush| user_contents(ui, step, started_at, flush));
+fn user_bubble(ui: &mut egui::Ui, task: &Task, run: &Run, view: &mut View) {
+    chat_bubble(ui, true, |ui, flush| user_contents(ui, task, run, view, flush));
 }
 
-fn user_contents(ui: &mut egui::Ui, step: &str, started_at: Option<Timestamp>, flush_time: bool) {
-    bubble(ui, true).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+fn message_style(ui: &mut egui::Ui, surface: egui::Color32) {
+    let code_background = surface.lerp_to_gamma(ui.visuals().text_color(), 0.075);
+    let style = ui.style_mut();
+    style.visuals.code_bg_color = code_background;
+    style.spacing.item_spacing.y = 6.0;
+    for (text_style, extra_size) in
+        [(egui::TextStyle::Body, 2.0), (egui::TextStyle::Monospace, 1.0)]
+    {
+        if let Some(font) = style.text_styles.get_mut(&text_style) {
+            font.size += extra_size;
+        }
+    }
+}
+
+fn user_contents(ui: &mut egui::Ui, task: &Task, run: &Run, view: &mut View, flush_time: bool) {
+    let frame = bubble(ui, true);
+    frame.show(ui, |ui| {
+        message_style(ui, frame.fill);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.add(
@@ -566,9 +663,9 @@ fn user_contents(ui: &mut egui::Ui, step: &str, started_at: Option<Timestamp>, f
                     .color(ui.visuals().hyperlink_color),
             );
             ui.label(egui::RichText::new("Вы").strong().small());
-            bubble_actions(ui, started_at, Some(step), flush_time);
+            bubble_actions(ui, run.started_at, Some(&run.step), flush_time);
         });
-        ui.add(egui::Label::new(step).wrap().selectable(true));
+        view.message(ui, task, run.id, true, &run.step, flush_time);
     });
 }
 
@@ -577,8 +674,9 @@ fn agent_bubble(ui: &mut egui::Ui, task: &Task, run: &Run, view: &mut View) {
 }
 
 fn agent_contents(ui: &mut egui::Ui, task: &Task, run: &Run, view: &mut View, flush_time: bool) {
-    bubble(ui, false).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+    let frame = bubble(ui, false);
+    frame.show(ui, |ui| {
+        message_style(ui, frame.fill);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.add(
@@ -600,19 +698,23 @@ fn agent_contents(ui: &mut egui::Ui, task: &Task, run: &Run, view: &mut View, fl
             );
         });
         if !run.result.is_empty() {
-            let long = run.result.lines().count() > RESULT_CLAMP_LINES;
+            let long = run.result.lines().nth(markdown::RESULT_CLAMP_LINES).is_some();
             let shown_full = !long || view.expanded.contains(&run.id);
-            let body = if shown_full {
-                run.result.clone()
+            if shown_full {
+                view.message(ui, task, run.id, false, &run.result, flush_time);
             } else {
-                run.result.lines().take(RESULT_CLAMP_LINES).collect::<Vec<_>>().join("\n")
-            };
-            let response = ui.add(egui::Label::new(body).wrap().selectable(true));
-            if long && !shown_full {
-                let height = RESULT_FADE_HEIGHT.min(response.rect.height());
+                let rect = quote::body(
+                    ui,
+                    &mut view.markdown,
+                    quote::Message { task: task.id, run: run.id, user: false },
+                    &run.result,
+                    flush_time,
+                    |ui, cache| markdown::preview(ui, cache, &run.result),
+                );
+                let height = RESULT_FADE_HEIGHT.min(rect.height());
                 let band = egui::Rect::from_min_size(
-                    egui::pos2(response.rect.left(), response.rect.bottom() - height),
-                    egui::vec2(response.rect.width(), height),
+                    egui::pos2(rect.left(), rect.bottom() - height),
+                    egui::vec2(rect.width(), height),
                 );
                 let surface = ui.visuals().panel_fill;
                 ui.painter().add(egui::Shape::gradient_rect(
@@ -682,21 +784,23 @@ fn annotate(next: &str, anchor: &str, note: &str) -> Option<String> {
         return None;
     }
     let note = format!("Исправь замечание к {anchor}\n{}", note.trim());
-    let step = if next.trim().is_empty() { note } else { format!("{next}\n\n{note}") };
+    let (body, files) = crate::chat_files::split(next);
+    let body = if body.trim().is_empty() { note } else { format!("{body}\n\n{note}") };
+    let step = crate::chat_files::compose(&body, &files);
     (step.len() <= 16 * 1024).then_some(step)
 }
-fn summary(ui: &mut egui::Ui, run: &Run) {
+fn summary(ui: &mut egui::Ui, run: &Run, cache: &mut markdown::Cache) {
     ui.horizontal(|ui| {
         ui.strong(format!("Попытка {}", run.id));
         if !run.result.is_empty() {
             copy_button(ui, &run.result, "Скопировать результат");
         }
     });
-    ui.add(
-        egui::Label::new(if run.result.is_empty() { run.state.label() } else { &run.result })
-            .wrap()
-            .selectable(true),
-    );
+    if run.result.is_empty() {
+        ui.label(run.state.label());
+    } else {
+        markdown::show(ui, cache, &run.result);
+    }
     if !run.diagnostic.is_empty() {
         ui.colored_label(ui.visuals().error_fg_color, &run.diagnostic);
     }
@@ -719,6 +823,58 @@ fn summary(ui: &mut egui::Ui, run: &Run) {
         }
     });
 }
+fn history_activity(ui: &mut egui::Ui, run: &Run) {
+    use hub_core::tasks::activity::{History, Step};
+    let steps = run.activity.steps();
+    if steps.is_empty() {
+        return;
+    }
+    let timed = |label: &str, duration: Option<u64>| match duration {
+        None => label.to_owned(),
+        Some(ms @ 0..1000) => format!("{label} · {ms} мс"),
+        Some(ms @ 1000..60000) => format!("{label} · {} с", ms / 1000),
+        Some(ms) => format!("{label} · {} мин {} с", ms / 60000, ms / 1000 % 60),
+    };
+    egui::CollapsingHeader::new(format!("Этапы работы ({})", steps.len()))
+        .id_salt("history-activity")
+        .show(ui, |ui| {
+            for (index, step) in steps.iter().enumerate() {
+                ui.push_id(index, |ui| match step {
+                    Step::Stage { label, duration_ms } => {
+                        ui.label(timed(label, *duration_ms));
+                    }
+                    Step::Tool { label } => {
+                        ui.monospace(label);
+                    }
+                    Step::Check { round, duration_ms } => {
+                        let check =
+                            run.workflow_report.checks.get(usize::from(round.saturating_sub(1)));
+                        let command = run.check_command().map_or_else(String::new, |c| {
+                            format!(" · {}", hub_core::render::truncate(c, History::LABEL_CHARS))
+                        });
+                        let result = check.map_or("", |c| {
+                            if c.passed { " · прошла" } else { " · не прошла" }
+                        });
+                        let label =
+                            timed(&format!("Проверка {round}{command}{result}"), *duration_ms);
+                        if let Some(check) = check.filter(|c| !c.passed) {
+                            ui.collapsing(label, |ui| {
+                                ui.monospace(&check.output);
+                            });
+                        } else {
+                            ui.label(label);
+                        }
+                    }
+                    Step::Error { detail } => {
+                        ui.collapsing("Ошибка", |ui| {
+                            ui.colored_label(ui.visuals().error_fg_color, detail);
+                        });
+                    }
+                });
+            }
+        });
+}
+
 fn report(ui: &mut egui::Ui, run: &Run) {
     if !run.diagnostic.is_empty() {
         ui.label(&run.diagnostic);
@@ -895,6 +1051,57 @@ mod tests {
         output
     }
 
+    #[test]
+    fn numbered_chat_list_aligns_markers_with_first_lines() {
+        let mut task = tabs_fixture();
+        let run = task.runs.first_mut().unwrap();
+        let wrapped =
+            "Длинная строка с несколькими словами, которая переносится в узком сообщении.";
+        run.step = format!("1. BERBT-1518\n2. **Давай** поправим\n3. {wrapped}");
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure(&ctx);
+        let mut view = View::default();
+        let render = |view: &mut View, events| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(300.0);
+                view.search_bar(ui, &task);
+                View::transcript(ui, &task, view, None);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let normal = render(&mut view, vec![]);
+        view.search.open();
+        render(&mut view, vec![]);
+        let search = render(&mut view, vec![egui::Event::Text("Давай".into())]);
+        assert!(labels(&search).contains(&"1 из 1"));
+        for output in [normal, search] {
+            let label = |value| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == value => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {value}"))
+            };
+            let first_glyph = |text: &egui::epaint::TextShape| {
+                let row = text.galley.rows.first().unwrap();
+                text.pos + row.pos.to_vec2() + row.glyphs.first().unwrap().pos.to_vec2()
+            };
+            assert!(label(wrapped).galley.rows.len() > 1);
+            for (number, item) in [("1.", "BERBT-1518"), ("2.", "Давай"), ("3.", wrapped)] {
+                let marker = first_glyph(label(number));
+                let content = first_glyph(label(item));
+                assert!(
+                    marker.x < content.x && (marker.y - content.y).abs() <= 1.0,
+                    "{number} marker {marker:?}, first line {content:?}"
+                );
+            }
+        }
+    }
+
     fn labels(output: &egui::FullOutput) -> Vec<&str> {
         output
             .shapes
@@ -1045,6 +1252,38 @@ mod tests {
         let out = frame(&ctx, &mut view, &task, vec![]);
         let texts = labels(&out);
         assert!(texts.contains(&"Итог попытки"), "Сводка returns with the result label");
+    }
+
+    #[test]
+    fn history_activity_discloses_steps_then_check_failures_and_agent_errors() {
+        use std::time::Duration;
+        let mut task = tabs_fixture();
+        let run = task.runs.last_mut().unwrap();
+        run.activity.stage("Ревью");
+        run.activity.end_stage(Duration::from_secs(3));
+        run.activity.tool("Bash · git status");
+        run.activity.check(2);
+        run.activity.end_stage(Duration::from_millis(123));
+        run.activity.error("Ошибка связи с агентом");
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut view = View::default();
+        view.select(Tab::History, Some(task.id));
+        let closed = frame(&ctx, &mut view, &task, vec![]);
+        assert!(labels(&closed).contains(&"Этапы работы (4)"));
+        assert!(!labels(&closed).contains(&"Bash · git status"));
+        click(&ctx, &mut view, &task, "Этапы работы (4)");
+        let open = frame(&ctx, &mut view, &task, vec![]);
+        let visible = labels(&open);
+        let failed = "Проверка 2 · не прошла · 123 мс";
+        assert!(visible.contains(&"Ревью · 3 с") && visible.contains(&"Bash · git status"));
+        assert!(visible.contains(&failed) && visible.contains(&"Ошибка"));
+        assert!(!visible.contains(&"fail") && !visible.contains(&"Ошибка связи с агентом"));
+        click(&ctx, &mut view, &task, failed);
+        click(&ctx, &mut view, &task, "Ошибка");
+        let details = frame(&ctx, &mut view, &task, vec![]);
+        assert!(labels(&details).contains(&"fail"));
+        assert!(labels(&details).contains(&"Ошибка связи с агентом"));
     }
 
     #[test]

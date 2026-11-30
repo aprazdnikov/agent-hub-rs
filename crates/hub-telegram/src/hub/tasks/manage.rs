@@ -47,6 +47,11 @@ fn apply(
     request: Request,
 ) -> Result<Vec<Task>, String> {
     match request {
+        Request::Messages { id, revision, change } => {
+            task(book, project, id)?;
+            book.change_messages(id, revision, change)?;
+            Ok(vec![book.get(id)?.clone()])
+        }
         Request::Memory { id, revision, enabled } => {
             task(book, project, id)?;
             book.set_memory(id, revision, enabled)?;

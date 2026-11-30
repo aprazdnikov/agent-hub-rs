@@ -450,7 +450,11 @@ fn full_book_with_two_isolated_runs_can_finish_both_in_order() {
     }
     let mut book = TaskBook::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
     assert_eq!(book.encode().unwrap().len(), limit);
-    book.finish(4, 32, RunState::Completed, ts()).unwrap();
+    let mut history = hub_core::tasks::activity::History::default();
+    history.stage("Подготовка результата");
+    book.record_activity(4, 32, &history).unwrap();
+    assert!(book.get(4).unwrap().runs.last().unwrap().activity.is_empty());
+    book.finish_with_activity(4, 32, RunState::Completed, ts(), &history).unwrap();
     // The other worker is still running; reopening must preserve its attempt.
     let mut book = TaskBook::decode(&book.encode().unwrap()).unwrap();
     assert!(book.recover());

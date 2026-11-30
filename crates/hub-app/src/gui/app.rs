@@ -17,6 +17,7 @@ use crate::gui::theme;
 use crate::gui::topics::TopicsView;
 use crate::gui::tray::{Tray, TrayAction};
 use crate::logging::LogBuffer;
+use crate::notifications::TaskTarget;
 use crate::supervisor::{BotStatus, Command, SaveStatus, Snapshot};
 use crate::updater::{UpdateCommand, UpdateState};
 
@@ -59,6 +60,7 @@ pub struct AppSetup {
     pub snapshot: watch::Receiver<Snapshot>,
     pub logs: LogBuffer,
     pub tray: Option<(Tray, std_mpsc::Receiver<TrayAction>)>,
+    pub notification_clicks: std_mpsc::Receiver<TaskTarget>,
     pub home: PathBuf,
     pub logs_dir: PathBuf,
     pub ui_settings: PathBuf,
@@ -73,6 +75,7 @@ pub struct HubApp {
     snapshot: watch::Receiver<Snapshot>,
     logs: LogBuffer,
     tray: Option<(Tray, std_mpsc::Receiver<TrayAction>)>,
+    notification_clicks: std_mpsc::Receiver<TaskTarget>,
     home: PathBuf,
     logs_dir: PathBuf,
     updates: watch::Receiver<UpdateState>,
@@ -159,6 +162,7 @@ impl HubApp {
             snapshot,
             logs,
             tray,
+            notification_clicks,
             home,
             logs_dir,
             ui_settings,
@@ -174,6 +178,7 @@ impl HubApp {
             snapshot,
             logs,
             tray,
+            notification_clicks,
             home,
             logs_dir,
             updates,
@@ -191,6 +196,18 @@ impl HubApp {
             log: LogView::default(),
             form,
         }
+    }
+
+    #[must_use]
+    pub fn with_chat_drafts(mut self, path: PathBuf) -> Self {
+        self.tasks.load_drafts(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_task_storage(mut self, dirs: &crate::dirs::AppDirs) -> Self {
+        self.tasks.set_upload_store(dirs.topics());
+        self.with_chat_drafts(dirs.chat_drafts())
     }
 
     fn send(commands: &mpsc::Sender<Command>, command: Command) -> bool {
@@ -407,9 +424,7 @@ impl HubApp {
                     } else if action == TrayAction::Quit {
                         self.tray_quit = true;
                     }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    reveal_window(ctx);
                 }
                 TrayAction::Toggle => {
                     let command = match snapshot.bot {
@@ -424,6 +439,27 @@ impl HubApp {
                 }
             }
         }
+    }
+
+    fn notification_actions(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        if let Some(target) = self.notification_clicks.try_iter().last() {
+            self.tasks.open_notification(target, snapshot);
+            self.tab = Tab::Tasks;
+            reveal_window(ctx);
+        }
+    }
+}
+
+fn reveal_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    // winit requests xdg_activation through user attention on Wayland.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
     }
 }
 
@@ -469,11 +505,13 @@ impl eframe::App for HubApp {
         }
         self.form.poll(ctx);
         self.topics.poll(ctx);
+        self.tasks.autosave(ctx);
         self.tasks.update(&mut |command| {
             Self::send(&self.commands, command);
         });
         let snapshot = self.snapshot.borrow().clone();
         self.tray_actions(ctx, &snapshot);
+        self.notification_actions(ctx, &snapshot);
         if let Some((tray, _)) = &mut self.tray {
             tray.show(&snapshot, &self.updates.borrow());
         }
@@ -617,6 +655,7 @@ mod tests {
             snapshot: watched,
             logs: LogBuffer::default(),
             tray: None,
+            notification_clicks: std_mpsc::channel().1,
             home: std::env::temp_dir(),
             logs_dir: std::env::temp_dir(),
             ui_settings: std::env::temp_dir().join("agent-hub-ui-test.toml"),
@@ -630,6 +669,35 @@ mod tests {
     fn first_launch_opens_inbox_with_settings_reachable_from_navigation() {
         let app = app();
         assert_eq!(app.tab, Tab::Attention);
+    }
+
+    #[test]
+    fn notification_click_restores_window_and_opens_tasks_without_a_tray() {
+        let mut app = app();
+        app.tab = Tab::Memory;
+        let (send, clicks) = std_mpsc::channel();
+        app.notification_clicks = clicks;
+        let project = hub_telegram::paths::workspace_root(&std::env::temp_dir())
+            .unwrap()
+            .as_path()
+            .to_owned();
+        send.send(TaskTarget {
+            project: project.clone(),
+            id: 7,
+            destination: crate::notifications::Destination::Chat,
+        })
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.notification_actions(ui.ctx(), &Snapshot::default());
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.tab, Tab::Tasks);
+        assert_eq!(app.tasks.current_project(), Some(project.as_path()));
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
     }
 
     #[test]

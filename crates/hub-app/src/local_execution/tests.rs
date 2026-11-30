@@ -1,8 +1,9 @@
 use super::*;
+mod attachments;
 use hub_core::tasks::service::TaskStorage;
 use hub_core::{
     domain::{Finished, SessionId, Usage},
-    tasks::TaskBook,
+    tasks::{TaskBook, activity::Step},
 };
 
 fn ts() -> jiff::Timestamp {
@@ -28,6 +29,16 @@ impl Executor for Fake {
         _settings: Arc<ExecutionSettings>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            for (tool, summary) in [("Read", "README.md"), ("Bash", "cargo check")] {
+                conversation
+                    .events
+                    .send(AgentEvent::ToolCall(hub_core::domain::ToolUse {
+                        tool: tool.into(),
+                        summary: summary.into(),
+                    }))
+                    .await
+                    .unwrap();
+            }
             let decision = conversation
                 .channel
                 .request(hub_core::domain::ToolRequest {
@@ -56,8 +67,11 @@ async fn local_run_waits_for_approval_and_persists_result() {
     let mut book = TaskBook::default();
     let id = book.create(project.path().to_path_buf(), "qwen", "Read", "Inspect").unwrap();
     let service = Arc::new(TaskService::new(Box::new(Store(book))));
-    let mut runtime =
-        Runtime::new(service.clone(), Arc::new(Fake), Arc::new(crate::git::LocalGitRunner));
+    let runtime = SharedRuntime::new(Runtime::new(
+        service.clone(),
+        Arc::new(Fake),
+        Arc::new(crate::git::LocalGitRunner),
+    ));
     let settings =
         Arc::new(hub_core::settings::Draft::default().execution(project.path()).unwrap());
     runtime
@@ -69,7 +83,14 @@ async fn local_run_waits_for_approval_and_persists_result() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if runtime.snapshot().is_some_and(|s| s.interaction.is_some()) {
+            if runtime.snapshot().is_some_and(|s| {
+                s.interaction.is_some()
+                    && runtime
+                        .activities()
+                        .get(&s.token)
+                        .and_then(|a| a.steps().back())
+                        .is_some_and(|step| step == "Bash · cargo check")
+            }) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -79,6 +100,24 @@ async fn local_run_waits_for_approval_and_persists_result() {
     .unwrap();
     assert_eq!(service.read().unwrap().get(id).unwrap().runs[0].state, RunState::Running);
     let live = runtime.snapshot().unwrap();
+    let activity = runtime.activities();
+    let mut steps = activity[&live.token].steps().iter().rev();
+    assert_eq!(steps.next().unwrap(), "Bash · cargo check");
+    assert_eq!(steps.next().unwrap(), "Read · README.md");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    let checkpoint = service.read().unwrap();
+    let running = checkpoint.get(id).unwrap().runs.last().unwrap();
+    assert_eq!(running.state, RunState::Running);
+    assert!(
+        running
+            .activity
+            .steps()
+            .iter()
+            .any(|step| { matches!(step, Step::Tool { label } if label == "Bash · cargo check") })
+    );
+    tokio::time::resume();
     runtime.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while runtime.busy() {
@@ -91,6 +130,20 @@ async fn local_run_waits_for_approval_and_persists_result() {
     let task = book.get(id).unwrap();
     assert_eq!(task.runs[0].result, "Result");
     assert_eq!(task.runs[0].state, RunState::Completed);
+    let saved = TaskBook::decode(&book.encode().unwrap()).unwrap();
+    let run = &saved.get(id).unwrap().runs[0];
+    assert!(
+        run.activity
+            .steps()
+            .iter()
+            .any(|step| matches!(step, Step::Stage { duration_ms: Some(_), .. }))
+    );
+    assert!(
+        run.activity
+            .steps()
+            .iter()
+            .any(|step| matches!(step, Step::Tool { label } if label == "Bash · cargo check"))
+    );
     assert!(
         runtime
             .dispatch(
@@ -512,6 +565,18 @@ async fn host_workflow_repairs_once_preserves_evidence_and_requires_human_accept
             [false, fixable]
         );
         assert_eq!(run.result, "Implementation");
+        let checks: Vec<_> = run
+            .activity
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                hub_core::tasks::activity::Step::Check { round, duration_ms: Some(_) } => {
+                    Some(*round)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checks, [1, 2]);
         let calls = executor.calls.lock().unwrap();
         let reader =
             hub_memory::MemoryReader::new(&memory.path().join("memory"), project.path()).unwrap();
@@ -833,4 +898,72 @@ fn result_file_survives_project_removal_and_reopening_task_store() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].caption, "Итог");
     assert_eq!(std::fs::read(root.join(&files[0].key).join(&files[0].name)).unwrap(), b"report");
+}
+
+#[tokio::test]
+async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
+    use hub_core::tasks::messages::Change;
+    let project = tempfile::tempdir().unwrap();
+    let mut book = TaskBook::default();
+    let id = book.create(project.path().into(), "qwen", "Очередь", "Первый шаг").unwrap();
+    let service = Arc::new(TaskService::new(Box::new(Store(book))));
+    let runtime = SharedRuntime::new(Runtime::new(
+        service.clone(),
+        Arc::new(Fake),
+        Arc::new(crate::git::LocalGitRunner),
+    ));
+    let settings =
+        Arc::new(hub_core::settings::Draft::default().execution(project.path()).unwrap());
+    let mut request = Request::StartChecked { id, revision: 1, next: None, rules_revision: 0 };
+    for round in 1..=2 {
+        runtime.dispatch(project.path(), request.clone(), settings.clone()).unwrap();
+        let live = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(live) = runtime.snapshot().filter(|live| live.interaction.is_some()) {
+                    break live;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if round == 1 {
+            let revision = service.read().unwrap().get(id).unwrap().revision;
+            crate::desktop_tasks::request(
+                &service,
+                project.path(),
+                BackendKind::Qwen,
+                Request::Messages {
+                    id,
+                    revision,
+                    change: Change::Add {
+                        text: "Проверить итог".into(),
+                        rules_revision: 0,
+                        origin: None,
+                    },
+                },
+                None,
+                project.path(),
+            )
+            .unwrap();
+        }
+        assert!(service.pending(false).is_none());
+        runtime.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if round == 1 {
+            let pending = service.pending(false).unwrap();
+            request = Request::RunQueued { id: pending.id, revision: pending.revision };
+        }
+    }
+    let book = service.read().unwrap();
+    let task = book.get(id).unwrap();
+    assert_eq!(task.runs.len(), 2);
+    assert_eq!(task.runs[1].step, "Проверить итог");
+    assert!(task.messages.is_empty() && service.pending(false).is_none());
 }

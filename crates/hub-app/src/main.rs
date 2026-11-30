@@ -74,22 +74,29 @@ fn alert(text: &str) {
         .show();
 }
 
+fn acquire_instance(
+    dirs: &AppDirs,
+    launch: Launch,
+) -> Result<Option<Arc<InstanceLock>>, InstanceError> {
+    match InstanceLock::acquire(&dirs.lock()) {
+        Ok(lock) => Ok(Some(Arc::new(lock))),
+        Err(InstanceError::Running) => {
+            if launch == Launch::Manual {
+                alert("agent-hub уже запущен — откройте его окно или значок в трее.");
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     let launch = Launch::from_args(std::env::args_os().skip(1));
     // Taken before an update can replace the file: on Linux the path of a replaced running
     // binary reads "<path> (deleted)" afterwards.
     let program = std::env::current_exe()?;
     let dirs = AppDirs::locate().context("не найден домашний каталог пользователя")?;
-    let lock = Arc::new(match InstanceLock::acquire(&dirs.lock()) {
-        Ok(lock) => lock,
-        Err(InstanceError::Running) => {
-            if launch == Launch::Manual {
-                alert("agent-hub уже запущен — откройте его окно или значок в трее.");
-            }
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    });
+    let Some(lock) = acquire_instance(&dirs, launch)? else { return Ok(()) };
     let logs = LogBuffer::default();
     let _guard = logging::init(&dirs.logs(), logs.clone())?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "agent-hub started");
@@ -115,13 +122,7 @@ fn run() -> anyhow::Result<()> {
     let window_exit = Arc::clone(&exit);
     let core = runtime.handle().clone();
     let window = commands.clone();
-    let connector = TelegramConnector::new(home.clone(), dirs.topics())
-        .with_memory_program(program.clone())
-        .with_memory_control(Arc::new(hub_app::memory::Control {
-            commands: commands.clone(),
-            snapshot: watched.clone(),
-        }));
-    let logs_dir = dirs.logs();
+    let memory_program = program.clone();
     let ui_settings = dirs.ui_settings();
     let options = window_options();
     let save_guard = Arc::clone(&lock);
@@ -135,6 +136,18 @@ fn run() -> anyhow::Result<()> {
             hub_app::gui::follow_system_theme(&core, creation.egui_ctx.clone());
             let context = creation.egui_ctx.clone();
             let repaint: Repaint = Arc::new(move || context.request_repaint());
+            let (notifications, notification_clicks) =
+                hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
+            let connector = TelegramConnector::with_notifications(
+                home.clone(),
+                dirs.topics(),
+                notifications.clone(),
+            )
+            .with_memory_program(memory_program)
+            .with_memory_control(Arc::new(hub_app::memory::Control {
+                commands: window.clone(),
+                snapshot: watched.clone(),
+            }));
             logs.on_change(deferred_log_repaint(&core, Arc::clone(&repaint)));
             let supervisor = Supervisor::new(SupervisorSetup {
                 connector,
@@ -145,29 +158,27 @@ fn run() -> anyhow::Result<()> {
                 snapshot,
                 repaint: Arc::clone(&repaint),
             });
-            core.spawn(supervisor.run(inbox));
+            core.spawn(supervisor.with_notifications(notifications).run(inbox));
             spawn_updater(&core, checks, update_state, update_inbox, Arc::clone(&repaint));
-            let tray = match Tray::create(repaint) {
-                Ok(tray) => Some(tray),
-                Err(error) => {
-                    tracing::warn!(%error, "no tray: closing the window quits");
-                    None
-                }
-            };
-            Ok(Box::new(HubApp::new(AppSetup {
+            let tray = Tray::create(repaint)
+                .inspect_err(|error| tracing::warn!(%error, "no tray: closing the window quits"))
+                .ok();
+            let app = HubApp::new(AppSetup {
                 initial_window: Window::initial(launch, tray.is_some(), configured),
                 autostart,
                 commands: window,
                 snapshot: watched,
                 logs,
                 tray,
+                notification_clicks,
                 home,
-                logs_dir,
+                logs_dir: dirs.logs(),
                 ui_settings,
                 updates,
                 update_commands,
                 exit: window_exit,
-            })))
+            });
+            Ok(Box::new(app.with_task_storage(&dirs)))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;
