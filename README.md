@@ -4,7 +4,7 @@ Agent Hub запускает Claude Code, Codex, Qwen Code, Hermes, OpenCode и 
 
 **[Скачать для Windows, macOS и Linux](https://github.com/aprazdnikov/agent-hub-rs/releases/latest)** · [Что нового в 1.3.1](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.1) · [Полное руководство](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.1/docs/README.md) · [Сайт](https://aprazdnikov.github.io/agent-hub-rs/)
 
-![Чат задачи в Agent Hub 1.3.0. В дереве выбран проект Atlas, справа видны поручение, ответ Codex и кнопка проверки результата](https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/v1.3.0/site/screenshots/task-chat.png)
+![Ответ Claude Code с таблицей проверок и подсвеченным фрагментом Java в чате задачи](site/screenshots/task-chat.png)
 
 ## Первая задача на компьютере
 
@@ -15,6 +15,19 @@ Agent Hub запускает Claude Code, Codex, Qwen Code, Hermes, OpenCode и 
 Чтобы говорить с агентом в терминале — на сервере, по SSH или на Raspberry Pi — запустите `agent-hub --cli`. [Консольный режим](docs/guide/console.md)
 
 Telegram подключается по желанию. Создайте бота, добавьте его в группу с темами и укажите разрешённых пользователей в «Настройки → Telegram и доступ». Чтобы получать вопросы и результаты уже начатой задачи, отправьте `/task follow ID` в теме того же проекта. [Настройка Telegram](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.1/docs/guide/getting-started.md#telegram)
+
+## Работа в чате
+
+- Приложите файл скрепкой или перетащите его в сообщение. Скриншот из буфера можно вставить через Ctrl+V или ⌘V. Черновик следующего сообщения сохранится после перезапуска.
+- Пока агент занят, откройте «Этапы работы» или добавьте следующее поручение кнопкой «В очередь». Ожидающие сообщения можно редактировать и менять местами. Когда агент завершит задачу или запросит решение, появится системное уведомление.
+- Ответы поддерживают Markdown, таблицы и подсветку кода, включая Java. Ctrl+F или ⌘F ищет по переписке. Чтобы ответить на конкретный фрагмент, выделите текст и нажмите «Цитировать выделенное».
+
+<details>
+<summary>Посмотреть этапы работы и очередь сообщений</summary>
+
+![Агент запускает тесты Gradle, а два следующих поручения ждут в очереди](site/screenshots/chat-queue.png)
+
+</details>
 
 ## Что ещё умеет хаб
 

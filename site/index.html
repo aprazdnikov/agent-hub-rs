@@ -4,17 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>agent-hub — ИИ-агенты в одном окне</title>
-  <meta name="description" content="Настольное приложение для Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi. Запускайте задачи в папке проекта, отвечайте агентам и проверяйте изменения. Telegram подключается по желанию.">
+  <meta name="description" content="Настольное приложение для Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi. Прикладывайте файлы к задачам, следите за действиями агента и ставьте следующие сообщения в очередь. Telegram подключается по желанию.">
   <link rel="canonical" href="https://aprazdnikov.github.io/agent-hub-rs/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ru_RU">
   <meta property="og:title" content="agent-hub — ИИ-агенты в одном окне">
-  <meta property="og:description" content="Ставьте задачи, отвечайте агентам и проверяйте их работу в настольном приложении для Windows, macOS и Linux.">
+  <meta property="og:description" content="Чат с файлами, подсветкой кода и очередью сообщений. Следите за работой агента и узнавайте из уведомлений, когда нужен ваш ответ.">
   <meta property="og:url" content="https://aprazdnikov.github.io/agent-hub-rs/">
-  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/task-chat.png">
-  <meta property="og:image:width" content="1180">
-  <meta property="og:image:height" content="790">
-  <meta property="og:image:alt" content="Чат задачи в Agent Hub 1.3.0 с деревом проектов, поручением и ответом Codex">
+  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/task-chat.png?v=1.3.1">
+  <meta property="og:image:width" content="1080">
+  <meta property="og:image:height" content="822">
+  <meta property="og:image:alt" content="Чат задачи в Agent Hub 1.3.1. В ответе Claude Code видны таблица проверок и фрагмент кода на Java">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAhUlEQVR42u2X2Q0AIAhDncglXNRNdQQpFKmJJP6pfXhwtPaS9TmWZZSIpsBExUMQLHEXBFscgjhtcrIQREQYAUkXd0Eg4oy5JgD0fpF1sPfoi4dOgem96xTY3lv3+AAf4B2Akm94NRCVh2LZZHQ1HZcXJBIlmURRKlGWSzQmEq2ZRHOabRu3HzmKKHXLhQAAAABJRU5ErkJggg==">
@@ -226,6 +226,7 @@
 
     .choices label:hover { background: #326351; }
     #screen-chat:checked ~ .choices [for="screen-chat"],
+    #screen-queue:checked ~ .choices [for="screen-queue"],
     #screen-inbox:checked ~ .choices [for="screen-inbox"],
     #screen-changes:checked ~ .choices [for="screen-changes"],
     #screen-agents:checked ~ .choices [for="screen-agents"] {
@@ -235,6 +236,7 @@
     }
 
     #screen-chat:focus-visible ~ .choices [for="screen-chat"],
+    #screen-queue:focus-visible ~ .choices [for="screen-queue"],
     #screen-inbox:focus-visible ~ .choices [for="screen-inbox"],
     #screen-changes:focus-visible ~ .choices [for="screen-changes"],
     #screen-agents:focus-visible ~ .choices [for="screen-agents"],
@@ -245,6 +247,7 @@
 
     .gallery > .screen-note, .gallery > .shot { display: none; }
     #screen-chat:checked ~ .chat,
+    #screen-queue:checked ~ .queue,
     #screen-inbox:checked ~ .inbox,
     #screen-changes:checked ~ .changes,
     #screen-agents:checked ~ .agents { display: block; }
@@ -356,6 +359,7 @@
 
     @media (forced-colors: active) {
       #screen-chat:checked ~ .choices [for="screen-chat"],
+      #screen-queue:checked ~ .choices [for="screen-queue"],
       #screen-inbox:checked ~ .choices [for="screen-inbox"],
       #screen-changes:checked ~ .choices [for="screen-changes"],
       #screen-agents:checked ~ .choices [for="screen-agents"] { border: 2px solid Highlight; }
@@ -395,28 +399,40 @@
       <fieldset class="gallery">
         <legend class="visually-hidden">Выберите экран приложения</legend>
         <input class="visually-hidden" type="radio" name="screen" id="screen-chat" checked>
+        <input class="visually-hidden" type="radio" name="screen" id="screen-queue">
         <input class="visually-hidden" type="radio" name="screen" id="screen-inbox">
         <input class="visually-hidden" type="radio" name="screen" id="screen-changes">
         <input class="visually-hidden" type="radio" name="screen" id="screen-agents">
         <div class="choices">
           <label for="screen-chat">Чат задачи</label>
+          <label for="screen-queue">Ход работы</label>
           <label for="screen-inbox">Входящие</label>
           <label for="screen-changes">Изменения</label>
           <label for="screen-agents">Агенты</label>
         </div>
         <div class="screen-note chat">
-          <h2>Переписка по задаче</h2>
-          <p>Выберите задачу в дереве проектов. В чате видны поручение, ответ агента и ссылка на результат. Здесь же можно отправить уточнение.</p>
+          <h2>От поручения к результату</h2>
+          <p>Приложите файл или вставьте скриншот в чат. Ответ агента сохраняет таблицы, списки и подсветку кода. Чтобы уточнить конкретную строку, выделите её и нажмите «Цитировать выделенное».</p>
         </div>
         <figure class="shot chat">
           <a class="preview" href="screenshots/task-chat.png">
-            <img src="screenshots/task-chat.png" width="1180" height="790" alt="Поручение справа и ответ Codex слева в чате задачи «Поиск по каталогу»">
+            <img src="screenshots/task-chat.png" width="1080" height="822" alt="В задаче о предпросмотре страницы Claude Code показывает результаты тестов в таблице и модель PagePreview на Java">
+            <span>Открыть снимок целиком</span>
+          </a>
+        </figure>
+        <div class="screen-note queue">
+          <h2>Пока агент работает</h2>
+          <p>Раскройте «Этапы работы», чтобы увидеть, какие файлы агент читает и какую команду выполняет. Следующее поручение можно отправить в очередь, а до запуска — отредактировать или переставить.</p>
+        </div>
+        <figure class="shot queue">
+          <a class="preview" href="screenshots/chat-queue.png">
+            <img src="screenshots/chat-queue.png" width="1080" height="880" loading="lazy" alt="Агент запускает тесты Gradle. Под этапами работы раскрыта очередь из двух следующих поручений">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
         <div class="screen-note inbox">
           <h2>Что ждёт решения</h2>
-          <p>Ответьте на вопрос агента, разрешите действие или проверьте результат. Фильтр по проекту поможет найти нужную карточку.</p>
+          <p>Ответьте на вопрос агента, разрешите действие или проверьте результат. Если окно свёрнуто, системное уведомление подскажет, когда агент закончил работу или ждёт вашего решения.</p>
         </div>
         <figure class="shot inbox">
           <a class="preview" href="screenshots/inbox.png">
