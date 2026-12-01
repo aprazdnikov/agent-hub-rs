@@ -71,10 +71,54 @@
       nav { gap: 0 }
       nav a { padding: 6px 8px }
       aside { padding: 12px 16px; border-right: 0; border-bottom: 1px solid var(--line) }
-      aside h2,.group { display: none }
+      aside h2,aside .group { display: none }
       .mobile-picker { display: block; width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper) }
       article { padding: 18px 17px 26px }
       .fact { grid-template-columns: 1fr; gap: 1px }
+    }
+    .theme-options { margin-inline-start: auto; display: flex; flex-wrap: wrap; gap: 4px }
+    [hidden] { display: none !important }
+    .preview-foot { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 18px; padding: 10px 16px 22px; color: var(--muted); font-size: 13px }
+    .preview-foot a { text-underline-offset: 3px }
+    .app { margin-bottom: 0 }
+    .nav-count { margin-inline-start: 4px; font-variant-numeric: tabular-nums }
+    .nav-count::before { content: '· ' }
+    #detail, #rail { overflow-wrap: anywhere }
+    input, select, textarea, button { font: inherit; color: inherit; max-width: 100% }
+    input:not([type=checkbox],[type=radio],[type=range],[type=file]), textarea, select {
+      padding: 7px 10px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px;
+    }
+    textarea { resize: vertical }
+    .actions, .tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-block: 10px }
+    .btn, .tabs > a, .tabs > button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      min-height: 34px; padding: 5px 11px; color: var(--ink); background: var(--paper);
+      border: 1px solid var(--line); border-radius: 6px; font: inherit; font-size: 14px; cursor: pointer; text-decoration: none;
+    }
+    .btn:not(:disabled):hover, .tabs > :hover { background: var(--selected) }
+    .btn.primary { color: var(--paper); background: var(--accent); border-color: var(--accent) }
+    .btn.primary:not(:disabled):hover { background: var(--accent); filter: brightness(1.12) }
+    .tabs [aria-current], .tabs [aria-selected=true] { border-color: var(--accent); background: var(--selected); color: var(--accent) }
+    button:disabled { opacity: .5; cursor: default }
+    .panel { margin-block: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 9px }
+    .panel h2, .panel h3 { margin: 0 0 8px; line-height: 1.28 }
+    .panel h2 { font-size: 19px }
+    .panel p { margin: 6px 0 12px }
+    .fields { display: grid; gap: 10px }
+    .fields label { display: grid; gap: 3px }
+    small, .muted { color: var(--muted) }
+    pre { max-width: 100%; overflow-x: auto }
+    .inbox-filter { display: grid; gap: 5px; margin: 12px 8px 18px; color: var(--muted) }
+    .inbox-card { max-width: 75ch }
+    .inbox-card .kicker { margin-bottom: 5px }
+    .inbox-queue > h2 { margin: 24px 0 4px; font-size: 19px }
+    .inbox-queue .panel { margin-top: 8px }
+    .inbox-card .group-count { font-size: 13px }
+    .inline-status { color: var(--accent); font-weight: 550 }
+    .setup-form { max-width: 480px }
+    @media(max-width:620px) {
+      .theme-options { gap: 0 }
+      .inbox-filter { margin: 4px 0 }
     }
   </style>
 </head>
@@ -86,130 +130,89 @@
       Agent Hub
     </strong>
     <nav id="sections" aria-label="Основные разделы"></nav>
-    <button class="mode" id="theme" type="button"></button>
+    <div class="theme-options">
+      <button class="mode" id="theme" type="button"></button>
+      <button class="mode" id="system-theme" type="button" hidden>Как в системе</button>
+    </div>
   </header>
   <main class="layout">
     <aside id="rail" aria-label="Навигация раздела"></aside>
     <article id="detail"></article>
   </main>
 </div>
+<footer class="preview-foot">
+  <span>Макет · данные этого сеанса</span>
+  <a href="#inbox/setup">Первый запуск</a>
+  <a href="active-work.html">Сравнить с первым эскизом</a>
+</footer>
+<script src="application-tasks.js"></script>
+<script src="application-settings.js"></script>
+<script src="application-project.js"></script>
+<script src="application-inbox.js"></script>
 <script>
-  // В макете все значения демонстрационные и остаются в пределах этой страницы.
-  const shop = 'Витрина';
-  const atlas = 'Atlas';
-  const projects = {
-    [shop]: '<path d="m2 6 8-4 8 4-8 4-8-4Zm1 4 7 3.5 7-3.5M3 14l7 3.5 7-3.5"/>',
-    [atlas]: '<path d="m10 2 7.5 15-7.5-4-7.5 4L10 2Z"/>',
-  };
-
-  function entry(id, title, lead, heading, facts, more = {}) {
-    return { id, title, lead, heading, facts, ...more };
+  const pages = new Map([
+    ['inbox', ['Входящие', window.renderInboxWorkspace]],
+    ['tasks', ['Задачи', window.renderTaskWorkspace]],
+    ['topics', ['Темы Telegram', window.renderTopicsWorkspace]],
+    ['memory', ['Память', window.renderMemoryWorkspace]],
+    ['settings', ['Настройки', window.renderSettingsWorkspace]],
+  ]);
+  const rail = document.getElementById('rail');
+  const detail = document.getElementById('detail');
+  const nav = document.getElementById('sections');
+  for (const [id, [label]] of pages) {
+    const link = document.createElement('a');
+    link.href = '#' + id;
+    link.textContent = label;
+    if (id === 'inbox') {
+      const count = document.createElement('span');
+      count.className = 'nav-count';
+      count.id = 'inbox-count';
+      link.append(count);
+    }
+    nav.append(link);
   }
-  function group(title, ...items) { return { title, items }; }
 
-  const orderTask = entry('order', 'Форма заказа', 'Qwen Code проверяет оформление заказа. Следующий шаг поручен Claude Code.',
-    'Последнее сообщение', [['Вы', 'Проверь тексты формы заказа и запусти тесты оформления покупки.'], ['Qwen Code', 'Обновил подписи полей. Проверяю оформление с доставкой и самовывозом.']],
-    { project: shop, sub: 'Выполняется', context: '#4' });
-  const searchTask = entry('search', 'Поиск по каталогу', 'После сброса фильтра курсор возвращается в поле поиска.',
-    'Результат попытки', [['Исполнитель', 'Codex'], ['Проверки', '2 из 2 пройдены'], ['Изменения', 'src/search.ts и tests/search.spec.ts']],
-    { project: shop, sub: 'Готово к проверке', context: '#3' });
-  const reportTask = entry('report', 'Отчёт по очереди', 'Claude Code уточняет состав отчёта перед следующим шагом.',
-    'Вопрос агента', [['Вопрос', 'Какие задачи включить в отчёт?'], ['Варианты ответа', 'Все или только стоящие в очереди']],
-    { project: atlas, sub: 'Ждёт ответа', context: '#1' });
-
-  const sections = {
-    inbox: { title: 'Входящие', groups: [
-      group('Ждут вашего ответа', { ...reportTask, target: '#tasks/report' }),
-      group('Готово к проверке', { ...searchTask, target: '#tasks/search' }),
-    ]},
-    tasks: { title: 'Задачи', rail: 'В работе', groups: [
-      group(shop, orderTask, searchTask), group(atlas, reportTask),
-    ]},
-    topics: { title: 'Темы Telegram', groups: [
-      group(shop, entry('order', 'Форма заказа', 'Тема связана с задачей в проекте «Витрина».',
-        'Состояние темы', [['Агент темы', 'Qwen Code'], ['Рабочий каталог', 'vitrina'], ['Последний этап', 'Выполняется задача']],
-        { project: shop, target: '#tasks/order' })),
-      group(atlas, entry('report', 'Отчёт по очереди', 'В последней карточке темы агент ждёт ответ.',
-        'Состояние темы', [['Агент темы', 'Claude Code'], ['Рабочий каталог', 'atlas'], ['Ожидание', 'Ответ пользователя']],
-        { project: atlas, target: '#tasks/report' })),
-    ]},
-    memory: { title: 'Память', rail: 'Память проекта', groups: [
-      group(shop,
-        entry('records', 'Записи', 'Решения проекта и их источники.', 'Оформление заказа',
-          [['Запись', 'Проверяем доставку и самовывоз отдельными сценариями.'], ['Источник', 'Обсуждение формы заказа']], { project: shop }),
-        entry('context', 'Пакет контекста', 'Сохранённые решения, которые агент получит перед началом задачи.',
-          'Состав пакета', [['Проект', shop], ['Запись', 'Проверка вариантов оформления заказа']], { project: shop }),
-        entry('manage', 'Управление', 'Состояние хранилища и жизненный цикл записей.',
-          'Хранилище проекта', [['Рабочий каталог', 'vitrina'], ['Активные записи', '1']], { project: shop })),
-    ]},
-    settings: { title: 'Настройки', groups: [
-      group('Подключения',
-        entry('telegram', 'Telegram и доступ', 'Бот, группа и пользователи хаба.', 'Подключение', [['Бот', 'Подключён'], ['Группа', 'Команда разработки']]),
-        entry('workspace', 'Рабочие каталоги', 'Проекты и снимки сессий на компьютере.', 'Каталоги', [['Корень проектов', '~/projects'], ['Снимки сессий', '~/agent-hub/snapshots']]),
-        entry('agents', 'Агенты', 'Исполнители, роли и параметры запуска.', 'Распределение ролей', [['Агент для новых тем', 'Claude Code'], ['Исполнитель по умолчанию', 'Codex'], ['Ревьюер по умолчанию', 'Claude Code']])),
-      group('Рабочие процессы',
-        entry('projects', 'Проекты', 'Каталоги, агенты и проверки ресурсов проектов.', 'Сохранённые проекты', [[shop, 'vitrina'], [atlas, 'atlas']]),
-        entry('actions', 'Действия', 'Именованные команды, доступные из Telegram.', 'Действия проекта', [['Проверить сборку', 'Запуск в рабочем каталоге проекта']]),
-        entry('speech', 'Голосовые сообщения', 'Распознавание голосовых задач.', 'Распознавание', [['Провайдер', 'Локальный Whisper.cpp'], ['Входные данные', 'Голосовое сообщение']])),
-      group('Приложение',
-        entry('application', 'Запуск и обновления', 'Оформление окна, запуск при входе и обновления.', 'Параметры приложения', [['Оформление', 'Системное'], ['Автозапуск', 'Выключен']]),
-        entry('diagnostics', 'Диагностика', 'Подключения, доступность агентов и журнал приложения.', 'Состояние', [['Подключение бота', 'Есть связь'], ['Каталог проектов', 'Доступен']])),
-    ]},
-  };
-
-  function projectMark(project) {
-    if (!projects[project]) return '';
-    const style = project === atlas ? ' atlas' : '';
-    return '<span class="mark' + style + '" aria-hidden="true"><svg viewBox="0 0 20 20">' +
-      projects[project] + '</svg></span>';
+  function updateCount() {
+    const count = window.previewAttentionCount();
+    const output = document.getElementById('inbox-count');
+    output.textContent = count;
+    output.hidden = !count;
   }
 
   function render(focusHeading) {
-    const [sectionId, itemId] = location.hash.slice(1).split('/');
-    const key = Object.hasOwn(sections, sectionId) ? sectionId : 'tasks';
-    const current = sections[key];
-    const items = current.groups.flatMap(sectionGroup => sectionGroup.items);
-    const item = items.find(candidate => candidate.id === itemId) ?? items[0];
-
-    document.querySelector('#sections').innerHTML = Object.entries(sections)
-      .map(([id, section]) => '<a href="#' + id + '"' + (key === id ? ' aria-current="page"' : '') + '>' + section.title + '</a>').join('');
-
-    const list = current.groups.map(sectionGroup => {
-      const links = sectionGroup.items.map(row => {
-        const active = row.id === item.id ? ' aria-current="true"' : '';
-        return '<a class="choice" href="#' + key + '/' + row.id + '"' + active + '>' + row.title +
-          (row.sub ? '<small>' + row.sub + '</small>' : '') + '</a>';
-      });
-      return '<section class="group"><h3>' + projectMark(sectionGroup.title) + sectionGroup.title + '</h3>' + links.join('') + '</section>';
-    });
-    const options = current.groups.map(sectionGroup => '<optgroup label="' + sectionGroup.title + '">' +
-      sectionGroup.items.map(row => '<option value="' + row.id + '"' + (row.id === item.id ? ' selected' : '') + '>' + row.title + '</option>').join('') + '</optgroup>');
-    document.querySelector('#rail').innerHTML = '<h2>' + (current.rail ?? current.title) +
-      '</h2><select class="mobile-picker" aria-label="Выбор внутри раздела ' + current.title + '">' +
-      options.join('') + '</select>' + list.join('');
-    document.querySelector('.mobile-picker').onchange = event => {
-      location.hash = key + '/' + event.currentTarget.value;
-    };
-
-    const facts = item.facts.map(([name, value]) => '<div class="fact"><dt>' + name + '</dt><dd>' + value + '</dd></div>');
-    const links = [];
-    if (item.target) links.push('<a class="link" href="' + item.target + '">Перейти к задаче</a>');
-    if (key === 'tasks') links.push('<a class="link" href="active-work.html">Открыть эскиз рабочего экрана</a>');
-    document.querySelector('#detail').innerHTML = '<div class="kicker">' + projectMark(item.project) +
-      [item.project || current.title, item.context].filter(Boolean).join(' / ') + '</div><h1 tabindex="-1">' + item.title +
-      '</h1><p class="lead">' + item.lead + '</p><section class="body"><h2>' + item.heading +
-      '</h2><dl class="facts">' + facts.join('') + '</dl>' + links.join('') + '</section>';
-    if (focusHeading) document.querySelector('h1').focus({ preventScroll: true });
+    const [requested, ...route] = location.hash.slice(1).split('/');
+    const key = pages.has(requested) ? requested : 'tasks';
+    for (const link of nav.children) {
+      if (link.hash === '#' + key) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    rail.hidden = false;
+    detail.hidden = false;
+    rail.replaceChildren();
+    detail.replaceChildren();
+    document.querySelector('.layout').dataset.section = key;
+    document.title = pages.get(key)[0] + ' · Agent Hub · макет';
+    pages.get(key)[1]({route, rail, detail, focusHeading});
+    updateCount();
   }
 
-  function theme(dark) {
+  const preference = matchMedia('(prefers-color-scheme: dark)');
+  let overrideTheme = null;
+  const theme = document.getElementById('theme');
+  const followSystem = document.getElementById('system-theme');
+  function paintTheme() {
+    const dark = overrideTheme ?? preference.matches;
     document.documentElement.classList.toggle('dark', dark);
-    document.querySelector('#theme').textContent = dark ? 'Светлая тема' : 'Тёмная тема';
+    theme.textContent = dark ? 'Светлая тема' : 'Тёмная тема';
+    followSystem.hidden = overrideTheme === null;
   }
-
-  theme(matchMedia('(prefers-color-scheme: dark)').matches);
-  document.querySelector('#theme').onclick = () => theme(!document.documentElement.classList.contains('dark'));
+  theme.onclick = () => { overrideTheme = !document.documentElement.classList.contains('dark'); paintTheme(); };
+  followSystem.onclick = () => { overrideTheme = null; paintTheme(); };
+  preference.addEventListener('change', paintTheme);
   addEventListener('hashchange', () => render(true));
+  addEventListener('preview-attention-changed', updateCount);
+  paintTheme();
   render(false);
 </script>
 </body>
