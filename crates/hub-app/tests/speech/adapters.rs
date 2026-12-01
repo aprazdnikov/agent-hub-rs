@@ -254,26 +254,55 @@ mod local {
         })
     }
 
-    fn blocking_decoder(
-        root: &Path,
-    ) -> anyhow::Result<(SpeechSettings, tokio::net::unix::pipe::Receiver)> {
-        let fifo = root.join("child.fifo");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)?;
-        let receiver = tokio::net::unix::pipe::OpenOptions::new().open_receiver(fifo)?;
-        // The child holds the sole writer until it exits. Publish its workdir
-        // only after it has opened the FIFO so that EOF proves termination.
-        let decoder = r#"dir=$(dirname "$0")
-( pwd > "$dir/workdir.pending" && mv "$dir/workdir.pending" "$dir/workdir" && exec sleep 30 ) > "$dir/child.fifo" & wait"#;
-        Ok((settings(root, decoder, "printf accepted")?, receiver))
+    fn blocking_decoder(root: &Path) -> anyhow::Result<SpeechSettings> {
+        // Publish the workdir only after the decoder has started a real child
+        // and recorded its PID. Both files live outside the adapter's workdir.
+        let dir = root.display().to_string().replace('\'', "'\\''");
+        let decoder = format!(
+            r#"dir='{dir}'
+sleep 60 &
+child=$!
+echo "$child" > "$dir/child.pid"
+pwd > "$dir/workdir.pending"
+mv "$dir/workdir.pending" "$dir/workdir"
+wait "$child""#
+        );
+        settings(root, &decoder, "printf accepted")
     }
 
-    async fn assert_decoder_stopped(
-        mut receiver: tokio::net::unix::pipe::Receiver,
-        marker: &Path,
-    ) -> anyhow::Result<()> {
-        let bytes = tokio::time::timeout(Duration::from_secs(3), receiver.read(&mut [0])).await??;
-        assert_eq!(bytes, 0, "Decoder child must close its pipe");
-        assert!(!Path::new(fs::read_to_string(marker)?.trim()).exists());
+    async fn assert_decoder_stopped(root: &Path) -> anyhow::Result<()> {
+        let pid = fs::read_to_string(root.join("child.pid"))?.trim().parse::<u32>()?.to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ps = tokio::process::Command::new("ps")
+                .args(["-p", &pid, "-o", "stat="])
+                .output()
+                .await?;
+            let state = std::str::from_utf8(&ps.stdout)?.trim();
+            // The orphan may already have exited but still await reaping by init.
+            if ps.status.success() && state.starts_with('Z')
+                || matches!(ps.status.code(), Some(0 | 1))
+                    && state.is_empty()
+                    && ps.stderr.is_empty()
+            {
+                break;
+            }
+            anyhow::ensure!(
+                ps.status.success(),
+                "ps failed for {pid}: {}",
+                String::from_utf8_lossy(&ps.stderr)
+            );
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "Decoder child {pid} survived cancellation in state {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let directory = fs::read_to_string(root.join("workdir"))?;
+        assert!(
+            !Path::new(directory.trim()).exists(),
+            "Private directory still exists: {directory}"
+        );
         Ok(())
     }
 
@@ -288,7 +317,7 @@ mod local {
         });
         tokio::select! {
             result = task => anyhow::bail!("Local adapter exited before executable became ready: {result:?}"),
-            result = ready => result?,
+            result = ready => result.map_err(|_| anyhow::anyhow!("Decoder did not publish {}", path.display()))?,
         }
         Ok(())
     }
@@ -366,7 +395,7 @@ mod local {
         let _fixture = FIXTURES.lock().await;
         let root = tempfile::tempdir()?;
         let marker = root.path().join("workdir");
-        let (options, receiver) = blocking_decoder(root.path())?;
+        let options = blocking_decoder(root.path())?;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let mut task = tokio::spawn(async move {
@@ -381,7 +410,7 @@ mod local {
             cancel.cancel();
             assert!(matches!(task.await?, Err(SpeechError::Cancelled)));
         }
-        assert_decoder_stopped(receiver, &marker).await
+        assert_decoder_stopped(root.path()).await
     }
 
     #[tokio::test]
@@ -389,7 +418,7 @@ mod local {
         let _fixture = FIXTURES.lock().await;
         let root = tempfile::tempdir()?;
         let marker = root.path().join("workdir");
-        let (options, receiver) = blocking_decoder(root.path())?;
+        let options = blocking_decoder(root.path())?;
         let mut task = tokio::spawn(async move {
             SpeechTranscriber.transcribe(options, vec![1], CancellationToken::new()).await
         });
@@ -399,6 +428,6 @@ mod local {
         let result = task.await?;
         tokio::time::resume();
         assert!(matches!(result, Err(SpeechError::Timeout)));
-        assert_decoder_stopped(receiver, &marker).await
+        assert_decoder_stopped(root.path()).await
     }
 }
