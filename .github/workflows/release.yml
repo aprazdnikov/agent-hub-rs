@@ -18,8 +18,8 @@ jobs:
       matrix:
         include:
           - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, exe: .exe }
-          - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz, exe: "" }
-          - { target: x86_64-apple-darwin, os: macos-latest, archive: tar.gz, exe: "" }
+          - { target: aarch64-apple-darwin, os: macos-26-intel, archive: tar.gz, exe: "" }
+          - { target: x86_64-apple-darwin, os: macos-26-intel, archive: tar.gz, exe: "" }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz, exe: "" }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -60,7 +60,13 @@ jobs:
         if: runner.os == 'macOS'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: bash scripts/test-macos-package.sh "target/${{ matrix.target }}/release/agent-hub" "${RELEASE_TAG#v}"
+        run: |
+          built="target/${{ matrix.target }}/release/agent-hub"
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) lipo "$built" -verify_arch arm64 ;;
+            x86_64-apple-darwin) lipo "$built" -verify_arch x86_64 ;;
+          esac
+          bash scripts/test-macos-package.sh "$built" "${RELEASE_TAG#v}"
       - name: Test Debian packaging
         if: runner.os == 'Linux'
         env:
