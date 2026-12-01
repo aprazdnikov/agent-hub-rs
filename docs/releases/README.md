@@ -8,6 +8,7 @@
 
 | Версия | Текст | Подготовка | Результат публикации |
 |---|---|---|---|
+| v1.4.0 | [Дизайн Kylig и альфа Telegram Mini App](v1.4.0.md) | Версия workspace 1.4.0 | Ожидает публикации |
 | v1.3.2 | [Параллельные проекты и панель задач в Telegram](v1.3.2.md) | Версия workspace 1.3.2 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.2) |
 | v1.3.1 | [Сообщения, файлы и очередь в чате задач](v1.3.1.md) | Версия workspace 1.3.1 | [Сборки и контрольные суммы](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.1) |
 | v1.3.0 | [Обновлённый настольный интерфейс](v1.3.0.md) | Версия workspace 1.3.0 | [Сборки и контрольные суммы](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.0) |

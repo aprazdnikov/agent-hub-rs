@@ -4,57 +4,45 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>agent-hub — Задачи нескольких проектов в одном окне</title>
-  <meta name="description" content="Ведите задачи разных проектов с Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi. Назначайте агента на следующий шаг и открывайте нужную задачу из общей панели в Telegram.">
+  <meta name="description" content="Ведите задачи нескольких проектов на компьютере и в Telegram. В Agent Hub 1.4.0 можно выбрать дизайн Kylig и поставить агенту следующий шаг с телефона в альфе Mini App.">
   <link rel="canonical" href="https://aprazdnikov.github.io/agent-hub-rs/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ru_RU">
   <meta property="og:title" content="agent-hub — Задачи нескольких проектов в одном окне">
-  <meta property="og:description" content="Две независимые задачи могут выполняться одновременно. Переключайтесь между их чатами на компьютере и продолжайте работу из тем Telegram.">
+  <meta property="og:description" content="В версии 1.4.0 выбирайте классический дизайн или Kylig и продолжайте работу с телефона. Альфа Telegram Mini App показывает задачи, очередь поручений и следующего исполнителя.">
   <meta property="og:url" content="https://aprazdnikov.github.io/agent-hub-rs/">
-  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/active-projects.png?v=1.3.2">
+  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/active-projects.png?v=1.4.0">
   <meta property="og:image:width" content="1240">
   <meta property="og:image:height" content="980">
-  <meta property="og:image:alt" content="Agent Hub 1.3.2. Слева задачи двух проектов, справа выбор агента следующего шага для формы заказа">
+  <meta property="og:image:alt" content="Рабочее окно Agent Hub 1.4.0 в оформлении Kylig. Слева задачи по проектам и каталог, справа чат формы заказа и выбор следующего исполнителя">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAhUlEQVR42u2X2Q0AIAhDncglXNRNdQQpFKmJJP6pfXhwtPaS9TmWZZSIpsBExUMQLHEXBFscgjhtcrIQREQYAUkXd0Eg4oy5JgD0fpF1sPfoi4dOgem96xTY3lv3+AAf4B2Akm94NRCVh2LZZHQ1HZcXJBIlmURRKlGWSzQmEq2ZRHOabRu3HzmKKHXLhQAAAABJRU5ErkJggg==">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&amp;family=Unbounded:wght@500;600&amp;display=swap">
+  <link rel="stylesheet" href="assets/kylig-theme.css">
+  <link rel="stylesheet" href="assets/kylig-icons.css">
   <style>
     :root {
       color-scheme: light dark;
-      --page: #f8f9f7;
-      --ink: #1c2521;
-      --muted: #506259;
-      --accent: #0d644f;
-      --accent-hover: #084937;
-      --on-accent: #ffffff;
-      --soft: #e3eee7;
-      --line: #cbd6ce;
+      --page: var(--ky-background);
+      --ink: var(--ky-text);
+      --muted: var(--ky-muted);
+      --accent: var(--ky-accent);
+      --accent-hover: var(--ky-accent-hover);
+      --on-accent: var(--ky-on-accent);
+      --soft: var(--ky-selection);
+      --line: var(--ky-border);
       --stage: #174639;
       --on-stage: #f5faf6;
       --stage-muted: #cee2d5;
       --stage-line: #729685;
-      --focus: #224fc2;
-      --on-stage-focus: #ffd66c;
-      --body: "Onest", "Segoe UI", system-ui, sans-serif;
-      --display: "Unbounded", "Onest", "Segoe UI", system-ui, sans-serif;
+      --focus: var(--ky-accent);
+      --on-stage-focus: white;
+      --body: var(--ky-font);
+      --display: var(--ky-font);
     }
 
     @media (prefers-color-scheme: dark) {
-      :root {
-        --page: #171b19;
-        --ink: #e6ece7;
-        --muted: #a9b9af;
-        --accent: #99dec0;
-        --accent-hover: #b9ecd5;
-        --on-accent: #123b2d;
-        --soft: #253b30;
-        --line: #405047;
-        --stage: #21483b;
-        --focus: #a4c1ff;
-      }
+      :root { --stage: #21483b; }
     }
 
     * { box-sizing: border-box; }
@@ -224,8 +212,10 @@
       cursor: pointer;
     }
 
+    .choices .ki { font-size: 1.1em; margin-right: .38em; }
     .choices label:hover { background: #326351; }
     #screen-projects:checked ~ .choices [for="screen-projects"],
+    #screen-design:checked ~ .choices [for="screen-design"],
     #screen-chat:checked ~ .choices [for="screen-chat"],
     #screen-queue:checked ~ .choices [for="screen-queue"],
     #screen-inbox:checked ~ .choices [for="screen-inbox"],
@@ -237,6 +227,7 @@
     }
 
     #screen-projects:focus-visible ~ .choices [for="screen-projects"],
+    #screen-design:focus-visible ~ .choices [for="screen-design"],
     #screen-chat:focus-visible ~ .choices [for="screen-chat"],
     #screen-queue:focus-visible ~ .choices [for="screen-queue"],
     #screen-inbox:focus-visible ~ .choices [for="screen-inbox"],
@@ -249,6 +240,7 @@
 
     .gallery > .screen-note, .gallery > .shot { display: none; }
     #screen-projects:checked ~ .projects,
+    #screen-design:checked ~ .design,
     #screen-chat:checked ~ .chat,
     #screen-queue:checked ~ .queue,
     #screen-inbox:checked ~ .inbox,
@@ -280,6 +272,75 @@
     .preview:hover { color: white; }
     .preview:hover span { text-decoration-thickness: .14em; }
 
+    .screen-note a { color: var(--on-stage); }
+    .screen-note a:focus-visible { outline-color: var(--on-stage-focus); }
+    .preview.dark { display: none; }
+    @media (prefers-color-scheme: dark) {
+      .preview.light { display: none; }
+      .preview.dark { display: block; }
+    }
+
+    .mini-app {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(14rem, 32%);
+      gap: clamp(2rem, 7vw, 7rem);
+      align-items: center;
+      padding: clamp(1.2rem, 4vw, 4.2rem);
+      margin-top: clamp(2.4rem, 5vw, 4.5rem);
+      border: 1px solid var(--line);
+      border-radius: var(--ky-card-radius);
+      background: var(--ky-surface);
+    }
+    .mini-app p { margin-top: 1rem; max-width: 56ch; color: var(--muted); }
+    .mini-app .download { margin-top: 1.3rem; }
+    .mobile-preview {
+      width: min(100%, 19.5rem);
+      min-inline-size: 0;
+      margin-inline: auto;
+      padding: 0;
+      border: 0;
+    }
+    .mobile-choices {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: .2rem;
+      margin-bottom: .65rem;
+      border: 1px solid var(--line);
+      border-radius: var(--ky-control-radius);
+      background: var(--page);
+    }
+    .mobile-choices label {
+      display: grid;
+      place-items: center;
+      min-height: 44px;
+      padding: .25rem;
+      color: var(--muted);
+      border-radius: .3rem;
+      font-size: .88rem;
+      text-align: center;
+      cursor: pointer;
+    }
+    .mobile-choices label:hover { color: var(--accent); }
+    #mobile-list:checked ~ .mobile-choices [for="mobile-list"],
+    #mobile-task:checked ~ .mobile-choices [for="mobile-task"] {
+      background: var(--soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    #mobile-list:focus-visible ~ .mobile-choices [for="mobile-list"],
+    #mobile-task:focus-visible ~ .mobile-choices [for="mobile-task"] {
+      outline: 2px solid var(--focus);
+    }
+    .mobile-shot { display: none; }
+    #mobile-list:checked ~ .mobile-list, #mobile-task:checked ~ .mobile-task { display: block; }
+    .mobile-shot img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--ky-card-radius);
+      cursor: zoom-in;
+    }
     .project-guide, .getting-started {
       margin-block: clamp(3.4rem, 7vw, 6.2rem);
       display: grid;
@@ -341,7 +402,7 @@
     @media (max-width: 43rem) {
       .masthead { gap: .15rem 1.2rem; padding-block: .65rem; }
       nav ul { gap: 0 1rem; }
-      .hero, .project-guide, .getting-started { grid-template-columns: minmax(0, 1fr); }
+      .hero, .project-guide, .getting-started, .mini-app { grid-template-columns: minmax(0, 1fr); }
       .hero { gap: 1rem; }
       h1 { font-size: clamp(2.4rem, 8.5vw, 3.45rem); }
       .gallery {
@@ -358,20 +419,19 @@
       .gallery { padding: 1rem; border-radius: .85rem; }
       .download-group { align-items: flex-start; flex-direction: column; }
       .masthead nav { flex-basis: 100%; }
-      .masthead nav ul { justify-content: space-between; gap: 0 .45rem; }
-    }
-
-    @media (max-width: 22rem) {
-      .masthead nav ul { display: grid; grid-template-columns: repeat(2, 1fr); }
+      .masthead nav ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; }
     }
 
     @media (forced-colors: active) {
       #screen-projects:checked ~ .choices [for="screen-projects"],
+      #screen-design:checked ~ .choices [for="screen-design"],
       #screen-chat:checked ~ .choices [for="screen-chat"],
       #screen-queue:checked ~ .choices [for="screen-queue"],
       #screen-inbox:checked ~ .choices [for="screen-inbox"],
       #screen-changes:checked ~ .choices [for="screen-changes"],
       #screen-agents:checked ~ .choices [for="screen-agents"] { border: 2px solid Highlight; }
+      #mobile-list:checked ~ .mobile-choices [for="mobile-list"],
+      #mobile-task:checked ~ .mobile-choices [for="mobile-task"] { outline: 2px solid Highlight; }
       .download { border: 1px solid ButtonText; }
     }
   </style>
@@ -381,14 +441,14 @@
   <header class="wrap masthead">
     <div class="identity">
       <a class="brand" href="#main"><span class="brand-mark" aria-hidden="true"></span>agent-hub</a>
-      <a class="version" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.2" aria-label="Что нового в версии 1.3.2">v1.3.2</a>
+      <a class="version" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.4.0" aria-label="Что нового в версии 1.4.0">v1.4.0</a>
     </div>
     <nav aria-label="Основная навигация">
       <ul>
         <li><a href="#interface">Интерфейс</a></li>
         <li><a href="#telegram">С телефона</a></li>
         <li><a href="#start">Начать</a></li>
-        <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/README.md">Документация</a></li>
+        <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/README.md">Документация</a></li>
       </ul>
     </nav>
   </header>
@@ -397,7 +457,7 @@
     <section class="hero" aria-labelledby="title">
       <h1 id="title">Задачи разных проектов в&nbsp;одном окне</h1>
       <div>
-        <p class="lead">Поручите одну задачу Claude Code, а другую — Codex. Пока агенты работают в разных проектах на вашем компьютере, хаб покажет, где нужен ответ. С телефона те же задачи доступны в Telegram.</p>
+        <p class="lead">Поручите одну задачу Claude Code, другую — Codex. На компьютере переключайтесь между проектами и чатами. Если нужно уехать, откройте задачи в Telegram и выберите, кому передать следующий шаг.</p>
         <div class="download-group">
           <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest">Скачать agent-hub</a>
           <span class="platforms">Windows, macOS и Linux</span>
@@ -409,26 +469,43 @@
       <fieldset class="gallery">
         <legend class="visually-hidden">Выберите экран приложения</legend>
         <input class="visually-hidden" type="radio" name="screen" id="screen-projects" checked>
+        <input class="visually-hidden" type="radio" name="screen" id="screen-design">
         <input class="visually-hidden" type="radio" name="screen" id="screen-chat">
         <input class="visually-hidden" type="radio" name="screen" id="screen-queue">
         <input class="visually-hidden" type="radio" name="screen" id="screen-inbox">
         <input class="visually-hidden" type="radio" name="screen" id="screen-changes">
         <input class="visually-hidden" type="radio" name="screen" id="screen-agents">
         <div class="choices">
-          <label for="screen-projects">В работе</label>
-          <label for="screen-chat">Чат задачи</label>
-          <label for="screen-queue">Ход работы</label>
-          <label for="screen-inbox">Входящие</label>
-          <label for="screen-changes">Изменения</label>
-          <label for="screen-agents">Агенты</label>
+          <label for="screen-projects"><span class="ki ki-folders" aria-hidden="true"></span>В работе</label>
+          <label for="screen-design"><span class="ki ki-palette" aria-hidden="true"></span>Оформление</label>
+          <label for="screen-chat"><span class="ki ki-chats" aria-hidden="true"></span>Чат задачи</label>
+          <label for="screen-queue"><span class="ki ki-queue" aria-hidden="true"></span>Ход работы</label>
+          <label for="screen-inbox"><span class="ki ki-tray" aria-hidden="true"></span>Входящие</label>
+          <label for="screen-changes"><span class="ki ki-git-branch" aria-hidden="true"></span>Изменения</label>
+          <label for="screen-agents"><span class="ki ki-robot" aria-hidden="true"></span>Агенты</label>
         </div>
         <div class="screen-note projects">
           <h2>Из одного проекта в другой</h2>
-          <p>В «В работе» собраны задачи всех проектов. Нажмите строку, чтобы открыть чат или результат. Ctrl+Tab вернёт к предыдущей задаче. В шапке чата можно выбрать агента для следующего шага.</p>
+          <p>В оформлении Kylig активные задачи сгруппированы по проектам. Выберите строку, чтобы открыть чат. Ctrl+Tab вернёт к предыдущей задаче, а каталог под списком поможет найти проект без активных запусков.</p>
         </div>
         <figure class="shot projects">
-          <a class="preview" href="screenshots/active-projects.png">
+          <a class="preview light" href="screenshots/active-projects.png">
             <img src="screenshots/active-projects.png" width="1240" height="980" alt="В Atlas агент ждёт ответа, в Витрине идёт работа над формой заказа. В её чате открыт выбор следующего исполнителя">
+            <span>Открыть снимок целиком</span>
+          </a>
+          <a class="preview dark" href="screenshots/active-projects-dark.png">
+            <img src="screenshots/active-projects-dark.png" width="1240" height="980" loading="lazy" alt="В тёмной теме Kylig открыты список проектов и чат формы заказа с выбором следующего агента">
+            <span>Открыть снимок целиком</span>
+          </a>
+        </figure>
+        <div class="screen-note design">
+          <h2>Классический или Kylig</h2>
+          <p>В «Настройки → Запуск и обновления → Оформление» выберите «Kylig · новый». Можно сменить дизайн прямо во время переписки. Открытая задача и черновик сохранятся.</p>
+          <p>Классический дизайн включён по умолчанию. В обоих вариантах доступны светлая и тёмная темы с привычным зелёным акцентом. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/settings.md#дизайн-приложения">Настройки оформления</a></p>
+        </div>
+        <figure class="shot design">
+          <a class="preview" href="screenshots/appearance.png">
+            <img src="screenshots/appearance.png" width="1240" height="980" loading="lazy" alt="Настройки оформления. В переключателе дизайна выбран «Kylig · новый», рядом доступен «Классический»">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
@@ -485,6 +562,31 @@
       </fieldset>
     </section>
 
+    <section class="mini-app" id="telegram" aria-labelledby="mini-title">
+      <div>
+        <h2 id="mini-title">Задачи с телефона</h2>
+        <p>В версии 1.4.0 появилась альфа Telegram Mini App. Из сообщения <code>/task</code> откройте мобильную панель. Вверху собраны задачи, которым нужно ваше внимание. Фильтр оставит на экране один проект.</p>
+        <p>В карточке видны постановка, последний результат и очередь. Можно добавить поручение работающей задаче и выбрать агента для следующего шага. Чтобы ответить на вопрос, прикрепить файл или принять результат, перейдите в тему задачи.</p>
+        <p>Панель включается отдельно в настройках Telegram. Для доступа с телефона нужны работающий хаб, HTTPS-адрес и настройка собственного бота в BotFather.</p>
+        <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/telegram-mini-app.md">Подключить Mini App</a>
+      </div>
+      <fieldset class="mobile-preview">
+        <legend class="visually-hidden">Экраны Telegram Mini App</legend>
+        <input class="visually-hidden" type="radio" name="mobile-screen" id="mobile-list" checked>
+        <input class="visually-hidden" type="radio" name="mobile-screen" id="mobile-task">
+        <div class="mobile-choices">
+          <label for="mobile-list">Список задач</label>
+          <label for="mobile-task">Карточка задачи</label>
+        </div>
+        <a class="mobile-shot mobile-list" href="screenshots/telegram-mini-app.png">
+          <img src="screenshots/telegram-mini-app.png" width="390" height="700" loading="lazy" alt="Мобильная панель Telegram Mini App. Под фильтром проектов видны задачи, которые требуют внимания, и задачи в работе">
+        </a>
+        <a class="mobile-shot mobile-task" href="screenshots/telegram-mini-app-task.png">
+          <img src="screenshots/telegram-mini-app-task.png" width="390" height="700" loading="lazy" alt="В задаче «Форма заказа» работает Qwen Code. Готов черновик поручения о текстах ошибок оплаты, для следующего шага выбран Claude Code">
+        </a>
+      </fieldset>
+    </section>
+
     <section class="project-guide" aria-labelledby="project-title">
       <h2 id="project-title">Как организовать работу в проекте</h2>
       <div class="guide-list">
@@ -494,11 +596,11 @@
         </article>
         <article>
           <h3>Очередь задач</h3>
-          <p>До двух задач могут выполняться одновременно в независимых проектах или отдельных Git worktree. В одной рабочей копии хаб соблюдает очередь. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/tasks.md">Руководство по задачам</a></p>
+          <p>До двух задач могут выполняться одновременно в независимых проектах или отдельных Git worktree. В одной рабочей копии хаб соблюдает очередь. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/tasks.md">Руководство по задачам</a></p>
         </article>
         <article>
           <h3>Общая память</h3>
-          <p>Включите память проекта, чтобы агенты могли сохранять принятые решения, ход работы и ссылки на источники. Эти записи доступны в новых задачах и при смене агента. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/memory.md">Как работает память</a></p>
+          <p>Включите память проекта, чтобы агенты могли сохранять принятые решения, ход работы и ссылки на источники. Эти записи доступны в новых задачах и при смене агента. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/memory.md">Как работает память</a></p>
         </article>
       </div>
     </section>
@@ -509,11 +611,11 @@
         <ol class="steps">
           <li>
             <h3>Настройте одного агента</h3>
-            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/agents.md">Настройка агентов</a></p>
+            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/agents.md">Настройка агентов</a></p>
           </li>
           <li>
             <h3>Установите agent-hub</h3>
-            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/getting-started.md">Инструкция по установке</a></p>
+            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/getting-started.md">Инструкция по установке</a></p>
           </li>
           <li>
             <h3>Откройте папку и поставьте задачу</h3>
@@ -521,13 +623,13 @@
           </li>
         </ol>
       </div>
-      <aside class="telegram" id="telegram">
-        <h2>Продолжить с телефона</h2>
+      <aside class="telegram">
+        <h2>Как подключить бота</h2>
         <p>Создайте бота через <a href="https://t.me/BotFather">@BotFather</a>. Добавьте его в группу с включёнными темами и назначьте администратором с правом «Управление темами».</p>
         <p>В настройках agent-hub укажите корень рабочих каталогов. В разделе «Telegram и доступ» заполните токен, ID группы и ID пользователей, которым разрешён доступ. Сохраните настройки.</p>
         <p>Оставьте компьютер и хаб включёнными. Команда <code>/task</code> покажет активные задачи всех проектов в одном сообщении. Нажмите название и при первом подключении выберите или создайте тему. После перезапуска бот восстановит связь.</p>
         <p>В теме ответьте на вопрос или отправьте следующий шаг ответом на карточку результата. Кнопка «Все задачи» вернёт на панель.</p>
-        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/telegram.md#задачи-всех-проектов">Как пользоваться панелью задач</a>
+        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/docs/guide/telegram.md#задачи-всех-проектов">Как пользоваться панелью задач</a>
       </aside>
     </section>
   </main>
@@ -536,7 +638,7 @@
     <span class="name">agent-hub</span>
     <ul class="footer-links">
       <li><a href="https://github.com/aprazdnikov/agent-hub-rs">Исходный код</a></li>
-      <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/LICENSE">Лицензия MIT</a></li>
+      <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.0/LICENSE">Лицензия MIT</a></li>
     </ul>
   </footer>
 </body>
