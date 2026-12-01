@@ -254,6 +254,29 @@ mod local {
         })
     }
 
+    fn blocking_decoder(
+        root: &Path,
+    ) -> anyhow::Result<(SpeechSettings, tokio::net::unix::pipe::Receiver)> {
+        let fifo = root.join("child.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)?;
+        let receiver = tokio::net::unix::pipe::OpenOptions::new().open_receiver(fifo)?;
+        // The child holds the sole writer until it exits. Publish its workdir
+        // only after it has opened the FIFO so that EOF proves termination.
+        let decoder = r#"dir=$(dirname "$0")
+( pwd > "$dir/workdir.pending" && mv "$dir/workdir.pending" "$dir/workdir" && exec sleep 30 ) > "$dir/child.fifo" & wait"#;
+        Ok((settings(root, decoder, "printf accepted")?, receiver))
+    }
+
+    async fn assert_decoder_stopped(
+        mut receiver: tokio::net::unix::pipe::Receiver,
+        marker: &Path,
+    ) -> anyhow::Result<()> {
+        let bytes = tokio::time::timeout(Duration::from_secs(3), receiver.read(&mut [0])).await??;
+        assert_eq!(bytes, 0, "Decoder child must close its pipe");
+        assert!(!Path::new(fs::read_to_string(marker)?.trim()).exists());
+        Ok(())
+    }
+
     async fn wait_for_file(
         path: &Path,
         task: &mut tokio::task::JoinHandle<Result<String, SpeechError>>,
@@ -343,16 +366,7 @@ mod local {
         let _fixture = FIXTURES.lock().await;
         let root = tempfile::tempdir()?;
         let marker = root.path().join("workdir");
-        let survived = root.path().join("survived");
-        let options = settings(
-            root.path(),
-            &format!(
-                "pwd > '{}'; sh -c 'sleep 0.4; echo survived > \"{}\"; sleep 30' & wait",
-                marker.display(),
-                survived.display()
-            ),
-            "printf accepted",
-        )?;
+        let (options, receiver) = blocking_decoder(root.path())?;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let mut task = tokio::spawn(async move {
@@ -367,9 +381,7 @@ mod local {
             cancel.cancel();
             assert!(matches!(task.await?, Err(SpeechError::Cancelled)));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!survived.exists() && !Path::new(fs::read_to_string(marker)?.trim()).exists());
-        Ok(())
+        assert_decoder_stopped(receiver, &marker).await
     }
 
     #[tokio::test]
@@ -377,16 +389,7 @@ mod local {
         let _fixture = FIXTURES.lock().await;
         let root = tempfile::tempdir()?;
         let marker = root.path().join("workdir");
-        let survived = root.path().join("survived");
-        let options = settings(
-            root.path(),
-            &format!(
-                "pwd > '{}'; sh -c 'sleep 0.4; echo survived > \"{}\"; sleep 30' & wait",
-                marker.display(),
-                survived.display()
-            ),
-            "printf accepted",
-        )?;
+        let (options, receiver) = blocking_decoder(root.path())?;
         let mut task = tokio::spawn(async move {
             SpeechTranscriber.transcribe(options, vec![1], CancellationToken::new()).await
         });
@@ -396,8 +399,6 @@ mod local {
         let result = task.await?;
         tokio::time::resume();
         assert!(matches!(result, Err(SpeechError::Timeout)));
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!survived.exists() && !Path::new(fs::read_to_string(marker)?.trim()).exists());
-        Ok(())
+        assert_decoder_stopped(receiver, &marker).await
     }
 }
