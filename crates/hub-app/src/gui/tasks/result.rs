@@ -17,8 +17,18 @@ pub(super) enum Tab {
     Files,
     History,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum DiffScope {
+    #[default]
+    Attempt,
+    All,
+}
+
 #[derive(Default)]
 pub(super) struct View {
+    patch_run: Option<u32>,
+    patch_scope: DiffScope,
+    patch_file: Option<usize>,
     task: Option<u64>,
     tab: Tab,
     anchor: Option<String>,
@@ -315,7 +325,7 @@ impl View {
             }
             if !attempt.diff.is_empty() {
                 ui.collapsing("Сохранённые изменения", |ui| {
-                    ui.monospace(&attempt.diff);
+                    self.changes(ui, task, attempt, "", false);
                 });
             }
         });
@@ -459,6 +469,72 @@ impl View {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
+    fn select_patch<'a>(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        run: &'a Run,
+    ) -> Option<&'a str> {
+        if run.diff.is_empty() && run.attempt_diff.is_none() {
+            ui.weak("Для этой попытки снимок изменений отсутствует.");
+            return None;
+        }
+        if self.patch_run != Some(run.id) {
+            self.patch_run = Some(run.id);
+            self.patch_scope =
+                if run.attempt_diff.is_some() { DiffScope::Attempt } else { DiffScope::All };
+            self.patch_file = None;
+            self.anchor = None;
+            self.note.clear();
+        }
+        let previous_scope = self.patch_scope;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Попытка {}", run.id));
+            ui.add_enabled_ui(run.attempt_diff.is_some(), |ui| {
+                ui.selectable_value(&mut self.patch_scope, DiffScope::Attempt, "За попытку");
+            });
+            ui.selectable_value(&mut self.patch_scope, DiffScope::All, "Все изменения");
+        });
+        if run.attempt_diff.is_none() {
+            ui.weak("Для этой попытки сохранено только сравнение с исходным коммитом.");
+        }
+        if previous_scope != self.patch_scope {
+            self.patch_file = None;
+            self.anchor = None;
+            self.note.clear();
+        }
+        let full = match self.patch_scope {
+            DiffScope::Attempt => run.attempt_diff.as_deref().unwrap_or_default(),
+            DiffScope::All => &run.diff,
+        };
+        let files = patch_files(full);
+        let scope_id = (task.id, run.id, self.patch_scope);
+        ui.horizontal_wrapped(|ui| {
+            if !files.is_empty() {
+                ui.label("Файл");
+                egui::ComboBox::from_id_salt(("patch-file", scope_id))
+                    .selected_text(
+                        self.patch_file.and_then(|i| files.get(i)).map_or("Все файлы", |f| f.name),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.patch_file, None, "Все файлы");
+                        for (i, file) in files.iter().enumerate() {
+                            ui.selectable_value(&mut self.patch_file, Some(i), file.name);
+                        }
+                    });
+            }
+            copy_button(ui, full, "Скопировать изменения");
+        });
+        if full.lines().any(|line| line == crate::task_diff::TRUNCATED) {
+            ui.colored_label(
+                tone_colors(ui, Tone::Warning).1,
+                "Снимок неполный: показаны только сохранённые строки и файлы.",
+            );
+        }
+        let patch =
+            self.patch_file.and_then(|i| files.get(i)).map_or(full, |f| &full[f.span.clone()]);
+        Some(patch)
+    }
     fn changes(
         &mut self,
         ui: &mut egui::Ui,
@@ -467,24 +543,25 @@ impl View {
         next: &str,
         editable: bool,
     ) -> Option<String> {
-        if run.diff.is_empty() {
-            ui.weak("Для этой попытки снимок изменений отсутствует.");
-            return None;
-        }
-        ui.horizontal(|ui| {
-            ui.strong(format!("Попытка {}", run.id));
-            copy_button(ui, &run.diff, "Скопировать изменения");
-        });
+        let patch = self.select_patch(ui, task, run)?;
+        let scope_id = (task.id, run.id, self.patch_scope);
         let mut step = None;
         let width = ui.available_width();
-        egui::ScrollArea::both().id_salt(("patch", task.id, run.id)).max_height(300.0).show(
-            ui,
-            |ui| {
+        egui::ScrollArea::both()
+            .id_salt(("patch", scope_id, self.patch_file))
+            .max_height(300.0)
+            .show(ui, |ui| {
                 let mut cursor = Lines::default();
-                for (i, line) in run.diff.lines().enumerate() {
+                for (i, line) in patch.lines().enumerate() {
                     if let Some((path, side, number)) = cursor.step(line) {
-                        let anchor =
-                            format!("{path}:{number} ({side}), попытка {}\n{line}", run.id);
+                        let scope = match self.patch_scope {
+                            DiffScope::Attempt => "за попытку",
+                            DiffScope::All => "все изменения",
+                        };
+                        let anchor = format!(
+                            "{path}:{number} ({side}), попытка {} · {scope}\n{line}",
+                            run.id
+                        );
                         let tone = if line.starts_with('+') { Tone::Accent } else { Tone::Error };
                         let text = egui::RichText::new(format!("{number:>4}  {line}"))
                             .monospace()
@@ -492,7 +569,7 @@ impl View {
                         ui.push_id(i, |ui| {
                             let selected = self.anchor.as_ref() == Some(&anchor);
                             if ui
-                                .selectable_label(selected, text)
+                                .add_enabled(editable, egui::Button::selectable(selected, text))
                                 .on_hover_text(format!("Добавить замечание к строке {number}"))
                                 .clicked()
                             {
@@ -531,8 +608,7 @@ impl View {
                         );
                     }
                 }
-            },
-        );
+            });
         step
     }
 }
@@ -805,7 +881,7 @@ fn summary(ui: &mut egui::Ui, run: &Run, cache: &mut markdown::Cache) {
         ui.colored_label(ui.visuals().error_fg_color, &run.diagnostic);
     }
     let checks = &run.workflow_report.checks;
-    let changed = run.diff.lines().filter(|line| line.starts_with("diff --git ")).count();
+    let changed = patch_files(run.attempt_diff.as_deref().unwrap_or(&run.diff)).len();
     if run.files.is_empty() && checks.is_empty() && changed == 0 {
         return;
     }
@@ -914,6 +990,71 @@ fn report(ui: &mut egui::Ui, run: &Run) {
     }
 }
 
+struct PatchFile<'a> {
+    name: &'a str,
+    span: std::ops::Range<usize>,
+}
+
+fn git_path(text: &str) -> &str {
+    let path = text.trim_end_matches('\t').trim_matches('"');
+    path.strip_prefix("b/").or_else(|| path.strip_prefix("a/")).unwrap_or(path)
+}
+
+fn patch_files(patch: &str) -> Vec<PatchFile<'_>> {
+    let mut files: Vec<PatchFile<'_>> = Vec::new();
+    let mut list = false;
+    let mut header = false;
+    let mut offset = 0;
+    for raw in patch.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches('\n');
+        if matches!(
+            line,
+            crate::task_diff::NEW_FILES
+                | crate::task_diff::FORMER_FILES
+                | "Новые файлы (содержимое не включено):"
+        ) {
+            list = true;
+        } else if list {
+            if !line.is_empty()
+                && line != crate::task_diff::TRUNCATED
+                && !line.starts_with("Список неотслеживаемых файлов неполон.")
+            {
+                files.push(PatchFile {
+                    name: line.strip_prefix("  ").unwrap_or(line),
+                    span: start..offset,
+                });
+            }
+        } else if let Some(paths) = line.strip_prefix("diff --git ") {
+            let name = paths
+                .split_once(" b/")
+                .or_else(|| paths.split_once(" \"b/"))
+                .map_or(paths, |(_, new)| new.trim_end_matches('"'));
+            files.push(PatchFile { name, span: start..offset });
+            header = true;
+        } else if let Some(file) = files.last_mut() {
+            file.span.end = offset;
+            if line.starts_with("@@ ") {
+                header = false;
+            }
+            if header {
+                if let Some(path) = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ "))
+                {
+                    if path != "/dev/null" {
+                        file.name = git_path(path);
+                    }
+                } else if let Some(path) =
+                    line.strip_prefix("rename to ").or_else(|| line.strip_prefix("copy to "))
+                {
+                    file.name = path.trim_matches('"');
+                }
+            }
+        }
+    }
+    files
+}
+
 #[derive(Default)]
 struct Lines<'a> {
     old_path: &'a str,
@@ -938,10 +1079,10 @@ impl<'a> Lines<'a> {
             *self = Self::default();
         } else if self.new.1 == 0 && self.old.1 == 0 {
             if let Some(path) = line.strip_prefix("--- ") {
-                self.old_path = path.trim_end().strip_prefix("a/").unwrap_or(path.trim_end());
+                self.old_path = git_path(path);
             }
             if let Some(path) = line.strip_prefix("+++ ") {
-                self.new_path = path.trim_end().strip_prefix("b/").unwrap_or(path.trim_end());
+                self.new_path = git_path(path);
             }
         } else {
             let n = self.new.0;
@@ -976,6 +1117,70 @@ mod tests {
         ResultFile, TaskBook,
         workflow::{CheckResult, WorkflowReport},
     };
+    #[test]
+    fn file_navigation_keeps_hunks_and_lists_individual_untracked_paths() {
+        let patch = format!(
+            "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\ndiff --git a/removed b/removed\n--- a/removed\n+++ /dev/null\n@@ -1 +0,0 @@\n--- comment\n\n{}\n  новый файл\n  another\n{}\n",
+            crate::task_diff::NEW_FILES,
+            crate::task_diff::TRUNCATED
+        );
+        let files = patch_files(&patch);
+        assert_eq!(
+            files.iter().map(|f| f.name).collect::<Vec<_>>(),
+            ["new", "removed", "новый файл", "another"]
+        );
+        let removed = &patch[files[1].span.clone()];
+        assert!(
+            removed.contains("--- comment")
+                && !removed.contains("rename")
+                && !removed.contains(crate::task_diff::NEW_FILES)
+        );
+    }
+
+    #[test]
+    fn changes_file_selector_limits_the_visible_patch() {
+        let mut task = tabs_fixture();
+        task.runs[0].diff.push_str(
+            "diff --git a/other b/other\n--- a/other\n+++ b/other\n@@ -1 +1 @@\n-before\n+after\n",
+        );
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut view = View::default();
+        view.select(Tab::Changes, Some(task.id));
+        click(&ctx, &mut view, &task, "Все файлы");
+        click(&ctx, &mut view, &task, "other");
+        let out = frame(&ctx, &mut view, &task, vec![]);
+        assert!(labels(&out).iter().any(|s| s.contains("+after")));
+        assert!(!labels(&out).iter().any(|s| s.contains("новая строка")));
+    }
+
+    #[test]
+    fn review_uses_attempt_by_default_and_preserves_legacy_scope() {
+        let mut task = tabs_fixture();
+        let ctx = egui::Context::default();
+        let mut view = View::default();
+        view.select(Tab::Changes, Some(task.id));
+        task.runs[0].attempt_diff =
+            Some(format!("Правки попытки\n{}", crate::task_diff::TRUNCATED));
+        frame(&ctx, &mut view, &task, vec![]);
+        let out = frame(&ctx, &mut view, &task, vec![]);
+        assert!(
+            labels(&out).contains(&"Правки попытки")
+                && labels(&out).iter().any(|s| s.contains("Снимок неполный"))
+        );
+        click(&ctx, &mut view, &task, "Все изменения");
+        let out = frame(&ctx, &mut view, &task, vec![]);
+        assert!(
+            labels(&out).iter().any(|s| s.contains("новая строка"))
+                && !labels(&out).contains(&"Правки попытки")
+        );
+        task.runs[0].attempt_diff = None;
+        view.select(Tab::Changes, Some(task.id));
+        let out = frame(&ctx, &mut view, &task, vec![]);
+        assert!(labels(&out).iter().any(|s| s.contains("только сравнение с исходным коммитом")));
+        assert!(labels(&out).iter().any(|s| s.contains("новая строка")));
+    }
+
     #[test]
     fn diff_headers_inside_a_hunk_are_annotated_as_content() {
         let mut lines = Lines::default();

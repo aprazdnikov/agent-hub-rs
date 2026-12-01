@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>agent-hub — ИИ-агенты в одном окне</title>
-  <meta name="description" content="Настольное приложение для Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi. Прикладывайте файлы к задачам, следите за действиями агента и ставьте следующие сообщения в очередь. Telegram подключается по желанию.">
+  <title>agent-hub — Задачи нескольких проектов в одном окне</title>
+  <meta name="description" content="Ведите задачи разных проектов с Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi. Назначайте агента на следующий шаг и открывайте нужную задачу из общей панели в Telegram.">
   <link rel="canonical" href="https://aprazdnikov.github.io/agent-hub-rs/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ru_RU">
-  <meta property="og:title" content="agent-hub — ИИ-агенты в одном окне">
-  <meta property="og:description" content="Чат с файлами, подсветкой кода и очередью сообщений. Следите за работой агента и узнавайте из уведомлений, когда нужен ваш ответ.">
+  <meta property="og:title" content="agent-hub — Задачи нескольких проектов в одном окне">
+  <meta property="og:description" content="Две независимые задачи могут выполняться одновременно. Переключайтесь между их чатами на компьютере и продолжайте работу из тем Telegram.">
   <meta property="og:url" content="https://aprazdnikov.github.io/agent-hub-rs/">
-  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/task-chat.png?v=1.3.1">
-  <meta property="og:image:width" content="1080">
-  <meta property="og:image:height" content="822">
-  <meta property="og:image:alt" content="Чат задачи в Agent Hub 1.3.1. В ответе Claude Code видны таблица проверок и фрагмент кода на Java">
+  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/active-projects.png?v=1.3.2">
+  <meta property="og:image:width" content="1240">
+  <meta property="og:image:height" content="980">
+  <meta property="og:image:alt" content="Agent Hub 1.3.2. Слева задачи двух проектов, справа выбор агента следующего шага для формы заказа">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAhUlEQVR42u2X2Q0AIAhDncglXNRNdQQpFKmJJP6pfXhwtPaS9TmWZZSIpsBExUMQLHEXBFscgjhtcrIQREQYAUkXd0Eg4oy5JgD0fpF1sPfoi4dOgem96xTY3lv3+AAf4B2Akm94NRCVh2LZZHQ1HZcXJBIlmURRKlGWSzQmEq2ZRHOabRu3HzmKKHXLhQAAAABJRU5ErkJggg==">
@@ -225,6 +225,7 @@
     }
 
     .choices label:hover { background: #326351; }
+    #screen-projects:checked ~ .choices [for="screen-projects"],
     #screen-chat:checked ~ .choices [for="screen-chat"],
     #screen-queue:checked ~ .choices [for="screen-queue"],
     #screen-inbox:checked ~ .choices [for="screen-inbox"],
@@ -235,6 +236,7 @@
       color: var(--stage);
     }
 
+    #screen-projects:focus-visible ~ .choices [for="screen-projects"],
     #screen-chat:focus-visible ~ .choices [for="screen-chat"],
     #screen-queue:focus-visible ~ .choices [for="screen-queue"],
     #screen-inbox:focus-visible ~ .choices [for="screen-inbox"],
@@ -246,6 +248,7 @@
     }
 
     .gallery > .screen-note, .gallery > .shot { display: none; }
+    #screen-projects:checked ~ .projects,
     #screen-chat:checked ~ .chat,
     #screen-queue:checked ~ .queue,
     #screen-inbox:checked ~ .inbox,
@@ -355,9 +358,15 @@
       .gallery { padding: 1rem; border-radius: .85rem; }
       .download-group { align-items: flex-start; flex-direction: column; }
       .masthead nav { flex-basis: 100%; }
+      .masthead nav ul { justify-content: space-between; gap: 0 .45rem; }
+    }
+
+    @media (max-width: 22rem) {
+      .masthead nav ul { display: grid; grid-template-columns: repeat(2, 1fr); }
     }
 
     @media (forced-colors: active) {
+      #screen-projects:checked ~ .choices [for="screen-projects"],
       #screen-chat:checked ~ .choices [for="screen-chat"],
       #screen-queue:checked ~ .choices [for="screen-queue"],
       #screen-inbox:checked ~ .choices [for="screen-inbox"],
@@ -372,22 +381,23 @@
   <header class="wrap masthead">
     <div class="identity">
       <a class="brand" href="#main"><span class="brand-mark" aria-hidden="true"></span>agent-hub</a>
-      <a class="version" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.1" aria-label="Что нового в версии 1.3.1">v1.3.1</a>
+      <a class="version" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.2" aria-label="Что нового в версии 1.3.2">v1.3.2</a>
     </div>
     <nav aria-label="Основная навигация">
       <ul>
         <li><a href="#interface">Интерфейс</a></li>
+        <li><a href="#telegram">С телефона</a></li>
         <li><a href="#start">Начать</a></li>
-        <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/README.md">Документация</a></li>
+        <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/README.md">Документация</a></li>
       </ul>
     </nav>
   </header>
 
   <main id="main" class="wrap">
     <section class="hero" aria-labelledby="title">
-      <h1 id="title">ИИ-агенты в&nbsp;одном окне</h1>
+      <h1 id="title">Задачи разных проектов в&nbsp;одном окне</h1>
       <div>
-        <p class="lead">Поручите задачу Claude Code, Codex, Qwen Code, Hermes, OpenCode или Pi. Агент работает в папке проекта на вашем компьютере. Подключите Telegram, если хотите отвечать с телефона.</p>
+        <p class="lead">Поручите одну задачу Claude Code, а другую — Codex. Пока агенты работают в разных проектах на вашем компьютере, хаб покажет, где нужен ответ. С телефона те же задачи доступны в Telegram.</p>
         <div class="download-group">
           <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest">Скачать agent-hub</a>
           <span class="platforms">Windows, macOS и Linux</span>
@@ -398,65 +408,77 @@
     <section id="interface" aria-label="Интерфейс приложения">
       <fieldset class="gallery">
         <legend class="visually-hidden">Выберите экран приложения</legend>
-        <input class="visually-hidden" type="radio" name="screen" id="screen-chat" checked>
+        <input class="visually-hidden" type="radio" name="screen" id="screen-projects" checked>
+        <input class="visually-hidden" type="radio" name="screen" id="screen-chat">
         <input class="visually-hidden" type="radio" name="screen" id="screen-queue">
         <input class="visually-hidden" type="radio" name="screen" id="screen-inbox">
         <input class="visually-hidden" type="radio" name="screen" id="screen-changes">
         <input class="visually-hidden" type="radio" name="screen" id="screen-agents">
         <div class="choices">
+          <label for="screen-projects">В работе</label>
           <label for="screen-chat">Чат задачи</label>
           <label for="screen-queue">Ход работы</label>
           <label for="screen-inbox">Входящие</label>
           <label for="screen-changes">Изменения</label>
           <label for="screen-agents">Агенты</label>
         </div>
+        <div class="screen-note projects">
+          <h2>Из одного проекта в другой</h2>
+          <p>В «В работе» собраны задачи всех проектов. Нажмите строку, чтобы открыть чат или результат. Ctrl+Tab вернёт к предыдущей задаче. В шапке чата можно выбрать агента для следующего шага.</p>
+        </div>
+        <figure class="shot projects">
+          <a class="preview" href="screenshots/active-projects.png">
+            <img src="screenshots/active-projects.png" width="1240" height="980" alt="В Atlas агент ждёт ответа, в Витрине идёт работа над формой заказа. В её чате открыт выбор следующего исполнителя">
+            <span>Открыть снимок целиком</span>
+          </a>
+        </figure>
         <div class="screen-note chat">
-          <h2>От поручения к результату</h2>
-          <p>Приложите файл или вставьте скриншот в чат. Ответ агента сохраняет таблицы, списки и подсветку кода. Чтобы уточнить конкретную строку, выделите её и нажмите «Цитировать выделенное».</p>
+          <h2>Чат без боковой панели</h2>
+          <p>В меню «…» выберите «Фокус на чате». Освободившееся место займут переписка, таблицы и фрагменты кода. К дереву задач возвращает кнопка «Показать проекты».</p>
         </div>
         <figure class="shot chat">
           <a class="preview" href="screenshots/task-chat.png">
-            <img src="screenshots/task-chat.png" width="1080" height="822" alt="В задаче о предпросмотре страницы Claude Code показывает результаты тестов в таблице и модель PagePreview на Java">
+            <img src="screenshots/task-chat.png" width="1240" height="980" loading="lazy" alt="В режиме фокуса видны поручение и ответ Codex с таблицей проверок клавиатуры на двух размерах экрана">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
         <div class="screen-note queue">
           <h2>Пока агент работает</h2>
-          <p>Раскройте «Этапы работы», чтобы увидеть, какие файлы агент читает и какую команду выполняет. Следующее поручение можно отправить в очередь, а до запуска — отредактировать или переставить.</p>
+          <p>Отправьте следующее поручение кнопкой «В очередь». Над полем ввода видны ход работы и ожидающие сообщения. Пока агент занят, можно отредактировать текст или поменять порядок поручений.</p>
         </div>
         <figure class="shot queue">
           <a class="preview" href="screenshots/chat-queue.png">
-            <img src="screenshots/chat-queue.png" width="1080" height="880" loading="lazy" alt="Агент запускает тесты Gradle. Под этапами работы раскрыта очередь из двух следующих поручений">
+            <img src="screenshots/chat-queue.png" width="1240" height="980" loading="lazy" alt="Qwen Code работает над формой заказа. В очереди два сообщения, следующий шаг поручен Claude Code">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
         <div class="screen-note inbox">
           <h2>Что ждёт решения</h2>
-          <p>Ответьте на вопрос агента, разрешите действие или проверьте результат. Если окно свёрнуто, системное уведомление подскажет, когда агент закончил работу или ждёт вашего решения.</p>
+          <p>Во «Входящих» отдельно видны запросы, которые ждут вашего ответа, и результаты, готовые к проверке. Ответьте агенту прямо в списке или откройте результат.</p>
         </div>
         <figure class="shot inbox">
           <a class="preview" href="screenshots/inbox.png">
-            <img src="screenshots/inbox.png" width="1180" height="790" alt="Во входящих результат из проекта Atlas ждёт проверки, а запуск в проекте Orbit завершился с ошибкой">
+            <img src="screenshots/inbox.png" width="1240" height="980" alt="В Atlas агент уточняет состав отчёта. Ниже результат задачи о поиске из Витрины готов к проверке">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
         <div class="screen-note changes">
           <h2>Проверка результата</h2>
-          <p>Откройте изменения в результате задачи. Выберите строку, чтобы оставить замечание, затем примите работу или отправьте её на доработку.</p>
+          <p>Переключайтесь между изменениями за попытку и всеми правками рабочей копии. Выберите файл и нажмите изменённую строку, чтобы отправить агенту замечание.</p>
         </div>
         <figure class="shot changes">
           <a class="preview" href="screenshots/changes.png">
-            <img src="screenshots/changes.png" width="1180" height="790" alt="Удалённые и добавленные строки в файле поиска, кнопки принятия результата и возврата на доработку">
+            <img src="screenshots/changes.png" width="1240" height="980" alt="Во вкладке «Изменения» выбран режим «За попытку». В файле search.ts видны удалённая и добавленные строки">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
         <div class="screen-note agents">
           <h2>Кто выполняет задачу</h2>
-          <p>Выберите карточку агента, чтобы настроить его параметры. В общих настройках назначьте исполнителя и ревьюера для новых задач.</p>
+          <p>Настройте Claude Code, Codex, Qwen Code, Hermes, OpenCode или Pi. В общих настройках можно выбрать агента для новых тем, исполнителя и ревьюера по умолчанию.</p>
         </div>
         <figure class="shot agents">
           <a class="preview" href="screenshots/agents.png">
-            <img src="screenshots/agents.png" width="1180" height="790" alt="Стопка карточек настроек агентов, выбор исполнителя и ревьюера по умолчанию">
+            <img src="screenshots/agents.png" width="1240" height="980" alt="Стопка карточек настроек агентов, выбор исполнителя и ревьюера по умолчанию">
             <span>Открыть снимок целиком</span>
           </a>
         </figure>
@@ -472,11 +494,11 @@
         </article>
         <article>
           <h3>Очередь задач</h3>
-          <p>Ставьте задачи в очередь, пока агент занят. В основной папке они выполняются по одной. В отдельных рабочих деревьях Git можно запустить две задачи параллельно. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/tasks.md">Руководство по задачам</a></p>
+          <p>До двух задач могут выполняться одновременно в независимых проектах или отдельных Git worktree. В одной рабочей копии хаб соблюдает очередь. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/tasks.md">Руководство по задачам</a></p>
         </article>
         <article>
           <h3>Общая память</h3>
-          <p>Включите память проекта, чтобы агенты могли сохранять принятые решения, ход работы и ссылки на источники. Эти записи доступны в новых задачах и при смене агента. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/memory.md">Как работает память</a></p>
+          <p>Включите память проекта, чтобы агенты могли сохранять принятые решения, ход работы и ссылки на источники. Эти записи доступны в новых задачах и при смене агента. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/memory.md">Как работает память</a></p>
         </article>
       </div>
     </section>
@@ -487,11 +509,11 @@
         <ol class="steps">
           <li>
             <h3>Настройте одного агента</h3>
-            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/agents.md">Настройка агентов</a></p>
+            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/agents.md">Настройка агентов</a></p>
           </li>
           <li>
             <h3>Установите agent-hub</h3>
-            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/getting-started.md">Инструкция по установке</a></p>
+            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/getting-started.md">Инструкция по установке</a></p>
           </li>
           <li>
             <h3>Откройте папку и поставьте задачу</h3>
@@ -499,12 +521,13 @@
           </li>
         </ol>
       </div>
-      <aside class="telegram">
-        <h2>Если нужен Telegram</h2>
+      <aside class="telegram" id="telegram">
+        <h2>Продолжить с телефона</h2>
         <p>Создайте бота через <a href="https://t.me/BotFather">@BotFather</a>. Добавьте его в группу с включёнными темами и назначьте администратором с правом «Управление темами».</p>
         <p>В настройках agent-hub укажите корень рабочих каталогов. В разделе «Telegram и доступ» заполните токен, ID группы и ID пользователей, которым разрешён доступ. Сохраните настройки.</p>
-        <p>Оставьте приложение запущенным. В теме того же проекта отправьте <code>/task follow ID</code>, подставив номер задачи из чата. Вопросы и результаты этой задачи появятся и на телефоне.</p>
-        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/telegram.md">Руководство по Telegram</a>
+        <p>Оставьте компьютер и хаб включёнными. Команда <code>/task</code> покажет активные задачи всех проектов в одном сообщении. Нажмите название и при первом подключении выберите или создайте тему. После перезапуска бот восстановит связь.</p>
+        <p>В теме ответьте на вопрос или отправьте следующий шаг ответом на карточку результата. Кнопка «Все задачи» вернёт на панель.</p>
+        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/docs/guide/telegram.md#задачи-всех-проектов">Как пользоваться панелью задач</a>
       </aside>
     </section>
   </main>
@@ -513,7 +536,7 @@
     <span class="name">agent-hub</span>
     <ul class="footer-links">
       <li><a href="https://github.com/aprazdnikov/agent-hub-rs">Исходный код</a></li>
-      <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/LICENSE">Лицензия MIT</a></li>
+      <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.3.2/LICENSE">Лицензия MIT</a></li>
     </ul>
   </footer>
 </body>

@@ -40,12 +40,18 @@ pub struct TaskRow {
     pub backend: String,
     pub status: TaskStatus,
     pub archived: bool,
+    pub progress: Option<TaskProgress>,
     pub reason: Option<Attention>,
     pub summary: String,
     /// Files of the last run; feeds the «Файлов · N» chip in the inbox.
     pub files: usize,
     /// Passed and total checks of the last run, when it reported any; feeds «Проверки · X/Y».
     pub checks: Option<(usize, usize)>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskProgress {
+    Running,
+    Queued,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention {
@@ -87,6 +93,11 @@ impl From<&Task> for TaskRow {
             backend: task.backend.clone(),
             status: task.status,
             archived: task.archived,
+            progress: if task.active() {
+                Some(TaskProgress::Running)
+            } else {
+                task.queue.as_ref().map(|_| TaskProgress::Queued)
+            },
             reason: attention.map(|(reason, _)| reason),
             summary: attention.map_or_else(String::new, |(_, text)| excerpt(text)),
             files: run.map_or(0, |run| run.files.len()),

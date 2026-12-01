@@ -257,6 +257,9 @@ impl TasksView {
         self.context_controls(ui, snapshot, true);
         let scope = self.resolved_scope(snapshot);
         self.set_scope(scope.clone());
+        if let Some((_, project, _)) = &scope {
+            self.check_workspace(project, None, snapshot);
+        }
         self.file_picker.retain(attachments::Target::New);
         self.refresh(send);
         let creating =
@@ -394,6 +397,7 @@ impl TasksView {
         snapshot: &Snapshot,
         send: &mut impl FnMut(Command),
     ) {
+        self.check_workspace(&task.project, Some(task), snapshot);
         let Some(scope) = self.scope.as_ref() else { return };
         let available = self.availability(task, backend, topic_running(scope, snapshot));
         self.file_picker.retain_task(task);
@@ -549,7 +553,7 @@ impl TasksView {
                 } else if needs_answer {
                     egui::ScrollArea::vertical().id_salt("chat_decision").show(ui, |ui| {
                         self.local_panels(ui, snapshot, send);
-                        self.message_queue(ui, task, send);
+                        self.run_toolbar(ui, task, snapshot, send);
                         ui.collapsing(
                             "Добавить сообщение в очередь",
                             |ui| {
@@ -561,7 +565,12 @@ impl TasksView {
                     if task.active() {
                         history_rect.max.y = ui.next_widget_position().y - 12.0;
                     }
-                    self.message_queue(ui, task, send);
+                    if task.active() {
+                        self.run_toolbar(ui, task, snapshot, send);
+                        ui.add_space(12.0);
+                    } else {
+                        self.message_queue(ui, task, send);
+                    }
                     self.composer(ui, task, available, next, inline_result, send);
                     // The bottom panel anchors its previous content height. Relayout
                     // before painting when text wraps or the controls change height.
@@ -575,18 +584,12 @@ impl TasksView {
         if history_rect.is_positive() {
             ui.scope_builder(egui::UiBuilder::new().max_rect(history_rect), |ui| {
                 ui.shrink_clip_rect(history_rect);
-                self.chat_history(ui, task, needs_answer, snapshot);
+                self.chat_history(ui, task);
             });
         }
     }
 
-    fn chat_history(
-        &mut self,
-        ui: &mut egui::Ui,
-        task: &Task,
-        needs_answer: bool,
-        snapshot: &Snapshot,
-    ) {
+    fn chat_history(&mut self, ui: &mut egui::Ui, task: &Task) {
         if !task.runs.is_empty() {
             self.result_view.search_bar(ui, task);
         }
@@ -596,9 +599,6 @@ impl TasksView {
                 ui.add(egui::Label::new(&task.prompt).selectable(true).wrap());
             } else {
                 result::View::transcript(ui, task, &mut self.result_view, jump);
-                if task.active() {
-                    self.running_activity(ui, task, needs_answer, snapshot);
-                }
             }
         });
         if let Some(at_bottom) = at_bottom {
@@ -606,43 +606,109 @@ impl TasksView {
         }
     }
 
-    fn running_activity(
-        &self,
+    fn run_toolbar(
+        &mut self,
         ui: &mut egui::Ui,
         task: &Task,
-        needs_answer: bool,
         snapshot: &Snapshot,
+        send: &mut impl FnMut(Command),
     ) {
         let live = self
             .selected_live(snapshot)
             .filter(|live| live.active && live.run == task.runs.last().map(|run| run.id));
         let steps = live
-            .and_then(|live| snapshot.task_activity.get(&live.token))
+            .and_then(|job| snapshot.task_activity.get(&job.token))
             .map(crate::local_execution::Activity::steps);
-        if let (Some(live), Some(steps)) = (live, steps.filter(|s| s.len() > 1)) {
-            egui::CollapsingHeader::new(format!("Этапы работы ({})", steps.len()))
-                .id_salt(("task_activity", live.token))
-                .show(ui, |ui| {
-                    for step in steps.iter().take(steps.len() - 1) {
-                        ui.add(egui::Label::new(RichText::new(step).small()).wrap());
-                    }
-                });
-        }
-        let latest = steps.and_then(|steps| steps.back()).map(String::as_str);
-        if !needs_answer || latest.is_some() {
-            ui.horizontal(|ui| {
-                if !needs_answer {
-                    ui.add(kylig_ui::ProgressRing::indeterminate().size(18.0));
+        let latest = steps
+            .and_then(|steps| steps.back())
+            .map(String::as_str)
+            .or_else(|| live.map(|job| job.status.as_str()))
+            .unwrap_or("Агент выполняет поручение…");
+        let steps_id = ui.make_persistent_id(("activity-details", live.map(|job| job.token)));
+        let queue_id = ui.make_persistent_id("queue-details");
+        let (title, paused) = self.queue_title(task);
+        let mut steps_open = ui.data(|d| d.get_temp::<bool>(steps_id)).unwrap_or_default();
+        let mut queue_open = ui.data(|d| d.get_temp::<bool>(queue_id)).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(kylig_ui::ProgressRing::indeterminate().size(15.0));
+            ui.add(egui::Label::new(latest).truncate()).on_hover_text(latest);
+            if let Some(steps) = steps.filter(|s| s.len() > 1)
+                && ui
+                    .selectable_label(steps_open, format!("Этапы работы ({})", steps.len()))
+                    .clicked()
+            {
+                steps_open = !steps_open;
+                ui.data_mut(|d| d.insert_temp(steps_id, steps_open));
+            }
+            if !task.messages.is_empty()
+                && ui
+                    .selectable_label(queue_open, format!("{title} · {}", task.messages.len()))
+                    .clicked()
+            {
+                queue_open = !queue_open;
+                ui.data_mut(|d| d.insert_temp(queue_id, queue_open));
+            }
+        });
+        if steps_open && let Some(steps) = steps {
+            egui::ScrollArea::vertical().id_salt(steps_id).max_height(90.0).show(ui, |ui| {
+                for step in steps.iter().take(steps.len().saturating_sub(1)) {
+                    ui.small(step);
                 }
-                ui.add(
-                    egui::Label::new(
-                        latest
-                            .or_else(|| live.map(|l| l.status.as_str()))
-                            .unwrap_or("Агент выполняет поручение…"),
-                    )
-                    .wrap(),
-                );
             });
+        }
+        if queue_open && !task.messages.is_empty() {
+            self.queue_contents(ui, task, paused, send);
+        }
+    }
+
+    fn agent_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        agent: &str,
+        tab: result::Tab,
+        send: &mut impl FnMut(Command),
+    ) {
+        let assignable = !task.archived
+            && task.queue.is_none()
+            && !self.mutation_pending()
+            && !self.git_busy
+            && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
+        if tab == result::Tab::Chat && assignable {
+            ui.menu_button(agent, |ui| {
+                ui.strong(if task.active() {
+                    "Следующий шаг поручить"
+                } else {
+                    "Передать задачу"
+                });
+                let assigned = task.next_backend.as_deref().unwrap_or(&task.backend);
+                for choice in BackendKind::ALL {
+                    if ui.selectable_label(choice.name() == assigned, agent_title(choice)).clicked()
+                    {
+                        if choice.name() != assigned {
+                            self.request(
+                                Request::Assign {
+                                    id: task.id,
+                                    revision: task.revision,
+                                    backend: choice,
+                                },
+                                send,
+                            );
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Контекст следующего запуска").clicked() {
+                    self.result_view.select(result::Tab::Parameters, Some(task.id));
+                    self.result_view.request_context_open();
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("Выбрать исполнителя");
+        } else {
+            ui.weak(agent);
         }
     }
 
@@ -710,11 +776,14 @@ impl TasksView {
         ui.horizontal_wrapped(|ui| {
             ui.add(kylig_ui::Badge::dot().severity(severity));
             ui.label(state);
-            ui.weak(agent);
+            self.agent_menu(ui, task, agent, tab, send);
+            if let Some(next) = task.next_backend.as_deref().and_then(BackendKind::parse) {
+                ui.small(format!("Далее · {}", agent_title(next)));
+            }
             ui.weak(target);
             ui.small(memory_description(task, &scope, snapshot));
         });
-        if !compact || tab != result::Tab::Chat {
+        if tab != result::Tab::Chat || (!compact && !self.sidebar.chat_focus) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(tab == result::Tab::Chat, "Чат").clicked() {
@@ -838,6 +907,17 @@ impl TasksView {
         let first = task.runs.is_empty();
         let offers = if queued { Vec::new() } else { self.queue_offer(task, next) };
         let _ = ui.menu_button("…", |ui| {
+            if ui
+                .button(if self.sidebar.chat_focus {
+                    "Выйти из фокуса"
+                } else {
+                    "Фокус на чате"
+                })
+                .clicked()
+            {
+                self.sidebar.chat_focus = !self.sidebar.chat_focus;
+                ui.close();
+            }
             if !first && ui.button("Найти в чате").clicked() {
                 self.result_view.search.open();
             }
@@ -1217,14 +1297,17 @@ impl TasksView {
             ui.weak(format!(
                 "Проект {}   /   Исполнитель {}",
                 project_name(&task.project),
-                task.backend
+                task.next_backend.as_deref().unwrap_or(&task.backend)
             ));
             ui.add(
                 egui::Label::new(if task.runs.is_empty() { next } else { &task.prompt })
                     .wrap()
                     .selectable(true),
             );
-            let step = task.queued_step().unwrap_or(next);
+            let step = task
+                .queued_step()
+                .or_else(|| task.messages.first().map(|message| message.text.as_str()))
+                .unwrap_or(next);
             if !task.runs.is_empty() && !step.trim().is_empty() {
                 ui.add(egui::Label::new(step).wrap().selectable(true));
             }

@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::StoreError;
 use crate::supervisor::{AgentAuth, AgentState, AgentStatus, Connector, Started};
-use crate::topics::{FileTopics, load_recent_projects, load_titles, load_topics};
+use crate::topics::{FileTopics, load_bindings, load_recent_projects, load_titles};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -330,10 +330,10 @@ impl Connector for TelegramConnector {
             let current = Arc::clone(&settings.borrow());
             let root = current.workspace_root.clone();
             let source = topic_path.clone();
-            let (topics, titles, recent_projects) = local_check(move || {
+            let ((topics, subscriptions), titles, recent_projects) = local_check(move || {
                 workspace_root(&root)?;
                 Ok::<_, StartError>((
-                    load_topics(&source)?,
+                    load_bindings(&source)?,
                     load_titles(&source)?,
                     load_recent_projects(&source)?,
                 ))
@@ -359,7 +359,7 @@ impl Connector for TelegramConnector {
                     tracing::warn!(backend = agent.kind.name(), %reason, "agent unavailable");
                 }
             }
-            let Connection { bot, messenger, username, chat_access } =
+            let Connection { bot, bot_id, messenger, username, chat_access } =
                 telegram::connect(&current.telegram.token, current.telegram.chat).await?;
             if let Err(error) = telegram::synchronize_commands(&bot, &current.telegram).await {
                 tracing::warn!(%error, "command menu not synchronized; bot will keep running");
@@ -380,6 +380,9 @@ impl Connector for TelegramConnector {
                     messenger,
                     settings,
                     topics,
+                    subscriptions,
+                    bot_id,
+                    telegram_identity: current.telegram.clone(),
                     titles,
                     recent_projects,
                     store: Box::new(FileTopics::new(topic_path)),

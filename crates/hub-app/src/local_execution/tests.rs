@@ -19,11 +19,45 @@ impl TaskStorage for Store {
         Ok(())
     }
 }
+fn dirty_git_project(project: &Path) {
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(project)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    std::fs::write(project.join("before-run.txt"), "already there").unwrap();
+}
+fn check_attempt_patch<'a>(run: &'a hub_core::tasks::Run, added: &str) -> &'a str {
+    let patch = run.attempt_diff.as_deref().unwrap();
+    assert!(patch.contains(added) && !patch.contains("before-run.txt"));
+    assert!(run.diff.contains("before-run.txt"));
+    patch
+}
 struct Fake;
 impl Executor for Fake {
     fn run<'a>(
         &'a self,
-        _session: &'a TopicSession,
+        session: &'a TopicSession,
         _prompt: Prompt,
         conversation: Conversation,
         _settings: Arc<ExecutionSettings>,
@@ -43,7 +77,7 @@ impl Executor for Fake {
                 .channel
                 .request(hub_core::domain::ToolRequest {
                     tool: "inspect".into(),
-                    summary: "README".into(),
+                    summary: format!("{} · README", session.backend.name()),
                 })
                 .await;
             if decision == hub_core::domain::Decision::Allowed {
@@ -64,6 +98,7 @@ impl Executor for Fake {
 #[tokio::test]
 async fn local_run_waits_for_approval_and_persists_result() {
     let project = tempfile::tempdir().unwrap();
+    dirty_git_project(project.path());
     let mut book = TaskBook::default();
     let id = book.create(project.path().to_path_buf(), "qwen", "Read", "Inspect").unwrap();
     let service = Arc::new(TaskService::new(Box::new(Store(book))));
@@ -118,6 +153,7 @@ async fn local_run_waits_for_approval_and_persists_result() {
             .any(|step| { matches!(step, Step::Tool { label } if label == "Bash · cargo check") })
     );
     tokio::time::resume();
+    std::fs::write(project.path().join("during-run.txt"), "changed").unwrap();
     runtime.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while runtime.busy() {
@@ -132,6 +168,7 @@ async fn local_run_waits_for_approval_and_persists_result() {
     assert_eq!(task.runs[0].state, RunState::Completed);
     let saved = TaskBook::decode(&book.encode().unwrap()).unwrap();
     let run = &saved.get(id).unwrap().runs[0];
+    check_attempt_patch(run, "during-run.txt");
     assert!(
         run.activity
             .steps()
@@ -508,6 +545,7 @@ async fn host_workflow_repairs_once_preserves_evidence_and_requires_human_accept
     };
     for fixable in [true, false] {
         let project = tempfile::tempdir().unwrap();
+        dirty_git_project(project.path());
         let file = if fixable { "ready.txt" } else { "missing.txt" };
         #[cfg(unix)]
         let command = format!("cat {file}");
@@ -592,6 +630,7 @@ async fn host_workflow_repairs_once_preserves_evidence_and_requires_human_accept
         assert!(calls[1].1.contains(file));
         if fixable {
             assert_eq!(calls[2].0, BackendKind::Claude);
+            assert!(calls[2].1.contains(check_attempt_patch(run, "ready.txt")));
             assert_eq!(run.workflow_report.review, "Reviewed: ready");
             assert_eq!(run.state, RunState::Completed);
         } else {
@@ -833,10 +872,24 @@ async fn queue_runs_two_isolated_jobs_and_routes_approvals_to_the_correct_attemp
         })
         .await
         .unwrap();
+        if id == first {
+            let working = service.read().unwrap().get(first).unwrap().execution_dir();
+            let nested = working.join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            assert!(!runtime.capacity(&nested, second, false));
+            assert!(runtime.capacity(cwd, second, false));
+            #[cfg(unix)]
+            {
+                let alias = project.path().join("checkout-link");
+                std::os::unix::fs::symlink(&nested, &alias).unwrap();
+                assert!(!runtime.capacity(&alias, second, false));
+                std::fs::remove_file(alias).unwrap();
+            }
+        }
     }
     assert_eq!(git(&["branch", "--show-current"]).trim(), "main");
     assert!(git(&["status", "--porcelain"]).is_empty());
-    assert!(!runtime.capacity(true));
+    assert!(!runtime.capacity(cwd, first + second, true));
     let one = runtime.snapshot_for(cwd, first).unwrap();
     let two = runtime.snapshot_for(cwd, second).unwrap();
     assert!(
@@ -916,7 +969,7 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
     ));
     let settings = Arc::new(hub_core::settings::Draft::default().execution(cwd).unwrap());
     let mut request = Request::StartChecked { id, revision: 1, next: None, rules_revision: 0 };
-    for round in 1..=2 {
+    for round in 1..=3 {
         runtime.dispatch(cwd, request.clone(), settings.clone()).unwrap();
         let live = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -928,6 +981,11 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
         })
         .await
         .unwrap();
+        let Kind::Permission(permission) = &live.interaction.as_ref().unwrap().kind else {
+            panic!("expected permission")
+        };
+        let expected = if round == 1 { "qwen" } else { "codex" };
+        assert_eq!(permission.summary, format!("{expected} · README"));
         if round == 1 {
             let revision = service.read().unwrap().get(id).unwrap().revision;
             crate::desktop_tasks::request(
@@ -947,6 +1005,16 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
                 project.path(),
             )
             .unwrap();
+            let revision = service.read().unwrap().get(id).unwrap().revision;
+            crate::desktop_tasks::request(
+                &service,
+                project.path(),
+                BackendKind::Qwen,
+                Request::Assign { id, revision, backend: BackendKind::Codex },
+                None,
+                project.path(),
+            )
+            .unwrap();
         }
         assert!(service.pending(false).is_none());
         runtime.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
@@ -960,11 +1028,18 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
         if round == 1 {
             let pending = service.pending(false).unwrap();
             request = Request::RunQueued { id: pending.id, revision: pending.revision };
+        } else if round == 2 {
+            request = Request::StartChecked {
+                id,
+                revision: service.read().unwrap().get(id).unwrap().revision,
+                next: Some("Ручное продолжение".into()),
+                rules_revision: 0,
+            };
         }
     }
     let book = service.read().unwrap();
     let task = book.get(id).unwrap();
-    assert_eq!(task.runs.len(), 2);
+    assert_eq!(task.runs.len(), 3);
     assert_eq!(task.runs[1].step, "Проверить итог");
     assert!(task.messages.is_empty() && service.pending(false).is_none());
 }

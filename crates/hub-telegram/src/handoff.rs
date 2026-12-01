@@ -4,7 +4,7 @@ use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc, time::Durati
 
 use futures::FutureExt;
 use hub_core::{
-    domain::{BackendKind, MessageId, ThreadId, TopicKey, TopicSession, UserId},
+    domain::{BackendKind, ChatId, MessageId, ThreadId, TopicKey, TopicSession, UserId},
     handoff::Summary,
     progress::TaskProgress,
     questions::Button,
@@ -677,10 +677,24 @@ fn same_session(left: &TopicSession, right: &TopicSession) -> bool {
 }
 
 pub fn topic_reference(key: TopicKey) -> String {
-    if (-1_997_852_516_352..=-1_000_000_000_001).contains(&key.chat.0) && key.thread.0 > 0 {
-        let channel = -key.chat.0 - 1_000_000_000_000;
-        format!("тема https://t.me/c/{channel}/{}", key.thread.0)
-    } else {
-        format!("тема #{}", key.thread.0)
+    topic_url(key).map_or_else(|| format!("тема #{}", key.thread.0), |url| format!("тема {url}"))
+}
+
+pub(crate) fn topic_url(key: TopicKey) -> Option<String> {
+    message_url(key.chat, None, MessageId(key.thread.0))
+}
+
+pub(crate) fn message_url(
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    message: MessageId,
+) -> Option<String> {
+    if !(-1_997_852_516_352..=-1_000_000_000_001).contains(&chat.0) || message.0 <= 0 {
+        return None;
     }
+    let channel = -chat.0 - 1_000_000_000_000;
+    Some(match thread {
+        Some(topic) => format!("https://t.me/c/{channel}/{}/{}", topic.0, message.0),
+        None => format!("https://t.me/c/{channel}/{}", message.0),
+    })
 }

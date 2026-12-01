@@ -112,9 +112,7 @@ impl TaskBook {
         Ok(())
     }
     pub fn prepare_git(&mut self, id: u64, revision: u64, branch: &str) -> Result<(), String> {
-        if self.tasks.iter().any(super::Task::active) {
-            return Err("Дождитесь завершения текущей задачи или подготовки Git.".into());
-        }
+        self.check_capacity(id, &self.get(id)?.project)?;
         let policy = self
             .rules(&self.get(id)?.project)
             .git

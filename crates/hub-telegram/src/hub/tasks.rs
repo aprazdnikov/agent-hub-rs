@@ -1,4 +1,5 @@
 //! Manual task operations over the existing authorized hub actor.
+pub mod board;
 pub mod git;
 pub mod manage;
 pub(super) mod shared;
@@ -28,7 +29,7 @@ pub fn result_buttons(revision: u64) -> Vec<Vec<Button>> {
     ]
 }
 
-pub const HELP: &str = "/task — задачи проекта\n/task rules\n/task git РЕДАКЦИЯ REMOTE БАЗОВАЯ_ВЕТКА\n/task git РЕДАКЦИЯ off\n/task prepare ID РЕВИЗИЯ НОВАЯ_ВЕТКА\n/task git-stop\n/task rules-set РЕДАКЦИЯ on|off | ТЕКСТ\n/task create Название | Поручение\n/task list [all|planned|review|accepted|deferred|archived] [поиск]\n/task get ID\n/task follow ID — управление общей задачей\n/task unfollow\n/task memory ID РЕВИЗИЯ on|off|inherit\n/task assign ID РЕВИЗИЯ АГЕНТ\n/task preview ID [Следующий шаг]\n/task attempt ID ПОПЫТКА\n/task status ID РЕВИЗИЯ planned|review|accepted|deferred\n/task archive ID РЕВИЗИЯ\n/task restore ID РЕВИЗИЯ\n/task delete ID РЕВИЗИЯ confirm — удалить задачу и историю\n/task queue ID РЕВИЗИЯ [следующий шаг] — очередь\n/task worktree ID РЕВИЗИЯ [следующий шаг] — очередь в отдельной копии репозитория\n/task unqueue ID РЕВИЗИЯ — снять с очереди\n/task run ID РЕВИЗИЯ\n/task resume ID РЕВИЗИЯ Следующий шаг после проверки прежних эффектов\nПри создании агент и каталог берутся из текущей темы. Повторный запуск всегда требует явного следующего шага; автоматического повтора нет. Результат запуска не означает приёмку пользователем.";
+pub const HELP: &str = "/task — задачи всех проектов\n/task rules\n/task git РЕДАКЦИЯ REMOTE БАЗОВАЯ_ВЕТКА\n/task git РЕДАКЦИЯ off\n/task prepare ID РЕВИЗИЯ НОВАЯ_ВЕТКА\n/task git-stop\n/task rules-set РЕДАКЦИЯ on|off | ТЕКСТ\n/task create Название | Поручение\n/task list [all|planned|review|accepted|deferred|archived] [поиск]\n/task get ID\n/task follow ID — управление общей задачей\n/task unfollow\n/task memory ID РЕВИЗИЯ on|off|inherit\n/task assign ID РЕВИЗИЯ АГЕНТ\n/task preview ID [Следующий шаг]\n/task attempt ID ПОПЫТКА\n/task status ID РЕВИЗИЯ planned|review|accepted|deferred\n/task archive ID РЕВИЗИЯ\n/task restore ID РЕВИЗИЯ\n/task delete ID РЕВИЗИЯ confirm — удалить задачу и историю\n/task queue ID РЕВИЗИЯ [следующий шаг] — очередь\n/task worktree ID РЕВИЗИЯ [следующий шаг] — очередь в отдельной копии репозитория\n/task unqueue ID РЕВИЗИЯ — снять с очереди\n/task run ID РЕВИЗИЯ\n/task resume ID РЕВИЗИЯ Следующий шаг после проверки прежних эффектов\nПри создании агент и каталог берутся из текущей темы. Повторный запуск всегда требует явного следующего шага; автоматического повтора нет. Результат запуска не означает приёмку пользователем.";
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub tasks: Vec<Task>,
@@ -525,7 +526,7 @@ impl<A: Agents> Hub<A> {
         }
         if self.execution.is_some()
             && matches!(request, Request::CancelGit)
-            && self.tasks.access(Access::Read, |_, busy| Ok(busy))?
+            && self.tasks.access_project(session.cwd.as_path(), Access::Read, |_, busy| Ok(busy))?
         {
             if !self.stop_preflight(key) {
                 return Err("В этой теме нет общей подготовки Git".into());
@@ -663,7 +664,8 @@ impl<A: Agents> Hub<A> {
         if task.project != project || task.backend != session.backend.name() {
             return Err("Выберите тему с тем же каталогом и агентом, что указаны в задаче".into());
         }
-        if self.running.contains_key(&key)
+        if !self.available_workspace(project, id, false)
+            || self.running.contains_key(&key)
             || self.handoff_busy(key)
             || self.snapshotting.contains(&key)
             || self.is_reserved(session)

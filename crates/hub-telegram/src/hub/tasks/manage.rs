@@ -28,7 +28,7 @@ pub fn manage(
     } else {
         Access::Edit
     };
-    service.access(access, |book, busy| {
+    service.access_project(project, access, |book, busy| {
         let tasks = apply(book, project, backend, request)?;
         Ok(Snapshot { tasks, rules: book.rules(project), git_busy: busy })
     })

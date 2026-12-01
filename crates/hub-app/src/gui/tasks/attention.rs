@@ -19,6 +19,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Inbox {
     project: Option<PathBuf>,
+    just_accepted: Option<(PathBuf, u64)>,
 }
 
 pub(super) fn jobs(snapshot: &Snapshot) -> impl Iterator<Item = &Live> {
@@ -83,6 +84,25 @@ fn project_label<'a>(path: &'a Path, projects: &Projects<'a>) -> Cow<'a, str> {
 }
 
 impl Inbox {
+    pub(super) fn reviewed(&mut self, tasks: &[super::Task], id: u64) {
+        self.just_accepted = tasks
+            .iter()
+            .find(|task| task.id == id && task.status == super::TaskStatus::Accepted)
+            .map(|task| (task.project.clone(), id));
+    }
+
+    fn next_review<'a>(&self, items: &[Item<'a>]) -> Option<&'a TaskRow> {
+        let (project, accepted) = self.just_accepted.as_ref()?;
+        items.iter().find_map(|item| match item {
+            Item::Task(row, Attention::Review)
+                if &row.project == project && row.id != *accepted =>
+            {
+                Some(*row)
+            }
+            _ => None,
+        })
+    }
+
     fn empty(&mut self, ui: &mut egui::Ui) -> bool {
         theme::card(ui)
             .show(ui, |ui| {
@@ -118,6 +138,16 @@ impl Inbox {
             self.project.clone_from(value);
         }
         ui.add_space(8.0);
+    }
+}
+
+pub(super) fn action(reason: Attention) -> (&'static str, Tab) {
+    match reason {
+        Attention::Review => ("Проверить результат", Tab::Summary),
+        Attention::CheckFailed => ("Открыть проверку", Tab::Checks),
+        Attention::AgentFailed | Attention::Interrupted => ("Разобрать запуск", Tab::Checks),
+        Attention::Git => ("Проверить Git", Tab::Parameters),
+        Attention::Queue => ("Открыть очередь", Tab::Parameters),
     }
 }
 
@@ -166,15 +196,7 @@ impl<'a> Item<'a> {
                 None
             }
             Self::Task(row, reason) => {
-                let (action, tab) = match reason {
-                    Attention::Review => ("Проверить результат", Tab::Summary),
-                    Attention::CheckFailed => ("Открыть проверку", Tab::Checks),
-                    Attention::AgentFailed | Attention::Interrupted => {
-                        ("Разобрать запуск", Tab::Checks)
-                    }
-                    Attention::Git => ("Проверить Git", Tab::Parameters),
-                    Attention::Queue => ("Открыть очередь", Tab::Parameters),
-                };
+                let (action, tab) = action(reason);
                 let (status, severity) = match reason {
                     Attention::Review => ("На проверке", kylig_ui::Severity::Info),
                     Attention::CheckFailed | Attention::AgentFailed => {
@@ -187,6 +209,9 @@ impl<'a> Item<'a> {
                 };
                 let summary = if row.summary.is_empty() { reason.label() } else { &row.summary };
                 ui.push_id((&row.project, row.id), |ui| {
+                    if reason == Attention::Review {
+                        return review_row(ui, row, project, action);
+                    }
                     theme::card(ui)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -200,15 +225,8 @@ impl<'a> Item<'a> {
                                 (status, severity),
                             );
                             ui.add(egui::Label::new(summary).wrap());
-                            review_chips(ui, row, reason);
                             ui.add_space(4.0);
-                            let button = kylig_ui::Button::new(action);
-                            ui.add(if reason == Attention::Review {
-                                button.primary()
-                            } else {
-                                button
-                            })
-                            .clicked()
+                            ui.add(kylig_ui::Button::new(action)).clicked()
                         })
                         .inner
                 })
@@ -219,8 +237,41 @@ impl<'a> Item<'a> {
     }
 }
 
-fn review_chips(ui: &mut egui::Ui, row: &TaskRow, reason: Attention) {
-    if reason != Attention::Review || (row.checks.is_none() && row.files == 0) {
+fn review_row(ui: &mut egui::Ui, row: &TaskRow, project: &str, action: &str) -> bool {
+    let wide = ui.available_width() >= 560.0;
+    let metadata = format!(
+        "#{}   {project} / {}",
+        row.id,
+        BackendKind::parse(&row.backend).map_or(row.backend.as_str(), |kind| agent_title(kind))
+    );
+    let info = |ui: &mut egui::Ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(&metadata).on_hover_text(row.project.display().to_string());
+            ui.small("На проверке");
+        });
+        ui.strong(&row.title).on_hover_text(&row.summary);
+        review_chips(ui, row);
+    };
+    let clicked = if wide {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2((ui.available_width() - 166.0).max(0.0), 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                info,
+            );
+            ui.add(kylig_ui::Button::new(action)).clicked()
+        })
+        .inner
+    } else {
+        info(ui);
+        ui.add(kylig_ui::Button::new(action)).clicked()
+    };
+    ui.separator();
+    clicked
+}
+
+fn review_chips(ui: &mut egui::Ui, row: &TaskRow) {
+    if row.checks.is_none() && row.files == 0 {
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -297,14 +348,24 @@ impl TasksView {
             );
         }
         let mut target = None;
+        if let Some(row) = self.inbox.next_review(&visible)
+            && ui.button("Проверить следующий").on_hover_text(&row.title).clicked()
+        {
+            target = Some((row.project.clone(), row.id, Tab::Summary));
+        }
         let mut open_chat = false;
         egui::ScrollArea::vertical().id_salt(("inbox_items", &self.inbox.project)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (requests, results): (Vec<_>, Vec<_>) =
                 visible.iter().copied().partition(|item| matches!(item, Item::Request(..)));
-            for (is_request, group, heading) in
-                [(true, &requests, "Ждут вашего ответа"), (false, &results, "Результаты и ошибки")]
-            {
+            let (reviews, problems): (Vec<_>, Vec<_>) = results
+                .into_iter()
+                .partition(|item| matches!(item, Item::Task(_, Attention::Review)));
+            for (is_request, group, heading) in [
+                (true, &requests, "Ждут вашего ответа"),
+                (false, &problems, "Нужно вмешаться"),
+                (false, &reviews, "Готово к проверке"),
+            ] {
                 if group.is_empty() {
                     continue;
                 }
@@ -338,6 +399,7 @@ impl TasksView {
             }
         });
         if let Some((project, id, tab)) = target {
+            self.inbox.just_accepted = None;
             self.navigate(&project, Some(id), tab);
             self.review_from_inbox = true;
             return true;

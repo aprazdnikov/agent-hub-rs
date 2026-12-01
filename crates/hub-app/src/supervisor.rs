@@ -670,12 +670,14 @@ impl<C: Connector> Supervisor<C> {
         let Some(service) = self.connector.task_service() else {
             return;
         };
-        let Some(pending) = service.pending(false) else {
+        let Ok(runtime) = &self.local else { return };
+        let Some(pending) = service
+            .pending_entries(false)
+            .into_iter()
+            .find(|entry| runtime.capacity(&entry.project, entry.id, entry.isolated))
+        else {
             return;
         };
-        if !self.local.as_ref().is_ok_and(|r| r.capacity(pending.isolated)) {
-            return;
-        }
         let request = hub_telegram::hub::tasks::Request::RunQueued {
             id: pending.id,
             revision: pending.revision,
@@ -1470,6 +1472,7 @@ mod tests {
                             | HubMessage::GitDone(_)
                             | HubMessage::TopicMemory { .. }
                             | HubMessage::MemoryDone(_)
+                            | HubMessage::BoardTopic(_)
                             | HubMessage::HandoffDone(_)
                             | HubMessage::VoiceDone(_)
                             | HubMessage::SaveResult(_)
@@ -1657,6 +1660,67 @@ mod tests {
         let token = harness.snapshot.borrow().local.as_ref().unwrap().token;
         harness.send(Command::LocalStop(token)).await;
         harness.until("local ended", |s| s.local.as_ref().is_some_and(|l| !l.active)).await;
+    }
+
+    #[tokio::test]
+    async fn local_scheduler_runs_independent_project_while_earlier_entry_waits_for_checkout() {
+        use hub_core::tasks::service::{Access, TaskService};
+        use hub_telegram::hub::tasks::Request;
+        let mut harness = harness(Ok(Loaded::Missing), &[], false);
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let service = Arc::new(TaskService::new(Box::new(crate::topics::FileTopics::new(
+            root.path().join("topics.json"),
+        ))));
+        let first = create_local_task(&service, root.path());
+        let waiting = create_local_task(&service, root.path());
+        let independent = create_local_task(&service, other.path());
+        *harness.probe.tasks.lock().unwrap() = Some(service.clone());
+        let (reply, result) = oneshot::channel();
+        harness
+            .send(Command::LocalTasks {
+                project: root.path().to_owned(),
+                backend: BackendKind::Qwen,
+                request: Request::StartChecked {
+                    id: first,
+                    revision: 1,
+                    next: None,
+                    rules_revision: 0,
+                },
+                reply,
+            })
+            .await;
+        result.await.unwrap().unwrap();
+        service
+            .access(Access::Internal, |book, _| {
+                book.enqueue(waiting, 1, None, false, None)?;
+                book.enqueue(independent, 1, None, false, None)
+            })
+            .unwrap();
+        harness
+            .until("both independent attempts", |snapshot| {
+                snapshot.local_jobs.iter().filter(|live| live.active && live.run.is_some()).count()
+                    == 2
+            })
+            .await;
+        let book = service.read().unwrap();
+        assert!(book.get(first).unwrap().active());
+        assert!(book.get(independent).unwrap().active());
+        assert!(book.get(waiting).unwrap().queue.as_ref().unwrap().error.is_none());
+        let token =
+            harness.snapshot.borrow().local_jobs.iter().find(|job| job.id == first).unwrap().token;
+        harness.send(Command::LocalStop(token)).await;
+        harness
+            .until("waiting task takes the released checkout", |snapshot| {
+                snapshot
+                    .local_jobs
+                    .iter()
+                    .any(|live| live.id == waiting && live.active && live.run.is_some())
+            })
+            .await;
+        let (done, quit) = oneshot::channel();
+        harness.send(Command::Quit(done)).await;
+        quit.await.unwrap();
     }
 
     #[tokio::test]

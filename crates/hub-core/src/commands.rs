@@ -83,7 +83,7 @@ impl Command {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Task => "задачи проекта и ручные запуски",
+            Self::Task => "задачи всех проектов и переход в тему",
             Self::Memory => "Память проекта",
             Self::Actions => "запуск и остановка пользовательских действий",
             Self::Projects => "выбрать проект для этой темы (сброс контекста)",
@@ -128,7 +128,7 @@ impl Command {
             | Self::Doctor
             | Self::Last
             | Self::Outbox => "",
-            Self::Task => " [create|get|run|resume]",
+            Self::Task => " [list|create|get|run|resume]",
             Self::Memory => " [search ТЕКСТ | get КЛЮЧ [РЕВИЗИЯ]]",
         }
     }

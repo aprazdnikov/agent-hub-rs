@@ -41,6 +41,21 @@ impl TasksView {
         self.request(Request::Messages { id: task.id, revision: task.revision, change }, send);
     }
 
+    pub(super) fn queue_title(&self, task: &Task) -> (&'static str, bool) {
+        let starting = self.git_busy
+            && task.queue.as_ref().is_some_and(hub_core::tasks::queue::Entry::claimed);
+        let paused =
+            !starting && !task.active() && task.queue.as_ref().is_none_or(|q| q.error.is_some());
+        (
+            if paused {
+                "Очередь приостановлена"
+            } else {
+                "В очереди"
+            },
+            paused,
+        )
+    }
+
     pub(super) fn message_queue(
         &mut self,
         ui: &mut egui::Ui,
@@ -50,57 +65,55 @@ impl TasksView {
         if task.messages.is_empty() {
             return;
         }
-        let starting = self.git_busy
-            && task.queue.as_ref().is_some_and(hub_core::tasks::queue::Entry::claimed);
-        let paused =
-            !starting && !task.active() && task.queue.as_ref().is_none_or(|q| q.error.is_some());
-        let title = if paused {
-            "Очередь приостановлена"
-        } else {
-            "В очереди"
-        };
+        let (title, paused) = self.queue_title(task);
         egui::CollapsingHeader::new(format!("{title} · {}", task.messages.len()))
             .id_salt(("message_queue", &task.project, task.id))
+            .show(ui, |ui| self.queue_contents(ui, task, paused, send));
+    }
+
+    pub(super) fn queue_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        paused: bool,
+        send: &mut impl FnMut(Command),
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt("queued_items")
+            .max_height((ui.available_height() * 0.40).clamp(60.0, 170.0))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("queued_items")
-                    .max_height((ui.available_height() * 0.40).clamp(60.0, 170.0))
-                    .show(ui, |ui| {
-                        if paused
-                            && let Some(error) =
-                                task.queue.as_ref().and_then(|q| q.error.as_deref())
-                        {
-                            ui.small(error);
-                        }
-                        ui.add_enabled_ui(!self.mutation_pending() && !self.git_busy, |ui| {
-                            for (index, message) in task.messages.iter().enumerate() {
-                                self.message_row(ui, task, index, &message.text, send);
-                            }
-                            self.edit_message(ui, task, send);
-                            if paused
-                                && ui
-                                    .add_enabled(
-                                        !self.rules.dirty(),
-                                        egui::Button::new("Продолжить очередь"),
-                                    )
-                                    .clicked()
-                            {
-                                self.change_queue(
-                                    task,
-                                    Change::Resume { rules_revision: self.rules.saved.revision },
-                                    send,
-                                );
-                            } else if task.chat_scheduled()
-                                && !paused
-                                && ui.button("Приостановить очередь").clicked()
-                            {
-                                self.request(
-                                    Request::Unqueue { id: task.id, revision: task.revision },
-                                    send,
-                                );
-                            }
-                        });
-                    });
+                if paused && let Some(error) = task.queue.as_ref().and_then(|q| q.error.as_deref())
+                {
+                    ui.small(error);
+                }
+                ui.add_enabled_ui(!self.mutation_pending() && !self.git_busy, |ui| {
+                    for (index, message) in task.messages.iter().enumerate() {
+                        self.message_row(ui, task, index, &message.text, send);
+                    }
+                    self.edit_message(ui, task, send);
+                    if paused
+                        && ui
+                            .add_enabled(
+                                !self.rules.dirty(),
+                                egui::Button::new("Продолжить очередь"),
+                            )
+                            .clicked()
+                    {
+                        self.change_queue(
+                            task,
+                            Change::Resume { rules_revision: self.rules.saved.revision },
+                            send,
+                        );
+                    } else if task.chat_scheduled()
+                        && !paused
+                        && ui.button("Приостановить очередь").clicked()
+                    {
+                        self.request(
+                            Request::Unqueue { id: task.id, revision: task.revision },
+                            send,
+                        );
+                    }
+                });
             });
     }
 

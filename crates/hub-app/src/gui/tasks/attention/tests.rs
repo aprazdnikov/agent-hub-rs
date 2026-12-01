@@ -86,6 +86,11 @@ fn job(id: u64, project: &str, kind: Kind) -> Live {
     Live {
         token: Uuid::new_v4(),
         project: std::env::temp_dir().join(project),
+        workspace: hub_telegram::execution::Workspace::for_task(
+            &std::env::temp_dir().join(project),
+            id,
+            false,
+        ),
         id,
         run: Some(1),
         active: true,
@@ -161,6 +166,7 @@ fn switching_project_and_request_restores_multiselect_and_free_text() {
             backend: "codex".into(),
             status: hub_core::tasks::TaskStatus::Planned,
             archived: false,
+            progress: None,
             summary: String::new(),
             reason: None,
             files: 0,
@@ -286,7 +292,9 @@ fn stored_attention_opens_the_corresponding_task_section() {
             ..TaskRow::from(task)
         };
         let mut screen = Screen::new(Snapshot { task_index: Ok(vec![row]), ..Default::default() });
-        assert!(screen.contains("Подробности задачи"));
+        if reason != Attention::Review {
+            assert!(screen.contains("Подробности задачи"));
+        }
         screen.click(button, 0);
         assert!(screen.opened && screen.view.review_from_inbox, "{reason:?}");
         assert_eq!(screen.view.focused, Some(id));
@@ -449,7 +457,7 @@ fn narrow_inbox_stacks_action_below_content() {
     let mut screen = Screen::new(Snapshot { task_index: Ok(vec![row]), ..Default::default() });
     screen.size = egui::vec2(400.0, 600.0);
     assert!(screen.contains("На проверке"));
-    assert!(screen.contains("Результаты и ошибки"));
+    assert!(screen.contains("Готово к проверке"));
     let title = screen.rect("Поиск по каталогу", 0);
     let action = screen.rect("Проверить результат", 0);
     assert!(action.top() >= title.bottom(), "action must stack below the content at 400px");
@@ -526,6 +534,7 @@ fn review_card_shows_check_and_file_chips() {
         backend: "codex".into(),
         status: hub_core::tasks::TaskStatus::NeedsReview,
         archived: false,
+        progress: None,
         reason: Some(Attention::Review),
         summary: "Готово".into(),
         files: 2,
@@ -534,7 +543,30 @@ fn review_card_shows_check_and_file_chips() {
     let mut screen = Screen::new(Snapshot { task_index: Ok(vec![row]), ..Default::default() });
     assert!(screen.contains("Проверки · 2/3"));
     assert!(screen.contains("Файлов · 2"));
-    assert!(screen.contains("Результаты и ошибки"));
+    assert!(screen.contains("Готово к проверке"));
+}
+
+#[test]
+fn next_review_stays_in_the_accepted_tasks_project() {
+    let a = std::env::temp_dir().join("Atlas");
+    let b = std::env::temp_dir().join("Orbit");
+    let mut book = hub_core::tasks::TaskBook::default();
+    let accepted = book.create(a.clone(), "codex", "Первая задача", "Проверь").unwrap();
+    let other = book.create(b, "codex", "Другой проект", "Проверь").unwrap();
+    let next = book.create(a.clone(), "claude", "Вторая задача", "Проверь").unwrap();
+    let rows = [accepted, other, next]
+        .into_iter()
+        .map(|id| TaskRow {
+            reason: Some(Attention::Review),
+            ..TaskRow::from(book.get(id).unwrap())
+        })
+        .collect();
+    let mut screen = Screen::new(Snapshot { task_index: Ok(rows), ..Default::default() });
+    screen.view.inbox.just_accepted = Some((a, accepted));
+    screen.click("Проверить следующий", 0);
+    assert_eq!(screen.view.focused, Some(next));
+    assert!(screen.view.review_from_inbox);
+    assert_eq!(screen.view.result_view.tab(book.get(next).unwrap()), Tab::Summary);
 }
 
 #[test]

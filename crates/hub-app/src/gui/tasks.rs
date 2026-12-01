@@ -52,7 +52,9 @@ struct Pending {
 }
 fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> {
     Some(match request {
-        Request::Assign { .. } => ("Назначаем исполнителя…", "Исполнитель задачи изменён."),
+        Request::Assign { .. } => {
+            ("Назначаем исполнителя…", "Исполнитель следующего шага сохранён.")
+        }
         Request::Memory { .. } => {
             ("Сохраняем настройки памяти…", "Настройки памяти задачи сохранены.")
         }
@@ -136,6 +138,7 @@ pub struct TasksView {
     local_mode: Option<bool>,
     local_panel: local::Panel,
     local_block: LocalBlock,
+    workspace_cache: Option<((PathBuf, u64), hub_telegram::execution::Workspace)>,
     local_project: context::LocalProject,
     rules: rules::Editor,
     git_busy: bool,
@@ -364,6 +367,9 @@ impl TasksView {
                 );
             }
             Effect::Review { id, follow: true } if current && self.focused == Some(id) => {
+                if self.review_from_inbox {
+                    self.inbox.reviewed(&self.tasks, id);
+                }
                 self.inbox_return = self.review_from_inbox;
                 self.review_from_inbox = false;
                 self.reworking = None;
@@ -467,12 +473,31 @@ impl TasksView {
             self.request(Request::Search { filter: TaskFilter::All, query: String::new() }, send);
         }
     }
+    fn check_workspace(
+        &mut self,
+        project: &std::path::Path,
+        task: Option<&Task>,
+        snapshot: &Snapshot,
+    ) {
+        let mut occupied = attention::jobs(snapshot).filter(|live| live.active).peekable();
+        if occupied.peek().is_none() {
+            self.workspace_cache = None;
+            self.local_block = LocalBlock::Free;
+            return;
+        }
+        let isolated = task.is_some_and(|task| task.isolated);
+        let id = task.filter(|_| isolated).map_or(0, |task| task.id);
+        let key = (project.to_owned(), id);
+        if self.workspace_cache.as_ref().is_none_or(|(old, _)| old != &key) {
+            self.workspace_cache =
+                Some((key, hub_telegram::execution::Workspace::for_task(project, id, isolated)));
+        }
+        let free = self.workspace_cache.as_ref().is_some_and(|(_, workspace)| {
+            workspace.can_start(occupied.map(|live| &live.workspace))
+        });
+        self.local_block = if free { LocalBlock::Free } else { LocalBlock::Job };
+    }
     pub fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, send: &mut impl FnMut(Command)) {
-        self.local_block = if snapshot.local.as_ref().is_some_and(|live| live.active) {
-            LocalBlock::Job
-        } else {
-            LocalBlock::Free
-        };
         let scope = self.resolved_scope(snapshot);
         self.set_scope(scope);
         self.update(send);
@@ -742,7 +767,9 @@ impl TasksView {
         if !self.local_context() && backend.name() != task.backend {
             ui.small(format!("Агент выбранной темы · {}", backend.name()));
         }
-        let Some(assigned) = BackendKind::parse(&task.backend) else {
+        let Some(assigned) =
+            BackendKind::parse(task.next_backend.as_deref().unwrap_or(&task.backend))
+        else {
             ui.label("Неизвестный агент задачи. Обновите список.");
             return;
         };
@@ -751,7 +778,7 @@ impl TasksView {
             .get(&task.id)
             .filter(|(revision, _)| *revision == task.revision)
             .map_or(assigned, |(_, agent)| *agent);
-        let editable = editable
+        let editable = (editable || (task.active() && !self.mutation_pending() && !self.git_busy))
             && !task.archived
             && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
         ui.add_enabled_ui(editable && task.queue.is_none(), |ui| {
@@ -772,7 +799,7 @@ impl TasksView {
             self.assignees.insert(task.id, (task.revision, selected));
         }
         ui.small(if task.active() {
-            "Сменить агента можно после завершения или остановки текущего запуска."
+            "Выбранный исполнитель получит следующий шаг после завершения текущего запуска."
         } else if task.archived {
             "Сначала восстановите задачу в разделе «Управление задачей»."
         } else if matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred) {
@@ -1138,6 +1165,7 @@ mod tests {
         snapshot.bot = BotStatus::Stopped;
         snapshot.local = Some(Live {
             project: project.clone(),
+            workspace: hub_telegram::execution::Workspace::for_task(&project, id, false),
             id,
             token: uuid::Uuid::new_v4(),
             run: Some(1),
@@ -4059,6 +4087,7 @@ mod tests {
             local: Some(crate::local_execution::Live {
                 token,
                 project: project.clone(),
+                workspace: hub_telegram::execution::Workspace::for_task(&project, id, false),
                 id,
                 run: Some(1),
                 active: true,
@@ -4148,6 +4177,24 @@ mod tests {
     }
 
     #[test]
+    fn chat_header_assigns_the_next_agent_during_a_run() {
+        let (_, snapshot, mut view) = local_running_fixture();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Qwen Code", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "Codex", &mut commands);
+        assert!(matches!(
+            commands.pop(),
+            Some(Command::LocalTasks {
+                request: Request::Assign { id: 1, revision: 2, backend: BackendKind::Codex },
+                ..
+            })
+        ));
+        assert_eq!(view.tasks[0].backend, "qwen");
+    }
+
+    #[test]
     fn running_local_task_stops_from_header() {
         let (token, snapshot, mut view) = local_running_fixture();
         let ctx = egui::Context::default();
@@ -4170,6 +4217,7 @@ mod tests {
             local: Some(crate::local_execution::Live {
                 token: uuid::Uuid::new_v4(),
                 project: project.clone(),
+                workspace: hub_telegram::execution::Workspace::for_task(&project, id, false),
                 id,
                 run: Some(1),
                 active: true,
@@ -4491,6 +4539,7 @@ mod tests {
             next: None,
             isolated: false,
             origin: None,
+            origin_backend: None,
             error: None,
         });
         let ctx = egui::Context::default();

@@ -5,7 +5,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// The second lane is available only when both workers use separate worktrees.
+/// Shared admission and routing for the two local execution slots.
 pub struct SharedRuntime(Mutex<Option<Vec<Runtime>>>);
 impl SharedRuntime {
     pub(crate) fn activities(&self) -> std::collections::HashMap<Uuid, super::Activity> {
@@ -42,16 +42,25 @@ impl SharedRuntime {
         }
     }
 }
-fn capacity(lanes: &[Runtime], isolated: bool) -> bool {
-    lanes.iter().any(|r| !r.busy())
-        && lanes.iter().filter(|r| r.busy()).all(|r| isolated && r.isolated)
+fn occupied(lanes: &[Runtime]) -> Vec<hub_telegram::execution::Workspace> {
+    lanes
+        .iter()
+        .filter(|lane| lane.busy())
+        .filter_map(|lane| lane.view.borrow().as_ref().map(|live| live.workspace.clone()))
+        .collect()
 }
 impl Control for SharedRuntime {
     fn busy(&self) -> bool {
         self.access(|r| r.iter().any(Runtime::busy)).unwrap_or(true)
     }
-    fn capacity(&self, isolated: bool) -> bool {
-        self.access(|r| capacity(r, isolated)).unwrap_or(false)
+    fn capacity(&self, project: &Path, id: u64, isolated: bool) -> bool {
+        self.access(|lanes| {
+            let occupied = occupied(lanes);
+            occupied.len() < lanes.len()
+                && hub_telegram::execution::Workspace::for_task(project, id, isolated)
+                    .can_start(&occupied)
+        })
+        .unwrap_or(false)
     }
     fn snapshots(&self) -> Vec<Live> {
         self.access(|r| r.iter().filter_map(Runtime::snapshot).collect()).unwrap_or_default()
@@ -73,22 +82,12 @@ impl Control for SharedRuntime {
         settings: Arc<ExecutionSettings>,
     ) -> Result<(), String> {
         self.access(|lanes| {
-            let first = lanes.first().ok_or("Исполнитель недоступен")?;
-            let isolation = match &request {
-                Request::RunQueued { id, .. } => {
-                    first.service.read()?.get(*id)?.queue.as_ref().is_some_and(|q| q.isolated)
-                }
-                Request::StartChecked { id, .. } => first.service.read()?.get(*id)?.isolated,
-                _ => false,
-            };
-            if !capacity(lanes, isolation) {
-                return Err("Исполнитель занят".into());
-            }
+            let occupied = occupied(lanes);
             lanes
                 .iter_mut()
                 .find(|r| !r.busy())
                 .ok_or("Исполнитель занят")?
-                .dispatch(project, request, settings)
+                .dispatch_with_occupied(project, request, settings, &occupied)
         })?
     }
     fn stop(&self, token: Uuid) -> Result<(), String> {

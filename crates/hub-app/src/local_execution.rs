@@ -91,7 +91,6 @@ pub struct Runtime {
     view: watch::Sender<Option<Live>>,
     job: Option<Job>,
     completed: Vec<Live>,
-    isolated: bool,
 }
 impl Runtime {
     pub fn new(
@@ -106,7 +105,6 @@ impl Runtime {
             view: watch::Sender::new(None),
             job: None,
             completed: Vec::new(),
-            isolated: false,
         }
     }
     #[must_use]
@@ -203,6 +201,15 @@ impl Runtime {
         request: Request,
         settings: Arc<ExecutionSettings>,
     ) -> Result<(), String> {
+        self.dispatch_with_occupied(project, request, settings, &[])
+    }
+    fn dispatch_with_occupied(
+        &mut self,
+        project: &Path,
+        request: Request,
+        mut settings: Arc<ExecutionSettings>,
+        occupied: &[hub_telegram::execution::Workspace],
+    ) -> Result<(), String> {
         if self.busy() {
             return Err(
                 "Локальная операция уже выполняется. Дождитесь завершения или остановите её."
@@ -216,11 +223,6 @@ impl Runtime {
         if task.project != project {
             return Err("Задача относится к другому проекту".into());
         }
-        if task.revision != revision || book.rules(project).revision != rules_revision {
-            return Err(
-                "Задача или правила изменились. Обновите карточку и проверьте контекст.".into()
-            );
-        }
         if !queued && task.queue.is_some() {
             return Err("Сначала снимите задачу с очереди.".into());
         }
@@ -229,13 +231,21 @@ impl Runtime {
             backend,
             AbsolutePath::new(project.to_path_buf()).ok_or("Нужен абсолютный каталог")?,
         );
+        let isolated = matches!(action, Action::Start(_))
+            && task.queue.as_ref().map_or(task.isolated, |queue| queue.isolated);
+        let workspace = hub_telegram::execution::Workspace::for_task(project, id, isolated);
+        if !workspace.can_start(occupied) {
+            return Err("Каталог занят или уже запущены две задачи.".into());
+        }
         // Reservation covers Git check and the durable begin, not the agent's entire run.
-        let lease = self.service.reserve()?;
+        let lease = self.service.reserve_project(project)?;
         let roles = settings.roles;
         let task = self.service.access(Access::Internal, |book, _| {
             if book.get(id)?.revision != revision || book.rules(project).revision != rules_revision
             {
-                return Err("Задача или правила изменились".into());
+                return Err(
+                    "Задача или правила изменились. Обновите карточку и проверьте контекст.".into(),
+                );
             }
             if queued {
                 book.claim_queue(id, revision)?;
@@ -250,8 +260,6 @@ impl Runtime {
             }
             Ok(book.get(id)?.clone())
         })?;
-        self.isolated = task.isolated && matches!(action, Action::Start(_));
-        let mut settings = settings;
         let frozen = Arc::make_mut(&mut settings);
         frozen.memory.enabled = task.memory.unwrap_or(frozen.memory.enabled);
         frozen.memory_project = Some(session.cwd.clone());
@@ -265,6 +273,7 @@ impl Runtime {
         let (activity_tx, activity_rx) = watch::channel(activity);
         self.view.send_replace(Some(Live {
             token,
+            workspace,
             project: project.to_path_buf(),
             id,
             run: None,
@@ -609,7 +618,7 @@ impl Worker {
                         preset,
                         original: &prompt,
                         session,
-                        baseline: baseline.as_deref(),
+                        baseline: baseline.as_ref(),
                     },
                     settings,
                     &attempt,
@@ -617,11 +626,10 @@ impl Worker {
                 .await?;
         }
         self.status("Сохранение результата…");
-        let diff = crate::task_diff::capture(cwd, baseline.as_deref()).await;
-        if let Err(error) = self
-            .service
-            .access(Access::Internal, |book, _| book.record_diff(attempt.id, attempt.run, &diff))
-        {
+        let diff = crate::task_diff::capture(cwd, baseline.as_ref()).await;
+        if let Err(error) = self.service.access(Access::Internal, |book, _| {
+            book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))
+        }) {
             tracing::warn!(%error, "Не удалось сохранить изменения попытки");
         }
         let checkpoint = self.service.access(Access::Internal, |book, _| {

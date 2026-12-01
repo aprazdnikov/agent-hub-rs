@@ -64,6 +64,31 @@ mod tests {
         assert_eq!(book.get(id).unwrap().runs[0].result, "Result 19");
     }
     #[test]
+    fn preflight_lease_blocks_only_its_own_project_and_keeps_other_leases_on_release() {
+        let service = Arc::new(TaskService::new(Box::new(Store::default())));
+        let a = std::env::temp_dir().join("a");
+        let b = std::env::temp_dir().join("b");
+        service
+            .access(Access::Edit, |book, _| {
+                for project in [&a, &b] {
+                    let id = book.create(project.clone(), "codex", "Task", "Run")?;
+                    book.enqueue(id, 1, None, false, None)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let lease = service.reserve_project(&a).unwrap();
+        assert_eq!(service.pending(false).unwrap().project, b);
+        assert!(service.access_project(&a, Access::Edit, |_, _| Ok(())).is_err());
+        assert!(service.access_project(&b, Access::Edit, |_, _| Ok(())).is_ok());
+        let other = service.reserve_project(&b).unwrap();
+        drop(lease);
+        assert_eq!(service.pending(false).unwrap().project, a);
+        assert!(service.reserve().is_err());
+        drop(other);
+        assert!(service.reserve().is_ok());
+    }
+    #[test]
     fn busy_lease_and_storage_failure_are_shared_by_both_clients() {
         let store = Store::default();
         let service = Arc::new(TaskService::new(Box::new(store.clone())));

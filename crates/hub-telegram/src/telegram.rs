@@ -153,6 +153,7 @@ fn chat_access(result: &Result<(), RequestError>) -> Result<ChatAccess, StartErr
 }
 
 pub struct Connection {
+    pub bot_id: u64,
     pub bot: Bot,
     pub messenger: Arc<TelegramMessenger>,
     pub username: String,
@@ -180,7 +181,7 @@ pub async fn connect(token: &Token, chat: ChatId) -> Result<Connection, StartErr
     let username = me.user.username.clone().unwrap_or_default();
     let topics = topic_bot(token.expose())?;
     let messenger = Arc::new(TelegramMessenger { bot: bot.clone(), files, topics });
-    Ok(Connection { bot, messenger, username, chat_access })
+    Ok(Connection { bot_id: me.user.id.0, bot, messenger, username, chat_access })
 }
 
 async fn probe(
@@ -374,7 +375,15 @@ async fn collect_limited<B: AsRef<[u8]>, E>(
 fn markup(keyboard: Vec<Vec<Button>>) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(keyboard.into_iter().map(|row| {
         row.into_iter()
-            .map(|button| InlineKeyboardButton::callback(button.text, button.data))
+            .map(|button| {
+                if button.data.starts_with("https://t.me/c/")
+                    && let Ok(url) = button.data.parse()
+                {
+                    InlineKeyboardButton::url(button.text, url)
+                } else {
+                    InlineKeyboardButton::callback(button.text, button.data)
+                }
+            })
             .collect::<Vec<_>>()
     }))
 }

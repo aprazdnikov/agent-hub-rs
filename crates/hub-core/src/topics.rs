@@ -1,4 +1,4 @@
-//! `topics.json`: topic → session bindings, format version 1 shared with the Python version.
+//! Topic sessions and their optional Telegram task subscriptions in `topics.json`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,6 +13,16 @@ use crate::domain::{
 const FORMAT_VERSION: u32 = 1;
 
 pub type Topics = BTreeMap<TopicKey, TopicSession>;
+pub type Subscriptions = BTreeMap<TopicKey, TaskSubscription>;
+pub const MAX_SUBSCRIPTIONS: usize = 32;
+
+/// Durable routing only. Interaction and message IDs belong to the running hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSubscription {
+    pub task_id: u64,
+    pub user_id: u64,
+    pub bot_id: u64,
+}
 /// Separate metadata: a rename does not change the topic's agent session.
 pub type Titles = BTreeMap<TopicKey, String>;
 
@@ -73,6 +83,8 @@ pub enum CorruptState {
 pub enum DumpError {
     #[error("Некорректные настройки темы: {0}")]
     Preferences(String),
+    #[error("недопустимый набор подписок тем")]
+    InvalidSubscriptions,
     #[error("не удалось сериализовать привязки тем")]
     Json(#[from] serde_json::Error),
     #[error("путь {} не в UTF-8", .0.display())]
@@ -88,6 +100,8 @@ struct StateFile {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_subscription: Option<TaskSubscription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     preferences: Option<PreferencesDraft>,
     #[serde(rename = "chat_id")]
     chat: i64,
@@ -100,8 +114,12 @@ struct Entry {
 }
 
 pub fn parse_state(raw: &str) -> Result<Topics, CorruptState> {
+    parse_bindings(raw).map(|(topics, _)| topics)
+}
+
+pub fn parse_bindings(raw: &str) -> Result<(Topics, Subscriptions), CorruptState> {
     let file: StateFile = serde_json::from_str(raw)?;
-    if !matches!(file.version, 1 | 2) {
+    if !matches!(file.version, 1..=3) {
         return Err(CorruptState::Version(file.version));
     }
     if file.version == 1 && file.topics.iter().any(|entry| entry.preferences.is_some()) {
@@ -109,17 +127,31 @@ pub fn parse_state(raw: &str) -> Result<Topics, CorruptState> {
             index: 0, reason: "настройкам темы нужна версия 2"
         });
     }
-    file.topics
-        .into_iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            parse_entry(entry).map_err(|reason| CorruptState::Entry { index, reason })
-        })
-        .collect()
+    let mut topics = Topics::new();
+    let mut subscriptions = Subscriptions::new();
+    for (index, entry) in file.topics.into_iter().enumerate() {
+        let subscription = entry.task_subscription;
+        let (key, session) =
+            parse_entry(entry).map_err(|reason| CorruptState::Entry { index, reason })?;
+        if topics.insert(key, session).is_some() && file.version == 3 {
+            return Err(CorruptState::Entry {
+                index, reason: "повторяющийся ключ темы"
+            });
+        }
+        if let Some(binding) = subscription {
+            if file.version < 3 || subscriptions.len() >= MAX_SUBSCRIPTIONS {
+                return Err(CorruptState::Entry {
+                    index, reason: "недопустимая подписка темы"
+                });
+            }
+            subscriptions.insert(key, binding);
+        }
+    }
+    Ok((topics, subscriptions))
 }
 
 fn parse_entry(entry: Entry) -> Result<(TopicKey, TopicSession), &'static str> {
-    let Entry { chat, thread, backend, cwd, session, preferences } = entry;
+    let Entry { chat, thread, backend, cwd, session, preferences, .. } = entry;
     let backend = BackendKind::parse(&backend).ok_or("неизвестный бэкенд")?;
     let preferences =
         Preferences::parse(backend, preferences).map_err(|_| "некорректные настройки темы")?;
@@ -135,6 +167,15 @@ fn parse_entry(entry: Entry) -> Result<(TopicKey, TopicSession), &'static str> {
 }
 
 pub fn dump_state(topics: &Topics) -> Result<String, DumpError> {
+    dump_bindings(topics, &Subscriptions::new())
+}
+
+pub fn dump_bindings(topics: &Topics, subscriptions: &Subscriptions) -> Result<String, DumpError> {
+    if subscriptions.len() > MAX_SUBSCRIPTIONS
+        || subscriptions.keys().any(|key| !topics.contains_key(key))
+    {
+        return Err(DumpError::InvalidSubscriptions);
+    }
     let entries = topics
         .iter()
         .map(|(key, session)| {
@@ -142,6 +183,7 @@ pub fn dump_state(topics: &Topics) -> Result<String, DumpError> {
                 .map_err(DumpError::Preferences)?;
             let cwd = session.cwd.as_path();
             Ok(Entry {
+                task_subscription: subscriptions.get(key).copied(),
                 preferences: session.preferences.to_draft(),
                 chat: key.chat.0,
                 thread: key.thread.0,
@@ -154,8 +196,13 @@ pub fn dump_state(topics: &Topics) -> Result<String, DumpError> {
             })
         })
         .collect::<Result<Vec<_>, DumpError>>()?;
-    let version =
-        if entries.iter().any(|entry| entry.preferences.is_some()) { 2 } else { FORMAT_VERSION };
+    let version = if !subscriptions.is_empty() {
+        3
+    } else if entries.iter().any(|entry| entry.preferences.is_some()) {
+        2
+    } else {
+        FORMAT_VERSION
+    };
     Ok(serde_json::to_string_pretty(&StateFile { version, topics: entries })?)
 }
 
@@ -221,6 +268,23 @@ mod tests {
     #[test]
     fn empty_state_round_trips() {
         assert_eq!(parse_state(&dump_state(&Topics::new()).unwrap()).unwrap(), Topics::new());
+    }
+
+    #[test]
+    fn subscriptions_require_version_three_and_stay_scoped_to_their_topic() {
+        let key = TopicKey { chat: ChatId(-100), thread: ThreadId(7) };
+        let other = TopicKey { thread: ThreadId(8), ..key };
+        let topics = Topics::from([(key, session("one", None)), (other, session("two", None))]);
+        let binding = TaskSubscription { task_id: 24, user_id: 15, bot_id: 101 };
+        let subscriptions = Subscriptions::from([(other, binding)]);
+        let raw = dump_bindings(&topics, &subscriptions).unwrap();
+        let mut wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(wire["version"], 3);
+        assert!(wire["topics"][0].get("task_subscription").is_none());
+        assert_eq!(parse_bindings(&raw).unwrap(), (topics.clone(), subscriptions));
+        wire["version"] = 2.into();
+        assert!(parse_bindings(&wire.to_string()).is_err());
+        assert!(parse_bindings(&dump_state(&topics).unwrap()).unwrap().1.is_empty());
     }
 
     #[test]

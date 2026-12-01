@@ -336,6 +336,11 @@ mod tests {
         let question = Live {
             token: Uuid::new_v4(),
             project: "project".into(),
+            workspace: hub_telegram::execution::Workspace::for_task(
+                std::path::Path::new("project"),
+                1,
+                false,
+            ),
             id: 1,
             run: Some(1),
             active: true,

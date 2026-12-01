@@ -1,6 +1,10 @@
 //! One owner of the task book and persistence. Clients submit whole synchronous transactions.
 use super::TaskBook;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 pub trait TaskStorage: Send + 'static {
     fn load_tasks(&mut self) -> Result<TaskBook, String>;
@@ -15,18 +19,26 @@ pub enum Access {
 struct State {
     book: Result<TaskBook, String>,
     storage: Box<dyn TaskStorage>,
-    busy: bool,
+    leases: BTreeSet<Option<PathBuf>>,
+}
+impl State {
+    fn busy(&self, project: Option<&Path>) -> bool {
+        self.leases
+            .iter()
+            .any(|lease| lease.is_none() || project.is_none() || lease.as_deref() == project)
+    }
 }
 pub struct TaskService {
     state: Mutex<State>,
 }
 pub struct BusyLease {
+    project: Option<PathBuf>,
     service: Arc<TaskService>,
 }
 impl Drop for BusyLease {
     fn drop(&mut self) {
         if let Ok(mut state) = self.service.state.lock() {
-            state.busy = false;
+            state.leases.remove(&self.project);
         }
     }
 }
@@ -39,7 +51,7 @@ impl TaskService {
             }
             Ok(book)
         });
-        Self { state: Mutex::new(State { book, storage, busy: false }) }
+        Self { state: Mutex::new(State { book, storage, leases: BTreeSet::new() }) }
     }
     /// Read a small projection without cloning run histories or changing the store.
     pub fn inspect<T>(&self, project: impl FnOnce(&TaskBook) -> T) -> Result<T, String> {
@@ -54,26 +66,49 @@ impl TaskService {
             .clone()
     }
     pub fn reserve(self: &Arc<Self>) -> Result<BusyLease, String> {
+        self.reserve_scope(None)
+    }
+    pub fn reserve_project(self: &Arc<Self>, project: &Path) -> Result<BusyLease, String> {
+        self.reserve_scope(Some(project.to_owned()))
+    }
+    fn reserve_scope(self: &Arc<Self>, project: Option<PathBuf>) -> Result<BusyLease, String> {
         let mut state = self.state.lock().map_err(|_| "Сервис задач недоступен")?;
         state.book.as_ref().map_err(Clone::clone)?;
-        if state.busy {
+        if state.busy(project.as_deref()) {
             return Err("Дождитесь завершения подготовки или проверки Git.".into());
         }
-        state.busy = true;
-        Ok(BusyLease { service: self.clone() })
+        state.leases.insert(project.clone());
+        Ok(BusyLease { service: self.clone(), project })
     }
     pub fn access<T>(
         &self,
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.access_scope(None, access, operation)
+    }
+    pub fn access_project<T>(
+        &self,
+        project: &Path,
+        access: Access,
+        operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.access_scope(Some(project), access, operation)
+    }
+    fn access_scope<T>(
+        &self,
+        project: Option<&Path>,
+        access: Access,
+        operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut state =
             self.state.lock().map_err(|_| "Сервис задач недоступен; перезапустите приложение")?;
-        if access == Access::Edit && state.busy {
+        let busy = state.busy(project);
+        if access == Access::Edit && busy {
             return Err("Дождитесь завершения подготовки или проверки Git.".into());
         }
         let mut book = state.book.clone()?;
-        let result = operation(&mut book, state.busy)?;
+        let result = operation(&mut book, busy)?;
         if state.book.as_ref().is_ok_and(|previous| *previous == book) {
             return Ok(result);
         }
@@ -106,23 +141,39 @@ pub struct Pending {
     pub revision: u64,
     pub isolated: bool,
     pub origin: Option<super::queue::Origin>,
+    pub origin_backend: Option<String>,
 }
 
 impl TaskService {
-    /// Poll the FIFO without cloning the task book or an attempt's retained output.
+    /// Small FIFO projections let the scheduler skip a busy checkout or topic without
+    /// cloning histories or holding the store lock while checking execution capacity.
+    pub fn pending_entries(&self, connected: bool) -> Vec<Pending> {
+        let Ok(state) = self.state.lock() else { return Vec::new() };
+        let Ok(book) = &state.book else { return Vec::new() };
+        let mut entries: Vec<_> = book
+            .waiting(connected)
+            .filter(|(task, _)| !state.busy(Some(&task.project)))
+            .map(|(task, queue)| {
+                (
+                    queue.sequence,
+                    Pending {
+                        id: task.id,
+                        project: task.project.clone(),
+                        revision: queue.revision,
+                        isolated: queue.isolated,
+                        origin: queue.origin,
+                        origin_backend: queue
+                            .origin_backend
+                            .map(|backend| backend.name().to_owned()),
+                    },
+                )
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(sequence, _)| *sequence);
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
     pub fn pending(&self, connected: bool) -> Option<Pending> {
-        let state = self.state.lock().ok()?;
-        if state.busy {
-            return None;
-        }
-        let (task, q) = state.book.as_ref().ok()?.next_queued(connected)?;
-        Some(Pending {
-            id: task.id,
-            project: task.project.clone(),
-            revision: q.revision,
-            isolated: q.isolated,
-            origin: q.origin,
-        })
+        self.pending_entries(connected).into_iter().next()
     }
 
     pub fn pause_pending(&self, pending: &Pending, error: &str) -> Result<(), String> {

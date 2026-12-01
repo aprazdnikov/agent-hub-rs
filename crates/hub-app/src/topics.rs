@@ -1,4 +1,4 @@
-//! `topics.json`, in the format shared with the Python version.
+//! Atomic storage for topic sessions and optional task subscriptions.
 
 use crate::chat_files::{Upload, ownership::Ownership};
 use crate::notifications::Notifications;
@@ -9,19 +9,27 @@ use std::sync::{Mutex, PoisonError};
 
 use hub_core::projects::RecentProjects;
 use hub_core::tasks::service::TaskStorage;
-use hub_core::topics::{Titles, Topics, dump_state, dump_titles, parse_state, parse_titles};
+use hub_core::topics::{
+    Subscriptions, Titles, Topics, dump_bindings, dump_titles, parse_bindings, parse_titles,
+};
 use hub_telegram::hub::TopicStore;
 
 use crate::atomic::write_atomic;
 use crate::error::StoreError;
 
 pub fn load_topics(path: &Path) -> Result<Topics, StoreError> {
+    load_bindings(path).map(|(topics, _)| topics)
+}
+
+pub(crate) fn load_bindings(path: &Path) -> Result<(Topics, Subscriptions), StoreError> {
     match fs::read_to_string(path) {
-        Ok(raw) => parse_state(&raw).map_err(|error| StoreError::Corrupt {
+        Ok(raw) => parse_bindings(&raw).map_err(|error| StoreError::Corrupt {
             path: path.to_path_buf(),
             reason: error.to_string(),
         }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Topics::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok((Topics::new(), Subscriptions::new()))
+        }
         Err(error) => Err(StoreError::Read { path: path.to_path_buf(), error }),
     }
 }
@@ -202,8 +210,8 @@ impl TopicStore for FileTopics {
         write_atomic(&path, text.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    fn save(&mut self, topics: &Topics) -> Result<(), String> {
-        let text = dump_state(topics).map_err(|error| error.to_string())?;
+    fn save(&mut self, topics: &Topics, subscriptions: &Subscriptions) -> Result<(), String> {
+        let text = dump_bindings(topics, subscriptions).map_err(|error| error.to_string())?;
         write_atomic(&self.path, text.as_bytes())
             .map_err(|error| format!("{}: {error}", self.path.display()))
     }
@@ -236,12 +244,16 @@ mod tests {
             TopicKey { chat: ChatId(-100), thread: ThreadId(7) },
             TopicSession::fresh(BackendKind::Claude, cwd).with_session(SessionId::parse("s-1")),
         )]);
-        FileTopics::new(path.clone()).save(&topics).unwrap();
-        assert_eq!(load_topics(&path).unwrap(), topics);
+        let key = TopicKey { chat: ChatId(-100), thread: ThreadId(7) };
+        let subscriptions = Subscriptions::from([(
+            key,
+            hub_core::topics::TaskSubscription { task_id: 17, user_id: 12, bot_id: 5 },
+        )]);
+        FileTopics::new(path.clone()).save(&topics, &subscriptions).unwrap();
+        assert_eq!(load_bindings(&path).unwrap(), (topics, subscriptions));
         assert!(load_titles(&path).unwrap().is_empty(), "old installations have no title sidecar");
         let bindings = fs::read(&path).unwrap();
         let mut store = FileTopics::new(path.clone());
-        let key = TopicKey { chat: ChatId(-100), thread: ThreadId(7) };
         for name in ["Старое имя", "Новое имя 🦀"] {
             let titles = Titles::from([(key, name.to_owned())]);
             store.save_titles(&titles).unwrap();
@@ -285,7 +297,7 @@ mod tests {
         let path = dir.path().join("topics.json");
         assert!(load_recent_projects(&path).unwrap().ids().is_empty());
         let mut store = FileTopics::new(path.clone());
-        store.save(&Topics::new()).unwrap();
+        store.save(&Topics::new(), &Subscriptions::new()).unwrap();
         let before = fs::read(&path).unwrap();
         let mut recent = RecentProjects::default();
         recent.remember("shop");
@@ -305,7 +317,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topics.json");
         let mut store = FileTopics::new(path.clone());
-        store.save(&Topics::new()).unwrap();
+        store.save(&Topics::new(), &Subscriptions::new()).unwrap();
         let before = fs::read(&path).unwrap();
         fs::create_dir(path.with_extension("titles.json")).unwrap();
         assert!(store.save_titles(&Titles::new()).is_err());

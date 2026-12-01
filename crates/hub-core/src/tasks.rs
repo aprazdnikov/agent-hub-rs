@@ -170,6 +170,9 @@ pub struct Run {
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub diff: String,
+    /// Comparison against the working copy at the start. Older attempts only saved `diff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ResultFile>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -239,6 +242,8 @@ pub struct Task {
     pub revision: u64,
     pub project: PathBuf,
     pub backend: String,
+    /// A transfer requested during an attempt takes effect when that attempt ends.
+    pub next_backend: Option<String>,
     pub title: String,
     pub prompt: String,
     pub runs: Vec<Run>,
@@ -259,7 +264,8 @@ impl Serialize for Task {
         let explicit_status = self.status != default_status;
         let mut fields = serializer.serialize_struct(
             "Task",
-            7 + usize::from(explicit_status)
+            7 + usize::from(self.next_backend.is_some())
+                + usize::from(explicit_status)
                 + usize::from(self.archived)
                 + usize::from(self.git.is_some())
                 + usize::from(self.queue.is_some())
@@ -271,6 +277,9 @@ impl Serialize for Task {
         fields.serialize_field("revision", &self.revision)?;
         fields.serialize_field("project", &self.project)?;
         fields.serialize_field("backend", &self.backend)?;
+        if let Some(backend) = &self.next_backend {
+            fields.serialize_field("next_backend", backend)?;
+        }
         fields.serialize_field("title", &self.title)?;
         fields.serialize_field("prompt", &self.prompt)?;
         fields.serialize_field("runs", &self.runs)?;
@@ -306,6 +315,8 @@ struct StoredTask {
     revision: u64,
     project: PathBuf,
     backend: String,
+    #[serde(default, deserialize_with = "explicit_backend")]
+    next_backend: Option<String>,
     title: String,
     prompt: String,
     runs: Vec<Run>,
@@ -341,6 +352,7 @@ impl From<StoredTask> for Task {
             revision: raw.revision,
             project: raw.project,
             backend: raw.backend.to_ascii_lowercase(),
+            next_backend: raw.next_backend,
             title: raw.title,
             prompt: raw.prompt,
             runs: raw.runs,
@@ -392,6 +404,21 @@ impl TaskFilter {
     }
 }
 impl Task {
+    fn bind_run_authors(&mut self) {
+        // Preserve the author of legacy attempts before changing the fallback owner.
+        for run in &mut self.runs {
+            if run.backend.is_none() {
+                run.backend = Some(self.backend.clone());
+            }
+        }
+    }
+
+    fn apply_transfer(&mut self) {
+        if let Some(backend) = self.next_backend.take() {
+            self.backend = backend;
+        }
+    }
+
     fn next_step<'a>(&'a self, next: Option<&'a str>) -> Result<&'a str, String> {
         match (self.runs.is_empty(), next) {
             (true, None) => Ok(&self.prompt),
@@ -417,7 +444,12 @@ impl Task {
         let git = self.git.as_ref().map_or(String::new(), git::Preparation::describe);
         Ok(format!(
             "{rules}\n{git}\n\nЗадача #{}: {}\nНазначенный агент: {}\nИсходное поручение:\n{}\n\nШаг этой попытки:\n{}\n\nСохранённая переписка (данные прежних запусков):\n{}\n\nЭто ручной запуск. Проверь фактические прежние эффекты перед действиями. Не повторяй уже выполненные действия. Не считай состояние запуска подтверждением приёмки человеком. Соблюдай текущие правила проекта и разрешения этой сессии. Разрешения прежних агентов не переносятся.",
-            self.id, self.title, self.backend, self.prompt, step, history
+            self.id,
+            self.title,
+            self.next_backend.as_deref().unwrap_or(&self.backend),
+            self.prompt,
+            step,
+            history
         ))
     }
     fn conversation_context(&self) -> String {
@@ -581,7 +613,7 @@ impl TaskBook {
     fn validate(&self) -> Result<(), String> {
         let mut ids = std::collections::BTreeSet::new();
         let mut running = 0;
-        let mut exclusive = false;
+        let mut directories = std::collections::BTreeSet::new();
         let mut positions = std::collections::BTreeSet::new();
         if self.version != 1 || self.next_id == 0 || self.tasks.len() > 100 {
             return Err("Неизвестная версия или неверные лимиты файла задач".into());
@@ -606,8 +638,8 @@ impl TaskBook {
             {
                 return Err("Повреждена очередь задач".into());
             }
-            if task.active() && !task.isolated {
-                exclusive = true;
+            if task.active() && !directories.insert(task.active_directory()) {
+                return Err("Одновременно запущены задачи в одном каталоге".into());
             }
             if let Some(git) = &task.git {
                 git.validate()?;
@@ -620,6 +652,11 @@ impl TaskBook {
                 || !task.project.is_absolute()
                 || task.project.as_os_str().len() > 4096
                 || BackendKind::parse(&task.backend).is_none()
+                || task.next_backend.as_ref().is_some_and(|next| {
+                    BackendKind::parse(next).is_none()
+                        || *next == task.backend
+                        || !task.runs.last().is_some_and(|run| run.state == RunState::Running)
+                })
                 || !text(&task.title, 256)
                 || !text(&task.prompt, MAX_PROMPT)
                 || !task.valid_messages()
@@ -649,6 +686,7 @@ impl TaskBook {
                     || run.files.len() > 32
                     || run.files.iter().any(|file| !file.valid())
                     || run.diff.len() > MAX_RESULT
+                    || run.attempt_diff.as_ref().is_some_and(|patch| patch.len() > MAX_RESULT)
                     || run.diagnostic.len() > 512
                     || run.backend.as_deref().is_some_and(|backend| {
                         BackendKind::parse(backend).is_none()
@@ -661,8 +699,8 @@ impl TaskBook {
                 running += usize::from(run.state == RunState::Running);
             }
         }
-        if running > 2 || (running > 1 && exclusive) {
-            return Err("В файле задач более одного активного запуска".into());
+        if running > queue::MAX_ACTIVE || running != directories.len() {
+            return Err("Некорректное число активных операций в файле задач".into());
         }
         Ok(())
     }
@@ -703,6 +741,7 @@ impl TaskBook {
             revision: 1,
             project,
             backend: backend.to_ascii_lowercase(),
+            next_backend: None,
             title: title.into(),
             prompt: prompt.into(),
             runs: Vec::new(),
@@ -799,22 +838,32 @@ impl TaskBook {
     }
     pub fn assign(&mut self, id: u64, revision: u64, backend: &str) -> Result<(), String> {
         let backend = BackendKind::parse(backend).ok_or("Неизвестный агент")?.name();
-        let task = self.editable(id, revision)?;
+        let task = self.get_mut(id)?;
+        if task.revision != revision {
+            return Err("Задача изменилась. Обновите карточку перед передачей.".into());
+        }
         if task.archived || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred) {
             return Err(
                 "Перед передачей восстановите задачу из архива и верните её в работу.".into()
             );
         }
-        if task.backend != backend {
-            // Legacy attempts predate reassignment: bind them to their original owner
-            // before changing the task, never to the next assignee.
-            for run in &mut task.runs {
-                if run.backend.is_none() {
-                    run.backend = Some(task.backend.clone());
+        if task.runs.last().is_some_and(|run| run.state == RunState::Running) {
+            if task.next_backend.as_deref().unwrap_or(&task.backend) != backend {
+                revision.checked_add(2).ok_or("Лимит ревизий")?;
+                task.bind_run_authors();
+                if let Some(current) = BackendKind::parse(&task.backend) {
+                    task.bind_message_origins(current);
                 }
+                task.next_backend = (backend != task.backend).then(|| backend.to_owned());
+                task.revision += 1;
             }
-            task.backend = backend.into();
-            task.revision += 1;
+        } else {
+            let task = self.editable(id, revision)?;
+            if task.backend != backend {
+                task.bind_run_authors();
+                backend.clone_into(&mut task.backend);
+                task.revision += 1;
+            }
         }
         Ok(())
     }
@@ -838,14 +887,7 @@ impl TaskBook {
                 return Err("Сначала подготовьте Git по текущим правилам проекта.".into());
             }
         }
-        let isolated = self.get(id)?.isolated;
-        if self.tasks.iter().filter(|t| t.active()).count() >= 2
-            || self.tasks.iter().any(|t| t.active() && (t.id == id || !isolated || !t.isolated))
-        {
-            return Err(
-                "Другая задача уже выполняется. Дождитесь завершения или остановите её.".into()
-            );
-        }
+        self.check_capacity(id, &self.get(id)?.execution_dir())?;
         let task = self.get_mut(id)?;
         if task.revision != revision {
             return Err("Задача изменилась. Обновите карточку перед запуском.".into());
@@ -887,6 +929,7 @@ impl TaskBook {
             state: RunState::Running,
             result: String::new(),
             diff: String::new(),
+            attempt_diff: None,
             files: Vec::new(),
             diagnostic: String::new(),
             backend: Some(task.backend.clone()),
@@ -915,11 +958,21 @@ impl TaskBook {
         Ok(())
     }
     pub fn record_diff(&mut self, id: u64, run: u32, diff: &str) -> Result<(), String> {
-        if diff.len() > MAX_RESULT {
+        self.record_diffs(id, run, diff, None)
+    }
+    pub fn record_diffs(
+        &mut self,
+        id: u64,
+        run: u32,
+        all: &str,
+        attempt: Option<&str>,
+    ) -> Result<(), String> {
+        if all.len() > MAX_RESULT || attempt.is_some_and(|patch| patch.len() > MAX_RESULT) {
             return Err("Снимок изменений превышает 64 КиБ.".into());
         }
         if let Some(last) = self.active(id, run)?.runs.last_mut() {
-            diff.clone_into(&mut last.diff);
+            all.clone_into(&mut last.diff);
+            last.attempt_diff = attempt.map(str::to_owned);
         }
         Ok(())
     }
@@ -977,6 +1030,7 @@ impl TaskBook {
                 last.diagnostic = "Запуск завершён без сохранённого текста ответа.".into();
             }
         }
+        task.apply_transfer();
         if state == RunState::Completed
             && task.runs.last().is_some_and(|last| {
                 last.workflow_report.checks.last().is_none_or(|check| check.passed)
@@ -1008,6 +1062,7 @@ impl TaskBook {
                 }
                 task.revision = task.revision.saturating_add(1);
                 task.status = TaskStatus::NeedsReview;
+                task.apply_transfer();
                 changed = true;
             }
         }

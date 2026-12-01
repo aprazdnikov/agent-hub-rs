@@ -1,7 +1,9 @@
 //! Persistent FIFO intents. A claimed intent is never replayed after a restart.
 use super::{MAX_PROMPT, Task, TaskBook, TaskStatus, text};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub const MAX_ACTIVE: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +23,9 @@ pub struct Entry {
     pub next: Option<String>,
     pub isolated: bool,
     pub origin: Option<Origin>,
+    /// Topic agent at enqueue time. A later transfer may select another executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_backend: Option<crate::domain::BackendKind>,
     /// Filled before side effects. An interrupted preflight requires an explicit requeue.
     pub error: Option<String>,
 }
@@ -40,17 +45,41 @@ impl Entry {
             && self.error.as_ref().is_none_or(|error| text(error, 2048))
     }
 }
+#[must_use]
+pub fn execution_dir(project: &Path, id: u64, isolated: bool) -> PathBuf {
+    if isolated {
+        project.join(".agent-hub-worktrees").join(id.to_string())
+    } else {
+        project.to_owned()
+    }
+}
+
 impl Task {
+    pub(super) fn active_directory(&self) -> PathBuf {
+        if self.git.as_ref().is_some_and(|git| git.state == super::git::PreparationState::Preparing)
+        {
+            self.project.clone()
+        } else {
+            self.execution_dir()
+        }
+    }
+
     #[must_use]
     pub fn execution_dir(&self) -> PathBuf {
-        if self.isolated {
-            self.project.join(".agent-hub-worktrees").join(self.id.to_string())
-        } else {
-            self.project.clone()
-        }
+        execution_dir(&self.project, self.id, self.isolated)
     }
 }
 impl TaskBook {
+    pub(super) fn check_capacity(&self, id: u64, directory: &Path) -> Result<(), String> {
+        let mut active = self.tasks.iter().filter(|task| task.active());
+        if active.clone().count() >= MAX_ACTIVE
+            || active.any(|task| task.id == id || task.active_directory() == directory)
+        {
+            return Err("Каталог занят или уже запущены две задачи. Дождитесь завершения.".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn next_queue_position(&self) -> Result<u64, String> {
         self.tasks()
             .iter()
@@ -99,6 +128,7 @@ impl TaskBook {
             next,
             isolated,
             origin,
+            origin_backend: origin.and_then(|_| crate::domain::BackendKind::parse(&task.backend)),
             error: None,
         });
         Ok(())
@@ -137,17 +167,17 @@ impl TaskBook {
         task.isolated = q.isolated;
         Ok(())
     }
+    pub(super) fn waiting(&self, connected: bool) -> impl Iterator<Item = (&Task, &Entry)> {
+        self.tasks.iter().filter_map(move |task| {
+            let entry = task.queue.as_ref()?;
+            (entry.error.is_none() && (connected || entry.origin.is_none()))
+                .then_some((task, entry))
+        })
+    }
+
     #[must_use]
     pub fn next_queued(&self, connected: bool) -> Option<(&Task, &Entry)> {
-        self.tasks()
-            .iter()
-            .filter_map(|t| {
-                t.queue
-                    .as_ref()
-                    .filter(|q| q.error.is_none() && (connected || q.origin.is_none()))
-                    .map(|q| (t, q))
-            })
-            .min_by_key(|(_, q)| q.sequence)
+        self.waiting(connected).min_by_key(|(_, entry)| entry.sequence)
     }
     /// Clears the queue origin of every task bound to a Telegram topic, leaving the queued work
     /// itself intact so it can run detached. Returns the number of entries unbound.
@@ -162,6 +192,7 @@ impl TaskBook {
                     .is_some_and(|bound| bound.chat == origin.chat && bound.thread == origin.thread)
             {
                 entry.origin = None;
+                entry.origin_backend = None;
                 detached += 1;
             }
         }

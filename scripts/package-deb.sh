@@ -35,7 +35,8 @@ cat > "$stage/usr/share/applications/agent-hub.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=Agent Hub
-Comment=Manage AI agent sessions
+Comment=Manage AI tasks across projects
+Comment[ru]=Работа с задачами и агентами в нескольких проектах
 Exec=/usr/bin/agent-hub
 Icon=agent-hub
 X-GNOME-UsesNotifications=true
@@ -51,7 +52,7 @@ PY
 chmod 644 "$stage/usr/share/agent-hub/install-kind" "$stage/usr/share/applications/agent-hub.desktop" "$stage/usr/share/icons/hicolor/256x256/apps/agent-hub.png"
 # dpkg-shlibdeps calculates minimum versions from the supplied executable and the
 # builder's package database. It does not discover dynamically loaded libraries.
-printf 'Source: agent-hub\nSection: utils\nPriority: optional\nMaintainer: agent-hub contributors <noreply@github.com>\n\nPackage: agent-hub\nArchitecture: amd64\nDescription: AI agent session manager\n' > "$work/debian/control"
+printf 'Source: agent-hub\nSection: utils\nPriority: optional\nMaintainer: agent-hub contributors <noreply@github.com>\n\nPackage: agent-hub\nArchitecture: amd64\nDescription: desktop task manager for AI coding agents\n' > "$work/debian/control"
 depends=$(cd "$work" && dpkg-shlibdeps -O -e debian/agent-hub/usr/bin/agent-hub)
 [[ $depends == 'shlibs:Depends='* && $depends == *libc6* ]] || fail 'could not determine shared-library dependencies'
 depends=${depends#shlibs:Depends=}
@@ -70,8 +71,9 @@ Section: utils
 Priority: optional
 Depends: $depends
 Homepage: https://github.com/aprazdnikov/agent-hub-rs
-Description: AI agent session manager
- Desktop application for managing AI agent sessions.
+Description: desktop task manager for AI coding agents
+ Run two independent tasks, switch agents and review project changes.
+ Connect a Telegram forum to continue a task from your phone.
 CONTROL
 chmod 644 "$stage/DEBIAN/control"
 find "$stage" -type d -exec chmod 755 {} +

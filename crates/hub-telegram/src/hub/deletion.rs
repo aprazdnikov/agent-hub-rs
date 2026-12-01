@@ -235,8 +235,7 @@ impl<A: Agents> Hub<A> {
             detached += usize::from(session.preferences.detach_project(id));
         }
         if detached > 0 {
-            self.store
-                .save(&topics)
+            self.save_topics(&topics)
                 .map_err(|error| format!("Не удалось сохранить отвязку тем: {error}"))?;
             self.replace_topics(topics);
         }
@@ -269,7 +268,7 @@ impl<A: Agents> Hub<A> {
         }
         let mut topics = self.topics.clone();
         topics.remove(&key);
-        self.store.save(&topics).map_err(failed)?;
+        self.save_topics(&topics).map_err(failed)?;
         self.invalidate_handoff(key);
         self.voices.invalidate(key);
         self.projects.invalidate(key);

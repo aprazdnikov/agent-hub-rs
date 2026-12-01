@@ -22,9 +22,9 @@ use hub_core::progress::TaskProgress;
 use hub_core::projects::RecentProjects;
 use hub_core::quota::{QuotaReport, QuotaUpdate};
 use hub_core::render::render_limits;
-use hub_core::settings::Settings;
+use hub_core::settings::{Settings, TelegramSettings};
 use hub_core::snapshot::{SnapshotName, default_name};
-use hub_core::topics::{Titles, Topics};
+use hub_core::topics::{Subscriptions, Titles, Topics};
 use jiff::Timestamp;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -99,7 +99,7 @@ pub trait Agents: Send + Sync + 'static {
 }
 
 pub trait TopicStore: Send + 'static {
-    fn save(&mut self, topics: &Topics) -> Result<(), String>;
+    fn save(&mut self, topics: &Topics, subscriptions: &Subscriptions) -> Result<(), String>;
     fn save_titles(&mut self, titles: &Titles) -> Result<(), String>;
     fn save_recent_projects(&mut self, recent: &RecentProjects) -> Result<(), String>;
 }
@@ -128,6 +128,7 @@ pub enum HubMessage {
         reply: oneshot::Sender<Result<tasks::Snapshot, String>>,
     },
     GitDone(tasks::git::Done),
+    BoardTopic(tasks::board::Created),
     TaskResultUnavailable {
         key: TopicKey,
         generation: u64,
@@ -226,6 +227,10 @@ pub struct HubSetup<A> {
     pub messenger: Arc<dyn Messenger>,
     pub settings: watch::Receiver<Arc<Settings>>,
     pub topics: Topics,
+    pub subscriptions: Subscriptions,
+    pub bot_id: u64,
+    /// Settings used to authenticate the messenger, before connection checks completed.
+    pub telegram_identity: TelegramSettings,
     pub titles: Titles,
     pub recent_projects: RecentProjects,
     pub store: Box<dyn TopicStore>,
@@ -259,6 +264,7 @@ struct Live {
 struct Hub<A> {
     execution: Option<Arc<dyn crate::execution::Control>>,
     follows: tasks::shared::Followers,
+    boards: tasks::board::Boards,
     task_deliveries: tasks::Deliveries,
     tasks: Arc<hub_core::tasks::service::TaskService>,
     task_runs: HashMap<TopicKey, tasks::ManagedRun>,
@@ -295,7 +301,8 @@ struct Hub<A> {
     shutdown: Option<(oneshot::Sender<()>, Instant)>,
     /// Topics with a `/save` or `/restore` in flight: no turn or session change starts there.
     snapshotting: HashSet<TopicKey>,
-    telegram_identity: hub_core::settings::TelegramSettings,
+    telegram_identity: TelegramSettings,
+    bot_id: u64,
     deleting: HashMap<TopicKey, oneshot::Sender<Result<(), String>>>,
     deleted: HashSet<TopicKey>,
     /// Topics Telegram confirmed alive during a recent sync walk; see `sync_topics`.
@@ -328,6 +335,9 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
         messenger,
         settings,
         topics,
+        subscriptions,
+        bot_id,
+        telegram_identity,
         titles,
         recent_projects,
         store,
@@ -342,11 +352,12 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
     if execution.is_none() {
         let _ = tasks.recover();
     }
-    let telegram_identity = settings.borrow().telegram.clone();
     let hub = Hub {
         telegram_identity,
+        bot_id,
         execution,
-        follows: tasks::shared::Followers::default(),
+        follows: tasks::shared::Followers::new(subscriptions),
+        boards: tasks::board::Boards::default(),
         task_deliveries: tasks::Deliveries::default(),
         tasks,
         task_runs: HashMap::new(),
@@ -409,6 +420,7 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
 
 impl<A: Agents> Hub<A> {
     async fn run(mut self, mut mailbox: mpsc::Receiver<HubMessage>) {
+        self.revalidate_follows();
         self.publish();
         let mut refresh = tokio::time::interval(Duration::from_millis(250));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -419,8 +431,9 @@ impl<A: Agents> Hub<A> {
                 _ = refresh.tick(), if !self.running.is_empty() || !self.voices.is_empty() || !self.handoffs.is_empty() || self.execution.is_some() => {
                     self.pump_queue();
                     self.refresh_shared();
+                    self.refresh_board_links();
                     self.handoffs.refresh(&self.settings.borrow(), &self.topics);
-                    if !self.handoffs.creating() { self.handoff_topics.clear(); }
+                    if !self.creating_topic() { self.handoff_topics.clear(); }
                     self.voices.refresh(&self.settings.borrow(), &self.topics);
                     self.memory.refresh(&self.settings.borrow(),&self.topics);
                     self.publish();
@@ -428,6 +441,7 @@ impl<A: Agents> Hub<A> {
                 }
                 changed = self.settings.changed() => {
                     if changed.is_err() { break; }
+                    self.revalidate_follows();
                     self.cancel_git_if_settings_changed();
                     self.handoffs.refresh(&self.settings.borrow(), &self.topics);
                     self.voices.refresh(&self.settings.borrow(), &self.topics);
@@ -459,6 +473,10 @@ impl<A: Agents> Hub<A> {
         if let (Some(chat), Some(thread)) = (pressed.chat, pressed.thread)
             && self.topic_unavailable(TopicKey { chat, thread })
         {
+            return;
+        }
+        if pressed.data.starts_with(tasks::board::PREFIX) {
+            self.board_press(pressed);
             return;
         }
         if pressed.data.starts_with(tasks::shared::PREFIX) {
@@ -548,6 +566,7 @@ impl<A: Agents> Hub<A> {
                 let _ = reply.send(self.shared_task(&project, request, None));
             }
             HubMessage::GitDone(done) => self.git_done(done),
+            HubMessage::BoardTopic(created) => self.board_created(created),
             HubMessage::TaskResultUnavailable { key, generation, reason } => {
                 self.unavailable_task(key, generation, &reason);
             }
@@ -567,15 +586,7 @@ impl<A: Agents> Hub<A> {
                 let active_memory = self.running.get(&done.key()).map(|live| live.memory_enabled);
                 self.memory.finish(done, &self.settings.borrow(), cwd.as_ref(), active_memory);
             }
-            HubMessage::HandoffDone(done) => {
-                let transfer = self.handoffs.complete(done, &self.settings.borrow(), &self.topics);
-                if let Some(transfer) = transfer {
-                    self.handoff_launch(transfer);
-                }
-                if !self.handoffs.creating() {
-                    self.handoff_topics.clear();
-                }
-            }
+            HubMessage::HandoffDone(done) => self.handoff_done(done),
             HubMessage::VoiceDone(done) => {
                 self.voices.complete(done, &self.settings.borrow(), &self.topics);
             }
@@ -646,7 +657,7 @@ impl<A: Agents> Hub<A> {
     }
 
     fn begin_shutdown(&mut self, done: oneshot::Sender<()>) {
-        self.follows = tasks::shared::Followers::default();
+        self.follows.stop_delivery();
         if let Some(job) = &self.git_job {
             job.cancel.cancel();
         }
@@ -707,7 +718,7 @@ impl<A: Agents> Hub<A> {
             return;
         }
         self.voices.refresh(&self.settings.borrow(), &self.topics);
-        if self.voices.correction(&inbound) {
+        if self.voices.correction(&inbound) || self.board_command(&inbound) {
             return;
         }
         let Some(key) = inbound.key() else {
@@ -802,7 +813,7 @@ impl<A: Agents> Hub<A> {
                 let default = self.settings.borrow().default_backend;
                 let session = TopicSession::fresh(default, root);
                 self.put(key, session.clone());
-                if self.handoffs.creating() && self.handoff_topics.len() < 128 {
+                if self.creating_topic() && self.handoff_topics.len() < 128 {
                     self.handoff_topics.insert(key, session.clone());
                 }
                 self.say(Target::Topic(key), texts::describe(texts::NEW_SESSION, &session));
@@ -873,7 +884,7 @@ impl<A: Agents> Hub<A> {
         let session = next.get_mut(&key).ok_or("Сначала выберите проект: /projects")?;
         session.preferences.memory = memory;
         self.store
-            .save(&next)
+            .save(&next, self.follows.subscriptions())
             .map_err(|e| format!("Не удалось сохранить настройку памяти: {e}"))?;
         self.follows.update_memory(key, memory);
         self.topics = next;
@@ -1116,6 +1127,16 @@ impl<A: Agents> Hub<A> {
         self.handoffs.open(inbound, session, self.settings.borrow().clone(), recipient);
     }
 
+    fn handoff_done(&mut self, done: crate::handoff::Done) {
+        let transfer = self.handoffs.complete(done, &self.settings.borrow(), &self.topics);
+        if let Some(transfer) = transfer {
+            self.handoff_launch(transfer);
+        }
+        if !self.creating_topic() {
+            self.handoff_topics.clear();
+        }
+    }
+
     fn handoff_launch(&mut self, transfer: crate::handoff::Transfer) {
         let crate::handoff::Transfer { source, destination, original, recipient, summary } =
             transfer;
@@ -1139,7 +1160,7 @@ impl<A: Agents> Hub<A> {
         let session = TopicSession::fresh(recipient, original.cwd.clone());
         let mut next = self.topics.clone();
         next.insert(destination, session);
-        if self.store.save(&next).is_err() {
+        if self.save_topics(&next).is_err() {
             self.handoffs.notice(source, format!("Новая {} создана, но привязка не сохранена. Задача не запущена; исходная сессия сохранена. Повторите /handoff после устранения ошибки хранения.", crate::handoff::topic_reference(destination)));
             return;
         }
@@ -1179,7 +1200,7 @@ impl<A: Agents> Hub<A> {
             return;
         }
 
-        if self.git_busy() {
+        if self.task_blocks_turn(key) {
             self.say(
                 Target::Topic(key),
                 "Общая задача или операция Git ещё выполняется. Дождитесь завершения.".into(),
@@ -1256,7 +1277,7 @@ impl<A: Agents> Hub<A> {
         first: First,
         reuse: Option<(mpsc::Sender<Prompt>, mpsc::Receiver<Prompt>)>,
     ) {
-        if self.git_busy() {
+        if self.task_blocks_turn(key) {
             self.say(
                 Target::Topic(key),
                 "Дождитесь завершения общей задачи или операции Git.".into(),
@@ -1690,7 +1711,7 @@ impl<A: Agents> Hub<A> {
             next
         };
         // The store's error can name the topics file path: it is not logged.
-        if self.store.save(&next).is_err() {
+        if self.save_topics(&next).is_err() {
             tracing::error!(snapshot = name.as_str(), "restored bindings could not be saved");
             self.say(Target::Topic(key), texts::RESTORE_NOT_PERSISTED.to_owned());
             return;
@@ -1722,6 +1743,12 @@ impl<A: Agents> Hub<A> {
         Ok(session)
     }
 
+    fn save_topics(&mut self, next: &Topics) -> Result<(), String> {
+        let mut subscriptions = self.follows.subscriptions().clone();
+        subscriptions.retain(|key, _| next.get(key) == self.topics.get(key));
+        self.store.save(next, &subscriptions)
+    }
+
     fn replace_topics(&mut self, next: Topics) {
         for (key, session) in &self.topics {
             if next.get(key) != Some(session) {
@@ -1746,7 +1773,7 @@ impl<A: Agents> Hub<A> {
             self.follows.invalidate(key);
         }
         self.topics.insert(key, session);
-        if let Err(error) = self.store.save(&self.topics) {
+        if let Err(error) = self.store.save(&self.topics, self.follows.subscriptions()) {
             tracing::error!(%error, "topics could not be saved");
         }
     }
@@ -1848,7 +1875,7 @@ impl<A: Agents> Hub<A> {
                         options::Action::Apply(session) => {
                             let mut next = self.topics.clone();
                             next.insert(key, session.clone());
-                            if self.store.save(&next).is_err() {
+                            if self.save_topics(&next).is_err() {
                                 Outgoing::plain("⚠️ Настройки не сохранены на диск. Прежние параметры и контекст темы сохранены.".to_owned())
                             } else {
                                 if self.topics.get(&key).and_then(|s| s.session.as_ref())
@@ -1934,7 +1961,7 @@ impl<A: Agents> Hub<A> {
                     self.topics.get(&key).and_then(|topic| topic.preferences.memory);
                 let mut next = self.topics.clone();
                 next.insert(key, session.clone());
-                if let Err(error) = self.store.save(&next) {
+                if let Err(error) = self.save_topics(&next) {
                     tracing::error!(%error, "project selection could not be saved");
                     self.say(Target::Topic(key), "⚠️ Проект не выбран: не удалось сохранить привязку на диск. Контекст темы сохранён.".to_owned());
                     return;
@@ -2126,6 +2153,9 @@ impl<A: Agents> Hub<A> {
 
 #[cfg(test)]
 mod tests {
+    mod board;
+    mod subscriptions;
+
     use std::collections::{HashSet, VecDeque};
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2306,6 +2336,7 @@ mod tests {
         tasks: Arc<StdMutex<hub_core::tasks::TaskBook>>,
         saved: Arc<StdMutex<Vec<Topics>>>,
         titles: Arc<StdMutex<Titles>>,
+        subscriptions: Arc<StdMutex<Subscriptions>>,
         recent: Arc<StdMutex<RecentProjects>>,
         fail_recent: Arc<AtomicBool>,
         fail: Arc<AtomicBool>,
@@ -2349,10 +2380,11 @@ mod tests {
             *self.titles.lock().unwrap() = titles.clone();
             Ok(())
         }
-        fn save(&mut self, topics: &Topics) -> Result<(), String> {
+        fn save(&mut self, topics: &Topics, subscriptions: &Subscriptions) -> Result<(), String> {
             if self.fail.load(Ordering::SeqCst) || self.fail_topics.load(Ordering::SeqCst) {
                 return Err("диск полон".to_owned());
             }
+            *self.subscriptions.lock().unwrap() = subscriptions.clone();
             self.saved.lock().unwrap().push(topics.clone());
             Ok(())
         }
@@ -2531,6 +2563,9 @@ mod tests {
                 messenger: self.messenger.clone(),
                 settings: self.settings.subscribe(),
                 topics: self.store.last().unwrap_or_default(),
+                subscriptions: self.store.subscriptions.lock().unwrap().clone(),
+                bot_id: 101,
+                telegram_identity: self.settings.borrow().telegram.clone(),
                 titles: self.store.titles.lock().unwrap().clone(),
                 recent_projects: self.store.recent.lock().unwrap().clone(),
                 store: Box::new(self.store.clone()),
@@ -2605,8 +2640,11 @@ mod tests {
             doctor_runner: Arc::new(crate::testing::FakeDoctorRunner),
             agents: Arc::clone(&agents),
             messenger: Arc::clone(&messenger) as Arc<dyn Messenger>,
+            telegram_identity: settings_tx.borrow().telegram.clone(),
             settings,
             topics: Topics::new(),
+            subscriptions: Subscriptions::new(),
+            bot_id: 101,
             titles: Titles::new(),
             recent_projects: RecentProjects::default(),
             store: Box::new(store.clone()),
@@ -7220,6 +7258,7 @@ mod tests {
                 run: None,
                 token: uuid::Uuid::new_v4(),
                 project: project.into(),
+                workspace: crate::execution::Workspace::for_task(project, id, false),
                 id,
                 active: true,
                 status: "Waiting".into(),

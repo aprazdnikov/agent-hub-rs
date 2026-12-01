@@ -15,12 +15,14 @@ pub(super) struct Delivery {
     pub key: TopicKey,
     pub user: UserId,
     pub previous: Option<MessageId>,
+    pub board_link: Option<String>,
     pub live: Live,
     pub result: Option<String>,
     pub review_revision: Option<u64>,
     pub tasks: Arc<hub_core::tasks::service::TaskService>,
     pub execution: Arc<dyn Control>,
     pub settings: watch::Receiver<Arc<Settings>>,
+    pub token: hub_core::settings::Token,
     pub sender: Sender,
 }
 fn context(live: &Live) -> String {
@@ -87,6 +89,9 @@ pub(super) fn offered(live: &Live, data: &str) -> bool {
 }
 impl Delivery {
     fn valid(&self) -> bool {
+        if self.token != self.settings.borrow().telegram.token {
+            return false;
+        }
         if !self
             .tasks
             .inspect(|book| {
@@ -104,8 +109,15 @@ impl Delivery {
             &self.settings.borrow().telegram,
             Some(self.key.chat),
             Some(self.user),
-        ) && self.execution.snapshot_for(&self.live.project, self.live.id).is_some_and(|current| {
+        ) && super::shared::current_live(
+            self.execution.as_ref(),
+            &self.tasks,
+            &self.live.project,
+            self.live.id,
+        )
+        .is_some_and(|current| {
             current.token == self.live.token
+                && current.run == self.live.run
                 && current.active == self.live.active
                 && current.interaction.as_ref().map(|i| i.id)
                     == self.live.interaction.as_ref().map(|i| i.id)
@@ -184,10 +196,14 @@ impl Delivery {
                 chunk
             });
             if last {
-                outgoing = outgoing.with_keyboard(
-                    self.review_revision
-                        .map_or_else(|| keyboard(&self.live, complete), super::result_buttons),
-                );
+                let mut buttons = self
+                    .review_revision
+                    .map_or_else(|| keyboard(&self.live, complete), super::result_buttons);
+                buttons.push(vec![Button {
+                    text: "Все задачи".into(),
+                    data: self.board_link.clone().unwrap_or_else(|| "tb:open".into()),
+                }]);
+                outgoing = outgoing.with_keyboard(buttons);
             }
             message = tokio::time::timeout(
                 std::time::Duration::from_secs(10),

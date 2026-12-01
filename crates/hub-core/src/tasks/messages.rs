@@ -13,6 +13,8 @@ pub struct Message {
     pub text: String,
     rules_revision: u64,
     origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_backend: Option<crate::domain::BackendKind>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,10 +53,19 @@ impl Task {
                         .is_some_and(|q| q.next.is_none() && q.revision == self.revision)))
     }
 
+    pub(super) fn bind_message_origins(&mut self, backend: crate::domain::BackendKind) {
+        for message in &mut self.messages {
+            if message.origin.is_some() {
+                message.origin_backend.get_or_insert(backend);
+            }
+        }
+    }
+
     pub(super) fn detach_messages(&mut self, origin: &Origin) {
         for message in &mut self.messages {
             if message.origin.is_some_and(|o| o.chat == origin.chat && o.thread == origin.thread) {
                 message.origin = None;
+                message.origin_backend = None;
             }
         }
     }
@@ -105,7 +116,9 @@ impl TaskBook {
                 if task.runs.len() + task.messages.len() >= 32 {
                     return Err("Исчерпан лимит 32 попыток задачи с учётом очереди.".into());
                 }
-                task.messages.push(Message { text: value, rules_revision, origin });
+                let origin_backend =
+                    origin.and_then(|_| crate::domain::BackendKind::parse(&task.backend));
+                task.messages.push(Message { text: value, rules_revision, origin, origin_backend });
             }
             Change::Edit { index, text: value } => {
                 if !text(&value, MAX_PROMPT) {
@@ -154,6 +167,7 @@ impl Task {
                 revision: self.revision,
                 rules_revision: message.rules_revision,
                 origin: message.origin,
+                origin_backend: message.origin_backend,
                 chat: true,
                 next: None,
                 isolated: self.isolated,

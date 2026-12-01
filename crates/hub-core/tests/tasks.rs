@@ -154,6 +154,7 @@ fn legacy_tasks_gain_review_state_without_losing_history() {
     let id = book.create(std::env::temp_dir(), "qwen", "Проверка", "Прочитать файл").unwrap();
     let run = book.begin(id, 1, None, ts(), &AgentRoles::default()).unwrap();
     book.record(id, run, "Полный результат").unwrap();
+    book.record_diff(id, run, "Прежний diff от HEAD").unwrap();
     book.finish(id, run, RunState::Completed, ts()).unwrap();
     let mut raw = serde_json::to_value(&book).unwrap();
     for task in raw["tasks"].as_array_mut().unwrap() {
@@ -162,6 +163,8 @@ fn legacy_tasks_gain_review_state_without_losing_history() {
     }
     let restored = TaskBook::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
     assert_eq!(restored.get(id).unwrap().status, TaskStatus::NeedsReview);
+    let attempt = &restored.get(id).unwrap().runs[0];
+    assert!(attempt.attempt_diff.is_none() && attempt.diff == "Прежний diff от HEAD");
     assert_eq!(restored.get(id).unwrap().runs, book.get(id).unwrap().runs);
     assert_eq!(TaskBook::decode(&restored.encode().unwrap()).unwrap(), restored);
 }
@@ -269,7 +272,7 @@ fn transfer_requires_editable_task_current_revision_and_known_agent() {
     assert!(book.assign(id, 1, "invalid").is_err());
     assert_eq!(book, before);
     book.begin(id, 1, None, ts(), &AgentRoles::default()).unwrap();
-    assert!(book.assign(id, 2, "codex").is_err());
+    assert!(book.assign(id, 1, "codex").is_err());
     book.finish(id, 1, RunState::Completed, ts()).unwrap();
     book.set_archived(id, 3, true).unwrap();
     assert!(book.assign(id, 4, "codex").is_err());
@@ -591,4 +594,22 @@ fn a_workflowless_attempt_stays_byte_compatible_and_legacy_records_fall_back() {
     let described = run.described_rules().unwrap();
     assert!(described.contains("по общим ролям: cargo test"), "{described}");
     assert_eq!(run.check_command(), Some("cargo test"));
+}
+
+#[test]
+fn ordinary_attempts_share_the_two_slots_across_independent_projects() {
+    let mut book = TaskBook::default();
+    let parent = std::env::temp_dir();
+    let a = book.create(parent.join("a"), "qwen", "A", "start").unwrap();
+    let same = book.create(parent.join("a"), "qwen", "A2", "start").unwrap();
+    let b = book.create(parent.join("b"), "qwen", "B", "start").unwrap();
+    let c = book.create(parent.join("c"), "qwen", "C", "start").unwrap();
+    let roles = AgentRoles::default();
+    book.begin(a, 1, None, ts(), &roles).unwrap();
+    assert!(book.begin(same, 1, None, ts(), &roles).is_err());
+    book.begin(b, 1, None, ts(), &roles).unwrap();
+    let mut book = TaskBook::decode(&book.encode().unwrap()).unwrap();
+    assert!(book.begin(c, 1, None, ts(), &roles).is_err());
+    book.finish(a, 1, RunState::Completed, ts()).unwrap();
+    book.begin(same, 1, None, ts(), &roles).unwrap();
 }

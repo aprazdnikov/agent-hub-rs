@@ -126,3 +126,38 @@ fn the_final_check_controls_the_next_message_after_a_repair() {
         assert_eq!(book.next_queued(true).is_some(), passed_after_repair);
     }
 }
+
+#[test]
+fn reassignment_takes_effect_after_the_current_attempt_and_survives_recovery() {
+    for recovery in [false, true] {
+        let mut book = running();
+        add(&mut book, "Проверить итог");
+        let revision = book.get(1).unwrap().revision;
+        book.assign(1, revision, "codex").unwrap();
+        assert!(
+            book.get(1)
+                .unwrap()
+                .preview(Some("Продолжение"))
+                .unwrap()
+                .contains("Назначенный агент: codex")
+        );
+        let revision = book.get(1).unwrap().revision;
+        book.assign(1, revision, "qwen").unwrap();
+        assert!(book.get(1).unwrap().next_backend.is_none());
+        book.assign(1, revision + 1, "hermes").unwrap();
+        book.assign(1, revision + 2, "codex").unwrap();
+        let mut book = reopen(&book);
+        assert_eq!(book.get(1).unwrap().backend, "qwen");
+        if recovery {
+            assert!(book.recover());
+            change(&mut book, Change::Resume { rules_revision: 0 });
+        } else {
+            finish(&mut book, RunState::Completed);
+        }
+        assert_eq!(book.get(1).unwrap().backend, "codex");
+        dispatch(&mut book);
+        let task = book.get(1).unwrap();
+        assert_eq!(task.runs[0].backend.as_deref(), Some("qwen"));
+        assert_eq!(task.runs[1].backend.as_deref(), Some("codex"));
+    }
+}

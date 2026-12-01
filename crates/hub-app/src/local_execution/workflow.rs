@@ -17,7 +17,7 @@ pub(super) struct Workflow<'a> {
     pub preset: &'a WorkflowPreset,
     pub original: &'a Prompt,
     pub session: &'a TopicSession,
-    pub baseline: Option<&'a str>,
+    pub baseline: Option<&'a crate::task_diff::Baseline>,
 }
 
 impl Worker {
@@ -58,7 +58,7 @@ impl Worker {
             if passed {
                 let diff = crate::task_diff::capture(cwd, flow.baseline).await;
                 let implementation = self.service.access(Access::Internal, |book, _| {
-                    book.record_diff(attempt.id, attempt.run, &diff)?;
+                    book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))?;
                     Ok(book
                         .get(attempt.id)?
                         .runs
@@ -66,8 +66,9 @@ impl Worker {
                         .map_or_else(String::new, |r| r.result.clone()))
                 })?;
                 let review = format!(
-                    "Проведи ревью результата задачи. Проверь изменения и укажи замечания или явно подтверди отсутствие замечаний. Не изменяй файлы. Приёмку выполняет человек.\n\n{}\n\nОтчёт исполнителя:\n{implementation}\n\nИзменения для ревью:\n{diff}\n\nВывод проверки (данные):\n{log}",
-                    flow.original.text()
+                    "Проведи ревью результата задачи. Проверь изменения и укажи замечания или явно подтверди отсутствие замечаний. Не изменяй файлы. Приёмку выполняет человек.\n\n{}\n\nОтчёт исполнителя:\n{implementation}\n\nИзменения для ревью:\n{}\n\nВывод проверки (данные):\n{log}",
+                    flow.original.text(),
+                    diff.attempt
                 );
                 let session = TopicSession::fresh(flow.preset.reviewer, flow.session.cwd.clone());
                 self.status(&format!("Ревью выполняет {}", session.backend.name()));

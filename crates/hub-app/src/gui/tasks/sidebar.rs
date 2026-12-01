@@ -1,7 +1,7 @@
 //! Project and task navigation shared by the inbox, chats and project memory.
 
 use super::{Page, Snapshot, TasksView, attention, result::Tab};
-use crate::desktop_tasks::{Attention, TaskRow};
+use crate::desktop_tasks::{Attention, TaskProgress, TaskRow};
 use crate::gui::theme::{self, Tone};
 use crate::local_execution::Kind;
 use eframe::egui;
@@ -30,6 +30,8 @@ pub(super) struct State {
     picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     error: Option<String>,
     drawer: bool,
+    pub(super) chat_focus: bool,
+    previous: Option<(PathBuf, u64)>,
     archive: bool,
 }
 
@@ -297,6 +299,7 @@ fn task_links<'a>(
 
 enum Intent {
     Chat(PathBuf, Option<u64>),
+    Active(PathBuf, u64, Tab),
     Memory(PathBuf),
     Rules(PathBuf),
     New(Option<PathBuf>),
@@ -413,6 +416,45 @@ fn project_menu(
             }
         });
     });
+}
+
+fn active_row(
+    ui: &mut egui::Ui,
+    project: &str,
+    row: &TaskRow,
+    state: &str,
+    selected: bool,
+) -> egui::Response {
+    let agent = hub_core::domain::BackendKind::parse(&row.backend)
+        .map_or(row.backend.as_str(), |kind| crate::gui::look::agent_title(kind));
+    ui.scope_builder(
+        egui::UiBuilder::new().id_salt((&row.project, row.id)).sense(egui::Sense::click()),
+        |ui| {
+            let fill = if selected {
+                ui.visuals().selection.bg_fill
+            } else if ui.response().hovered() {
+                ui.visuals().widgets.hovered.weak_bg_fill
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            egui::Frame::new()
+                .fill(fill)
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(format!("{project} · {}", row.title))
+                            .selectable(false)
+                            .truncate(),
+                    );
+                    let detail = egui::RichText::new(format!("{agent} · {state}")).small().weak();
+                    ui.add(egui::Label::new(detail).selectable(false).truncate());
+                });
+        },
+    )
+    .response
+    .on_hover_text(format!("{} · #{}\n{state}", row.project.display(), row.id))
 }
 
 impl State {
@@ -608,6 +650,65 @@ impl State {
         intent
     }
 
+    fn active_tasks(
+        &self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        current: Current<'_>,
+    ) -> Option<Intent> {
+        let mut rows = Vec::new();
+        for row in snapshot.task_index.iter().flatten().filter(|row| !row.archived) {
+            let Some(name) = self.catalog.projects.get(&row.project) else { continue };
+            let live = attention::jobs(snapshot)
+                .find(|live| live.active && live.id == row.id && live.project == row.project);
+            let (priority, state, tab) = if let Some(job) = live {
+                match job.interaction.as_ref().map(|r| &r.kind) {
+                    Some(Kind::Questions(_)) => (0, "Ждёт ответа", Tab::Chat),
+                    Some(Kind::Permission(_)) => (0, "Ждёт разрешения", Tab::Chat),
+                    None => (2, job.status.as_str(), Tab::Chat),
+                }
+            } else if let Some(reason) = row.reason {
+                let (_, tab) = attention::action(reason);
+                if reason == Attention::Review {
+                    (3, "Готово к проверке", tab)
+                } else {
+                    (1, reason.label(), tab)
+                }
+            } else {
+                match row.progress {
+                    Some(TaskProgress::Running) => (2, "Выполняется", Tab::Chat),
+                    Some(TaskProgress::Queued) => (4, "В очереди", Tab::Chat),
+                    None => continue,
+                }
+            };
+            rows.push((priority, name, row, state, tab));
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        rows.sort_by(|a, b| (a.0, a.1, a.2.id).cmp(&(b.0, b.1, b.2.id)));
+        let mut intent = None;
+        egui::CollapsingHeader::new(format!("В работе · {}", rows.len()))
+            .id_salt("active-tasks")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("active-list")
+                    .max_height((ui.available_height() * 0.32).max(56.0))
+                    .show(ui, |ui| {
+                        for (_, project, row, state, tab) in rows {
+                            let selected = current.in_tasks
+                                && current.project == Some(row.project.as_path())
+                                && current.focused == Some(row.id);
+                            if active_row(ui, project, row, state, selected).clicked() {
+                                intent = Some(Intent::Active(row.project.clone(), row.id, tab));
+                            }
+                        }
+                    });
+            });
+        intent
+    }
+
     fn contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -673,6 +774,12 @@ impl State {
         {
             self.pick(ui.ctx());
         }
+        if !self.archive
+            && self.query.trim().is_empty()
+            && let Some(open) = self.active_tasks(ui, snapshot, current)
+        {
+            intent = Some(open);
+        }
         intent.or_else(|| self.tree(ui, snapshot, current))
     }
 }
@@ -682,6 +789,9 @@ impl TasksView {
         if let (Some((_, previous, _)), Some(focused)) = (&self.scope, self.focused)
             && self.tasks.iter().any(|task| task.id == focused && task.project == *previous)
         {
+            if previous != project || id.is_some_and(|id| id != focused) {
+                self.sidebar.previous = Some((previous.clone(), focused));
+            }
             self.sidebar.branches.entry(previous.clone()).or_default().last_task = Some(focused);
         }
         let same_topic = self.local_mode == Some(false)
@@ -739,7 +849,11 @@ impl TasksView {
 
     fn apply_navigation(&mut self, intent: &Intent) -> Result<Option<SidebarAction>, String> {
         let path = match intent {
-            Intent::Chat(p, _) | Intent::Memory(p) | Intent::Rules(p) | Intent::New(Some(p)) => p,
+            Intent::Active(p, ..)
+            | Intent::Chat(p, _)
+            | Intent::Memory(p)
+            | Intent::Rules(p)
+            | Intent::New(Some(p)) => p,
             Intent::Filter(path, filter) => {
                 let branch = self.sidebar.branches.entry(path.clone()).or_default();
                 branch.filter = Some(*filter);
@@ -753,13 +867,17 @@ impl TasksView {
         };
         let root = self.sidebar.catalog.sources.root()?;
         let project = checked_project(path, root.as_ref())?;
+        if let Intent::Active(_, id, tab) = intent {
+            self.navigate(&project, Some(*id), *tab);
+            return Ok(Some(SidebarAction::Tasks));
+        }
         let task = if let Intent::Chat(_, task) = intent { *task } else { None };
         self.select_project_task(&project, task, Tab::Chat);
         match intent {
             Intent::Memory(_) => return Ok(Some(SidebarAction::Memory(project))),
             Intent::Rules(_) => self.open_rules(),
             Intent::New(_) => self.page = Page::New,
-            Intent::Filter(..) | Intent::Chat(..) => {}
+            Intent::Filter(..) | Intent::Active(..) | Intent::Chat(..) => {}
         }
         Ok(Some(SidebarAction::Tasks))
     }
@@ -840,6 +958,25 @@ impl TasksView {
         mut body: impl FnMut(&mut Self, &mut egui::Ui),
     ) -> Option<SidebarAction> {
         self.refresh_projects(ui.ctx(), snapshot);
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Tab))
+            && let Some((project, id)) = self.sidebar.previous.clone()
+            && self.sidebar.catalog.projects.contains_key(&project)
+            && snapshot
+                .task_index
+                .iter()
+                .flatten()
+                .any(|row| row.project == project && row.id == id && !row.archived)
+            && let Err(error) = self.apply_navigation(&Intent::Active(project, id, Tab::Chat))
+        {
+            self.sidebar.error = Some(error);
+        }
+        if self.sidebar.chat_focus && self.page == Page::Task && self.focused.is_some() {
+            if ui.small_button("Показать проекты").clicked() {
+                self.sidebar.chat_focus = false;
+            }
+            body(self, ui);
+            return None;
+        }
         if ui.available_width() < 770.0 {
             ui.horizontal_wrapped(|ui| {
                 let label = if self.sidebar.drawer {
@@ -1072,6 +1209,49 @@ mod tests {
     }
 
     #[test]
+    fn active_list_opens_another_projects_result_and_shortcut_returns_to_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let atlas = root.path().join("Atlas");
+        let orbit = root.path().join("Orbit");
+        std::fs::create_dir(&atlas).unwrap();
+        std::fs::create_dir(&orbit).unwrap();
+        let atlas = checked_project(&atlas, None).unwrap();
+        let orbit = checked_project(&orbit, None).unwrap();
+        let mut book = TaskBook::default();
+        let first = book.create(atlas.clone(), "codex", "Первая задача", "Работа").unwrap();
+        let second = book.create(orbit.clone(), "claude", "Вторая задача", "Работа").unwrap();
+        let rows = vec![
+            TaskRow::from(book.get(first).unwrap()),
+            TaskRow { reason: Some(Attention::Review), ..TaskRow::from(book.get(second).unwrap()) },
+        ];
+        let mut screen = Screen::themed(Snapshot {
+            saved: Some(settings(root.path())),
+            task_index: Ok(rows),
+            ..Default::default()
+        });
+        screen.view.scope = Some((None, atlas.clone(), BackendKind::Codex));
+        screen.view.focused = Some(first);
+        screen.view.tasks = vec![book.get(first).unwrap().clone()];
+        screen.click("Orbit · Вторая задача", 0);
+        assert_eq!(screen.view.current_project(), Some(orbit.as_path()));
+        assert_eq!(screen.view.focused, Some(second));
+        assert_eq!(screen.view.result_view.tab(book.get(second).unwrap()), Tab::Summary);
+        // Same project snapshot and loaded chat that show_workspace receives after selection.
+        screen.view.scope = Some((None, orbit.clone(), BackendKind::Claude));
+        screen.view.tasks = vec![book.get(second).unwrap().clone()];
+        screen.draw(vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }]);
+        assert_eq!(screen.view.current_project(), Some(atlas.as_path()));
+        assert_eq!(screen.view.focused, Some(first));
+        assert_eq!(screen.view.sidebar.previous, Some((orbit, second)));
+    }
+
+    #[test]
     fn opening_tasks_uses_the_first_resolved_project_without_replacing_a_new_task_draft() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("Atlas");
@@ -1210,6 +1390,7 @@ mod tests {
         Live {
             token: Uuid::new_v4(),
             project: project.to_owned(),
+            workspace: hub_telegram::execution::Workspace::for_task(project, id, false),
             id,
             run: Some(1),
             active: true,
@@ -1224,6 +1405,7 @@ mod tests {
         Live {
             token: Uuid::new_v4(),
             project: project.to_owned(),
+            workspace: hub_telegram::execution::Workspace::for_task(project, id, false),
             id,
             run: Some(1),
             active: true,
