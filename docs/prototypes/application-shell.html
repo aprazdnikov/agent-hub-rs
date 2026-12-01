@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Hub · эскиз разделов</title>
+  <style>
+    * { box-sizing: border-box }
+    :root {
+      color-scheme: light;
+      --paper: #fff; --base: #f3f5f3; --rail: #edf1ee; --ink: #182c24;
+      --muted: #53665c; --line: #d3dcd4; --accent: #174d3d; --selected: #dfece4;
+      --shop: #70477d; --shop-bg: #e9dfed; --atlas: #315c72; --atlas-bg: #d5e5ee;
+    }
+    :root.dark {
+      color-scheme: dark;
+      --paper: #1c2522; --base: #17201c; --rail: #202d27; --ink: #edf3ed;
+      --muted: #a3b6a8; --line: #39483e; --accent: #a0dbbe; --selected: #31483b;
+      --shop: #e4bedf; --shop-bg: #463c4d; --atlas: #b9daef; --atlas-bg: #354751;
+    }
+    body { margin: 0; background: var(--base); color: var(--ink); font: 15px/1.5 Inter, "Segoe UI", Arial, sans-serif }
+    button,select { color: inherit; font: inherit }
+    a { color: var(--accent) }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+    .app { max-width: 1240px; margin: clamp(0px,3vw,40px) auto; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; overflow: clip }
+    .bar,nav,.brand,.kicker,.group h3,.mode { display: flex; align-items: center }
+    .bar { flex-wrap: wrap; gap: 12px 26px; padding: 8px 18px; border-bottom: 1px solid var(--line); background: var(--base) }
+    .brand { gap: 9px; font-size: 15px; font-weight: 720; white-space: nowrap; letter-spacing: -.4px }
+    .brand svg { width: 23px; color: var(--accent) }
+    nav { flex-wrap: wrap; gap: 3px }
+    nav a,.mode { padding: 6px 10px; font-size: 13px; white-space: nowrap; border-radius: 6px }
+    nav a,.choice { color: var(--ink); text-decoration: none }
+    nav a:hover,.choice:hover,.mode:hover { background: var(--selected) }
+    nav a[aria-current] { color: var(--accent); background: var(--selected); font-weight: 650 }
+    .mode { margin-left: auto; gap: 6px; background: transparent; border: 0; cursor: pointer }
+    .layout { display: grid; grid-template-columns: minmax(210px,25%) 1fr; min-height: 560px }
+    aside { padding: 22px 12px; border-right: 1px solid var(--line); background: var(--rail); min-width: 0 }
+    aside h2 { font-size: 19px; line-height: 1.25; letter-spacing: -.6px; margin: 0 8px 22px }
+    .group + .group { margin-top: 20px }
+    .group h3 { margin: 0 8px 5px; gap: 7px; color: var(--muted); font: 600 13px/1.4 Inter, "Segoe UI", Arial, sans-serif }
+    .mark { width: 24px; height: 24px; flex: none; display: inline-grid; place-items: center; border-radius: 6px; background: var(--shop-bg); color: var(--shop) }
+    .mark.atlas { border-radius: 50%; background: var(--atlas-bg); color: var(--atlas) }
+    .mark svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round }
+    .choice { display: block; position: relative; border-radius: 6px; padding: 8px 10px 8px 15px; font-size: 14px; font-weight: 580 }
+    .choice small { display: block; margin-top: 2px; font-size: 12px; font-weight: 450; color: var(--muted) }
+    .choice[aria-current] { background: var(--selected) }
+    .choice[aria-current]::before { content: ""; position: absolute; inset: 9px auto 9px 2px; width: 3px; border-radius: 3px; background: var(--accent) }
+    .mobile-picker { display: none }
+    article { min-width: 0; padding: clamp(22px,4vw,48px) clamp(18px,4vw,54px) }
+    .kicker { min-height: 24px; gap: 8px; color: var(--muted); font-size: 13px; font-weight: 550 }
+    h1 { margin: 9px 0 12px; font-size: clamp(27px,4vw,42px); line-height: 1.13; letter-spacing: -.04em; font-weight: 660 }
+    h1:focus:not(:focus-visible) { outline: none }
+    .lead { max-width: 63ch; margin: 0; color: var(--muted) }
+    .body { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 20px }
+    .body h2 { font-size: 18px; line-height: 1.3; margin: 0 0 12px; letter-spacing: -.025em }
+    .body p { max-width: 60ch; margin: 8px 0 18px }
+    .facts { margin: 0 0 16px }
+    .fact { display: grid; grid-template-columns: minmax(120px,34%) 1fr; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line) }
+    dt { color: var(--muted) }
+    dd { margin: 0; font-weight: 550 }
+    .link { display: inline-block; margin: 4px 16px 8px 0; text-underline-offset: 3px; font-weight: 600 }
+    @media(max-width: 850px) {
+      .app { margin: 0; border-radius: 0; border: 0 }
+      .bar { column-gap: 12px }
+      nav { order: 2; width: 100% }
+      .layout { grid-template-columns: 220px 1fr }
+    }
+    @media(max-width: 620px) {
+      .layout { display: block; min-height: auto }
+      .bar { gap: 5px 12px; padding: 8px 10px }
+      nav { gap: 0 }
+      nav a { padding: 6px 8px }
+      aside { padding: 12px 16px; border-right: 0; border-bottom: 1px solid var(--line) }
+      aside h2,.group { display: none }
+      .mobile-picker { display: block; width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper) }
+      article { padding: 18px 17px 26px }
+      .fact { grid-template-columns: 1fr; gap: 1px }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <header class="bar">
+    <strong class="brand">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8v4H7v4H3zm10 0h8v8h-4V7h-4zM3 13h4v4h4v4H3zm14 0h4v8h-8v-4h4z"/></svg>
+      Agent Hub
+    </strong>
+    <nav id="sections" aria-label="Основные разделы"></nav>
+    <button class="mode" id="theme" type="button"></button>
+  </header>
+  <main class="layout">
+    <aside id="rail" aria-label="Навигация раздела"></aside>
+    <article id="detail"></article>
+  </main>
+</div>
+<script>
+  // В макете все значения демонстрационные и остаются в пределах этой страницы.
+  const shop = 'Витрина';
+  const atlas = 'Atlas';
+  const projects = {
+    [shop]: '<path d="m2 6 8-4 8 4-8 4-8-4Zm1 4 7 3.5 7-3.5M3 14l7 3.5 7-3.5"/>',
+    [atlas]: '<path d="m10 2 7.5 15-7.5-4-7.5 4L10 2Z"/>',
+  };
+
+  function entry(id, title, lead, heading, facts, more = {}) {
+    return { id, title, lead, heading, facts, ...more };
+  }
+  function group(title, ...items) { return { title, items }; }
+
+  const orderTask = entry('order', 'Форма заказа', 'Qwen Code проверяет оформление заказа. Следующий шаг поручен Claude Code.',
+    'Последнее сообщение', [['Вы', 'Проверь тексты формы заказа и запусти тесты оформления покупки.'], ['Qwen Code', 'Обновил подписи полей. Проверяю оформление с доставкой и самовывозом.']],
+    { project: shop, sub: 'Выполняется', context: '#4' });
+  const searchTask = entry('search', 'Поиск по каталогу', 'После сброса фильтра курсор возвращается в поле поиска.',
+    'Результат попытки', [['Исполнитель', 'Codex'], ['Проверки', '2 из 2 пройдены'], ['Изменения', 'src/search.ts и tests/search.spec.ts']],
+    { project: shop, sub: 'Готово к проверке', context: '#3' });
+  const reportTask = entry('report', 'Отчёт по очереди', 'Claude Code уточняет состав отчёта перед следующим шагом.',
+    'Вопрос агента', [['Вопрос', 'Какие задачи включить в отчёт?'], ['Варианты ответа', 'Все или только стоящие в очереди']],
+    { project: atlas, sub: 'Ждёт ответа', context: '#1' });
+
+  const sections = {
+    inbox: { title: 'Входящие', groups: [
+      group('Ждут вашего ответа', { ...reportTask, target: '#tasks/report' }),
+      group('Готово к проверке', { ...searchTask, target: '#tasks/search' }),
+    ]},
+    tasks: { title: 'Задачи', rail: 'В работе', groups: [
+      group(shop, orderTask, searchTask), group(atlas, reportTask),
+    ]},
+    topics: { title: 'Темы Telegram', groups: [
+      group(shop, entry('order', 'Форма заказа', 'Тема связана с задачей в проекте «Витрина».',
+        'Состояние темы', [['Агент темы', 'Qwen Code'], ['Рабочий каталог', 'vitrina'], ['Последний этап', 'Выполняется задача']],
+        { project: shop, target: '#tasks/order' })),
+      group(atlas, entry('report', 'Отчёт по очереди', 'В последней карточке темы агент ждёт ответ.',
+        'Состояние темы', [['Агент темы', 'Claude Code'], ['Рабочий каталог', 'atlas'], ['Ожидание', 'Ответ пользователя']],
+        { project: atlas, target: '#tasks/report' })),
+    ]},
+    memory: { title: 'Память', rail: 'Память проекта', groups: [
+      group(shop,
+        entry('records', 'Записи', 'Решения проекта и их источники.', 'Оформление заказа',
+          [['Запись', 'Проверяем доставку и самовывоз отдельными сценариями.'], ['Источник', 'Обсуждение формы заказа']], { project: shop }),
+        entry('context', 'Пакет контекста', 'Сохранённые решения, которые агент получит перед началом задачи.',
+          'Состав пакета', [['Проект', shop], ['Запись', 'Проверка вариантов оформления заказа']], { project: shop }),
+        entry('manage', 'Управление', 'Состояние хранилища и жизненный цикл записей.',
+          'Хранилище проекта', [['Рабочий каталог', 'vitrina'], ['Активные записи', '1']], { project: shop })),
+    ]},
+    settings: { title: 'Настройки', groups: [
+      group('Подключения',
+        entry('telegram', 'Telegram и доступ', 'Бот, группа и пользователи хаба.', 'Подключение', [['Бот', 'Подключён'], ['Группа', 'Команда разработки']]),
+        entry('workspace', 'Рабочие каталоги', 'Проекты и снимки сессий на компьютере.', 'Каталоги', [['Корень проектов', '~/projects'], ['Снимки сессий', '~/agent-hub/snapshots']]),
+        entry('agents', 'Агенты', 'Исполнители, роли и параметры запуска.', 'Распределение ролей', [['Агент для новых тем', 'Claude Code'], ['Исполнитель по умолчанию', 'Codex'], ['Ревьюер по умолчанию', 'Claude Code']])),
+      group('Рабочие процессы',
+        entry('projects', 'Проекты', 'Каталоги, агенты и проверки ресурсов проектов.', 'Сохранённые проекты', [[shop, 'vitrina'], [atlas, 'atlas']]),
+        entry('actions', 'Действия', 'Именованные команды, доступные из Telegram.', 'Действия проекта', [['Проверить сборку', 'Запуск в рабочем каталоге проекта']]),
+        entry('speech', 'Голосовые сообщения', 'Распознавание голосовых задач.', 'Распознавание', [['Провайдер', 'Локальный Whisper.cpp'], ['Входные данные', 'Голосовое сообщение']])),
+      group('Приложение',
+        entry('application', 'Запуск и обновления', 'Оформление окна, запуск при входе и обновления.', 'Параметры приложения', [['Оформление', 'Системное'], ['Автозапуск', 'Выключен']]),
+        entry('diagnostics', 'Диагностика', 'Подключения, доступность агентов и журнал приложения.', 'Состояние', [['Подключение бота', 'Есть связь'], ['Каталог проектов', 'Доступен']])),
+    ]},
+  };
+
+  function projectMark(project) {
+    if (!projects[project]) return '';
+    const style = project === atlas ? ' atlas' : '';
+    return '<span class="mark' + style + '" aria-hidden="true"><svg viewBox="0 0 20 20">' +
+      projects[project] + '</svg></span>';
+  }
+
+  function render(focusHeading) {
+    const [sectionId, itemId] = location.hash.slice(1).split('/');
+    const key = Object.hasOwn(sections, sectionId) ? sectionId : 'tasks';
+    const current = sections[key];
+    const items = current.groups.flatMap(sectionGroup => sectionGroup.items);
+    const item = items.find(candidate => candidate.id === itemId) ?? items[0];
+
+    document.querySelector('#sections').innerHTML = Object.entries(sections)
+      .map(([id, section]) => '<a href="#' + id + '"' + (key === id ? ' aria-current="page"' : '') + '>' + section.title + '</a>').join('');
+
+    const list = current.groups.map(sectionGroup => {
+      const links = sectionGroup.items.map(row => {
+        const active = row.id === item.id ? ' aria-current="true"' : '';
+        return '<a class="choice" href="#' + key + '/' + row.id + '"' + active + '>' + row.title +
+          (row.sub ? '<small>' + row.sub + '</small>' : '') + '</a>';
+      });
+      return '<section class="group"><h3>' + projectMark(sectionGroup.title) + sectionGroup.title + '</h3>' + links.join('') + '</section>';
+    });
+    const options = current.groups.map(sectionGroup => '<optgroup label="' + sectionGroup.title + '">' +
+      sectionGroup.items.map(row => '<option value="' + row.id + '"' + (row.id === item.id ? ' selected' : '') + '>' + row.title + '</option>').join('') + '</optgroup>');
+    document.querySelector('#rail').innerHTML = '<h2>' + (current.rail ?? current.title) +
+      '</h2><select class="mobile-picker" aria-label="Выбор внутри раздела ' + current.title + '">' +
+      options.join('') + '</select>' + list.join('');
+    document.querySelector('.mobile-picker').onchange = event => {
+      location.hash = key + '/' + event.currentTarget.value;
+    };
+
+    const facts = item.facts.map(([name, value]) => '<div class="fact"><dt>' + name + '</dt><dd>' + value + '</dd></div>');
+    const links = [];
+    if (item.target) links.push('<a class="link" href="' + item.target + '">Перейти к задаче</a>');
+    if (key === 'tasks') links.push('<a class="link" href="active-work.html">Открыть эскиз рабочего экрана</a>');
+    document.querySelector('#detail').innerHTML = '<div class="kicker">' + projectMark(item.project) +
+      [item.project || current.title, item.context].filter(Boolean).join(' / ') + '</div><h1 tabindex="-1">' + item.title +
+      '</h1><p class="lead">' + item.lead + '</p><section class="body"><h2>' + item.heading +
+      '</h2><dl class="facts">' + facts.join('') + '</dl>' + links.join('') + '</section>';
+    if (focusHeading) document.querySelector('h1').focus({ preventScroll: true });
+  }
+
+  function theme(dark) {
+    document.documentElement.classList.toggle('dark', dark);
+    document.querySelector('#theme').textContent = dark ? 'Светлая тема' : 'Тёмная тема';
+  }
+
+  theme(matchMedia('(prefers-color-scheme: dark)').matches);
+  document.querySelector('#theme').onclick = () => theme(!document.documentElement.classList.contains('dark'));
+  addEventListener('hashchange', () => render(true));
+  render(false);
+</script>
+</body>
+</html>
