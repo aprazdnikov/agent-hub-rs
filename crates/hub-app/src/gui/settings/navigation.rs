@@ -35,6 +35,19 @@ impl Section {
         Self::Diagnostics,
     ];
 
+    pub(super) const fn icon(self) -> &'static str {
+        match self {
+            Self::Telegram => kylig_icons::PAPER_PLANE_TILT,
+            Self::Workspace => kylig_icons::FOLDERS,
+            Self::Agents => kylig_icons::ROBOT,
+            Self::Projects => kylig_icons::STACK,
+            Self::Actions => kylig_icons::TERMINAL_WINDOW,
+            Self::Speech => kylig_icons::MICROPHONE,
+            Self::Application => kylig_icons::SLIDERS_HORIZONTAL,
+            Self::Diagnostics => kylig_icons::PULSE,
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::Telegram => "Telegram и доступ",
@@ -245,7 +258,7 @@ pub fn agent_choice(ui: &mut egui::Ui, label: &str, selected: &mut BackendKind) 
 
 pub fn compact(ui: &mut egui::Ui, section: &mut Section, errors: &[FieldError]) {
     ui.horizontal_wrapped(|ui| {
-        ui.heading("Настройки");
+        crate::gui::workspace_design::heading(ui, kylig_icons::GEAR, "Настройки");
         let items = Section::ALL.map(|page| SelectItem::new(page, page.label(errors)));
         ui.add(
             Select::new(section, &items)
@@ -260,6 +273,11 @@ pub fn sidebar(ui: &mut egui::Ui, section: &mut Section, errors: &[FieldError]) 
     let group = |label, pages: &[Section]| {
         SourceSection::new(label).collapsible(false).items(pages.iter().map(|&page| {
             let item = SourceItem::new(page, page.title());
+            let item = if crate::gui::theme::workspace_design(ui.ctx()) {
+                item.icon(page.icon())
+            } else {
+                item
+            };
             let count =
                 errors.iter().filter(|error| Section::for_field(error.field) == page).count();
             if count > 0 { item.badge(count) } else { item }

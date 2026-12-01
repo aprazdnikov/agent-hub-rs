@@ -2,6 +2,7 @@
 pub mod board;
 pub mod git;
 pub mod manage;
+mod mini;
 pub(super) mod shared;
 mod shared_delivery;
 use super::{Agents, First, Hub, Target, TopicKey};

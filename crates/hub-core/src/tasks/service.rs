@@ -85,7 +85,7 @@ impl TaskService {
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.access_scope(None, access, operation)
+        self.access_scope(None, access, operation)?
     }
     pub fn access_project<T>(
         &self,
@@ -93,14 +93,23 @@ impl TaskService {
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.access_scope(Some(project), access, operation)
+        self.access_scope(Some(project), access, operation)?
     }
-    fn access_scope<T>(
+    /// Keep a typed action refusal separate from persistence failure. A refused
+    /// operation never commits its working copy, even if it mutated it first.
+    pub fn edit_project<T, E>(
+        &self,
+        project: &Path,
+        operation: impl FnOnce(&mut TaskBook) -> Result<T, E>,
+    ) -> Result<Result<T, E>, String> {
+        self.access_scope(Some(project), Access::Edit, |book, _busy| operation(book))
+    }
+    fn access_scope<T, E>(
         &self,
         project: Option<&Path>,
         access: Access,
-        operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
-    ) -> Result<T, String> {
+        operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, E>,
+    ) -> Result<Result<T, E>, String> {
         let mut state =
             self.state.lock().map_err(|_| "Сервис задач недоступен; перезапустите приложение")?;
         let busy = state.busy(project);
@@ -108,9 +117,12 @@ impl TaskService {
             return Err("Дождитесь завершения подготовки или проверки Git.".into());
         }
         let mut book = state.book.clone()?;
-        let result = operation(&mut book, busy)?;
+        let result = match operation(&mut book, busy) {
+            Ok(result) => result,
+            Err(error) => return Ok(Err(error)),
+        };
         if state.book.as_ref().is_ok_and(|previous| *previous == book) {
-            return Ok(result);
+            return Ok(Ok(result));
         }
         if access == Access::Read {
             return Err("Чтение задач не должно менять данные".into());
@@ -124,7 +136,7 @@ impl TaskService {
             return Err(error);
         }
         state.book = Ok(book);
-        Ok(result)
+        Ok(Ok(result))
     }
     pub fn recover(&self) -> Result<(), String> {
         self.access(Access::Internal, |book, _| {

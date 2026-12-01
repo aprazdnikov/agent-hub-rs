@@ -9,6 +9,7 @@ mod status;
 mod theme;
 mod topics;
 pub mod tray;
+mod workspace_design;
 
 pub use settings::home_or_root;
 pub use theme::configure as configure_theme;

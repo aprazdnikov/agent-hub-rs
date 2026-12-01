@@ -95,62 +95,156 @@ pub struct HubApp {
 }
 
 impl HubApp {
+    fn navigate(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        if self.tab == Tab::Tasks
+            && tab == Tab::Memory
+            && let Some(project) = self.tasks.current_project()
+        {
+            self.memory.open_project(project.to_owned());
+        }
+        self.tasks.leave_review();
+        self.tab = tab;
+    }
+
+    fn theme_controls(ui: &mut egui::Ui, compact: bool) {
+        let (icon, label, next) = if ui.visuals().dark_mode {
+            (kylig_icons::SUN, "Светлая тема", egui::Theme::Light)
+        } else {
+            (kylig_icons::MOON, "Тёмная тема", egui::Theme::Dark)
+        };
+        let toggle = if compact {
+            ui.add(IconButton::new(icon, label))
+        } else {
+            ui.add(Button::new(label).icon(icon).ghost())
+        };
+        if toggle.clicked() {
+            ui.ctx().set_theme(next);
+        }
+        if ui.ctx().options(|options| options.theme_preference != egui::ThemePreference::System)
+            && ui.link("Как в системе").clicked()
+        {
+            ui.ctx().set_theme(egui::ThemePreference::System);
+        }
+    }
+
+    fn sections(&mut self, ui: &mut egui::Ui, count: usize, ribbon: bool) {
+        let attention = format!("Входящие · {count}");
+        let sections = [
+            (Tab::Attention, attention.as_str(), kylig_icons::TRAY),
+            (Tab::Tasks, "Задачи", kylig_icons::CHECK_SQUARE),
+            (Tab::Topics, "Темы Telegram", kylig_icons::CHATS),
+            (Tab::Memory, "Память", kylig_icons::DATABASE),
+            (Tab::Settings, "Настройки", kylig_icons::GEAR),
+        ];
+        if ribbon {
+            let mut selected =
+                sections.iter().position(|(tab, _, _)| *tab == self.tab).unwrap_or_default();
+            if kylig_ui::Tabs::new(&mut selected, sections.map(|(_, label, _)| label))
+                .id_salt("workspace-navigation")
+                .variant(kylig_ui::TabsVariant::Underline)
+                .icons(sections.map(|(_, _, glyph)| Some(glyph)))
+                .show(ui)
+                .changed()
+                && let Some((tab, _, _)) = sections.get(selected)
+            {
+                self.navigate(*tab);
+            }
+        } else {
+            let compact = ui.available_width() < 645.0;
+            ui.horizontal_wrapped(|ui| {
+                if compact {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
+                    let mut font = egui::TextStyle::Button.resolve(ui.style());
+                    font.size = font.size.min(13.0);
+                    ui.style_mut().text_styles.insert(egui::TextStyle::Button, font);
+                }
+                for (tab, label, icon) in sections {
+                    if theme::nav_chip(ui, self.tab == tab, label, icon).clicked() {
+                        self.navigate(tab);
+                    }
+                }
+            });
+        }
+    }
+
     fn navigation(&mut self, ui: &mut egui::Ui, count: usize) {
-        let compact = ui.available_width() < 645.0;
+        let workspace = theme::workspace_design(ui.ctx());
+        let width = ui.available_width();
+        let same_row = workspace && width >= 920.0;
         ui.horizontal_wrapped(|ui| {
+            if workspace {
+                ui.add(
+                    kylig_icons::Icon::new(kylig_icons::SQUARES_FOUR)
+                        .size(25.0)
+                        .color(ui.visuals().hyperlink_color),
+                );
+            }
             ui.label(
                 egui::RichText::new("Agent Hub")
                     .strong()
                     .size(20.0)
                     .color(ui.visuals().hyperlink_color),
             );
-            let (icon, label, next) = if ui.visuals().dark_mode {
-                (kylig_icons::SUN, "Светлая тема", egui::Theme::Light)
-            } else {
-                (kylig_icons::MOON, "Тёмная тема", egui::Theme::Dark)
-            };
-            let toggle = if compact {
-                ui.add(IconButton::new(icon, label))
-            } else {
-                ui.add(Button::new(label).icon(icon).ghost())
-            };
-            if toggle.clicked() {
-                ui.ctx().set_theme(next);
+            if same_row {
+                ui.separator();
+                self.sections(ui, count, true);
             }
-            if ui.ctx().options(|options| options.theme_preference != egui::ThemePreference::System)
-                && ui.link("Как в системе").clicked()
-            {
-                ui.ctx().set_theme(egui::ThemePreference::System);
+            if workspace {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    Self::theme_controls(ui, width < 1040.0);
+                });
+            } else {
+                Self::theme_controls(ui, width < 645.0);
             }
         });
-        ui.add_space(6.0);
-        let attention = format!("Входящие · {count}");
-        ui.horizontal_wrapped(|ui| {
-            if compact {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
-                let mut font = egui::TextStyle::Button.resolve(ui.style());
-                font.size = font.size.min(13.0);
-                ui.style_mut().text_styles.insert(egui::TextStyle::Button, font);
-            }
-            for (tab, label, icon) in [
-                (Tab::Attention, attention.as_str(), kylig_icons::TRAY),
-                (Tab::Tasks, "Задачи", kylig_icons::CHECK_SQUARE),
-                (Tab::Topics, "Темы Telegram", kylig_icons::CHATS),
-                (Tab::Memory, "Память", kylig_icons::DATABASE),
-                (Tab::Settings, "Настройки", kylig_icons::GEAR),
-            ] {
-                if theme::nav_chip(ui, self.tab == tab, label, icon).clicked() && self.tab != tab {
-                    if self.tab == Tab::Tasks
-                        && tab == Tab::Memory
-                        && let Some(project) = self.tasks.current_project()
-                    {
-                        self.memory.open_project(project.to_owned());
-                    }
-                    self.tasks.leave_review();
-                    self.tab = tab;
-                }
-            }
-        });
+        if !same_row {
+            ui.add_space(if workspace { 3.0 } else { 6.0 });
+            self.sections(ui, count, workspace && width >= 630.0);
+        }
+    }
+
+    fn window_header(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) -> egui::Margin {
+        let (side, header_y, content_y, gap) = if theme::workspace_design(ui.ctx()) {
+            (14, 5, 10, 0)
+        } else if ui.available_width() < 650.0 {
+            (16, 8, 14, 12)
+        } else {
+            (32, 12, 20, 12)
+        };
+        egui::Panel::top("tabs")
+            .frame(egui::Frame::new().fill(ui.visuals().extreme_bg_color)
+                .inner_margin(egui::Margin { bottom: gap, ..egui::Margin::ZERO }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                egui::Frame::new().fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(side, header_y))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.navigation(ui, super::tasks::attention_count(snapshot));
+                        if self.saving() {
+                            let message = if snapshot.save_status == SaveStatus::Delayed {
+                                "Сохранение задерживается. Повтор недоступен; при выходе результат может остаться неизвестным."
+                            } else {
+                                "Сохранение выполняется; при выходе результат может остаться неизвестным."
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(ProgressRing::indeterminate().size(18.0));
+                                ui.label(message);
+                            });
+                        }
+                        if let Some(notice) = &snapshot.notice {
+                            ui.colored_label(ui.visuals().error_fg_color, notice);
+                        }
+                        if self.tab != Tab::Settings || !self.form.application_open() {
+                            self.update_banner(ui, active(snapshot));
+                        }
+                    });
+                ui.separator();
+            });
+        egui::Margin::symmetric(side, content_y)
     }
 
     #[must_use]
@@ -354,7 +448,8 @@ impl HubApp {
     fn settings(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, send: &mut impl FnMut(Command)) {
         if self.form.diagnostics_open() && self.diagnostic_page == DiagnosticPage::Log {
             ui.horizontal_wrapped(|ui| {
-                if ui.link("‹ Диагностика").clicked() {
+                if crate::gui::workspace_design::back(ui, "Диагностика", "‹ Диагностика").clicked()
+                {
                     self.diagnostic_page = DiagnosticPage::Status;
                 }
                 ui.heading("Журнал");
@@ -548,48 +643,16 @@ impl eframe::App for HubApp {
                 save_sent = true;
             }
         };
-        let count = super::tasks::attention_count(&snapshot);
         self.memory
             .set_workspace_root(super::tasks::configured_project_root(&snapshot, &self.home));
         if self.tasks.take_inbox_return() && self.tab == Tab::Tasks {
             self.tab = Tab::Attention;
             send(Command::RefreshTaskIndex);
         }
-        let compact = ui.available_width() < 650.0;
-        let side_margin = if compact { 16 } else { 32 };
-        egui::Panel::top("tabs")
-            .frame(egui::Frame::new()
-                .fill(ui.visuals().extreme_bg_color)
-                .inner_margin(egui::Margin { bottom: 12, ..egui::Margin::ZERO }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(egui::Margin::symmetric(side_margin, if compact { 8 } else { 12 }))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                self.navigation(ui, count);
-                if self.saving() {
-                    let message = if snapshot.save_status == SaveStatus::Delayed {
-                        "Сохранение задерживается. Повтор недоступен; при выходе результат может остаться неизвестным."
-                    } else {
-                        "Сохранение выполняется; при выходе результат может остаться неизвестным."
-                    };
-                    ui.horizontal_wrapped(|ui| { ui.add(ProgressRing::indeterminate().size(18.0)); ui.label(message); });
-                }
-                if let Some(notice) = &snapshot.notice {
-                    ui.colored_label(ui.visuals().error_fg_color, notice);
-                }
-                if self.tab != Tab::Settings || !self.form.application_open() {
-                    self.update_banner(ui, active(&snapshot));
-                }
-                    });
-                ui.separator();
-            });
+        let margin = self.window_header(ui, &snapshot);
         self.confirm_tray_quit(ui);
         self.confirm_restart(ui, active(&snapshot));
         self.confirm_pending_exit(ui);
-        let margin = egui::Margin::symmetric(side_margin, if compact { 14 } else { 20 });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(margin))
             .show(ui, |ui| {
@@ -700,17 +763,26 @@ mod tests {
         assert!(commands.contains(&egui::ViewportCommand::Focus));
     }
 
-    #[test]
-    fn narrow_desktop_navigation_keeps_all_sections_in_one_row_and_opens_memory() {
+    #[rstest::rstest]
+    #[case(theme::Design::Classic, 608.0)]
+    #[case(theme::Design::Kylig, 420.0)]
+    #[case(theme::Design::Kylig, 608.0)]
+    #[case(theme::Design::Kylig, 780.0)]
+    #[case(theme::Design::Kylig, 960.0)]
+    fn desktop_navigation_keeps_sections_visible_and_opens_memory(
+        #[case] design: theme::Design,
+        #[case] width: f32,
+    ) {
         let mut app = app();
         let ctx = egui::Context::default();
         theme::configure(&ctx);
+        theme::set_design(&ctx, design);
         let mut draw = |events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(608.0, 480.0),
+                        egui::vec2(width, 480.0),
                     )),
                     events,
                     ..Default::default()
@@ -748,8 +820,11 @@ mod tests {
         };
         let labels = draw(Vec::new());
         assert_eq!(labels.len(), 5);
+        assert!(labels.iter().all(|(_, center)| center.x >= 0.0 && center.x < width));
         let pos = labels.iter().find(|(text, _)| text == "Память").unwrap().1;
-        assert!(labels.iter().all(|(_, center)| (center.y - pos.y).abs() < 1.0));
+        if width >= 600.0 {
+            assert!(labels.iter().all(|(_, center)| (center.y - pos.y).abs() < 1.0));
+        }
         draw(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             draw(vec![egui::Event::PointerButton {

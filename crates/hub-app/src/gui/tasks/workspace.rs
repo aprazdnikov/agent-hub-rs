@@ -470,11 +470,21 @@ impl TasksView {
             .projects()
             .find(|(path, _)| *path == task.project)
             .map_or(folder.as_ref(), |(_, name)| name);
-        ui.small(format!("{name}  /  #{}", task.id)).on_hover_text(format!(
-            "{} · редакция {}",
-            task.project.display(),
-            task.revision
-        ));
+        let hover = format!("{} · редакция {}", task.project.display(), task.revision);
+        if crate::gui::theme::workspace_design(ui.ctx()) {
+            ui.horizontal(|ui| {
+                crate::gui::workspace_design::project_mark(ui, &task.project);
+                ui.strong(name).on_hover_text(&hover);
+                ui.add(
+                    kylig_icons::Icon::new(kylig_icons::CARET_RIGHT)
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.small(format!("#{}", task.id)).on_hover_text(hover);
+            });
+        } else {
+            ui.small(format!("{name}  /  #{}", task.id)).on_hover_text(hover);
+        }
     }
 
     fn chat(

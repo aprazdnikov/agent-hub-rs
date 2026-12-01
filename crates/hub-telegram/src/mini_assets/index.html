@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Задачи · Agent Hub</title>
+  <link rel="stylesheet" href="/kylig-theme.css">
+  <link rel="stylesheet" href="/kylig-icons.css">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i class="ki ki-kanban"></i></span>
+        Agent Hub <span class="alpha">Альфа</span>
+      </div>
+      <span class="connection" id="connection" role="status" data-state="connecting"><i class="ki ki-circle-notch" aria-hidden="true"></i> Подключение</span>
+    </header>
+
+    <div class="page">
+      <div class="toolbar">
+        <h1 id="board-title" tabindex="-1">Задачи</h1>
+        <button id="back" class="ghost" type="button" hidden><i class="ki ki-caret-left" aria-hidden="true"></i> Все задачи</button>
+        <button id="refresh" class="ghost" type="button" hidden><i class="ki ki-arrows-clockwise" aria-hidden="true"></i> Обновить</button>
+      </div>
+      <p class="notice" id="notice" role="status" hidden></p>
+      <noscript>Чтобы открыть панель задач, включите JavaScript в Telegram.</noscript>
+
+      <section id="overview" aria-labelledby="board-title">
+        <label id="filter-label" class="filter-label" hidden>Проект
+          <span class="select-wrap"><i class="ki ki-folders" aria-hidden="true"></i>
+            <select id="project" aria-label="Фильтр по проекту"></select>
+            <i class="ki ki-caret-down" aria-hidden="true"></i>
+          </span>
+        </label>
+        <div id="groups"></div>
+      </section>
+
+      <article id="detail" hidden aria-labelledby="task-title">
+        <div class="sheet task-heading">
+          <div class="crumb"><span id="project-icon" class="project-icon" aria-hidden="true"></span><span id="project-name"></span></div>
+          <h1 id="task-title" tabindex="-1">Задача</h1>
+          <p id="metadata" class="metadata"></p>
+          <a id="topic" class="topic" rel="noreferrer" hidden><i class="ki ki-chat-circle-dots" aria-hidden="true"></i> Открыть тему в Telegram <i class="ki ki-arrow-square-out" aria-hidden="true"></i></a>
+          <details id="prompt-section" hidden>
+            <summary><i class="ki ki-caret-right" aria-hidden="true"></i> Постановка задачи</summary>
+            <p id="prompt" class="prose"></p>
+          </details>
+        </div>
+
+        <section id="result-section" class="sheet" hidden>
+          <h2><i class="ki ki-list-checks" aria-hidden="true"></i> Последний результат</h2>
+          <p id="result" class="prose"></p>
+        </section>
+
+        <form id="message-form" class="sheet" hidden>
+          <label for="message"><i class="ki ki-pencil-simple" aria-hidden="true"></i> Следующий шаг</label>
+          <textarea id="message" rows="3" placeholder="Напишите поручение агенту" required></textarea>
+          <p id="draft-note" class="hint" hidden></p>
+          <button type="submit" class="primary" id="send"><i class="ki ki-list-plus" aria-hidden="true"></i> Поставить в очередь</button>
+        </form>
+
+        <section id="queue-section" class="sheet" hidden>
+          <h2><i class="ki ki-queue" aria-hidden="true"></i> В очереди <span id="queue-count" class="count"></span></h2>
+          <ol id="messages"></ol>
+        </section>
+
+        <form id="agent-form" class="sheet" hidden>
+          <label for="agent"><i class="ki ki-robot" aria-hidden="true"></i> Исполнитель следующего шага</label>
+          <div class="agent-controls">
+            <span class="select-wrap">
+              <select id="agent"></select>
+              <i class="ki ki-caret-down" aria-hidden="true"></i>
+            </span>
+            <button type="submit" id="assign"><i class="ki ki-arrows-left-right" aria-hidden="true"></i> Назначить</button>
+          </div>
+        </form>
+      </article>
+    </div>
+  </main>
+</body>
+</html>

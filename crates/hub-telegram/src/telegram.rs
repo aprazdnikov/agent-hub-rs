@@ -376,7 +376,7 @@ fn markup(keyboard: Vec<Vec<Button>>) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(keyboard.into_iter().map(|row| {
         row.into_iter()
             .map(|button| {
-                if button.data.starts_with("https://t.me/c/")
+                if (button.data.starts_with("https://t.me/c/") || is_mini_app_link(&button.data))
                     && let Ok(url) = button.data.parse()
                 {
                     InlineKeyboardButton::url(button.text, url)
@@ -386,6 +386,18 @@ fn markup(keyboard: Vec<Vec<Button>>) -> InlineKeyboardMarkup {
             })
             .collect::<Vec<_>>()
     }))
+}
+
+fn is_mini_app_link(data: &str) -> bool {
+    let Some((bot, route)) =
+        data.strip_prefix("https://t.me/").and_then(|path| path.split_once("?startapp="))
+    else {
+        return false;
+    };
+    !bot.is_empty()
+        && bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !route.is_empty()
+        && route.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn thread(key: TopicKey) -> tg::ThreadId {

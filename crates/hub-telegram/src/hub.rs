@@ -122,6 +122,13 @@ pub struct TopicView {
 }
 
 pub enum HubMessage {
+    MiniApp {
+        owner: UserId,
+        chat: ChatId,
+        start_param: String,
+        op: crate::mini_data::Operation,
+        reply: oneshot::Sender<Result<crate::mini_data::DataReply, crate::mini_data::Error>>,
+    },
     SharedTasks {
         project: PathBuf,
         request: tasks::Request,
@@ -215,6 +222,7 @@ struct Polled {
 }
 
 pub struct HubSetup<A> {
+    pub mini_app: watch::Receiver<Option<(std::num::NonZeroU16, crate::mini_http::PanelLinks)>>,
     pub execution: Option<Arc<dyn crate::execution::Control>>,
     pub memory_control: Option<Arc<dyn crate::memory::MemoryControl>>,
     pub transcriber: Arc<dyn crate::transcription::Transcriber>,
@@ -286,6 +294,7 @@ struct Hub<A> {
     agents: Arc<A>,
     sender: Sender,
     registries: Shared,
+    mini_app: watch::Receiver<Option<(std::num::NonZeroU16, crate::mini_http::PanelLinks)>>,
     settings: watch::Receiver<Arc<Settings>>,
     topics: Topics,
     store: Box<dyn TopicStore>,
@@ -323,6 +332,7 @@ struct Hub<A> {
 #[must_use]
 pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
     let HubSetup {
+        mini_app,
         execution,
         memory_control,
         tasks,
@@ -353,6 +363,7 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
         let _ = tasks.recover();
     }
     let hub = Hub {
+        mini_app,
         telegram_identity,
         bot_id,
         execution,
@@ -562,6 +573,9 @@ impl<A: Agents> Hub<A> {
     fn handle(&mut self, message: HubMessage) {
         self.memory.refresh(&self.settings.borrow(), &self.topics);
         match message {
+            HubMessage::MiniApp { owner, chat, start_param, op, reply } => {
+                let _ = reply.send(self.mini_app(owner, chat, &start_param, op));
+            }
             HubMessage::SharedTasks { project, request, reply } => {
                 let _ = reply.send(self.shared_task(&project, request, None));
             }
@@ -2525,6 +2539,7 @@ mod tests {
         }
     }
     struct World {
+        mini_app: watch::Sender<Option<(std::num::NonZeroU16, crate::mini_http::PanelLinks)>>,
         execution: Option<Arc<dyn crate::execution::Control>>,
         handle: HubHandle,
         messenger: Arc<FakeMessenger>,
@@ -2551,6 +2566,7 @@ mod tests {
                 )));
             }
             self.handle = spawn(HubSetup {
+                mini_app: self.mini_app.subscribe(),
                 execution: self.execution.clone(),
                 tasks: self.tasks.clone(),
                 memory_control: None,
@@ -2629,7 +2645,9 @@ mod tests {
         let transcriber = Arc::new(TestTranscriber::default());
         let git = Arc::new(TestGit::default());
         let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(store.clone())));
+        let (mini_app, mini_links) = watch::channel(None);
         let handle = spawn(HubSetup {
+            mini_app: mini_links,
             execution: None,
             tasks: tasks.clone(),
             memory_control: None,
@@ -2654,6 +2672,7 @@ mod tests {
             bot: "agent_hub_bot".to_owned(),
         });
         World {
+            mini_app,
             execution: None,
             handle,
             messenger,

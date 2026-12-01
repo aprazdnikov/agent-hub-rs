@@ -252,6 +252,7 @@ pub struct Task {
     pub git: Option<git::Preparation>,
     pub queue: Option<queue::Entry>,
     pub messages: Vec<messages::Message>,
+    message_receipts: Vec<messages::Receipt>,
     pub isolated: bool,
     pub memory: Option<bool>,
 }
@@ -270,6 +271,7 @@ impl Serialize for Task {
                 + usize::from(self.git.is_some())
                 + usize::from(self.queue.is_some())
                 + usize::from(!self.messages.is_empty())
+                + usize::from(!self.message_receipts.is_empty())
                 + usize::from(self.isolated)
                 + usize::from(self.memory.is_some()),
         )?;
@@ -297,6 +299,9 @@ impl Serialize for Task {
         }
         if !self.messages.is_empty() {
             fields.serialize_field("messages", &self.messages)?;
+        }
+        if !self.message_receipts.is_empty() {
+            fields.serialize_field("message_receipts", &self.message_receipts)?;
         }
         if let Some(memory) = self.memory {
             fields.serialize_field("memory", &memory)?;
@@ -331,6 +336,8 @@ struct StoredTask {
     #[serde(default)]
     messages: Vec<messages::Message>,
     #[serde(default)]
+    message_receipts: Vec<messages::Receipt>,
+    #[serde(default)]
     isolated: bool,
     #[serde(default)]
     memory: Option<bool>,
@@ -361,6 +368,7 @@ impl From<StoredTask> for Task {
             git: raw.git,
             queue: raw.queue,
             messages: raw.messages,
+            message_receipts: raw.message_receipts,
             isolated: raw.isolated,
             memory: raw.memory,
         }
@@ -750,6 +758,7 @@ impl TaskBook {
             git: None,
             queue: None,
             messages: Vec::new(),
+            message_receipts: Vec::new(),
             isolated: false,
             memory: None,
         });

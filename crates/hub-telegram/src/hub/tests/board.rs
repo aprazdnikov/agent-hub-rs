@@ -66,6 +66,68 @@ async fn select(world: &World, board: MessageId, chat: ChatId, label: &str) {
 }
 
 #[tokio::test]
+async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
+    use crate::mini_http::{PanelLinks, serve, tests::init_data};
+    use reqwest::StatusCode;
+
+    let (world, execution, task) = shared_world().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let port = std::num::NonZeroU16::new(address.port()).unwrap();
+    world.settings.send_modify(|s| Arc::make_mut(s).mini_app_port = Some(port));
+    let settings = world.settings.borrow().clone();
+    let root = workspace_root(&settings.workspace_root).unwrap();
+    let links = PanelLinks::new(&settings.telegram.token, KEY.chat, &root);
+    world.mini_app.send_replace(Some((port, links.clone())));
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(serve(
+        listener,
+        world.settings.subscribe(),
+        links,
+        world.handle.mailbox.clone(),
+        stop.clone(),
+    ));
+
+    let board = open(&world, KEY.chat).await;
+    let launch = button(&world, board, "мини-приложение").await;
+    let route = launch.strip_prefix("https://t.me/agent_hub_bot?startapp=").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let signed = init_data(settings.telegram.token.expose(), 1, route, now);
+    let auth = format!("tma {signed}");
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/api/tasks/{}", task.id);
+    let response = client.get(&url).header("Authorization", &auth).send().await.unwrap();
+    let detail: serde_json::Value =
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(detail["can_queue"], true);
+    let body = serde_json::json!({
+        "revision": detail["revision"], "rules_revision": detail["rules_revision"],
+        "text": "Проверь документацию", "request_id": uuid::Uuid::new_v4(),
+    })
+    .to_string();
+    let submit = || {
+        client
+            .post(format!("{url}/messages"))
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+    };
+    assert_eq!(submit().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(submit().await.unwrap().status(), StatusCode::OK);
+    let visible = task_op(&world, KEY, tasks::Request::Get(task.id)).await.unwrap();
+    let queued = &visible.first().unwrap().messages;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued.first().unwrap().text, "Проверь документацию");
+    assert_eq!(execution.launches.load(Ordering::SeqCst), 1);
+
+    world.settings.send_modify(|s| Arc::make_mut(s).mini_app_port = None);
+    assert_eq!(submit().await.unwrap().status(), StatusCode::FORBIDDEN);
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn general_lists_projects_and_binds_an_existing_topic_without_starting() {
     let (world, execution, active) = shared_world().await;
     let project = workspace_root(&world.root.path().join("project")).unwrap();

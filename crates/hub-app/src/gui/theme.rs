@@ -9,6 +9,26 @@ mod layout;
 pub(super) use layout::{dialog, remaining_height, workspace_panes};
 mod palette;
 pub use palette::configure;
+pub(super) use palette::workspace_design;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Design {
+    #[default]
+    Classic,
+    Kylig,
+}
+
+pub(super) fn set_design(ctx: &egui::Context, design: Design) {
+    palette::workspace_appearance(ctx, design == Design::Kylig);
+}
+
+pub(super) fn workspace_color(ui: &egui::Ui, name: &str) -> egui::Color32 {
+    palette::kylig::sheet()
+        .mode(ui.ctx().theme())
+        .color(name)
+        .unwrap_or(ui.visuals().hyperlink_color)
+}
 
 #[cfg(test)]
 use egui::Theme;
@@ -54,8 +74,11 @@ pub(super) enum Tone {
     Neutral,
 }
 
-/// warning bg `58,49,32` / fg `229,192,123` in dark, `251,240,220` / `138,90,0` in light.
 pub(super) fn warning(ui: &egui::Ui) -> (Color32, Color32) {
+    if workspace_design(ui.ctx()) {
+        let fg = ui.visuals().warn_fg_color;
+        return (ui.visuals().faint_bg_color.lerp_to_gamma(fg, 0.1), fg);
+    }
     if ui.visuals().dark_mode {
         (Color32::from_rgb(58, 49, 32), Color32::from_rgb(229, 192, 123))
     } else {
@@ -63,8 +86,10 @@ pub(super) fn warning(ui: &egui::Ui) -> (Color32, Color32) {
     }
 }
 
-/// review ring `229,192,123` in dark, `183,121,31` in light.
 pub(super) fn review_color(ui: &egui::Ui) -> Color32 {
+    if workspace_design(ui.ctx()) {
+        return ui.visuals().warn_fg_color;
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(229, 192, 123)
     } else {
@@ -78,6 +103,10 @@ pub(super) fn tone_colors(ui: &egui::Ui, tone: Tone) -> (Color32, Color32) {
     match tone {
         Tone::Accent => (visuals.selection.bg_fill, visuals.hyperlink_color),
         Tone::Warning => warning(ui),
+        Tone::Error if workspace_design(ui.ctx()) => {
+            let fg = visuals.error_fg_color;
+            (visuals.faint_bg_color.lerp_to_gamma(fg, 0.1), fg)
+        }
         Tone::Error => (
             visuals.extreme_bg_color,
             if visuals.dark_mode {
@@ -106,6 +135,18 @@ pub(super) fn chip(ui: &mut egui::Ui, tone: Tone, text: &str) -> egui::Response 
 const CHIP_MARGIN: egui::Margin = egui::Margin::symmetric(9, 2);
 
 pub(super) fn card(ui: &egui::Ui) -> kylig_ui::Card {
+    if workspace_design(ui.ctx()) {
+        let sheet = palette::kylig::sheet().mode(ui.ctx().theme());
+        return kylig_ui::Card::new()
+            .options(kylig_ui::CardOptions {
+                fill: Some(ui.visuals().faint_bg_color),
+                border: sheet.color("border"),
+                shadow: sheet.elevation(1),
+                lifted: sheet.elevation(2),
+                ..Default::default()
+            })
+            .width(ui.available_width());
+    }
     kylig_ui::Card::new()
         .options(kylig_ui::CardOptions {
             radius: 10.0,
@@ -122,6 +163,8 @@ pub(super) fn bubble(ui: &egui::Ui, user: bool) -> egui::Frame {
     let radius = egui::CornerRadius::same(15);
     let (corners, fill) = if user {
         (egui::CornerRadius { se: 3, ..radius }, ui.visuals().selection.bg_fill)
+    } else if workspace_design(ui.ctx()) {
+        (egui::CornerRadius { sw: 3, ..radius }, ui.visuals().faint_bg_color)
     } else {
         (egui::CornerRadius { sw: 3, ..radius }, ui.visuals().panel_fill)
     };

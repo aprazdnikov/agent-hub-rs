@@ -1,6 +1,8 @@
 //! Starts the real bot: checks the workspace, topics and agent CLI, connects to Telegram,
 //! then runs the hub and the update listener.
 
+mod mini_app;
+
 use crate::notifications::Notifications;
 use futures::future::join_all;
 use hub_codex::backend::{ProbeError, probe_auth};
@@ -364,8 +366,11 @@ impl Connector for TelegramConnector {
             if let Err(error) = telegram::synchronize_commands(&bot, &current.telegram).await {
                 tracing::warn!(%error, "command menu not synchronized; bot will keep running");
             }
+            let (panel, mini_links) = watch::channel(None);
+            let mobile_settings = settings.clone();
             let HubHandle { mailbox, views, registries: _registries, task } =
                 hub::spawn(HubSetup {
+                    mini_app: mini_links,
                     execution,
                     tasks,
                     memory_control,
@@ -392,6 +397,8 @@ impl Connector for TelegramConnector {
                     bot: username.clone(),
                 });
             let listener = telegram::listen(bot, current.telegram.clone(), mailbox.clone());
+            let mobile =
+                mini_app::start(mobile_settings, current.telegram.clone(), panel, mailbox.clone());
             let hub = mailbox.clone();
             Ok(Started {
                 username,
@@ -399,7 +406,7 @@ impl Connector for TelegramConnector {
                 agents,
                 mailbox,
                 views,
-                stop: Box::new(move || Box::pin(shutdown(hub, listener, task))),
+                stop: Box::new(move || Box::pin(shutdown(hub, listener, task, mobile))),
             })
         })
     }
@@ -434,7 +441,13 @@ impl hub_telegram::actions::ActionRunner for LocalActionRunner {
 }
 
 /// Sessions first, so they can still post «⏹ Остановлено»; then the update listener.
-async fn shutdown(hub: mpsc::Sender<HubMessage>, listener: Listener, task: JoinHandle<()>) {
+async fn shutdown(
+    hub: mpsc::Sender<HubMessage>,
+    listener: Listener,
+    task: JoinHandle<()>,
+    mobile: impl Future<Output = ()>,
+) {
+    mobile.await;
     let (done, stopped) = oneshot::channel();
     if hub.send(HubMessage::Shutdown(done)).await.is_ok() {
         // An error means the hub already exited, which is what we wait for anyway.

@@ -6,6 +6,49 @@ use super::{
     text,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const MAX_RECEIPTS: usize = 64;
+
+/// Digests of a caller-scoped request ID and its immutable payload. Keep these
+/// separately from the editable message so retries also work after consumption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    #[serde(with = "hex")]
+    key: [u8; 32],
+    #[serde(with = "hex")]
+    payload: [u8; 32],
+}
+
+pub struct Submission {
+    pub revision: u64,
+    pub rules_revision: u64,
+    pub text: String,
+    /// Topic and its actual backend at submission. A task may already have
+    /// been reassigned while the originating forum topic still uses its old agent.
+    pub origin: Option<(Origin, crate::domain::BackendKind)>,
+    /// Opaque request ID scoped to the authenticated caller.
+    pub request_key: [u8; 32],
+}
+impl Submission {
+    fn receipt(&self) -> Receipt {
+        let payload = Sha256::new()
+            .chain_update(self.revision.to_be_bytes())
+            .chain_update(self.rules_revision.to_be_bytes())
+            .chain_update(self.text.as_bytes())
+            .finalize()
+            .into();
+        Receipt { key: self.request_key, payload }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SubmitError {
+    Missing,
+    Conflict,
+    Invalid,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +85,10 @@ impl Task {
     }
 
     pub(super) fn valid_messages(&self) -> bool {
-        self.messages.len() + self.runs.len() <= 32
+        let mut keys = std::collections::BTreeSet::new();
+        self.message_receipts.len() <= MAX_RECEIPTS
+            && self.message_receipts.iter().all(|receipt| keys.insert(&receipt.key))
+            && self.messages.len() + self.runs.len() <= 32
             && self.messages.iter().all(|m| text(&m.text, MAX_PROMPT))
             && (!self.chat_scheduled()
                 || (!self.messages.is_empty()
@@ -72,11 +118,54 @@ impl Task {
 }
 
 impl TaskBook {
+    /// Append to a running attempt exactly once within the receipt window.
+    /// Revision checks continue to prevent duplicate writes after eviction.
+    pub fn submit_message(&mut self, id: u64, input: Submission) -> Result<(), SubmitError> {
+        let task = self.get(id).map_err(|_| SubmitError::Missing)?;
+        let receipt = input.receipt();
+        if let Some(prior) = task.message_receipts.iter().find(|r| r.key == receipt.key) {
+            return if prior == &receipt { Ok(()) } else { Err(SubmitError::Conflict) };
+        }
+        if !task.active()
+            || task.revision != input.revision
+            || self.rules(&task.project).revision != input.rules_revision
+        {
+            return Err(SubmitError::Conflict);
+        }
+        self.change_messages_from(
+            id,
+            input.revision,
+            Change::Add {
+                text: input.text,
+                rules_revision: input.rules_revision,
+                origin: input.origin.map(|(origin, _)| origin),
+            },
+            input.origin.map(|(_, backend)| backend),
+        )
+        .map_err(|_| SubmitError::Invalid)?;
+        let receipts = &mut self.get_mut(id).map_err(|_| SubmitError::Missing)?.message_receipts;
+        if receipts.len() == MAX_RECEIPTS {
+            receipts.remove(0);
+        }
+        receipts.push(receipt);
+        Ok(())
+    }
+
     pub fn change_messages(
         &mut self,
         id: u64,
         revision: u64,
         change: Change,
+    ) -> Result<(), String> {
+        self.change_messages_from(id, revision, change, None)
+    }
+
+    fn change_messages_from(
+        &mut self,
+        id: u64,
+        revision: u64,
+        change: Change,
+        topic_backend: Option<crate::domain::BackendKind>,
     ) -> Result<(), String> {
         let task = self.get(id)?;
         if task.revision != revision {
@@ -116,8 +205,9 @@ impl TaskBook {
                 if task.runs.len() + task.messages.len() >= 32 {
                     return Err("Исчерпан лимит 32 попыток задачи с учётом очереди.".into());
                 }
-                let origin_backend =
-                    origin.and_then(|_| crate::domain::BackendKind::parse(&task.backend));
+                let origin_backend = origin.and_then(|_| {
+                    topic_backend.or_else(|| crate::domain::BackendKind::parse(&task.backend))
+                });
                 task.messages.push(Message { text: value, rules_revision, origin, origin_backend });
             }
             Change::Edit { index, text: value } => {

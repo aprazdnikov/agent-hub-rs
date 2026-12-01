@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -479,6 +480,7 @@ impl Default for AgentRoles {
 /// Parsed settings. `workspace_root` is absolute; whether it exists is checked by the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    pub mini_app_port: Option<NonZeroU16>,
     pub memory: MemorySettings,
     pub speech: SpeechSettings,
     pub progress_mode: ProgressMode,
@@ -706,6 +708,7 @@ impl PiDraft {
 /// The settings form as typed by the user.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Draft {
+    pub mini_app_port: Option<NonZeroU16>,
     pub memory: MemorySettings,
     pub speech: SpeechDraft,
     pub progress_mode: ProgressMode,
@@ -735,6 +738,7 @@ pub struct Draft {
 impl Default for Draft {
     fn default() -> Self {
         Self {
+            mini_app_port: None,
             memory: MemorySettings::default(),
             speech: SpeechDraft::default(),
             progress_mode: ProgressMode::default(),
@@ -766,6 +770,7 @@ impl Default for Draft {
 impl fmt::Debug for Draft {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            mini_app_port,
             memory,
             speech,
             progress_mode,
@@ -792,6 +797,7 @@ impl fmt::Debug for Draft {
             updates,
         } = self;
         f.debug_struct("Draft")
+            .field("mini_app_port", mini_app_port)
             .field("memory", memory)
             .field("speech", speech)
             .field("progress_mode", progress_mode)
@@ -955,6 +961,7 @@ impl Draft {
             return Err(errors);
         };
         Ok(Settings {
+            mini_app_port: self.mini_app_port,
             memory: self.memory,
             speech,
             progress_mode: self.progress_mode,
@@ -984,6 +991,7 @@ impl Draft {
     #[must_use]
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
+            mini_app_port: settings.mini_app_port,
             memory: settings.memory,
             speech: SpeechDraft::from(&settings.speech),
             progress_mode: settings.progress_mode,
@@ -1254,6 +1262,8 @@ pub struct SettingsFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_app_port: Option<NonZeroU16>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub progress: ProgressMode,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1406,6 +1416,7 @@ impl SettingsFile {
             actions: settings.actions.iter().map(Action::to_draft).collect(),
             projects: settings.projects.iter().map(Project::to_draft).collect(),
             telegram: TelegramFile {
+                mini_app_port: settings.mini_app_port,
                 progress: settings.progress_mode,
                 chat: settings.telegram.configured().then_some(settings.telegram.chat.0),
                 users: settings.telegram.users.iter().map(|user| user.0).collect(),
@@ -1480,6 +1491,7 @@ impl SettingsFile {
         let roles = self.agents.roles()?;
         let defaults = Draft::default();
         Ok(Draft {
+            mini_app_port: self.telegram.mini_app_port,
             memory: self.memory,
             speech: self.speech.to_draft(speech_key),
             progress_mode: self.telegram.progress,
@@ -1643,6 +1655,29 @@ mod tests {
 
     fn home() -> PathBuf {
         PathBuf::from(if cfg!(windows) { r"C:\Users\me" } else { "/home/me" })
+    }
+
+    #[test]
+    fn mini_app_port_roundtrips_only_when_enabled() {
+        let value = draft();
+        let encoded = |settings: &Settings| {
+            toml::to_string(&SettingsFile::from_settings(settings, &home())).unwrap()
+        };
+        let before = encoded(&value.parse(&home()).unwrap());
+        assert!(!before.contains("mini_app_port"));
+        let raw = before.replace("[telegram]", "[telegram]\nmini_app_port = 8787");
+        let file: SettingsFile = toml::from_str(&raw).unwrap();
+        let keys = Keys {
+            token: value.token,
+            api_key: String::new(),
+            qwen_key: String::new(),
+            speech_key: String::new(),
+        };
+        let settings = file.to_draft(keys).unwrap().parse(&home()).unwrap();
+        assert!(
+            encoded(&Draft::from_settings(&settings).parse(&home()).unwrap())
+                .contains("mini_app_port = 8787")
+        );
     }
 
     #[test]

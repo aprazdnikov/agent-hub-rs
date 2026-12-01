@@ -1,13 +1,28 @@
-//! Window zoom is independent of bot configuration and multiplies the system DPI.
+//! Window design and zoom are local preferences, independent of bot configuration.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use super::theme::{self, Design};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
 pub struct Scale(u16);
+
+impl TryFrom<u16> for Scale {
+    type Error = &'static str;
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::new(value).ok_or("Масштаб должен быть от 75 до 150 с шагом 5")
+    }
+}
+
+impl From<Scale> for u16 {
+    fn from(scale: Scale) -> Self {
+        scale.0
+    }
+}
 
 impl Default for Scale {
     fn default() -> Self {
@@ -32,10 +47,28 @@ impl Scale {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        #[derive(Deserialize)]
-        struct File {
-            scale: u16,
-        }
+        Preferences::load(path).map(|p| p.scale)
+    }
+
+    pub fn save(self, path: &Path) -> std::io::Result<()> {
+        let current = Preferences::load(path).unwrap_or_default();
+        Preferences { scale: self, ..current }.save(path)
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Preferences {
+    scale: Scale,
+    #[serde(default, skip_serializing_if = "is_default")]
+    design: Design,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl Preferences {
+    fn load(path: &Path) -> Result<Self, String> {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -50,23 +83,28 @@ impl Scale {
         if text.len() > 4096 {
             return Err(format!("Файл {} слишком велик", path.display()));
         }
-        let parsed: File = toml::from_str(&text)
-            .map_err(|error| format!("Некорректный файл {}: {error}", path.display()))?;
-        Self::new(parsed.scale).ok_or_else(|| format!("Некорректный масштаб в {}", path.display()))
+        toml::from_str(&text)
+            .map_err(|error| format!("Некорректный файл {}: {error}", path.display()))
     }
 
-    pub fn save(self, path: &Path) -> std::io::Result<()> {
-        #[derive(Serialize)]
-        struct File {
-            scale: u16,
-        }
-        let text = toml::to_string(&File { scale: self.0 }).map_err(std::io::Error::other)?;
+    fn save(self, path: &Path) -> std::io::Result<()> {
+        let text = toml::to_string(&self).map_err(std::io::Error::other)?;
         crate::atomic::write_atomic(path, text.as_bytes())
     }
 }
 
+pub fn apply_saved(ctx: &egui::Context, path: &Path) {
+    let prefs = Preferences::load(path).unwrap_or_else(|error| {
+        tracing::warn!(%error, "UI preferences unavailable; using defaults");
+        Preferences::default()
+    });
+    prefs.scale.apply(ctx);
+    theme::set_design(ctx, prefs.design);
+}
+
 #[derive(Default)]
 pub struct Control {
+    design: Design,
     path: Option<PathBuf>,
     saved: Scale,
     draft: Scale,
@@ -77,11 +115,49 @@ pub struct Control {
 impl Control {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        let (saved, warning) = match Scale::load(&path) {
+        let (prefs, warning) = match Preferences::load(&path) {
             Ok(saved) => (saved, None),
-            Err(error) => (Scale::default(), Some(error)),
+            Err(error) => (Preferences::default(), Some(error)),
         };
-        Self { path: Some(path), saved, draft: saved, error: None, warning }
+        Self {
+            path: Some(path),
+            saved: prefs.scale,
+            draft: prefs.scale,
+            design: prefs.design,
+            error: None,
+            warning,
+        }
+    }
+
+    pub fn show_design(&mut self, ui: &mut egui::Ui) {
+        ui.label("Дизайн приложения");
+        let mut selected = self.design;
+        kylig_ui::Segmented::new(
+            &mut selected,
+            [(Design::Classic, "Классический"), (Design::Kylig, "Kylig · новый")],
+        )
+        .id_salt("interface-design-version")
+        .show(ui);
+        if selected != self.design {
+            let result = self
+                .path
+                .as_ref()
+                .ok_or_else(|| "Не указан путь к настройкам оформления".to_owned())
+                .and_then(|path| {
+                    Preferences { scale: self.saved, design: selected }
+                        .save(path)
+                        .map_err(|error| format!("Не удалось сохранить дизайн: {error}"))
+                });
+            match result {
+                Ok(()) => {
+                    self.design = selected;
+                    self.error = None;
+                    self.warning = None;
+                    theme::set_design(ui.ctx(), selected);
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -108,7 +184,11 @@ impl Control {
                 )
                 .clicked()
             {
-                match self.path.as_ref().map(|path| self.draft.save(path)) {
+                match self
+                    .path
+                    .as_ref()
+                    .map(|path| Preferences { scale: self.draft, design: self.design }.save(path))
+                {
                     Some(Ok(())) => {
                         self.saved = self.draft;
                         self.error = None;
@@ -193,7 +273,10 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                egui::CentralPanel::default().show(ui, |ui| control.show(ui));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    control.show_design(ui);
+                    control.show(ui);
+                });
             },
         );
         output.textures_delta.clear();
@@ -227,6 +310,35 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn existing_user_can_switch_design_restart_and_return_to_classic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.toml");
+        std::fs::write(&path, "scale = 125\n").unwrap();
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        ctx.set_theme(egui::Theme::Dark);
+        apply_saved(&ctx, &path);
+        assert!(!theme::workspace_design(&ctx));
+        let classic = ctx.style_of(egui::Theme::Dark);
+        let mut control = Control::new(path.clone());
+        control.draft = Scale::new(95).unwrap();
+        click(&ctx, &mut control, "Kylig · новый");
+        assert!(theme::workspace_design(&ctx));
+        assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark);
+        assert_eq!(control.draft.percent(), 95);
+        assert_eq!(Preferences::load(&path).unwrap().scale.percent(), 125);
+        assert_ne!(ctx.style_of(egui::Theme::Dark).visuals.panel_fill, classic.visuals.panel_fill);
+        let restarted = egui::Context::default();
+        theme::configure(&restarted);
+        apply_saved(&restarted, &path);
+        assert!(theme::workspace_design(&restarted));
+        click(&ctx, &mut control, "Классический");
+        assert_eq!(ctx.style_of(egui::Theme::Dark), classic);
+        assert!(!theme::workspace_design(&ctx));
+        assert!(!std::fs::read_to_string(path).unwrap().contains("design"));
     }
 
     #[test]

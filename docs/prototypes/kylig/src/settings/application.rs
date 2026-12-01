@@ -114,10 +114,25 @@ impl Application {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, updates: &mut bool) {
-        self.poll(ui);
+    fn appearance(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.strong("Оформление");
+            ui.label("Стиль интерфейса");
+            let before = crate::palette::workspace_design(ui.ctx());
+            let mut workspace = before;
+            kylig_ui::Segmented::new(
+                &mut workspace,
+                [(false, "Классический"), (true, "Kylig · новый")],
+            )
+            .show(ui);
+            if before != workspace {
+                crate::palette::workspace_appearance(ui.ctx(), workspace);
+                #[cfg(target_arch = "wasm32")]
+                if let Some(store) = crate::design_storage() {
+                    let _ = store
+                        .set_item(crate::DESIGN_KEY, if workspace { "kylig" } else { "classic" });
+                }
+            }
             ui.weak(if ui.visuals().dark_mode {
                 "Тёмная тема"
             } else {
@@ -135,6 +150,11 @@ impl Application {
                 ui.ctx().set_zoom_factor(1.0);
             }
         });
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, updates: &mut bool) {
+        self.poll(ui);
+        self.appearance(ui);
         ui.add_enabled_ui(!self.wait.busy(), |ui| {
             card(ui, |ui| {
                 ui.strong("Автозапуск приложения");

@@ -106,11 +106,7 @@
   function mark(project) {
     const badge = el('span', null, 'mark' + (project === 'Atlas' ? ' atlas' : ''));
     badge.setAttribute('aria-hidden', 'true');
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg'); svg.setAttribute('viewBox', '0 0 20 20');
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', project === 'Atlas' ? 'm10 2 7.5 15-7.5-4-7.5 4L10 2Z' : 'm2 6 8-4 8 4-8 4-8-4Zm1 4 7 3.5 7-3.5M3 14l7 3.5 7-3.5');
-    svg.append(path); badge.append(svg); return badge;
+    badge.append(glyph(project === 'Atlas' ? 'compass' : project === 'Витрина' ? 'stack' : 'folder-simple')); return badge;
   }
   function startAttempt(task) {
     const active = [...tasks.values()].filter(t => t !== task && ['running', 'waiting'].includes(t.status));
@@ -163,7 +159,9 @@
         const path = t.status === 'review' ? t.id + '/result/summary' : t.id;
         const row = link(t.title, path, 'choice');
         if (route[0] === t.id) row.setAttribute('aria-current', 'true');
-        row.append(el('small', t.current + ' · ' + labels[t.status])); section.append(row);
+        const state = el('small');
+        state.append(glyph(({running:'play-circle', waiting:'chat-circle-dots', review:'check-square', queued:'clock'})[t.status]), ' ' + t.current + ' · ' + labels[t.status]);
+        row.append(state); section.append(row);
         options.push([path, project + ' / ' + t.title]);
       }
       rail.append(section);
@@ -314,7 +312,7 @@
         chip.prepend(image);
       }
       if (remove) {
-        const x = button('×', () => remove(index), 'tw-quiet');
+        const x = button('', () => remove(index), 'tw-quiet'); x.append(glyph('trash'));
         x.setAttribute('aria-label', 'Убрать ' + file.name); chip.append(x);
       } else {
         const a = el('a', 'Скачать', 'tw-quiet');
@@ -329,7 +327,7 @@
     const controls = stack('tw-attachments'), selected = stack();
     const error = el('small'); error.setAttribute('role','status');
     const picker = el('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
-    const pick = button('📎 Прикрепить файлы', () => picker.click());
+    const pick = button('Прикрепить файлы', () => picker.click()); pick.prepend(glyph('paperclip'));
     pick.setAttribute('aria-label', 'Прикрепить файлы');
     function update() {
       selected.replaceChildren(fileList(t.attachments, index => {t.attachments.splice(index, 1); update();}));
@@ -389,7 +387,7 @@
           start = index + needle.length; index = folded.indexOf(needle, start);
         }
         text.append(body.slice(start));
-        const meta = stack('tw-meta'), copy = button('⧉', async () => {
+        const meta = stack('tw-meta'), copy = button('', async () => {
           try { await navigator.clipboard.writeText(body); copy.textContent = 'Скопировано'; }
           catch {
             const range = document.createRange(); range.selectNodeContents(text);
@@ -397,12 +395,15 @@
             copy.textContent = 'Выделено для копирования';
           }
         }, 'tw-quiet');
+        copy.append(glyph('copy'));
         copy.setAttribute('aria-label', 'Скопировать сообщение'); copy.title = 'Скопировать сообщение';
-        meta.append(el('strong', author));
+        const authorName = el('strong', author, 'tw-author');
+        if (author !== 'Вы') authorName.prepend(glyph('robot'));
+        meta.append(authorName);
         if (body) meta.append(copy);
         m.append(meta);
         for (const quote of quotes) {
-          m.append(button('↩ К источнику цитаты', () => {
+          m.append(button('К источнику цитаты', () => {
             const source = messages.querySelector('[data-message-index="' + quote.index + '"]');
             if (source) {source.scrollIntoView({block: 'nearest'}); source.tabIndex = -1; source.focus({preventScroll:true});}
           }, 'tw-quiet'));

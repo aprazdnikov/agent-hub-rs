@@ -131,7 +131,7 @@ fn run() -> anyhow::Result<()> {
         options,
         Box::new(move |creation| {
             hub_app::gui::configure_theme(&creation.egui_ctx);
-            apply_ui_scale(&creation.egui_ctx, &ui_settings);
+            hub_app::gui::scale::apply_saved(&creation.egui_ctx, &ui_settings);
             #[cfg(target_os = "linux")]
             hub_app::gui::follow_system_theme(&core, creation.egui_ctx.clone());
             let context = creation.egui_ctx.clone();
@@ -242,14 +242,6 @@ fn window_options() -> eframe::NativeOptions {
             .with_icon(Arc::new(window_icon())),
         ..eframe::NativeOptions::default()
     }
-}
-
-fn apply_ui_scale(ctx: &egui::Context, path: &std::path::Path) {
-    let scale = hub_app::gui::scale::Scale::load(path).unwrap_or_else(|error| {
-        tracing::warn!(%error, "UI scale not loaded; using 100%");
-        hub_app::gui::scale::Scale::default()
-    });
-    scale.apply(ctx);
 }
 
 fn spawn_updater(

@@ -205,14 +205,15 @@ impl TopicsView {
         }
         let selected = snapshot.topics.iter().find(|topic| Some(topic.key) == self.selected);
         if let Some(topic) = selected {
-            if ui.link("‹ Все темы").clicked() {
+            if crate::gui::workspace_design::back(ui, "Все темы", "‹ Все темы").clicked()
+            {
                 self.selected = None;
             }
-            ui.heading(name(topic));
+            crate::gui::workspace_design::heading(ui, kylig_icons::CHAT_CIRCLE_DOTS, &name(topic));
             ui.weak(subtitle(topic));
         } else {
             self.selected = None;
-            ui.heading("Темы Telegram");
+            crate::gui::workspace_design::heading(ui, kylig_icons::CHATS, "Темы Telegram");
             ui.weak("Групповые обсуждения, привязанные проекты и агентские сессии.");
         }
         ui.add_space(12.0);
@@ -294,8 +295,11 @@ impl TopicsView {
                 .width(ui.available_width().min(360.0)),
         );
         ui.horizontal_wrapped(|ui| {
+            let workspace = theme::workspace_design(ui.ctx());
+            let sync = Button::new("Синхронизировать").primary();
+            let filters = Button::new("Фильтры");
             if ui
-                .add(Button::new("Синхронизировать").primary())
+                .add(if workspace { sync.icon(kylig_icons::ARROWS_CLOCKWISE) } else { sync })
                 .on_hover_text("Проверить темы в Telegram и убрать удалённые там")
                 .clicked()
             {
@@ -303,7 +307,14 @@ impl TopicsView {
                 self.start(ui, Pending::Sync(received));
                 send(Command::SyncTopics { reply });
             }
-            if ui.add(Button::new("Фильтры")).clicked() {
+            if ui
+                .add(if workspace {
+                    filters.icon(kylig_icons::SLIDERS_HORIZONTAL)
+                } else {
+                    filters
+                })
+                .clicked()
+            {
                 self.filters_open = !self.filters_open;
             }
             if self.filter != TopicFilter::default()

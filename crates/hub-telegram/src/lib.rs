@@ -8,6 +8,8 @@ pub mod inbound;
 mod limits;
 mod menu;
 pub mod messenger;
+pub mod mini_data;
+pub mod mini_http;
 pub mod paths;
 pub mod press;
 mod progress;

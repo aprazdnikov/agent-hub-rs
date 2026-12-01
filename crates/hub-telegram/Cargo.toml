@@ -10,6 +10,10 @@ publish.workspace = true
 jiff.workspace = true
 dunce.workspace = true
 futures.workspace = true
+hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 hub-agent.workspace = true
 hub-claude.workspace = true
 hub-codex.workspace = true
@@ -20,19 +24,20 @@ hub-pi.workspace = true
 hub-core.workspace = true
 hub-memory.workspace = true
 reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 teloxide.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+url.workspace = true
+uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 rstest.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 

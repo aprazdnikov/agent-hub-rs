@@ -4,19 +4,28 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Agent Hub · эскиз разделов</title>
+  <link rel="stylesheet" href="../../crates/hub-telegram/src/mini_assets/kylig-theme.css">
+  <link rel="stylesheet" href="../../crates/hub-telegram/src/mini_assets/kylig-icons.css">
   <style>
     * { box-sizing: border-box }
     :root {
       color-scheme: light;
-      --paper: #fff; --base: #f3f5f3; --rail: #edf1ee; --ink: #182c24;
-      --muted: #53665c; --line: #d3dcd4; --accent: #174d3d; --selected: #dfece4;
+      --paper: #fff; --base: #f8f9f7; --rail: #f8f9f7; --ink: #1c2521;
+      --muted: #54645c; --line: #d5ddd7; --accent: #0d644f; --selected: #dceee5;
       --shop: #70477d; --shop-bg: #e9dfed; --atlas: #315c72; --atlas-bg: #d5e5ee;
     }
     :root.dark {
       color-scheme: dark;
-      --paper: #1c2522; --base: #17201c; --rail: #202d27; --ink: #edf3ed;
-      --muted: #a3b6a8; --line: #39483e; --accent: #a0dbbe; --selected: #31483b;
+      --paper: #1f2522; --base: #171b19; --rail: #171b19; --ink: #e6ece7;
+      --muted: #a9b9af; --line: #414e46; --accent: #8edab9; --selected: #2b4437;
       --shop: #e4bedf; --shop-bg: #463c4d; --atlas: #b9daef; --atlas-bg: #354751;
+    }
+    :root[data-design=kylig] {
+      --paper:var(--ky-surface); --base:var(--ky-background); --rail:var(--ky-card);
+      --ink:var(--ky-text); --muted:var(--ky-muted); --line:var(--ky-border);
+      --accent:var(--ky-accent); --selected:var(--ky-selection);
+      --shop:var(--ky-spark); --shop-bg:color-mix(in srgb,var(--ky-spark) 12%,var(--ky-card));
+      --atlas:var(--ky-ice); --atlas-bg:color-mix(in srgb,var(--ky-ice) 14%,var(--ky-card));
     }
     body { margin: 0; background: var(--base); color: var(--ink); font: 15px/1.5 Inter, "Segoe UI", Arial, sans-serif }
     button,select { color: inherit; font: inherit }
@@ -120,13 +129,39 @@
       .theme-options { gap: 0 }
       .inbox-filter { margin: 4px 0 }
     }
+    [data-design=kylig] body, [data-design=kylig] .group h3 { font-family: var(--ky-font) }
+    [data-design=kylig] h1 { font-size:clamp(24px, 2.5vw, 32px); font-weight:600; letter-spacing:-.035em }
+    [data-design=kylig] .bar { background:var(--ky-card) }
+    [data-design=kylig] nav a { border-radius:999px; padding:6px 12px }
+    [data-design=kylig] .btn { border-radius:8px; background:var(--ky-raised) }
+    [data-design=kylig] .btn:not(:disabled):hover { background:var(--ky-raised-hover); border-color:var(--ky-accent) }
+    [data-design=kylig] .btn.primary { color:var(--ky-on-accent); background:var(--ky-accent) }
+    [data-design=kylig] .btn.primary:not(:disabled):hover { background:var(--ky-accent-hover) }
+    [data-design=kylig] .panel { border-radius:12px; background:var(--ky-card) }
+    [data-design=kylig] .tw-message.own { background:var(--ky-selection) }
+    [data-design=kylig] .tabs .btn[aria-current] { background:var(--ky-selection); color:var(--ky-text) }
+    [data-design=kylig] nav .nav-count { border-radius:8px; padding:0 6px; background:var(--ky-selection); color:var(--ky-accent) }
+    [data-design=kylig] nav .nav-count::before { content:none }
+    .brand > .ki { font-size:23px; color:var(--accent) }
+    nav a, .preview-back { display:inline-flex; align-items:center; gap:5px }
+    .ki { vertical-align:middle }
+    .tw-meta .tw-author { display:inline-flex; gap:5px; align-items:center }
+    .tw-meta .tw-author .ki { font-size:15px; color:var(--accent) }
+    [data-design=kylig] .tw-disclosure > summary { color:var(--ky-ice) }
+    [data-design=kylig] :is(button,input,select,textarea):focus-visible { outline:2px solid var(--ky-accent); outline-offset:2px }
+
+    .mark .ki, nav .ki, .btn .ki, .mode .ki { font-size:17px }
+    .preview-segment { display:inline-flex; flex-wrap:wrap; gap:3px; padding:3px; margin-block:4px 12px; border:1px solid var(--line); border-radius:9px; background:var(--base) }
+    .preview-segment button { cursor:pointer; padding:5px 12px; border:0; border-radius:6px; background:transparent }
+    .preview-segment [aria-pressed=true] { color:var(--accent); background:var(--selected); font-weight:600 }
+    @media(max-width:620px) { [data-design=kylig] nav a { padding:5px 8px } }
   </style>
 </head>
 <body>
 <div class="app">
   <header class="bar">
     <strong class="brand">
-      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8v4H7v4H3zm10 0h8v8h-4V7h-4zM3 13h4v4h4v4H3zm14 0h4v8h-8v-4h4z"/></svg>
+      <span class="ki ki-app-window" aria-hidden="true"></span>
       Agent Hub
     </strong>
     <nav id="sections" aria-label="Основные разделы"></nav>
@@ -160,10 +195,17 @@
   const rail = document.getElementById('rail');
   const detail = document.getElementById('detail');
   const nav = document.getElementById('sections');
+  function glyph(name) {
+    const icon = document.createElement('span');
+    icon.className = 'ki ki-' + name;
+    icon.setAttribute('aria-hidden', 'true');
+    return icon;
+  }
+  const sectionIcons = {inbox:'tray', tasks:'check-square', topics:'chats', memory:'database', settings:'gear'};
   for (const [id, [label]] of pages) {
     const link = document.createElement('a');
     link.href = '#' + id;
-    link.textContent = label;
+    link.append(glyph(sectionIcons[id]), label);
     if (id === 'inbox') {
       const count = document.createElement('span');
       count.className = 'nav-count';
@@ -198,17 +240,31 @@
   }
 
   const preference = matchMedia('(prefers-color-scheme: dark)');
-  let overrideTheme = null;
+  function preferenceValue(key, value) {
+    const item = 'agent-hub:prototype:' + key;
+    try {
+      if (value === undefined) return localStorage.getItem(item);
+      if (value === null) localStorage.removeItem(item);
+      else localStorage.setItem(item, value);
+    } catch { /* The design remains usable with browser storage disabled. */ }
+  }
+  document.documentElement.dataset.design = preferenceValue('appearance') === 'classic' ? 'classic' : 'kylig';
+  function setPreviewDesign(value) {
+    document.documentElement.dataset.design = value;
+    preferenceValue('appearance', value);
+  }
+  let overrideTheme = preferenceValue('color-mode');
   const theme = document.getElementById('theme');
   const followSystem = document.getElementById('system-theme');
   function paintTheme() {
-    const dark = overrideTheme ?? preference.matches;
+    const dark = overrideTheme === 'dark' || (!overrideTheme && preference.matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     document.documentElement.classList.toggle('dark', dark);
-    theme.textContent = dark ? 'Светлая тема' : 'Тёмная тема';
+    theme.replaceChildren(glyph(dark ? 'sun' : 'moon'), dark ? 'Светлая тема' : 'Тёмная тема');
     followSystem.hidden = overrideTheme === null;
   }
-  theme.onclick = () => { overrideTheme = !document.documentElement.classList.contains('dark'); paintTheme(); };
-  followSystem.onclick = () => { overrideTheme = null; paintTheme(); };
+  theme.onclick = () => { overrideTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; preferenceValue('color-mode', overrideTheme); paintTheme(); };
+  followSystem.onclick = () => { overrideTheme = null; preferenceValue('color-mode', null); paintTheme(); };
   preference.addEventListener('change', paintTheme);
   addEventListener('hashchange', () => render(true));
   addEventListener('preview-attention-changed', updateCount);

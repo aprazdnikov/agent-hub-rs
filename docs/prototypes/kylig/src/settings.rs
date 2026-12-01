@@ -201,6 +201,8 @@ impl Speech {
 struct Draft {
     telegram: Telegram,
     progress: &'static str,
+    mini_app: bool,
+    mini_app_port: u16,
     workspace: String,
     snapshots: String,
     agents: agents::Agents,
@@ -214,6 +216,8 @@ impl Default for Draft {
         Self {
             telegram: Telegram::fixture(),
             progress: "Компактный",
+            mini_app: false,
+            mini_app_port: 8787,
             workspace: "~/Projects".into(),
             snapshots: "~/.agent-hub".into(),
             agents: agents::Agents::default(),
@@ -502,6 +506,19 @@ impl Settings {
                         &mut self.draft.progress,
                         &["Компактный", "Подробный"],
                     );
+                    ui.add(
+                        kylig_ui::Switch::new(&mut self.draft.mini_app)
+                            .label("Мини-приложение Telegram · альфа"),
+                    );
+                    if self.draft.mini_app {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Локальный порт");
+                            ui.add(
+                                egui::DragValue::new(&mut self.draft.mini_app_port)
+                                    .range(1..=u16::MAX),
+                            );
+                        });
+                    }
                     if self.draft.telegram.local() && action(ui, "Подставить демоданные Telegram")
                     {
                         self.draft.telegram = Telegram::fixture();

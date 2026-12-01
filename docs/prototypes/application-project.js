@@ -41,8 +41,9 @@
     title.tabIndex = -1;
     return title;
   }
-  function link(text, href, className = 'btn') {
+  function link(text, href, className = 'btn', icon) {
     const a = node('a', className, text);
+    if (icon) a.prepend(glyph(icon));
     a.href = href;
     return a;
   }
@@ -162,7 +163,7 @@
       const mode = pick('Память темы', strings(['Как в настройках', 'Включена', 'Выключена']), topic.memory, value => {
         topic.memory = value; setMessage('Параметр памяти сохранён для следующего запуска.');
       });
-      detail.replaceChildren(link('‹ Все темы', '#topics', 'link'), node('div', 'kicker', projects[topic.project] + ' / #' + topic.number),
+      detail.replaceChildren(link('Все темы', '#topics', 'link preview-back', 'caret-left'), node('div', 'kicker', projects[topic.project] + ' / #' + topic.number),
         heading(topic.name), node('p', 'lead', topic.agent + ' · ' + topic.state),
         panel('Параметры и прогресс', facts([['Последний этап', topic.stage], ['Последняя активность', topic.progress], ['Каталог проекта', directories[topic.project]], ['Сессия', topic.session || 'Ещё не создана']]),
           field('Память темы', mode), actions(link('Открыть задачу', '#tasks/' + topic.id), link('Память проекта', '#memory/records/' + topic.project))),
@@ -276,7 +277,7 @@
   function revisionView(db, project, item, revision, update) {
     const section = panel(item.title);
     const confirmSlot = node('div');
-    section.append(link('‹ Все записи', mpath('records', project), 'link'),
+    section.append(link('Все записи', mpath('records', project), 'link preview-back', 'caret-left'),
       facts([['Ключ', item.key], ['Категория', item.kind], ['Статус', item.status]]),
       field('История ревизий', pick('История ревизий', item.revisions.map(r => [String(r.number), 'Ревизия ' + r.number]),
         String(revision.number), value => { location.hash = mpath('records', project, item.key, value); })),

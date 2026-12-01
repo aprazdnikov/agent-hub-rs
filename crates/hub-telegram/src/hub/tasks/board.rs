@@ -144,7 +144,7 @@ fn task_state(task: &Task, live: Option<&crate::execution::Live>) -> (u8, &'stat
         (4, task.status.label())
     }
 }
-fn visible(task: &Task, root: &AbsolutePath) -> bool {
+pub(super) fn visible(task: &Task, root: &AbsolutePath) -> bool {
     !task.archived
         && matches!(task.status, TaskStatus::Planned | TaskStatus::NeedsReview)
         && task.project.starts_with(root.as_path())
@@ -174,6 +174,29 @@ impl<A: Agents> Hub<A> {
             && owner
                 .thread
                 .is_none_or(|thread| !self.topic_unavailable(TopicKey { chat: owner.chat, thread }))
+    }
+
+    fn mini_links(&self, root: &AbsolutePath) -> Option<crate::mini_http::PanelLinks> {
+        let current = self.settings.borrow();
+        let panel = self.mini_app.borrow();
+        let (port, links) = panel.as_ref()?;
+        (Some(*port) == current.mini_app_port
+            && links.matches(&current.telegram.token, current.telegram.chat, root))
+        .then(|| links.clone())
+    }
+
+    pub(super) fn mini_app_root(
+        &self,
+        user: UserId,
+        chat: ChatId,
+        start_param: &str,
+    ) -> Option<AbsolutePath> {
+        let owner = Owner { user, chat, thread: None };
+        if !self.board_allowed(owner) {
+            return None;
+        }
+        let root = self.root().ok()?;
+        (self.mini_links(&root)?.start_param(user) == start_param).then_some(root)
     }
 
     pub(in crate::hub) fn board_command(&mut self, inbound: &Inbound) -> bool {
@@ -301,6 +324,13 @@ impl<A: Agents> Hub<A> {
             menu.button("Далее ›", Action::Page(page + 1));
         }
         menu.button("Обновить", Action::Page(page));
+        if let Some(links) = self.mini_links(&root) {
+            menu.link("Открыть мини-приложение · α", links.launch_link(&self.bot, owner.user));
+        } else if self.settings.borrow().mini_app_port.is_some() {
+            menu.card.text.push_str(
+                "\n\nМини-приложение недоступно. Проверьте порт в настройках хаба и журнал.",
+            );
+        }
         Ok(menu)
     }
 

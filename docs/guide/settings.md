@@ -29,6 +29,10 @@
 В Linux тема считывается через [XDG Desktop Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html);
 автоматическое переключение требует поддержки портала окружением рабочего стола.
 
+В сборке с новым дизайном откройте **Настройки → Запуск и обновления → Оформление → Дизайн приложения**. **Классический** установлен по умолчанию, в том числе после обновления с 1.3.2. **Kylig · новый** включает новое оформление всех пяти разделов. Выбор сохраняется сразу в `ui.toml`. Можно переключиться обратно во время работы над задачей. Светлая и тёмная темы и масштаб доступны в обоих вариантах. [Галерея Kylig](https://tulios.github.io/kylig/)
+
+![Дизайн Kylig в рабочем окне. Слева активные задачи двух проектов и каталог, справа чат с результатом и кнопкой вложения.](images/desktop-kylig.png)
+
 В разделе **«Запуск и обновления → Масштаб интерфейса»** можно выбрать от 75 до 150%
 с шагом 5% относительно системного масштаба. Изменение сразу показывается в окне;
 кнопки «Сохранить масштаб» и «Отменить масштаб» действуют отдельно от остальных
@@ -168,7 +172,7 @@ Linux-композитор может ограничивать сворачив�
 | Что | Windows | macOS | Linux |
 |---|---|---|---|
 | Настройки (`settings.toml`) | `%APPDATA%\agent-hub\config\` | `~/Library/Application Support/agent-hub/` | `~/.config/agent-hub/` |
-| Масштаб интерфейса (`ui.toml`) | рядом с `settings.toml` | рядом с `settings.toml` | рядом с `settings.toml` |
+| Дизайн и масштаб интерфейса (`ui.toml`) | рядом с `settings.toml` | рядом с `settings.toml` | рядом с `settings.toml` |
 | Токен бота, ключи OpenAI, Qwen и распознавания аудио | Диспетчер учётных данных | Связка ключей | Secret Service (GNOME Keyring, KWallet) |
 | Привязки тем (`topics.json`) | `%APPDATA%\agent-hub\data\` | `~/Library/Application Support/agent-hub/` | `~/.local/share/agent-hub/` |
 | Названия тем (`topics.titles.json`) | `%APPDATA%\agent-hub\data\` | `~/Library/Application Support/agent-hub/` | `~/.local/share/agent-hub/` |

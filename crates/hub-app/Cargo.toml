@@ -32,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 jiff.workspace = true
 keyring.workspace = true
 kylig-icons.workspace = true
+kylig-style.workspace = true
 kylig-ui.workspace = true
 # Share the zbus 5 desktop connection stack with the tray and system theme.
 notify-rust = "~4.18.2"

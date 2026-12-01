@@ -35,10 +35,25 @@ pub struct Prototype {
     tray: Tray,
 }
 
+#[cfg(target_arch = "wasm32")]
+const DESIGN_KEY: &str = "agent-hub:prototype:appearance";
+
+#[cfg(target_arch = "wasm32")]
+fn design_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
 impl Prototype {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         palette::configure(&cc.egui_ctx);
+        #[cfg(target_arch = "wasm32")]
+        let workspace =
+            design_storage().and_then(|store| store.get_item(DESIGN_KEY).ok().flatten()).as_deref()
+                != Some("classic");
+        #[cfg(not(target_arch = "wasm32"))]
+        let workspace = true;
+        palette::workspace_appearance(&cc.egui_ctx, workspace);
         Self::default()
     }
 

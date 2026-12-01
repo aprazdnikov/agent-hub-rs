@@ -33,6 +33,97 @@ fn dispatch(book: &mut TaskBook) {
 }
 
 #[test]
+fn retry_recognizes_the_durable_receipt_after_the_follow_up_has_run() {
+    use hub_core::tasks::messages::{Submission, SubmitError};
+    let mut book = running();
+    let revision = book.get(1).unwrap().revision;
+    let request = |key, text: &str| Submission {
+        revision,
+        rules_revision: 0,
+        text: text.into(),
+        origin: None,
+        request_key: [key; 32],
+    };
+    book.submit_message(1, request(1, "Следом")).unwrap();
+    let mut book = reopen(&book);
+    let accepted = book.clone();
+    book.submit_message(1, request(1, "Следом")).unwrap();
+    assert_eq!(book.submit_message(1, request(1, "Замена")), Err(SubmitError::Conflict));
+    assert_eq!(book.submit_message(1, request(2, "Следом")), Err(SubmitError::Conflict));
+    assert_eq!(book, accepted);
+    finish(&mut book, RunState::Completed);
+    dispatch(&mut book);
+    finish(&mut book, RunState::Completed);
+    let mut book = reopen(&book);
+    book.submit_message(1, request(1, "Следом")).unwrap();
+    assert_eq!(book.get(1).unwrap().runs.len(), 2);
+    assert!(book.get(1).unwrap().messages.is_empty());
+}
+
+#[test]
+fn stale_project_rules_do_not_consume_a_request_id() {
+    use hub_core::tasks::messages::{Submission, SubmitError};
+    let mut book = running();
+    let project = book.get(1).unwrap().project.clone();
+    book.set_rules(project, 0, true, "Обновлённые правила").unwrap();
+    let revision = book.get(1).unwrap().revision;
+    let request = |rules_revision| Submission {
+        revision,
+        rules_revision,
+        text: "Продолжай".into(),
+        origin: None,
+        request_key: [1; 32],
+    };
+    assert_eq!(book.submit_message(1, request(0)), Err(SubmitError::Conflict));
+    book.submit_message(1, request(1)).unwrap();
+    assert_eq!(book.get(1).unwrap().messages.len(), 1);
+}
+
+#[test]
+fn retry_after_receipt_eviction_cannot_restore_an_intentionally_removed_message() {
+    use hub_core::tasks::messages::{Submission, SubmitError};
+    let mut book = running();
+    let first = book.get(1).unwrap().revision;
+    let request = |key, revision| Submission {
+        request_key: [key; 32],
+        revision,
+        rules_revision: 0,
+        text: "Дальше".into(),
+        origin: None,
+    };
+    for key in 0..65 {
+        book.submit_message(1, request(key, book.get(1).unwrap().revision)).unwrap();
+        change(&mut book, Change::Remove(0));
+    }
+    let mut book = reopen(&book);
+    assert_eq!(book.submit_message(1, request(0, first)), Err(SubmitError::Conflict));
+    assert!(book.get(1).unwrap().messages.is_empty());
+}
+
+#[test]
+fn remote_follow_up_retains_its_topic_backend_after_task_reassignment() {
+    use hub_core::{domain::BackendKind, tasks::messages::Submission};
+    let mut book = running(); // Qwen runs here, the owner's topic still uses Codex.
+    let origin = Origin { chat: -123, thread: 7, user: Some(9) };
+    book.submit_message(
+        1,
+        Submission {
+            revision: book.get(1).unwrap().revision,
+            rules_revision: 0,
+            text: "Продолжай".into(),
+            origin: Some((origin, BackendKind::Codex)),
+            request_key: [1; 32],
+        },
+    )
+    .unwrap();
+    finish(&mut book, RunState::Completed);
+    let book = reopen(&book);
+    let (_, queued) = book.next_queued(true).unwrap();
+    assert_eq!(queued.origin, Some(origin));
+    assert_eq!(queued.origin_backend, Some(BackendKind::Codex));
+}
+
+#[test]
 fn edits_are_durable_and_successful_attempts_consume_one_message_each() {
     let mut book = running();
     for text in ["А", "Б", "В"] {

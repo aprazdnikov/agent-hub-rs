@@ -183,7 +183,8 @@ impl SettingsForm {
                 });
             });
         } else if editor.selected.is_some() {
-            if ui.link("‹ Все команды").clicked() {
+            if crate::gui::workspace_design::back(ui, "Все команды", "‹ Все команды").clicked()
+            {
                 editor.selected = None;
             }
             editor.detail(ui, &mut self.draft);

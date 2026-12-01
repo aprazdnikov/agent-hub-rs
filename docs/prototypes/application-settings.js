@@ -19,7 +19,7 @@
   };
   const approvals = ['untrusted', 'on-request', 'never'];
   const defaultSettings = {
-    telegram: {token: 'demo-token', chat: '-100123450001', users: '73011', progress: 'Компактный'},
+    telegram: {token: 'demo-token', chat: '-100123450001', users: '73011', progress: 'Компактный', miniApp: false, port: '8787'},
     workspace: {root: '~/Projects', snapshots: '~/.agent-hub'},
     roles: {topics: 'claude', implementer: 'codex', reviewer: 'claude', approval: '600', background: '1800'},
     agents: {
@@ -188,6 +188,8 @@
       return ['telegram', 'Проверьте токен, числовой chat_id группы и список user_id. Для локальной работы очистите все три поля.'];
     }
     if (!draft.workspace.root.trim()) return ['workspace', 'Укажите корень рабочих каталогов.'];
+    if (t.miniApp && (!/^\d+$/.test(t.port) || Number(t.port) < 1 || Number(t.port) > 65535))
+      return ['telegram', 'Укажите порт от 1 до 65535.'];
     if (![draft.roles.approval, draft.roles.background].every(v => /^\d+$/.test(v) && Number(v) > 0)) return ['agents/general', 'Укажите положительное время ожидания.'];
     for (const project of draft.projects) {
       if (!project.name.trim() || !project.cwd.trim()) return ['projects/' + project.id, 'Укажите название проекта и рабочий каталог.'];
@@ -229,9 +231,19 @@
     field(p, 'chat_id группы', draft.telegram, 'chat');
     field(p, 'Разрешённые user_id', draft.telegram, 'users');
     field(p, 'Прогресс задач в Telegram', draft.telegram, 'progress', {choices: ['Компактный', 'Подробный']});
+    check(p, 'Telegram Mini App · альфа', draft.telegram.miniApp, enabled => {
+      draft.telegram.miniApp = enabled;
+      if (!enabled) draft.telegram.port = '8787';
+      redraw();
+    });
+    if (draft.telegram.miniApp) {
+      const port = field(p, 'Порт на 127.0.0.1', draft.telegram, 'port', {type: 'number'});
+      port.min = 1;
+      port.max = 65535;
+    }
     note(p, 'Используйте вымышленные данные. Для локального режима оставьте реквизиты подключения пустыми.');
     actions(p, button('Очистить настройки Telegram', () => dialog('Очистить настройки Telegram?', 'Токен, группа и разрешённые пользователи будут очищены в черновике.', 'Очистить', () => {
-      Object.assign(draft.telegram, {token: '',chat: '',users: ''}); message = ''; redraw();
+      Object.assign(draft.telegram, {token: '',chat: '',users: '',miniApp: false,port: '8787'}); message = ''; redraw();
     })));
   }
   function workspace() {
@@ -399,6 +411,21 @@
   }
   function application() {
     const p = box('Оформление');
+    const styleTitle = el('div', 'Стиль интерфейса');
+    styleTitle.id = 'design-label';
+    const styles = el('div', undefined, 'preview-segment');
+    styles.setAttribute('role','group'); styles.setAttribute('aria-labelledby', styleTitle.id);
+    for (const [value, name] of [['classic','Классический'], ['kylig','Kylig · новый']]) {
+      const choice = el('button', name);
+      choice.type = 'button'; choice.dataset.value = value;
+      choice.setAttribute('aria-pressed', String(document.documentElement.dataset.design === value));
+      choice.onclick = () => {
+        setPreviewDesign(value);
+        for (const b of styles.children) b.setAttribute('aria-pressed', String(b === choice));
+      };
+      styles.append(choice);
+    }
+    p.append(styleTitle, styles);
     const label = el('label', undefined, 'settings-field');
     const caption = el('span', 'Масштаб интерфейса · ' + system.scale + '%');
     const range = el('input'); Object.assign(range, {type: 'range', min: '75', max: '150', step: '5', value: system.scale});
@@ -463,7 +490,8 @@
       return;
     }
     const p = box('Журнал');
-    actions(p, href('diagnostics/status','‹ Диагностика','btn'));
+    const back = href('diagnostics/status','Диагностика','btn'); back.prepend(glyph('caret-left'));
+    actions(p, back);
     check(p,'Автопрокрутка',system.follow,on => { system.follow = on; if (on) list.scrollTop = list.scrollHeight; });
     const logLevels = ['ERROR','WARN','INFO','DEBUG','TRACE'];
     const level = field(p,'Уровень',system,'logLevel',{choices: ['Все',...logLevels]});

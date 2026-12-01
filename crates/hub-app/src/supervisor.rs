@@ -1464,6 +1464,7 @@ mod tests {
                                 format!("forget_project {id}")
                             }
                             HubMessage::DeleteTopic { .. }
+                            | HubMessage::MiniApp { .. }
                             | HubMessage::DeletionDone(_)
                             | HubMessage::SyncDone(_)
                             | HubMessage::TaskResultUnavailable { .. }

@@ -91,7 +91,7 @@ impl MemoryView {
         ui: &mut egui::Ui,
         known: &std::collections::BTreeMap<PathBuf, String>,
     ) {
-        ui.heading("Память проекта");
+        crate::gui::workspace_design::heading(ui, kylig_icons::DATABASE, "Память проекта");
         ui.weak("Записи агентов, история ревизий и передача контекста.");
         ui.add_space(12.0);
         let mut projects = known.clone();
@@ -385,19 +385,30 @@ impl MemoryView {
         let next = ui
             .add_enabled_ui(self.pending.is_none() && !self.admin.picking(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (tab, label) in [
-                        (Tab::Records, "Записи"),
-                        (Tab::Context, "Пакет контекста"),
-                        (Tab::Manage, "Управление"),
+                    for (tab, label, icon) in [
+                        (Tab::Records, "Записи", kylig_icons::BOOK_OPEN),
+                        (Tab::Context, "Пакет контекста", kylig_icons::STACK),
+                        (Tab::Manage, "Управление", kylig_icons::SLIDERS_HORIZONTAL),
                     ] {
-                        ui.selectable_value(&mut self.tab, tab, label);
+                        if theme::workspace_design(ui.ctx()) {
+                            if theme::nav_chip(ui, self.tab == tab, label, icon).clicked() {
+                                self.tab = tab;
+                            }
+                        } else {
+                            ui.selectable_value(&mut self.tab, tab, label);
+                        }
                     }
                 });
                 ui.separator();
                 match self.tab {
                     Tab::Records => {
                         if let Some(details) = &self.detail {
-                            if ui.add(Button::new("‹ К списку записей")).clicked() {
+                            let back = if theme::workspace_design(ui.ctx()) {
+                                Button::new("К списку записей").icon(kylig_icons::BOOK_OPEN).ghost()
+                            } else {
+                                Button::new("‹ К списку записей")
+                            };
+                            if ui.add(back).clicked() {
                                 self.detail = None;
                                 self.notice = None;
                                 (!self.records.exact).then(|| {

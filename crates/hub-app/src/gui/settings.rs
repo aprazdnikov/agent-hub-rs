@@ -303,7 +303,7 @@ impl SettingsForm {
         let wide = ui.available_width() >= 780.0;
         let compact = ui.available_height() < 280.0;
         if wide {
-            ui.heading("Настройки");
+            super::workspace_design::heading(ui, kylig_icons::GEAR, "Настройки");
             ui.add_space(12.0);
         } else {
             navigation::compact(ui, &mut self.section, &errors);
@@ -325,7 +325,11 @@ impl SettingsForm {
                     .show(ui, |ui| {
                         ui.set_max_width((width - ui.spacing().scroll.allocated_width()).max(1.0));
                         if !compact {
-                            ui.heading(self.section.title());
+                            super::workspace_design::heading(
+                                ui,
+                                self.section.icon(),
+                                self.section.title(),
+                            );
                             ui.weak(self.section.description());
                             ui.add_space(12.0);
                         }
@@ -583,6 +587,19 @@ impl SettingsForm {
             },
         );
         ui.weak("Компактный прогресс объединяет события в одной карточке. Режим применяется к следующим запускам.");
+        let mut enabled = self.draft.mini_app_port.is_some();
+        if ui.add(Switch::new(&mut enabled).label("Telegram Mini App · альфа")).changed() {
+            self.draft.mini_app_port = std::num::NonZeroU16::new(if enabled { 8787 } else { 0 });
+        }
+        if let Some(port) = self.draft.mini_app_port {
+            let mut value = port.get();
+            ui.horizontal(|ui| {
+                ui.label("Порт на 127.0.0.1");
+                ui.add(egui::DragValue::new(&mut value).range(1..=u16::MAX));
+            });
+            self.draft.mini_app_port = std::num::NonZeroU16::new(value);
+            ui.weak("После сохранения подключите к порту HTTPS-прокси и укажите его адрес в Main Mini App у BotFather. Панель открывается из /task.");
+        }
         if [&self.draft.token, &self.draft.chat, &self.draft.users]
             .iter()
             .any(|s| !s.trim().is_empty())
@@ -591,6 +608,7 @@ impl SettingsForm {
             self.draft.token.clear();
             self.draft.chat.clear();
             self.draft.users.clear();
+            self.draft.mini_app_port = None;
         }
     }
 
@@ -848,6 +866,7 @@ impl SettingsForm {
         theme::card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("Оформление");
+            self.scale.show_design(ui);
             ui.weak(if ui.visuals().dark_mode {
                 "Тёмная тема"
             } else {

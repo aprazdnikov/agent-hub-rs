@@ -123,7 +123,7 @@ impl Inbox {
     }
 
     fn heading(&mut self, ui: &mut egui::Ui, projects: &Projects<'_>) {
-        ui.heading("Входящие");
+        crate::gui::workspace_design::heading(ui, kylig_icons::TRAY, "Входящие");
         ui.weak("Вопросы агентов и результаты, которые ждут вашего решения.");
         ui.add_space(12.0);
         let choices = std::iter::once(theme::Choice::new(None, "Все проекты", ""))
@@ -246,6 +246,9 @@ fn review_row(ui: &mut egui::Ui, row: &TaskRow, project: &str, action: &str) -> 
     );
     let info = |ui: &mut egui::Ui| {
         ui.horizontal_wrapped(|ui| {
+            if theme::workspace_design(ui.ctx()) {
+                crate::gui::workspace_design::project_mark(ui, &row.project);
+            }
             ui.weak(&metadata).on_hover_text(row.project.display().to_string());
             ui.small("На проверке");
         });
@@ -303,9 +306,23 @@ fn card_header(
             metadata.push_str(" / ");
             metadata.push_str(agent);
         }
+        if theme::workspace_design(ui.ctx()) {
+            crate::gui::workspace_design::project_mark(ui, path);
+        }
         ui.weak(metadata).on_hover_text(path.display().to_string());
     });
     ui.add(egui::Label::new(egui::RichText::new(title).size(18.0).strong()).wrap());
+}
+
+fn group_heading(ui: &mut egui::Ui, heading: &str, glyph: &str, count: usize) {
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if theme::workspace_design(ui.ctx()) {
+            ui.add(kylig_icons::Icon::new(glyph).size(18.0).color(ui.visuals().hyperlink_color));
+        }
+        ui.label(egui::RichText::new(heading).size(18.0).strong());
+        ui.weak(count.to_string());
+    });
 }
 
 impl TasksView {
@@ -361,19 +378,15 @@ impl TasksView {
             let (reviews, problems): (Vec<_>, Vec<_>) = results
                 .into_iter()
                 .partition(|item| matches!(item, Item::Task(_, Attention::Review)));
-            for (is_request, group, heading) in [
-                (true, &requests, "Ждут вашего ответа"),
-                (false, &problems, "Нужно вмешаться"),
-                (false, &reviews, "Готово к проверке"),
+            for (is_request, group, heading, glyph) in [
+                (true, &requests, "Ждут вашего ответа", kylig_icons::CHAT_CIRCLE_DOTS),
+                (false, &problems, "Нужно вмешаться", kylig_icons::WARNING_CIRCLE),
+                (false, &reviews, "Готово к проверке", kylig_icons::LIST_CHECKS),
             ] {
                 if group.is_empty() {
                     continue;
                 }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(heading).size(18.0).strong());
-                    ui.weak(group.len().to_string());
-                });
+                group_heading(ui, heading, glyph, group.len());
                 let mut card = |ui: &mut egui::Ui, item: Item<'_>| {
                     ui.add_space(6.0);
                     let project = project_label(item.project(), &projects);

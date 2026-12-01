@@ -3,6 +3,7 @@
 use super::{Page, Snapshot, TasksView, attention, result::Tab};
 use crate::desktop_tasks::{Attention, TaskProgress, TaskRow};
 use crate::gui::theme::{self, Tone};
+use crate::gui::workspace_design;
 use crate::local_execution::Kind;
 use eframe::egui;
 use hub_core::domain::AbsolutePath;
@@ -418,6 +419,39 @@ fn project_menu(
     });
 }
 
+fn workspace_row(
+    ui: &mut egui::Ui,
+    row: &TaskRow,
+    state: &str,
+    selected: bool,
+    priority: u8,
+) -> egui::Response {
+    let glyph = match priority {
+        0 => kylig_icons::CHAT_CIRCLE_DOTS,
+        1 => kylig_icons::WARNING_CIRCLE,
+        2 => kylig_icons::CIRCLE_NOTCH,
+        3 => kylig_icons::LIST_CHECKS,
+        _ => kylig_icons::CLOCK,
+    };
+    let agent = hub_core::domain::BackendKind::parse(&row.backend)
+        .map_or(row.backend.as_str(), |kind| crate::gui::look::agent_title(kind));
+    kylig_ui::ListItem::new(&row.title)
+        .id_salt((&row.project, row.id))
+        .icon(glyph)
+        .subtitle(format!("{agent} · {state}"))
+        .selected(selected)
+        .clickable(true)
+        .options(kylig_ui::ListItemOptions {
+            height: 41.0,
+            padding: 5.0,
+            tile: 19.0,
+            ..Default::default()
+        })
+        .show(ui)
+        .response
+        .on_hover_text(format!("{} · #{}\n{state}", row.project.display(), row.id))
+}
+
 fn active_row(
     ui: &mut egui::Ui,
     project: &str,
@@ -553,6 +587,10 @@ impl State {
                 .icon(kylig_icons::FOLDER)
                 .children(children)
                 .open(default_open);
+            if theme::workspace_design(ui.ctx()) {
+                let (glyph, color) = workspace_design::project_symbol(ui, project);
+                root = root.icon(glyph).icon_color(color);
+            }
             let attention = attention::project_attention(snapshot, project);
             if attention > 0 {
                 root = root.badge(attention);
@@ -686,7 +724,14 @@ impl State {
         if rows.is_empty() {
             return None;
         }
-        rows.sort_by(|a, b| (a.0, a.1, a.2.id).cmp(&(b.0, b.1, b.2.id)));
+        let workspace = theme::workspace_design(ui.ctx());
+        if workspace {
+            rows.sort_by(|a, b| {
+                (a.1, &a.2.project, a.0, a.2.id).cmp(&(b.1, &b.2.project, b.0, b.2.id))
+            });
+        } else {
+            rows.sort_by(|a, b| (a.0, a.1, a.2.id).cmp(&(b.0, b.1, b.2.id)));
+        }
         let mut intent = None;
         egui::CollapsingHeader::new(format!("В работе · {}", rows.len()))
             .id_salt("active-tasks")
@@ -696,11 +741,25 @@ impl State {
                     .id_salt("active-list")
                     .max_height((ui.available_height() * 0.32).max(56.0))
                     .show(ui, |ui| {
-                        for (_, project, row, state, tab) in rows {
+                        let mut previous = None;
+                        for (priority, project, row, state, tab) in rows {
+                            if workspace && previous != Some(&row.project) {
+                                ui.horizontal(|ui| {
+                                    workspace_design::project_mark(ui, &row.project);
+                                    ui.strong(project)
+                                        .on_hover_text(row.project.display().to_string());
+                                });
+                                previous = Some(&row.project);
+                            }
                             let selected = current.in_tasks
                                 && current.project == Some(row.project.as_path())
                                 && current.focused == Some(row.id);
-                            if active_row(ui, project, row, state, selected).clicked() {
+                            let response = if workspace {
+                                workspace_row(ui, row, state, selected, priority)
+                            } else {
+                                active_row(ui, project, row, state, selected)
+                            };
+                            if response.clicked() {
                                 intent = Some(Intent::Active(row.project.clone(), row.id, tab));
                             }
                         }
@@ -715,8 +774,18 @@ impl State {
         snapshot: &Snapshot,
         current: Current<'_>,
     ) -> Option<Intent> {
-        let mut intent = None;
+        let workspace = theme::workspace_design(ui.ctx());
+        let show_active = !self.archive && self.query.trim().is_empty();
+        let mut intent =
+            if workspace && show_active { self.active_tasks(ui, snapshot, current) } else { None };
         ui.horizontal(|ui| {
+            if workspace {
+                ui.add(
+                    kylig_icons::Icon::new(kylig_icons::FOLDERS)
+                        .size(19.0)
+                        .color(ui.visuals().hyperlink_color),
+                );
+            }
             ui.heading("Проекты");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(kylig_ui::IconButton::new(kylig_icons::PLUS, "Новая задача")).clicked()
@@ -774,7 +843,8 @@ impl State {
         {
             self.pick(ui.ctx());
         }
-        if !self.archive
+        if !workspace
+            && !self.archive
             && self.query.trim().is_empty()
             && let Some(open) = self.active_tasks(ui, snapshot, current)
         {
@@ -1010,7 +1080,22 @@ impl TasksView {
             let mut action = None;
             theme::workspace_panes(ui, "task-panes", |ui, sidebar| {
                 if sidebar {
-                    action = self.project_navigation(ui, snapshot);
+                    if theme::workspace_design(ui.ctx()) {
+                        let fill = ui
+                            .visuals()
+                            .panel_fill
+                            .lerp_to_gamma(ui.visuals().selection.bg_fill, 0.34);
+                        ui.painter().rect_filled(
+                            ui.max_rect().intersect(ui.clip_rect()),
+                            8.0,
+                            fill,
+                        );
+                        egui::Frame::new().inner_margin(8).show(ui, |ui| {
+                            action = self.project_navigation(ui, snapshot);
+                        });
+                    } else {
+                        action = self.project_navigation(ui, snapshot);
+                    }
                 } else {
                     body(self, ui);
                 }
@@ -1208,8 +1293,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn active_list_opens_another_projects_result_and_shortcut_returns_to_chat() {
+    #[rstest::rstest]
+    #[case(theme::Design::Classic, "Orbit · Вторая задача")]
+    #[case(theme::Design::Kylig, "Вторая задача")]
+    fn active_list_opens_another_projects_result_and_shortcut_returns_to_chat(
+        #[case] design: theme::Design,
+        #[case] active_row: &str,
+    ) {
         let root = tempfile::tempdir().unwrap();
         let atlas = root.path().join("Atlas");
         let orbit = root.path().join("Orbit");
@@ -1229,10 +1319,11 @@ mod tests {
             task_index: Ok(rows),
             ..Default::default()
         });
+        theme::set_design(&screen.ctx, design);
         screen.view.scope = Some((None, atlas.clone(), BackendKind::Codex));
         screen.view.focused = Some(first);
         screen.view.tasks = vec![book.get(first).unwrap().clone()];
-        screen.click("Orbit · Вторая задача", 0);
+        screen.click(active_row, 0);
         assert_eq!(screen.view.current_project(), Some(orbit.as_path()));
         assert_eq!(screen.view.focused, Some(second));
         assert_eq!(screen.view.result_view.tab(book.get(second).unwrap()), Tab::Summary);

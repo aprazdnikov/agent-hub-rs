@@ -1,12 +1,47 @@
 //! Appearance shared by the application and its design prototype.
 
 use eframe::egui::{self, Color32, FontId, Stroke, TextStyle, Theme};
+#[path = "kylig.rs"]
+pub(super) mod kylig;
+
+#[derive(Clone)]
+struct ClassicStyles {
+    dark: std::sync::Arc<egui::Style>,
+    light: std::sync::Arc<egui::Style>,
+}
+
+fn design_key() -> egui::Id {
+    egui::Id::unique("agent-hub-classic-styles")
+}
+
+pub fn workspace_design(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<ClassicStyles>(design_key()).is_some())
+}
+
+/// Swap presentation only. Both font sets are ready, including on the first frame after a click.
+pub fn workspace_appearance(ctx: &egui::Context, enabled: bool) {
+    if enabled == workspace_design(ctx) {
+        return;
+    }
+    if enabled {
+        let classic =
+            ClassicStyles { dark: ctx.style_of(Theme::Dark), light: ctx.style_of(Theme::Light) };
+        ctx.set_style_of(Theme::Light, kylig::style(Theme::Light, &classic.light));
+        ctx.set_style_of(Theme::Dark, kylig::style(Theme::Dark, &classic.dark));
+        ctx.data_mut(|d| d.insert_temp(design_key(), classic));
+    } else if let Some(classic) = ctx.data_mut(|d| d.get_temp::<ClassicStyles>(design_key())) {
+        ctx.set_style_of(Theme::Light, classic.light);
+        ctx.set_style_of(Theme::Dark, classic.dark);
+        ctx.data_mut(|d| d.remove::<ClassicStyles>(design_key()));
+    }
+    ctx.request_repaint();
+}
 
 pub fn configure(ctx: &egui::Context) {
     // The bundled monospace face provides arrows used in prose, e.g. branch → main.
     let mut fonts = egui::FontDefinitions::default();
     fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".into());
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(kylig::fonts(fonts));
     kylig_icons::install(ctx);
     ctx.set_theme(egui::ThemePreference::System);
     for theme in [Theme::Light, Theme::Dark] {
