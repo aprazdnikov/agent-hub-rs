@@ -68,10 +68,11 @@ async fn select(world: &World, board: MessageId, chat: ChatId, label: &str) {
 #[tokio::test]
 async fn general_lists_projects_and_binds_an_existing_topic_without_starting() {
     let (world, execution, active) = shared_world().await;
+    let project = workspace_root(&world.root.path().join("project")).unwrap();
     world
         .tasks
         .access(hub_core::tasks::service::Access::Edit, |book, _| {
-            book.create(world.root.path().join("project"), "qwen", "Second project", "Inspect")
+            book.create(project.as_path().to_path_buf(), "qwen", "Second project", "Inspect")
         })
         .unwrap();
     let board = open(&world, KEY.chat).await;
