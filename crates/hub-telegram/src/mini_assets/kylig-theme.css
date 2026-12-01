@@ -1,93 +1,64 @@
-/* Web projection of kylig-style 0.12.1, themes/kylig.toml. Changes to the
-   palette, font roles and motion must match the pinned official theme. */
+/* Kylig typography, shape and motion with Agent Hub's classic colors.
+   Keep the surface, text, state and selection roles aligned with gui/theme/palette.rs. */
 :root {
   --ky-font: "Hub Sora", "Hub Inter", system-ui, sans-serif;
   --ky-control-radius: 8px;
   --ky-card-radius: 12px;
   --ky-animation: 120ms;
-}
-:root {
-  --ky-background: #eef3f8;
-  --ky-sunken: #e3eaf2;
-  --ky-card: #fbfcfe;
+  color-scheme: light;
+  --ky-background: #f8f9f7;
   --ky-surface: #ffffff;
-  --ky-border: #c3cfdd;
-  --ky-selection: #d4e1f1;
-  --ky-control: #cad4e7;
-  --ky-control-hover: #b6c3da;
-  --ky-raised: #f4f7fb;
-  --ky-raised-hover: #e6edf5;
-  --ky-text: #182538;
-  --ky-muted: #49586d;
-  --ky-frost: #5693c4;
-  --ky-spark: #c9237a;
-  --ky-accent: #3d5f94;
-  --ky-accent-hover: #33507e;
-  --ky-accent-active: #2a4369;
+  --ky-text: #1c2521;
+  --ky-muted: #54645c;
+  --ky-border: #d5ddd7;
+  --ky-accent: #0d644f;
+  --ky-selection: #dceee5;
+  --ky-warning: #8a5a00;
+  --ky-warning-fill: #fbf0dc;
+  --ky-error: #94312f;
   --ky-on-accent: #ffffff;
-  --ky-ice: #1f6aa0;
-  --ky-aurora: #28733a;
-  --ky-cloudberry: #b44a06;
-  --ky-lingon: #c4203c;
-  --ky-lingon-hover: #a81a33;
-  --ky-shadow: #18253822;
-  --ky-marker: #3d5f943d;
+  --ky-accent-hover: #0c5a47;
+  --ky-shadow: #1c252122;
+  --ky-backdrop: #1c252170;
 }
-:root[data-theme="dark"], :root.dark {
-  --ky-background: #182538;
-  --ky-sunken: #131d2d;
-  --ky-card: #1f2e44;
-  --ky-surface: #24344c;
-  --ky-border: #3b4b64;
-  --ky-selection: #2e4263;
-  --ky-control: #3c4c67;
-  --ky-control-hover: #4a5d7d;
-  --ky-raised: #26364e;
-  --ky-raised-hover: #2d3f59;
-  --ky-text: #eff3f8;
-  --ky-muted: #a0adc5;
-  --ky-frost: #5693c4;
-  --ky-spark: #ff78bd;
-  --ky-accent: #8da1c8;
-  --ky-accent-hover: #a9b9d9;
-  --ky-accent-active: #7489b4;
-  --ky-on-accent: #182538;
-  --ky-ice: #97bfdf;
-  --ky-aurora: #9fe0ae;
-  --ky-cloudberry: #ffae78;
-  --ky-lingon: #ff7a7f;
-  --ky-lingon-hover: #ff959a;
-  --ky-shadow: #0a111c99;
-  --ky-marker: #8da1c840;
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ky-background: #171b19;
+  --ky-surface: #1f2522;
+  --ky-text: #e6ece7;
+  --ky-muted: #a9b9af;
+  --ky-border: #414e46;
+  --ky-accent: #8edab9;
+  --ky-selection: #2b4437;
+  --ky-warning: #e5c07b;
+  --ky-warning-fill: #3a3120;
+  --ky-error: #fda6a0;
+  --ky-on-accent: #14161c;
+  --ky-accent-hover: #99dec0;
+  --ky-shadow: #00000055;
+  --ky-backdrop: #00000070;
 }
+
+/* The initial paint and standalone sketches follow the device appearance. */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]):not(.light) {
-  --ky-background: #182538;
-  --ky-sunken: #131d2d;
-  --ky-card: #1f2e44;
-  --ky-surface: #24344c;
-  --ky-border: #3b4b64;
-  --ky-selection: #2e4263;
-  --ky-control: #3c4c67;
-  --ky-control-hover: #4a5d7d;
-  --ky-raised: #26364e;
-  --ky-raised-hover: #2d3f59;
-  --ky-text: #eff3f8;
-  --ky-muted: #a0adc5;
-  --ky-frost: #5693c4;
-  --ky-spark: #ff78bd;
-  --ky-accent: #8da1c8;
-  --ky-accent-hover: #a9b9d9;
-  --ky-accent-active: #7489b4;
-  --ky-on-accent: #182538;
-  --ky-ice: #97bfdf;
-  --ky-aurora: #9fe0ae;
-  --ky-cloudberry: #ffae78;
-  --ky-lingon: #ff7a7f;
-  --ky-lingon-hover: #ff959a;
-  --ky-shadow: #0a111c99;
-  --ky-marker: #8da1c840;
-}
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --ky-background: #171b19;
+    --ky-surface: #1f2522;
+    --ky-text: #e6ece7;
+    --ky-muted: #a9b9af;
+    --ky-border: #414e46;
+    --ky-accent: #8edab9;
+    --ky-selection: #2b4437;
+    --ky-warning: #e5c07b;
+    --ky-warning-fill: #3a3120;
+    --ky-error: #fda6a0;
+    --ky-on-accent: #14161c;
+    --ky-accent-hover: #99dec0;
+    --ky-shadow: #00000055;
+    --ky-backdrop: #00000070;
+  }
 }
 
 @font-face {

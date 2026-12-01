@@ -9,23 +9,11 @@
   <style>
     * { box-sizing: border-box }
     :root {
-      color-scheme: light;
-      --paper: #fff; --base: #f8f9f7; --rail: #f8f9f7; --ink: #1c2521;
-      --muted: #54645c; --line: #d5ddd7; --accent: #0d644f; --selected: #dceee5;
-      --shop: #70477d; --shop-bg: #e9dfed; --atlas: #315c72; --atlas-bg: #d5e5ee;
-    }
-    :root.dark {
-      color-scheme: dark;
-      --paper: #1f2522; --base: #171b19; --rail: #171b19; --ink: #e6ece7;
-      --muted: #a9b9af; --line: #414e46; --accent: #8edab9; --selected: #2b4437;
-      --shop: #e4bedf; --shop-bg: #463c4d; --atlas: #b9daef; --atlas-bg: #354751;
-    }
-    :root[data-design=kylig] {
-      --paper:var(--ky-surface); --base:var(--ky-background); --rail:var(--ky-card);
+      --paper:var(--ky-surface); --base:var(--ky-background); --rail:var(--ky-background);
       --ink:var(--ky-text); --muted:var(--ky-muted); --line:var(--ky-border);
       --accent:var(--ky-accent); --selected:var(--ky-selection);
-      --shop:var(--ky-spark); --shop-bg:color-mix(in srgb,var(--ky-spark) 12%,var(--ky-card));
-      --atlas:var(--ky-ice); --atlas-bg:color-mix(in srgb,var(--ky-ice) 14%,var(--ky-card));
+      --shop:var(--ky-muted); --shop-bg:var(--ky-background);
+      --atlas:var(--ky-accent); --atlas-bg:var(--ky-selection);
     }
     body { margin: 0; background: var(--base); color: var(--ink); font: 15px/1.5 Inter, "Segoe UI", Arial, sans-serif }
     button,select { color: inherit; font: inherit }
@@ -105,8 +93,8 @@
       border: 1px solid var(--line); border-radius: 6px; font: inherit; font-size: 14px; cursor: pointer; text-decoration: none;
     }
     .btn:not(:disabled):hover, .tabs > :hover { background: var(--selected) }
-    .btn.primary { color: var(--paper); background: var(--accent); border-color: var(--accent) }
-    .btn.primary:not(:disabled):hover { background: var(--accent); filter: brightness(1.12) }
+    .btn.primary { color: var(--ky-on-accent); background: var(--accent); border-color: var(--accent) }
+    .btn.primary:not(:disabled):hover { background: var(--ky-accent-hover) }
     .tabs [aria-current], .tabs [aria-selected=true] { border-color: var(--accent); background: var(--selected); color: var(--accent) }
     button:disabled { opacity: .5; cursor: default }
     .panel { margin-block: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 9px }
@@ -131,15 +119,14 @@
     }
     [data-design=kylig] body, [data-design=kylig] .group h3 { font-family: var(--ky-font) }
     [data-design=kylig] h1 { font-size:clamp(24px, 2.5vw, 32px); font-weight:600; letter-spacing:-.035em }
-    [data-design=kylig] .bar { background:var(--ky-card) }
     [data-design=kylig] nav a { border-radius:999px; padding:6px 12px }
-    [data-design=kylig] .btn { border-radius:8px; background:var(--ky-raised) }
-    [data-design=kylig] .btn:not(:disabled):hover { background:var(--ky-raised-hover); border-color:var(--ky-accent) }
+    [data-design=kylig] .btn { border-radius:8px; background:var(--ky-surface) }
+    [data-design=kylig] .btn:not(:disabled):hover { background:var(--ky-selection); border-color:var(--ky-accent) }
     [data-design=kylig] .btn.primary { color:var(--ky-on-accent); background:var(--ky-accent) }
     [data-design=kylig] .btn.primary:not(:disabled):hover { background:var(--ky-accent-hover) }
-    [data-design=kylig] .panel { border-radius:12px; background:var(--ky-card) }
+    [data-design=kylig] .panel { border-radius:12px; background:var(--ky-surface) }
     [data-design=kylig] .tw-message.own { background:var(--ky-selection) }
-    [data-design=kylig] .tabs .btn[aria-current] { background:var(--ky-selection); color:var(--ky-text) }
+    [data-design=kylig] .tabs .btn[aria-current] { background:var(--ky-selection); color:var(--ky-accent) }
     [data-design=kylig] nav .nav-count { border-radius:8px; padding:0 6px; background:var(--ky-selection); color:var(--ky-accent) }
     [data-design=kylig] nav .nav-count::before { content:none }
     .brand > .ki { font-size:23px; color:var(--accent) }
@@ -147,7 +134,7 @@
     .ki { vertical-align:middle }
     .tw-meta .tw-author { display:inline-flex; gap:5px; align-items:center }
     .tw-meta .tw-author .ki { font-size:15px; color:var(--accent) }
-    [data-design=kylig] .tw-disclosure > summary { color:var(--ky-ice) }
+    [data-design=kylig] .tw-disclosure > summary { color:var(--ky-accent) }
     [data-design=kylig] :is(button,input,select,textarea):focus-visible { outline:2px solid var(--ky-accent); outline-offset:2px }
 
     .mark .ki, nav .ki, .btn .ki, .mode .ki { font-size:17px }
@@ -259,7 +246,6 @@
   function paintTheme() {
     const dark = overrideTheme === 'dark' || (!overrideTheme && preference.matches);
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    document.documentElement.classList.toggle('dark', dark);
     theme.replaceChildren(glyph(dark ? 'sun' : 'moon'), dark ? 'Светлая тема' : 'Тёмная тема');
     followSystem.hidden = overrideTheme === null;
   }

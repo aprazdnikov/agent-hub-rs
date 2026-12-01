@@ -1,6 +1,7 @@
 //! Saved project defaults; selecting one copies its values into a new topic session.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,13 @@ use crate::options::{Options, OptionsDraft, Preferences};
 
 pub const MAX_PROJECTS: usize = 32;
 const MAX_RECENT: usize = 5;
+
+/// Stable index into the four project markers shared by the desktop and Mini App.
+#[must_use]
+pub fn marker(project: &Path) -> u8 {
+    let bytes = project.as_os_str().as_encoded_bytes();
+    bytes.iter().fold(0_u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(*byte)) % 4
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

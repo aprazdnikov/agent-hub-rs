@@ -588,7 +588,7 @@ impl State {
                 .children(children)
                 .open(default_open);
             if theme::workspace_design(ui.ctx()) {
-                let (glyph, color) = workspace_design::project_symbol(ui, project);
+                let (glyph, color, _) = workspace_design::project_symbol(ui, project);
                 root = root.icon(glyph).icon_color(color);
             }
             let attention = attention::project_attention(snapshot, project);

@@ -579,7 +579,7 @@
     .settings-check { display:flex; align-items:center; gap:8px; margin:10px 0; }
     .settings-actions,.settings-tabs { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:10px 0; }
     .settings-workspace .btn,.settings-dialog .btn { display:inline-block; padding:7px 10px; border:1px solid var(--line); border-radius:6px; background:var(--paper); color:var(--ink); text-decoration:none; cursor:pointer; font:inherit; font-size:14px; }
-    .settings-workspace .btn[aria-current],.settings-workspace .primary,.settings-dialog .primary { background:var(--accent); color:var(--paper); }
+    .settings-workspace .btn[aria-current],.settings-workspace .primary,.settings-dialog .primary { background:var(--accent); color:var(--ky-on-accent); }
     .settings-workspace .btn:disabled,.settings-dialog .btn:disabled { opacity:.5; cursor:default; }
     .settings-workspace fieldset { border:1px solid var(--line); border-radius:6px; padding:10px; margin:8px 0; min-width:0; }
     .settings-path { display:flex; gap:5px; max-width:32rem; margin:-6px 0 12px; }
@@ -587,7 +587,7 @@
     .settings-note { color:var(--muted); font-size:13px; max-width:65ch; }
     .settings-note:empty { display:none; }
     .settings-dialog { border:1px solid var(--line); border-radius:10px; padding:20px; background:var(--paper); color:var(--ink); width:min(30rem,80%); }
-    .settings-dialog::backdrop { background:#18282070; }
+    .settings-dialog::backdrop { background:var(--ky-backdrop); }
     .settings-event { border-bottom:1px solid var(--line); padding:10px 0; }
     .settings-event small { color:var(--muted); }
     .settings-event p { margin:3px 0; overflow-wrap:anywhere; }

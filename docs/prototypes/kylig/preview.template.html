@@ -4,14 +4,15 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Agent Hub · Интерактивный макет</title>
 <style>
-html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;background:#eef3f8;color:#182538}
+:root{color-scheme:light dark;--canvas:#f8f9f7;--text:#1c2521;--border:#d5ddd7;--accent:#0d644f}
+@media(prefers-color-scheme:dark){:root{--canvas:#171b19;--text:#e6ece7;--border:#414e46;--accent:#8edab9}}
+html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;background:var(--canvas);color:var(--text)}
 canvas{display:block}
 #loading{position:fixed;inset:0;display:grid;place-content:center;gap:16px;justify-items:center;font:16px system-ui;text-align:center;padding:20px}
 #loading[hidden]{display:none}
-#loading[aria-busy=true]::before{content:"";width:24px;height:24px;border:3px solid #c3cfdd;border-top-color:#3d5f94;border-radius:50%;animation:spin .9s linear infinite}
+#loading[aria-busy=true]::before{content:"";width:24px;height:24px;border:3px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){#loading::before{animation:none}}
-@media(prefers-color-scheme:dark){html,body,canvas{background:#182538;color:#eff3f8}}
 </style>
 <canvas id="hub" aria-label="Интерактивный макет Agent Hub"></canvas>
 <div id="loading" role="status" aria-busy="true">Открываем Agent Hub…</div>

@@ -146,10 +146,10 @@ function handleDenied(error) {
   return true;
 }
 
-function mark(target, project) {
-  target.replaceChildren(icon("folder-simple"));
-  const color = Array.from(project).reduce((sum, char) => (sum + char.codePointAt(0)) % 3, 0);
-  target.dataset.color = String(color);
+function mark(target, identity) {
+  const glyph = ["cube", "hexagon", "stack-simple", "diamond"][identity] ?? "folder-simple";
+  target.replaceChildren(icon(glyph));
+  target.dataset.tone = identity === 2 || identity === 3 ? "neutral" : "accent";
   target.setAttribute("aria-hidden", "true");
 }
 
@@ -165,7 +165,7 @@ function taskButton(item) {
   button.type = "button";
   button.dataset.task = String(item.id);
   const marker = element("span", "", "project-icon");
-  mark(marker, item.project);
+  mark(marker, item.project_marker);
   const content = element("span", "");
   const meta = element("span", "", "row-meta");
   meta.append(status(item), agentLabel(item));
@@ -247,7 +247,7 @@ function renderTask(data) {
   byId("detail").hidden = false;
   byId("task-title").textContent = data.title;
   byId("project-name").textContent = projectName(data.project);
-  mark(byId("project-icon"), data.project);
+  mark(byId("project-icon"), data.project_marker);
   byId("metadata").replaceChildren(status(data), agentLabel(data));
   if (data.next_backend && data.next_backend !== data.backend) {
     byId("metadata").append(element("span", "Следующий шаг — " + backendName(data.next_backend)));
@@ -420,8 +420,11 @@ byId("topic").addEventListener("click", event => {
 });
 
 function theme() {
-  document.documentElement.dataset.theme = telegram?.colorScheme ||
-    (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  if (telegram?.initData && telegram.colorScheme) {
+    document.documentElement.dataset.theme = telegram.colorScheme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
 }
 theme();
 telegram?.onEvent?.("themeChanged", theme);

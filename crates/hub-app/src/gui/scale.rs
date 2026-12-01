@@ -330,7 +330,8 @@ mod tests {
         assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark);
         assert_eq!(control.draft.percent(), 95);
         assert_eq!(Preferences::load(&path).unwrap().scale.percent(), 125);
-        assert_ne!(ctx.style_of(egui::Theme::Dark).visuals.panel_fill, classic.visuals.panel_fill);
+        assert_ne!(ctx.style_of(egui::Theme::Dark).text_styles, classic.text_styles);
+        assert_eq!(ctx.style_of(egui::Theme::Dark).visuals.panel_fill, classic.visuals.panel_fill);
         let restarted = egui::Context::default();
         theme::configure(&restarted);
         apply_saved(&restarted, &path);

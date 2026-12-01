@@ -100,6 +100,7 @@ async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
     let detail: serde_json::Value =
         serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(detail["can_queue"], true);
+    assert_eq!(detail["project_marker"], hub_core::projects::marker(&task.project));
     let body = serde_json::json!({
         "revision": detail["revision"], "rules_revision": detail["rules_revision"],
         "text": "Проверь документацию", "request_id": uuid::Uuid::new_v4(),

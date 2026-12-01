@@ -23,13 +23,6 @@ pub(super) fn set_design(ctx: &egui::Context, design: Design) {
     palette::workspace_appearance(ctx, design == Design::Kylig);
 }
 
-pub(super) fn workspace_color(ui: &egui::Ui, name: &str) -> egui::Color32 {
-    palette::kylig::sheet()
-        .mode(ui.ctx().theme())
-        .color(name)
-        .unwrap_or(ui.visuals().hyperlink_color)
-}
-
 #[cfg(test)]
 use egui::Theme;
 use egui::{Color32, Stroke};
@@ -75,21 +68,15 @@ pub(super) enum Tone {
 }
 
 pub(super) fn warning(ui: &egui::Ui) -> (Color32, Color32) {
-    if workspace_design(ui.ctx()) {
-        let fg = ui.visuals().warn_fg_color;
-        return (ui.visuals().faint_bg_color.lerp_to_gamma(fg, 0.1), fg);
-    }
-    if ui.visuals().dark_mode {
-        (Color32::from_rgb(58, 49, 32), Color32::from_rgb(229, 192, 123))
+    let fill = if ui.visuals().dark_mode {
+        Color32::from_rgb(58, 49, 32)
     } else {
-        (Color32::from_rgb(251, 240, 220), Color32::from_rgb(138, 90, 0))
-    }
+        Color32::from_rgb(251, 240, 220)
+    };
+    (fill, ui.visuals().warn_fg_color)
 }
 
 pub(super) fn review_color(ui: &egui::Ui) -> Color32 {
-    if workspace_design(ui.ctx()) {
-        return ui.visuals().warn_fg_color;
-    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(229, 192, 123)
     } else {
@@ -103,18 +90,7 @@ pub(super) fn tone_colors(ui: &egui::Ui, tone: Tone) -> (Color32, Color32) {
     match tone {
         Tone::Accent => (visuals.selection.bg_fill, visuals.hyperlink_color),
         Tone::Warning => warning(ui),
-        Tone::Error if workspace_design(ui.ctx()) => {
-            let fg = visuals.error_fg_color;
-            (visuals.faint_bg_color.lerp_to_gamma(fg, 0.1), fg)
-        }
-        Tone::Error => (
-            visuals.extreme_bg_color,
-            if visuals.dark_mode {
-                Color32::from_rgb(253, 166, 160)
-            } else {
-                Color32::from_rgb(148, 49, 47)
-            },
-        ),
+        Tone::Error => (visuals.extreme_bg_color, visuals.error_fg_color),
         Tone::Neutral => (visuals.extreme_bg_color, visuals.weak_text_color()),
     }
 }
@@ -135,26 +111,27 @@ pub(super) fn chip(ui: &mut egui::Ui, tone: Tone, text: &str) -> egui::Response 
 const CHIP_MARGIN: egui::Margin = egui::Margin::symmetric(9, 2);
 
 pub(super) fn card(ui: &egui::Ui) -> kylig_ui::Card {
-    if workspace_design(ui.ctx()) {
+    let options = if workspace_design(ui.ctx()) {
         let sheet = palette::kylig::sheet().mode(ui.ctx().theme());
-        return kylig_ui::Card::new()
-            .options(kylig_ui::CardOptions {
-                fill: Some(ui.visuals().faint_bg_color),
-                border: sheet.color("border"),
-                shadow: sheet.elevation(1),
-                lifted: sheet.elevation(2),
-                ..Default::default()
-            })
-            .width(ui.available_width());
-    }
-    kylig_ui::Card::new()
-        .options(kylig_ui::CardOptions {
+        let color = ui.visuals().window_shadow.color;
+        kylig_ui::CardOptions {
+            shadow: egui::epaint::Shadow { color, ..sheet.elevation(1) },
+            lifted: egui::epaint::Shadow { color, ..sheet.elevation(2) },
+            ..Default::default()
+        }
+    } else {
+        kylig_ui::CardOptions {
             radius: 10.0,
             padding: if ui.available_width() < 420.0 { 18.0 } else { 24.0 },
-            fill: Some(ui.visuals().panel_fill),
-            border: Some(ui.visuals().widgets.noninteractive.bg_stroke.color),
             shadow: egui::epaint::Shadow::NONE,
             ..Default::default()
+        }
+    };
+    kylig_ui::Card::new()
+        .options(kylig_ui::CardOptions {
+            fill: Some(ui.visuals().panel_fill),
+            border: Some(ui.visuals().widgets.noninteractive.bg_stroke.color),
+            ..options
         })
         .width(ui.available_width())
 }
@@ -163,8 +140,6 @@ pub(super) fn bubble(ui: &egui::Ui, user: bool) -> egui::Frame {
     let radius = egui::CornerRadius::same(15);
     let (corners, fill) = if user {
         (egui::CornerRadius { se: 3, ..radius }, ui.visuals().selection.bg_fill)
-    } else if workspace_design(ui.ctx()) {
-        (egui::CornerRadius { sw: 3, ..radius }, ui.visuals().faint_bg_color)
     } else {
         (egui::CornerRadius { sw: 3, ..radius }, ui.visuals().panel_fill)
     };
@@ -178,6 +153,65 @@ pub(super) fn bubble(ui: &egui::Ui, user: bool) -> egui::Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn design_switch_preserves_classic_colors_in_both_themes() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut colors = Vec::new();
+            for design in [Design::Classic, Design::Kylig] {
+                set_design(&ctx, design);
+                let mut frame = ctx.run_ui(
+                    egui::RawInput { system_theme: Some(theme), ..Default::default() },
+                    |ui| {
+                        let v = ui.visuals();
+                        let mut sample = vec![
+                            v.extreme_bg_color,
+                            v.panel_fill,
+                            v.window_fill,
+                            v.faint_bg_color,
+                            v.code_bg_color,
+                            v.hyperlink_color,
+                            v.weak_text_color(),
+                            v.selection.bg_fill,
+                            v.selection.stroke.color,
+                            v.window_stroke.color,
+                            v.window_shadow.color,
+                            v.popup_shadow.color,
+                            v.warn_fg_color,
+                            v.error_fg_color,
+                            review_color(ui),
+                            bubble(ui, true).fill,
+                            bubble(ui, false).fill,
+                        ];
+                        sample.extend(v.text_edit_bg_color);
+                        for state in [
+                            v.widgets.noninteractive,
+                            v.widgets.inactive,
+                            v.widgets.hovered,
+                            v.widgets.active,
+                            v.widgets.open,
+                        ] {
+                            sample.extend([
+                                state.bg_fill,
+                                state.weak_bg_fill,
+                                state.bg_stroke.color,
+                                state.fg_stroke.color,
+                            ]);
+                        }
+                        for tone in [Tone::Accent, Tone::Neutral, Tone::Warning, Tone::Error] {
+                            let (fill, text) = tone_colors(ui, tone);
+                            sample.extend([fill, text]);
+                        }
+                        colors.push(sample);
+                    },
+                );
+                frame.textures_delta.clear();
+            }
+            assert_eq!(colors.first(), colors.last(), "{theme:?}");
+        }
+    }
 
     #[test]
     fn navigation_label_stays_inside_its_hover_and_focus_ring() {
