@@ -265,9 +265,22 @@ async fn materialize(
             group.push(part);
             directory(&group, true)?;
         }
-        let path = dst.to_str().ok_or("Путь worktree не представлен в UTF-8.")?;
-        required(&origin, &["worktree", "add", "-b", &branch, "--", path, &entry.base], cancel,
-            &format!("Не удалось создать worktree для {}. Проверьте, свободны ли ветка {branch} и каталог задачи.",repo.display())).await?;
+        // Git runs in the source checkout. A relative argument avoids passing
+        // Windows verbatim paths from fs::canonicalize to Git for Windows.
+        let project_from_origin: PathBuf = repo.components().map(|_| "..").collect();
+        let relative_dst =
+            hub_core::tasks::queue::execution_dir(&project_from_origin, layout.id, true).join(repo);
+        let path = relative_dst.to_str().ok_or("Путь worktree не представлен в UTF-8.")?;
+        required(
+            &origin,
+            &["worktree", "add", "-b", &branch, "--", path, &entry.base],
+            cancel,
+            &format!(
+                "Не удалось создать worktree для {}. Проверьте, свободны ли ветка {branch} и каталог задачи.",
+                repo.display()
+            ),
+        )
+        .await?;
     }
     verify(&layout, repo, &origin, &entry.base, cancel).await?;
     if !entry.ready {

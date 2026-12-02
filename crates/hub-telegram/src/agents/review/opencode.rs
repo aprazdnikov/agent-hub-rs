@@ -230,7 +230,7 @@ args=sys.argv[1:]
 if args==["--version"]:
     print("1.19.6")
     sys.exit(0)
-assert args[0]=="--pure" and pathlib.Path(os.environ["PWD"])==pathlib.Path.cwd()
+assert args[0]=="--pure" and pathlib.Path(os.environ["PWD"]).samefile(pathlib.Path.cwd())
 profile=json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT","{}"))
 data=sys.stdin.read()
 if args[1:]==["debug","config"]:

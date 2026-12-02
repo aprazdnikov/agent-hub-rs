@@ -58,11 +58,14 @@ pub(super) fn migrate(
     let mut files = Files::default();
     files.copy(source, source, staged.temp.path(), &manifest)?;
     let target = staged.temp.path().join(MANIFEST);
-    let mut file = fs::File::create_new(&target)?;
     let text = toml::to_string(&spec)
         .map_err(|_| PluginError::invalid("Не удалось перенести старый манифест."))?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    // Windows requires child handles to be closed before renaming the staging directory.
+    {
+        let mut file = fs::File::create_new(&target)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
     if ExternalPlugin::from_manifest(&target)?.description() != expected {
         return Err(PluginError::invalid("Описание старого плагина изменилось после регистрации."));
     }
