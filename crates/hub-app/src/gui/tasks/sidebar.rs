@@ -1752,43 +1752,41 @@ mod tests {
             TaskRow::from(book.get(running).unwrap()),
             TaskRow::from(book.get(question).unwrap()),
         ];
-        let mut screen = Screen::themed(Snapshot {
-            saved: Some(settings(root.path())),
+        let mut snapshot = Snapshot {
             task_index: Ok(rows),
             local_jobs: vec![live_running(&project, running), live_question(&project, question)],
             ..Default::default()
-        });
+        };
+        // Render the actual task tree without the catalog worker or the other panes' repaint requests.
+        let mut sidebar = State::default();
+        sidebar.catalog.projects.insert(project, "Atlas".into());
+        let current = Current { project: None, focused: None, loaded: None, in_tasks: false };
+        let ctx = egui::Context::default();
+        crate::gui::configure_theme(&ctx);
+        ctx.set_theme(egui::Theme::Light);
+        let frame = |time, snapshot: &Snapshot| {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                sidebar.tree(ui, snapshot, current);
+            })
+        };
+        frame(0.0, &snapshot).drop_without_applying_deltas();
+        frame(0.8, &snapshot).drop_without_applying_deltas();
+        let bright = frame(1.6, &snapshot);
         let accent = egui::Color32::from_rgb(13, 100, 79);
-        let _ = screen.wait_until("Рабочая задача", 0.0);
-        // Let the search field and split divider settle before measuring the task pulse.
-        let settled = screen.wait_until("Рабочая задача", 1.6);
-        assert!(
-            dots(&settled).iter().any(|dot| dot.fill == accent),
-            "the pulse starts at full opacity"
+        assert_eq!(
+            dots(&bright).iter().filter(|dot| dot.fill == accent).count(),
+            2,
+            "both the running task and the question use the full accent color"
         );
-        // A frame starved by a busy machine can finalize after its own 500 ms deadline;
-        // the pulse re-schedules every frame, so retry before trusting one wall-clock sample.
-        let mut delay = repaint_delay(&settled);
-        for _ in 0..5 {
-            if Duration::from_millis(400) <= delay && delay <= Duration::from_millis(500) {
-                break;
-            }
-            delay = repaint_delay(&screen.wait_until("Рабочая задача", 1.6));
-        }
-        assert!(
-            Duration::from_millis(400) <= delay && delay <= Duration::from_millis(500),
-            "a running task schedules the next pulse frame, got {delay:?}"
-        );
-        let faded = screen.wait_until("Рабочая задача", 2.4);
+        assert_eq!(repaint_delay(&bright), Duration::from_millis(500));
+        let faded = frame(2.4, &snapshot);
         assert!(
             dots(&faded).iter().any(|dot| (70..=110).contains(&dot.fill.a())),
             "half a period later the running dot is dimmed near the mockup's 0.35"
         );
-        screen.snapshot.local_jobs.retain(|job| job.interaction.is_some());
-        // Mock time keeps moving forward: a frame fed an earlier clock than the pulse
-        // frame above leaves egui's animation manager mid-tween, and that pins the
-        // repaint delay to zero regardless of the running dots.
-        let calm = screen.wait_until("Задача с вопросом", 3.2);
+        snapshot.local_jobs.retain(|job| job.interaction.is_some());
+        let calm = frame(3.2, &snapshot);
         assert_eq!(
             repaint_delay(&calm),
             Duration::MAX,
