@@ -447,7 +447,7 @@ impl<A: Agents> Hub<A> {
         if let Some(run) = task.runs.last().filter(|_| !task.active()) {
             let _ = write!(
                 menu.card.text,
-                "\n\nПоследняя попытка · {}\n{}",
+                "\n\nПоследний запуск · {}\n{}",
                 run.state.label(),
                 excerpt(&run.result, 600)
             );

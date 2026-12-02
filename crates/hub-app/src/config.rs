@@ -376,6 +376,7 @@ mod tests {
         let mut form = draft(dir.path());
         form.default_backend = hub_core::domain::BackendKind::Hermes;
         form.hermes = hub_core::settings::HermesDraft {
+            effort: None,
             cli: dir.path().join("hermes").display().to_string(),
             profile: "engineering".to_owned(),
             model: "openai/gpt-test".to_owned(),
@@ -421,6 +422,8 @@ mod tests {
         let mut form = draft(dir.path());
         form.default_backend = hub_core::domain::BackendKind::Opencode;
         form.opencode = hub_core::settings::OpencodeDraft {
+            effort: None,
+            mode: None,
             cli: dir.path().join("opencode").display().to_string(),
             model: "opencode/big-pickle".to_owned(),
         };

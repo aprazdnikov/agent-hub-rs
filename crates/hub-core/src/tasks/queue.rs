@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const MAX_ACTIVE: usize = 2;
+pub const CHECKOUT_BUSY: &str = "Рабочая копия занята другой задачей.";
+pub const CAPACITY_FULL: &str = "Уже выполняются две задачи. Ожидается свободное место.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,13 +57,10 @@ pub fn execution_dir(project: &Path, id: u64, isolated: bool) -> PathBuf {
 }
 
 impl Task {
-    pub(super) fn active_directory(&self) -> PathBuf {
-        if self.git.as_ref().is_some_and(|git| git.state == super::git::PreparationState::Preparing)
-        {
-            self.project.clone()
-        } else {
-            self.execution_dir()
-        }
+    /// The checkout reserved by the queue can differ from the draft until the first claim.
+    #[must_use]
+    pub fn selected_worktree(&self) -> bool {
+        self.queue.as_ref().map_or(self.isolated, |entry| entry.isolated)
     }
 
     #[must_use]
@@ -72,10 +71,11 @@ impl Task {
 impl TaskBook {
     pub(super) fn check_capacity(&self, id: u64, directory: &Path) -> Result<(), String> {
         let mut active = self.tasks.iter().filter(|task| task.active());
-        if active.clone().count() >= MAX_ACTIVE
-            || active.any(|task| task.id == id || task.active_directory() == directory)
-        {
-            return Err("Каталог занят или уже запущены две задачи. Дождитесь завершения.".into());
+        if active.clone().count() >= MAX_ACTIVE {
+            return Err(CAPACITY_FULL.into());
+        }
+        if active.any(|task| task.id == id || task.execution_dir() == directory) {
+            return Err(CHECKOUT_BUSY.into());
         }
         Ok(())
     }
@@ -88,6 +88,18 @@ impl TaskBook {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| "Лимит очереди".into())
+    }
+
+    pub fn set_workspace(&mut self, id: u64, revision: u64, isolated: bool) -> Result<(), String> {
+        let task = self.editable(id, revision)?;
+        if task.archived || !task.runs.is_empty() || task.queue.is_some() || task.git.is_some() {
+            return Err("Рабочую копию можно выбрать до подготовки Git и первого запуска.".into());
+        }
+        if task.isolated != isolated {
+            task.isolated = isolated;
+            task.revision += 1;
+        }
+        Ok(())
     }
 
     pub fn enqueue(
@@ -108,12 +120,19 @@ impl TaskBook {
         {
             return Err("Задача изменилась, занята или уже в очереди.".into());
         }
-        if !task.runs.is_empty() && isolated != task.isolated {
-            return Err("После первого запуска рабочий каталог задачи менять нельзя.".into());
+        if (!task.runs.is_empty() || task.git.is_some()) && isolated != task.isolated {
+            return Err(
+                "После подготовки Git или первого запуска рабочий каталог задачи менять нельзя."
+                    .into(),
+            );
         }
         let rules = self.rules(&task.project);
-        if isolated && rules.git.is_some() {
-            return Err("Для обязательной подготовки ветки используйте обычную очередь.".into());
+        if rules.git.as_ref().is_some_and(|policy| {
+            !task.git.as_ref().is_some_and(|git| {
+                git.state == super::git::PreparationState::Ready && git.policy == *policy
+            })
+        }) {
+            return Err("Сначала подготовьте Git по текущим правилам проекта.".into());
         }
         task.preview_with_rules(next.as_deref(), &rules)?;
         let sequence = self.next_queue_position()?;

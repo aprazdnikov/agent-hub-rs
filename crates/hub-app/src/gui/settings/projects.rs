@@ -2,12 +2,12 @@
 
 use super::{
     BackendKind, Button, CheckDraft, Field, FieldError, MAX_CHECKS, MAX_PROJECTS, PendingDelete,
-    ProgressRing, ProjectDraft, Select, SelectItem, SettingsForm, egui, input, messages,
-    navigation, path_field, pick_folder, text_field, theme,
+    ProgressRing, ProjectDraft, SettingsForm, egui, input, messages, navigation, path_field,
+    pick_folder, text_field, theme,
 };
 use hub_core::actions::ActionDraft;
 
-fn project_options(ui: &mut egui::Ui, project: &mut ProjectDraft) {
+fn project_options(ui: &mut egui::Ui, project: &mut ProjectDraft, saved: Option<&super::Draft>) {
     let mut backend = BackendKind::parse(&project.backend).unwrap_or(BackendKind::Claude);
     let previous_backend = backend;
     navigation::agent_choice(ui, "Агент проекта", &mut backend);
@@ -15,26 +15,9 @@ fn project_options(ui: &mut egui::Ui, project: &mut ProjectDraft) {
         backend.name().clone_into(&mut project.backend);
         project.options = hub_core::options::OptionsDraft::default();
     }
+    super::model_catalog::picker(ui, backend, saved, &mut project.options.model);
     text_field(ui, "Модель", input(&mut project.options.model).placeholder("Из общих настроек"));
-    let modes =
-        BackendKind::parse(&project.backend).map(hub_core::options::Mode::all).unwrap_or_default();
-    if modes.is_empty() {
-        ui.label("Режим задаётся самим CLI.");
-    } else {
-        let items: Vec<_> = std::iter::once(SelectItem::new(String::new(), "Общие настройки"))
-            .chain(modes.into_iter().map(|mode| {
-                let wire = mode.wire();
-                SelectItem::new(wire.clone(), wire)
-            }))
-            .collect();
-        ui.add(
-            Select::new(&mut project.options.mode, &items)
-                .id_salt("project-mode")
-                .label("Режим")
-                .search(false)
-                .width(ui.available_width().min(380.0)),
-        );
-    }
+    super::runtime_options(ui, backend, &mut project.options);
 }
 
 fn project_checks(ui: &mut egui::Ui, checks: &mut Vec<CheckDraft>) {
@@ -234,7 +217,7 @@ impl SettingsForm {
                 theme::card(ui)
                     .show(ui, |ui| {
                         ui.heading(title(&project.name, "Новый проект"));
-                        project_fields(ui, project, &self.draft.actions);
+                        project_fields(ui, project, &self.draft.actions, self.synced.as_ref());
                         ui.separator();
                         ui.add_enabled(self.project_deletion.is_none(), Button::new(label).ghost())
                             .clicked()
@@ -257,12 +240,17 @@ impl SettingsForm {
     }
 }
 
-fn project_fields(ui: &mut egui::Ui, project: &mut ProjectDraft, actions: &[ActionDraft]) {
+fn project_fields(
+    ui: &mut egui::Ui,
+    project: &mut ProjectDraft,
+    actions: &[ActionDraft],
+    saved: Option<&super::Draft>,
+) {
     let width = ui.available_width();
     ui.set_min_width(width);
     text_field(ui, "Название проекта", input(&mut project.name).placeholder("Название"));
     path_field(ui, "Каталог проекта", &mut project.cwd, "~/Projects/проект", pick_folder);
-    project_options(ui, project);
+    project_options(ui, project, saved);
     ui.strong("Связанные действия");
     if actions.is_empty() {
         ui.weak("Добавьте команду в разделе «Действия».");

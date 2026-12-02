@@ -118,7 +118,7 @@ async fn live_codex_repairs_file_after_failed_check() {
     git(cwd, &["add", "state.txt"]);
     git(cwd, &["commit", "-qm", "fixture"]);
     let run = workflow(cwd,
-        "В первой попытке запиши в state.txt одну строку DRAFT. Если хаб пришлёт ошибку проверки, замени строку на READY и передай исправленный файл пользователю инструментом send_file. Проверку запускает хаб.",
+        "При первом запуске запиши в state.txt одну строку DRAFT. Если хаб пришлёт ошибку проверки, замени строку на READY и передай исправленный файл пользователю инструментом send_file. Проверку запускает хаб.",
         "git grep -n . -- state.txt && git grep -F READY -- state.txt",
         Sandbox::WorkspaceWrite,
     ).await;

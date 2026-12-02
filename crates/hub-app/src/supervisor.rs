@@ -699,6 +699,7 @@ impl<C: Connector> Supervisor<C> {
         let root = self.state.saved.as_ref().map(|draft| draft.workspace_root.as_str());
         let id = match &request {
             Request::RunQueued { id, .. }
+            | Request::StartRelated { id, .. }
             | Request::StartChecked { id, .. }
             | Request::PrepareGitChecked { id, .. } => Some(*id),
             _ => None,
@@ -720,16 +721,13 @@ impl<C: Connector> Supervisor<C> {
                 root,
                 &self.home,
             )?;
-            let project = snapshot.tasks.first().ok_or("Задача не найдена")?.project.clone();
-            let settings = self
-                .state
-                .saved
-                .clone()
-                .unwrap_or_default()
-                .execution(&self.home)
-                .map_err(|errors| {
-                    errors.iter().map(|error| error.message.as_str()).collect::<Vec<_>>().join("; ")
-                })?;
+            let task = snapshot.tasks.first().ok_or("Задача не найдена")?;
+            let project = task.project.clone();
+            let settings = self.state.saved.as_ref().unwrap_or(&Draft::default()).task_execution(
+                task,
+                &snapshot.rules,
+                &self.home,
+            )?;
             if self.local.is_err() {
                 self.local = make_execution(&self.connector, service.clone());
             }
@@ -1048,6 +1046,7 @@ impl<C: Connector> Supervisor<C> {
         if matches!(
             request,
             hub_telegram::hub::tasks::Request::StartChecked { .. }
+                | hub_telegram::hub::tasks::Request::StartRelated { .. }
                 | hub_telegram::hub::tasks::Request::PrepareGitChecked { .. }
         ) && let Some(mailbox) = self.mailbox()
         {

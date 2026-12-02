@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod archive;
 pub mod channel;
 pub mod cli;

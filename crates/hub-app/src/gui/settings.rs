@@ -1,6 +1,7 @@
 //! The «Настройки» tab: a draft of every setting, saved only when it parses.
 
 mod actions;
+pub(in crate::gui) mod model_catalog;
 mod navigation;
 mod projects;
 mod setup;
@@ -16,6 +17,7 @@ use eframe::egui;
 use hub_core::actions::{ActionDraft, MAX_ACTIONS};
 use hub_core::doctor::{CheckDraft, MAX_CHECKS};
 use hub_core::domain::BackendKind;
+use hub_core::options::OptionsDraft;
 use hub_core::projects::{MAX_PROJECTS, ProjectDraft};
 use hub_core::settings::{
     ApiEndpoint, Approval, CodexField, Draft, Field, FieldError, HermesApproval, HermesField,
@@ -127,6 +129,79 @@ fn choice<T: Copy + PartialEq>(
             .label(heading)
             .search(false)
             .width(ui.available_width().min(380.0)),
+    );
+}
+
+fn effort_choice(
+    ui: &mut egui::Ui,
+    backend: BackendKind,
+    value: &mut Option<hub_core::settings::ReasoningEffort>,
+) {
+    use hub_core::settings::ReasoningEffort;
+    let levels = ReasoningEffort::for_backend(backend);
+    if !levels.is_empty() {
+        choice(
+            ui,
+            "Усилие рассуждения",
+            value,
+            std::iter::once(None).chain(levels.iter().copied().map(Some)),
+            |level| level.map_or("Из настроек CLI", ReasoningEffort::wire),
+        );
+    }
+}
+
+pub(in crate::gui) fn choose_value(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    options: impl IntoIterator<Item = String>,
+) {
+    let mut items = vec![kylig_ui::SelectItem::new(String::new(), "Наследовать")];
+    items.extend(options.into_iter().map(|s| kylig_ui::SelectItem::new(s.clone(), s)));
+    if items.len() > 1 {
+        ui.add(
+            kylig_ui::Select::new(value, &items)
+                .id_salt(label)
+                .label(label)
+                .search(false)
+                .width(ui.available_width().min(380.0)),
+        );
+    }
+}
+
+fn pi_permissions(ui: &mut egui::Ui, draft: &mut OptionsDraft) {
+    use hub_core::settings::PiApproval;
+    choose_value(
+        ui,
+        "Одобрения Pi",
+        &mut draft.pi_approval,
+        PiApproval::ALL.into_iter().map(|option| option.wire().to_owned()),
+    );
+}
+
+pub(in crate::gui) fn runtime_options(
+    ui: &mut egui::Ui,
+    backend: BackendKind,
+    draft: &mut OptionsDraft,
+) {
+    use hub_core::options::Mode;
+    use hub_core::settings::ReasoningEffort;
+    let label = match backend {
+        BackendKind::Pi => "Уровень размышлений",
+        BackendKind::Codex => "Песочница / одобрения",
+        BackendKind::Claude | BackendKind::Qwen | BackendKind::Hermes => "Режим разрешений",
+        BackendKind::Opencode => "Режим агента",
+    };
+
+    choose_value(ui, label, &mut draft.mode, Mode::all(backend).into_iter().map(Mode::wire));
+    if backend == BackendKind::Pi {
+        pi_permissions(ui, draft);
+    }
+    choose_value(
+        ui,
+        "Усилие рассуждения",
+        &mut draft.effort,
+        ReasoningEffort::for_backend(backend).iter().map(|e| e.wire().to_owned()),
     );
 }
 
@@ -659,12 +734,14 @@ impl SettingsForm {
     fn claude(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
         path_field(ui, "Путь к claude", &mut self.draft.cli, "из PATH", pick_file);
         messages(ui, errors, Field::Cli);
+        model_catalog::picker(ui, BackendKind::Claude, self.synced.as_ref(), &mut self.draft.model);
         text_field(
             ui,
             "Модель",
             input(&mut self.draft.model).placeholder("из настроек Claude Code"),
         );
         messages(ui, errors, Field::Model);
+        effort_choice(ui, BackendKind::Claude, &mut self.draft.effort);
         choice(
             ui,
             "Режим разрешений",
@@ -689,12 +766,19 @@ impl SettingsForm {
     fn codex(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
         path_field(ui, "Путь к codex", &mut self.draft.codex.cli, "из PATH", pick_file);
         messages(ui, errors, Field::Codex(CodexField::Cli));
+        model_catalog::picker(
+            ui,
+            BackendKind::Codex,
+            self.synced.as_ref(),
+            &mut self.draft.codex.model,
+        );
         text_field(
             ui,
             "Модель",
             input(&mut self.draft.codex.model).placeholder("из настроек Codex"),
         );
         messages(ui, errors, Field::Codex(CodexField::Model));
+        effort_choice(ui, BackendKind::Codex, &mut self.draft.codex.effort);
         choice(ui, "Песочница", &mut self.draft.codex.sandbox, Sandbox::ALL, Sandbox::wire);
         if self.draft.codex.sandbox == Sandbox::DangerFullAccess {
             ui.colored_label(
@@ -728,6 +812,7 @@ impl SettingsForm {
         messages(ui, errors, Field::Qwen(QwenField::Cli));
         text_field(ui, "Модель", input(&mut self.draft.qwen.model).placeholder("из настроек Qwen"));
         messages(ui, errors, Field::Qwen(QwenField::Model));
+        effort_choice(ui, BackendKind::Qwen, &mut self.draft.qwen.effort);
         choice(
             ui,
             "Одобрения",
@@ -783,6 +868,7 @@ impl SettingsForm {
             input(&mut self.draft.hermes.model).placeholder("из настроек Hermes"),
         );
         messages(ui, errors, Field::Hermes(HermesField::Model));
+        effort_choice(ui, BackendKind::Hermes, &mut self.draft.hermes.effort);
         choice(
             ui,
             "Одобрения",
@@ -806,6 +892,12 @@ impl SettingsForm {
     fn opencode(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
         path_field(ui, "Путь к opencode", &mut self.draft.opencode.cli, "из PATH", pick_file);
         messages(ui, errors, Field::Opencode(OpencodeField::Cli));
+        model_catalog::picker(
+            ui,
+            BackendKind::Opencode,
+            self.synced.as_ref(),
+            &mut self.draft.opencode.model,
+        );
         text_field(
             ui,
             "Модель",
@@ -813,12 +905,22 @@ impl SettingsForm {
                 .placeholder("провайдер/модель из настроек OpenCode"),
         );
         messages(ui, errors, Field::Opencode(OpencodeField::Model));
+        choice(
+            ui,
+            "Режим агента",
+            &mut self.draft.opencode.mode,
+            std::iter::once(None)
+                .chain(hub_core::settings::OpencodeMode::ALL.into_iter().map(Some)),
+            |mode| mode.map_or("Из настроек CLI", hub_core::settings::OpencodeMode::wire),
+        );
+        effort_choice(ui, BackendKind::Opencode, &mut self.draft.opencode.effort);
         ui.label("Вход и провайдеры настраиваются в OpenCode (`opencode auth login`). Хаб запускает `opencode acp`, не меняя его конфигурацию и секреты. Новые сообщения во время работы ждут следующего хода.");
     }
 
     fn pi(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
         path_field(ui, "Путь к pi", &mut self.draft.pi.cli, "из PATH", pick_file);
         messages(ui, errors, Field::Pi(PiField::Cli));
+        model_catalog::picker(ui, BackendKind::Pi, self.synced.as_ref(), &mut self.draft.pi.model);
         text_field(
             ui,
             "Модель",

@@ -203,7 +203,7 @@ impl TaskBook {
                     return Err("Проверьте правила проекта и введите сообщение до 16 КиБ.".into());
                 }
                 if task.runs.len() + task.messages.len() >= 32 {
-                    return Err("Исчерпан лимит 32 попыток задачи с учётом очереди.".into());
+                    return Err("Исчерпан лимит 32 запусков задачи с учётом очереди.".into());
                 }
                 let origin_backend = origin.and_then(|_| {
                     topic_backend.or_else(|| crate::domain::BackendKind::parse(&task.backend))

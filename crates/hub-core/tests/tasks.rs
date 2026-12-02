@@ -513,6 +513,7 @@ fn begin_freezes_the_resolved_shared_roles_into_the_attempt() {
         project,
         0,
         ProjectRules {
+            isolate_new_tasks: false,
             revision: 0,
             enabled: true,
             text: "Правила".into(),
@@ -553,6 +554,7 @@ fn a_mismatched_backend_attempt_names_no_check_agents() {
         project,
         0,
         ProjectRules {
+            isolate_new_tasks: false,
             revision: 0,
             enabled: true,
             text: "Правила".into(),
@@ -612,4 +614,99 @@ fn ordinary_attempts_share_the_two_slots_across_independent_projects() {
     assert!(book.begin(c, 1, None, ts(), &roles).is_err());
     book.finish(a, 1, RunState::Completed, ts()).unwrap();
     book.begin(same, 1, None, ts(), &roles).unwrap();
+}
+
+#[test]
+fn workspace_default_is_frozen_at_creation_and_locked_after_preparation() {
+    use hub_core::tasks::git::GitPolicy;
+
+    let project = std::env::temp_dir();
+    let mut book = TaskBook::default();
+    let old = book.create(project.clone(), "codex", "Old", "Check").unwrap();
+    let rules = ProjectRules {
+        isolate_new_tasks: true,
+        git: Some(GitPolicy { remote: "origin".into(), base: "Dev".into() }),
+        ..Default::default()
+    };
+    book.configure_rules(project.clone(), 0, rules).unwrap();
+    let first = book.create(project.clone(), "codex", "First", "Check").unwrap();
+    let second = book.create(project, "codex", "Second", "Check").unwrap();
+    assert!(!book.get(old).unwrap().isolated);
+    assert!(book.get(first).unwrap().isolated);
+    book.set_workspace(second, 1, false).unwrap();
+    book.prepare_git(first, 1, "task/first").unwrap();
+    book.finish_git(first, 2, Ok("a".repeat(40))).unwrap();
+    let prepared = book.get(first).unwrap().clone();
+    assert!(book.prepare_git(first, 3, "task/another").is_err());
+    assert_eq!(book.get(first).unwrap(), &prepared);
+    assert!(book.set_workspace(first, 3, false).is_err());
+    assert!(book.enqueue(first, 3, None, false, None).is_err());
+    book.enqueue(first, 3, None, true, None).unwrap();
+    let restored = TaskBook::decode(&book.encode().unwrap()).unwrap();
+    assert!(!restored.get(second).unwrap().isolated);
+    assert!(restored.get(first).unwrap().queue.as_ref().unwrap().isolated);
+}
+
+#[test]
+fn retry_and_rework_have_durable_distinct_lineage_and_require_the_current_revision() {
+    use hub_core::tasks::StepAction;
+    let mut book = TaskBook::default();
+    let roles = AgentRoles::default();
+    let id = book.create(std::env::temp_dir(), "qwen", "Title", "First step").unwrap();
+    let first = book.begin(id, 1, None, ts(), &roles).unwrap();
+    book.record(id, first, "Original answer").unwrap();
+    book.finish(id, first, RunState::Completed, ts()).unwrap();
+    let revise = StepAction::Rework { run: first, instructions: "Fix the output".into() };
+    assert!(book.begin_step(id, 1, &revise, ts(), &roles).is_err());
+    let second = book.begin_step(id, 3, &revise, ts(), &roles).unwrap();
+    book.finish(id, second, RunState::Failed, ts()).unwrap();
+    book.assign(id, 5, "codex").unwrap();
+    let retry = StepAction::Retry { run: second, instructions: "Fix output and test it".into() };
+    let preview = book.get(id).unwrap().preview_related(&retry, &ProjectRules::default()).unwrap();
+    assert!(preview.contains("Original answer") && preview.contains("Fix output and test it"));
+    let third = book.begin_step(id, 6, &retry, ts(), &roles).unwrap();
+    assert!(book.begin_step(id, 6, &retry, ts(), &roles).is_err());
+    let mut book = TaskBook::decode(&book.encode().unwrap()).unwrap();
+    assert!(book.recover());
+    let task = book.get(id).unwrap();
+    assert_eq!(task.runs.len(), 3);
+    let revised = &task.runs[1];
+    let repeated = &task.runs[2];
+    assert_eq!(revised.step_number(), 2);
+    assert_eq!(revised.rework_of, Some(first));
+    assert_eq!(
+        (repeated.step_number(), repeated.retry_of, repeated.rework_of),
+        (2, Some(second), Some(first))
+    );
+    assert_eq!(repeated.step, "Fix output and test it");
+    assert_eq!(repeated.backend.as_deref(), Some("codex"));
+    assert_eq!(repeated.state, RunState::Interrupted);
+    let retry = StepAction::Retry { run: third, instructions: String::new() };
+    let revision = task.revision;
+    book.begin_step(id, revision, &retry, ts(), &roles).unwrap();
+    assert_eq!(book.get(id).unwrap().runs[3].step, "Fix output and test it");
+    let mut bad: serde_json::Value = serde_json::from_slice(&book.encode().unwrap()).unwrap();
+    bad["tasks"][0]["runs"][2]["retry_of"] = serde_json::json!(4);
+    assert!(TaskBook::decode(&serde_json::to_vec(&bad).unwrap()).is_err());
+}
+
+#[test]
+fn retry_keeps_the_chosen_older_diagnostic_outside_the_recent_history_window() {
+    use hub_core::tasks::StepAction;
+    let mut book = TaskBook::default();
+    let roles = AgentRoles::default();
+    let id = book.create(std::env::temp_dir(), "qwen", "Task", "Step one").unwrap();
+    let first = book.begin(id, 1, None, ts(), &roles).unwrap();
+    book.unavailable(id, first, "Specific old failure").unwrap();
+    book.finish(id, first, RunState::Failed, ts()).unwrap();
+    let next = book.begin(id, 3, Some("Step two"), ts(), &roles).unwrap();
+    book.record(id, next, &"x".repeat(32 * 1024)).unwrap();
+    book.finish(id, next, RunState::Completed, ts()).unwrap();
+    let third = book.begin(id, 5, Some("Step three"), ts(), &roles).unwrap();
+    book.finish(id, third, RunState::Completed, ts()).unwrap();
+    let action = StepAction::Retry { run: first, instructions: "Edited".into() };
+    let preview = book.get(id).unwrap().preview_related(&action, &ProjectRules::default()).unwrap();
+    assert_eq!(preview.matches("Specific old failure").count(), 1);
+    assert!(preview.contains("Edited"));
+    assert!(preview.len() < 16 * 1024);
 }

@@ -123,10 +123,15 @@ impl HubApp {
         if toggle.clicked() {
             ui.ctx().set_theme(next);
         }
-        if ui.ctx().options(|options| options.theme_preference != egui::ThemePreference::System)
-            && ui.link("Как в системе").clicked()
-        {
-            ui.ctx().set_theme(egui::ThemePreference::System);
+        if ui.ctx().options(|options| options.theme_preference != egui::ThemePreference::System) {
+            let system = if compact {
+                ui.add(IconButton::new(kylig_icons::MONITOR, "Как в системе"))
+            } else {
+                ui.link("Как в системе")
+            };
+            if system.clicked() {
+                ui.ctx().set_theme(egui::ThemePreference::System);
+            }
         }
     }
 
@@ -144,6 +149,10 @@ impl HubApp {
                 sections.iter().position(|(tab, _, _)| *tab == self.tab).unwrap_or_default();
             if kylig_ui::Tabs::new(&mut selected, sections.map(|(_, label, _)| label))
                 .id_salt("workspace-navigation")
+                .options(kylig_ui::TabsOptions {
+                    padding: if ui.available_width() < 610.0 { 7.0 } else { 10.0 },
+                    ..Default::default()
+                })
                 .variant(kylig_ui::TabsVariant::Underline)
                 .icons(sections.map(|(_, _, glyph)| Some(glyph)))
                 .show(ui)
@@ -170,43 +179,81 @@ impl HubApp {
         }
     }
 
-    fn navigation(&mut self, ui: &mut egui::Ui, count: usize) {
+    fn navigation(&mut self, ui: &mut egui::Ui, count: usize) -> egui::Rangef {
         let workspace = theme::workspace_design(ui.ctx());
         let width = ui.available_width();
-        let same_row = workspace && width >= 920.0;
-        ui.horizontal_wrapped(|ui| {
-            if workspace {
-                ui.add(
-                    kylig_icons::Icon::new(kylig_icons::SQUARES_FOUR)
-                        .size(25.0)
-                        .color(ui.visuals().hyperlink_color),
-                );
-            }
-            ui.label(
-                egui::RichText::new("Agent Hub")
-                    .strong()
-                    .size(20.0)
-                    .color(ui.visuals().hyperlink_color),
-            );
-            if same_row {
-                ui.separator();
-                self.sections(ui, count, true);
-            }
-            if workspace {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    Self::theme_controls(ui, width < 1040.0);
-                });
-            } else {
-                Self::theme_controls(ui, width < 645.0);
-            }
-        });
-        if !same_row {
+        let row = ui.allocate_ui_with_layout(
+            egui::vec2(width, 32.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                {
+                    super::window_controls::show(ui);
+                    ui.separator();
+                }
+                Self::theme_controls(ui, width < 1100.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    #[cfg(target_os = "macos")]
+                    if !ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                        // The three native controls keep their size when the UI zoom changes.
+                        ui.add_space(60.0 / ui.ctx().zoom_factor() + 8.0);
+                    }
+                    let mut brand = ui.available_rect_before_wrap();
+                    if workspace {
+                        ui.add(
+                            kylig_icons::Icon::new(kylig_icons::SQUARES_FOUR)
+                                .size(25.0)
+                                .color(ui.visuals().hyperlink_color),
+                        );
+                    }
+                    let label = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Agent Hub")
+                                .strong()
+                                .size(20.0)
+                                .color(ui.visuals().hyperlink_color),
+                        )
+                        .extend()
+                        .selectable(false),
+                    );
+                    brand.set_right(label.rect.right());
+                    Self::drag_area(ui, "window-title", brand);
+
+                    let same_row = workspace && ui.available_width() >= 575.0;
+                    if same_row {
+                        ui.separator();
+                        self.sections(ui, count, true);
+                    }
+                    Self::drag_area(ui, "window-title-space", ui.available_rect_before_wrap());
+                    same_row
+                })
+                .inner
+            },
+        );
+        if !row.inner {
             ui.add_space(if workspace { 3.0 } else { 6.0 });
             self.sections(ui, count, workspace && width >= 630.0);
         }
+        row.response.rect.y_range()
     }
 
-    fn window_header(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) -> egui::Margin {
+    fn drag_area(ui: &egui::Ui, id: &str, rect: egui::Rect) {
+        if rect.is_positive() {
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id(id),
+                egui::Sense::CLICK | egui::Sense::DRAG,
+            );
+            super::window_controls::title_drag(&response);
+        }
+    }
+
+    fn window_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        frame: &eframe::Frame,
+    ) -> egui::Margin {
         let (side, header_y, content_y, gap) = if theme::workspace_design(ui.ctx()) {
             (14, 5, 10, 0)
         } else if ui.available_width() < 650.0 {
@@ -223,7 +270,8 @@ impl HubApp {
                     .inner_margin(egui::Margin::symmetric(side, header_y))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        self.navigation(ui, super::tasks::attention_count(snapshot));
+                        let title_bar = self.navigation(ui, super::tasks::attention_count(snapshot));
+                        frame.set_traffic_lights_position(ui.ctx(), title_bar, 12.0);
                         if self.saving() {
                             let message = if snapshot.save_status == SaveStatus::Delayed {
                                 "Сохранение задерживается. Повтор недоступен; при выходе результат может остаться неизвестным."
@@ -633,7 +681,7 @@ impl eframe::App for HubApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let snapshot = self.snapshot.borrow().clone();
         let commands = self.commands.clone();
         let mut save_sent = false;
@@ -649,7 +697,7 @@ impl eframe::App for HubApp {
             self.tab = Tab::Attention;
             send(Command::RefreshTaskIndex);
         }
-        let margin = self.window_header(ui, &snapshot);
+        let margin = self.window_header(ui, &snapshot, frame);
         self.confirm_tray_quit(ui);
         self.confirm_restart(ui, active(&snapshot));
         self.confirm_pending_exit(ui);
@@ -695,6 +743,8 @@ impl eframe::App for HubApp {
                     Tab::Settings => self.settings(ui, &snapshot, &mut send),
                 }
             });
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        super::window_resize::show(ui);
         if save_sent {
             self.save_requested = Some(snapshot.save_revision);
         }
@@ -787,7 +837,9 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| app.navigation(ui, 12),
+                |ui| {
+                    app.navigation(ui, 12);
+                },
             );
             output.textures_delta.clear();
             for icon in [
@@ -835,6 +887,47 @@ mod tests {
             }]);
         }
         assert_eq!(app.tab, Tab::Memory);
+    }
+
+    #[test]
+    fn default_window_fits_the_kylig_tabs_and_caption_with_either_theme() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        theme::set_design(&ctx, theme::Design::Kylig);
+        let mut app = app();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let mut row = egui::Rangef::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 640.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 5)).show(ui, |ui| {
+                    row = app.navigation(ui, 12);
+                });
+            });
+            out.textures_delta.clear();
+            for label in ["Agent Hub", "Настройки", kylig_icons::MONITOR] {
+                let center = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                        }
+                        _ => None,
+                    })
+                    .expect("visible title-bar control");
+                assert!(
+                    row.contains(center.y),
+                    "{label} should fit in the title bar at 960 points"
+                );
+            }
+        }
     }
 
     #[test]

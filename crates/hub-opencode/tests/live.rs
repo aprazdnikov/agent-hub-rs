@@ -82,7 +82,7 @@ async fn a_loaded_session_keeps_its_history() {
     }
     let cli = locate(None).unwrap();
     check(&cli).await.unwrap();
-    let settings = OpencodeSettings { cli: None, model: None };
+    let settings = OpencodeSettings { effort: None, mode: None, cli: None, model: None };
     let backend = OpencodeBackend::new(cli, settings);
     let cwd: PathBuf =
         std::env::temp_dir().join(format!("agent-hub-live-opencode-{}", std::process::id()));

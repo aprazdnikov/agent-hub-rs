@@ -234,14 +234,19 @@ fn deferred_log_repaint(core: &tokio::runtime::Handle, repaint: Repaint) -> Repa
 }
 
 fn window_options() -> eframe::NativeOptions {
-    eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("agent-hub")
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([640.0, 360.0])
-            .with_icon(Arc::new(window_icon())),
-        ..eframe::NativeOptions::default()
-    }
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("agent-hub")
+        .with_inner_size([960.0, 640.0])
+        .with_min_inner_size([640.0, 360.0])
+        .with_icon(Arc::new(window_icon()));
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let viewport = viewport.with_decorations(false);
+    #[cfg(target_os = "macos")]
+    let viewport = viewport
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false);
+    eframe::NativeOptions { viewport, ..eframe::NativeOptions::default() }
 }
 
 fn spawn_updater(

@@ -13,6 +13,21 @@ use platform::Dir;
 
 const MAX_BATCH_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Open a regular file beneath the working directory without following substituted links.
+pub(crate) fn open_project_file(project: &Path, relative: &Path) -> Option<File> {
+    let mut dir = Dir::root(project).ok()?;
+    let mut parts = relative.components().peekable();
+    while let Some(Component::Normal(name)) = parts.next() {
+        let name = name.to_str()?;
+        if parts.peek().is_none() {
+            let file = dir.read_file(name).ok()?;
+            return file.metadata().ok()?.is_file().then_some(file);
+        }
+        dir = dir.child(name).ok()?;
+    }
+    None
+}
+
 enum Source<'a> {
     File(&'a Path),
     Screenshot(&'a egui::ColorImage),

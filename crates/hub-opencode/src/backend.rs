@@ -137,34 +137,52 @@ async fn open(control: SessionControl<'_>) -> Result<Opened, RpcError> {
     let capabilities = Capabilities::parse(&initialized)?;
     let mut params =
         protocol::session_params(session.cwd.as_path(), tools.url(), tools.token(), memory);
-    let id = match &session.session {
-        Some(saved) => {
-            if !capabilities.load {
-                return Err(RpcError::Protocol(
-                    "OpenCode не поддерживает продолжение сессии; /reset — начать заново"
-                        .to_owned(),
-                ));
-            }
-            params
-                .as_object_mut()
-                .ok_or_else(|| RpcError::Protocol("invalid session parameters".to_owned()))?
-                .insert("sessionId".to_owned(), json!(saved.as_str()));
-            // session/resume silently creates a missing session in OpenCode; load does not.
-            let loaded = client.request("session/load", params).await?;
-            require_object(&loaded, "session/load")?;
-            saved.clone()
+    let (id, mut opened) = if let Some(saved) = &session.session {
+        if !capabilities.load {
+            return Err(RpcError::Protocol(
+                "OpenCode не поддерживает продолжение сессии; /reset — начать заново".to_owned(),
+            ));
         }
-        None => protocol::session_id(&client.request("session/new", params).await?)?,
+        params
+            .as_object_mut()
+            .ok_or_else(|| RpcError::Protocol("invalid session parameters".to_owned()))?
+            .insert("sessionId".to_owned(), json!(saved.as_str()));
+        // session/resume silently creates a missing session in OpenCode; load does not.
+        let loaded = client.request("session/load", params).await?;
+        require_object(&loaded, "session/load")?;
+        (saved.clone(), loaded)
+    } else {
+        let opened = client.request("session/new", params).await?;
+        (protocol::session_id(&opened)?, opened)
     };
-    if let Some(model) = &settings.model {
+    if let Some(mode) = settings.mode {
+        if settings.effort.is_some() {
+            // A mode change may select a different model. Use the refreshed ACP choices below.
+            opened = client
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId": id.as_str(), "configId": "mode", "value": mode.wire()}),
+                )
+                .await?;
+        } else {
+            let changed = client
+                .request(
+                    "session/set_mode",
+                    json!({"sessionId": id.as_str(), "modeId": mode.wire()}),
+                )
+                .await?;
+            require_object(&changed, "session/set_mode")?;
+        }
+    }
+    if let Some(effort) = settings.effort {
+        hub_agent::acp::configure_effort(client, &id, opened, settings.model.as_deref(), effort)
+            .await?;
+    } else if let Some(model) = &settings.model {
         let changed = client
             .request("session/set_model", json!({"sessionId": id.as_str(), "modelId": model}))
             .await?;
         require_object(&changed, "session/set_model")?;
     }
-    // The mode (OpenCode agent) is whatever the session or the operator's config chose;
-    // a mode unknown to the directory would fail set_mode, and permissions stay explicit
-    // because every request goes through the gate.
     // OpenCode replays loaded history BEFORE the response. Nothing in it is a new hub event.
     while notifications.try_recv().is_ok() {}
     Ok(Opened { id, capabilities })

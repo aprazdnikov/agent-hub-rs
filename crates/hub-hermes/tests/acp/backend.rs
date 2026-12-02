@@ -45,6 +45,7 @@ fn topic(fixture: &Fixture, saved: Option<&str>) -> TopicSession {
 
 fn settings(approval: HermesApproval) -> HermesSettings {
     HermesSettings {
+        effort: None,
         cli: None,
         profile: Some("test-profile".to_owned()),
         model: Some("test-model".to_owned()),

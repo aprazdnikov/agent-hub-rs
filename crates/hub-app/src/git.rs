@@ -145,7 +145,7 @@ async fn branch_available(request: &Request, cancel: &CancellationToken) -> Resu
     }
     Ok(())
 }
-async fn root_head(cwd: &Path, cancel: &CancellationToken) -> Result<String, String> {
+async fn root(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
     let root = required(
         cwd,
         &["rev-parse", "--show-toplevel"],
@@ -156,6 +156,10 @@ async fn root_head(cwd: &Path, cancel: &CancellationToken) -> Result<String, Str
     if std::fs::canonicalize(root).ok() != std::fs::canonicalize(cwd).ok() {
         return Err("Выберите корень рабочего репозитория, а не вложенный каталог.".into());
     }
+    Ok(())
+}
+async fn root_head(cwd: &Path, cancel: &CancellationToken) -> Result<String, String> {
+    root(cwd, cancel).await?;
     let head = required(
         cwd,
         &["symbolic-ref", "--quiet", "HEAD"],
@@ -166,11 +170,11 @@ async fn root_head(cwd: &Path, cancel: &CancellationToken) -> Result<String, Str
     Ok(head)
 }
 async fn verify_start(
+    cwd: &Path,
     request: &Request,
     head: &str,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let cwd = &request.project;
     let git = &request.preparation;
     if head != format!("refs/heads/{}", git.branch) {
         return Err(format!(
@@ -218,19 +222,10 @@ async fn validate_names(request: &Request, cancel: &CancellationToken) -> Result
     .await?;
     Ok(())
 }
-async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String, String> {
+async fn fetch_base(request: &Request, cancel: &CancellationToken) -> Result<String, String> {
     let cwd = &request.project;
     let git = &request.preparation;
-    git.validate()?;
-    let head = root_head(cwd, cancel).await?;
-    if request.verify_only {
-        return verify_start(request, &head, cancel).await;
-    }
-    clean(cwd, cancel).await?;
-    validate_names(request, cancel).await?;
-    branch_available(request, cancel).await?;
     let base = format!("refs/heads/{}", git.policy.base);
-    let old = command(cwd, &["rev-parse", "--verify", &base], cancel).await?;
     let tracking = format!("refs/remotes/{}/{}", git.policy.remote, git.policy.base);
     let refspec = format!("+{base}:{tracking}");
     required(cwd, &["fetch", "--no-tags", "--no-prune", "--refmap=", "--no-recurse-submodules", "--", &git.policy.remote, &refspec], cancel, "Не удалось получить базовую ветку. Проверьте сеть, доступ к remote и точное имя ветки; подготовка остановлена.").await?;
@@ -244,6 +239,37 @@ async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String
     if !valid_sha(&sha) {
         return Err("Git вернул некорректный SHA базы.".into());
     }
+    Ok(sha)
+}
+async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String, String> {
+    let cwd = &request.project;
+    let git = &request.preparation;
+    git.validate()?;
+    if let Some(id) = request.worktree_id {
+        let base = if request.verify_only {
+            None
+        } else {
+            root(cwd, cancel).await?;
+            validate_names(request, cancel).await?;
+            Some(fetch_base(request, cancel).await?)
+        };
+        let dir = isolated::resolve(cwd, id, &git.branch, base.as_deref(), cancel).await?;
+        if let Some(sha) = base {
+            return Ok(sha);
+        }
+        let head = root_head(&dir, cancel).await?;
+        return verify_start(&dir, request, &head, cancel).await;
+    }
+    let head = root_head(cwd, cancel).await?;
+    if request.verify_only {
+        return verify_start(cwd, request, &head, cancel).await;
+    }
+    clean(cwd, cancel).await?;
+    validate_names(request, cancel).await?;
+    branch_available(request, cancel).await?;
+    let base = format!("refs/heads/{}", git.policy.base);
+    let old = command(cwd, &["rev-parse", "--verify", &base], cancel).await?;
+    let sha = fetch_base(request, cancel).await?;
     if old.0 {
         required(cwd, &["merge-base", "--is-ancestor", &old.1, &sha], cancel, "Локальная база содержит коммиты, отсутствующие на remote. Разберите расхождение вручную; reset и rebase не выполнялись.").await?;
     }

@@ -179,7 +179,22 @@ pub fn parse_turn_id(result: &Value) -> Result<TurnId, RpcError> {
 
 #[must_use]
 pub fn turn_params(thread: &SessionId, prompt: &Prompt) -> Value {
-    json!({"threadId": thread.as_str(), "input": user_input(prompt)})
+    turn_params_with_effort(thread, prompt, None)
+}
+
+#[must_use]
+pub fn turn_params_with_effort(
+    thread: &SessionId,
+    prompt: &Prompt,
+    effort: Option<hub_core::settings::ReasoningEffort>,
+) -> Value {
+    let mut params = Map::new();
+    params.insert("threadId".to_owned(), thread.as_str().into());
+    params.insert("input".to_owned(), user_input(prompt));
+    if let Some(effort) = effort {
+        params.insert("effort".to_owned(), effort.wire().into());
+    }
+    Value::Object(params)
 }
 
 #[must_use]
@@ -318,6 +333,7 @@ mod tests {
 
     fn settings(model: Option<&str>) -> CodexSettings {
         CodexSettings {
+            effort: None,
             cli: None,
             model: model.map(str::to_owned),
             sandbox: Sandbox::WorkspaceWrite,

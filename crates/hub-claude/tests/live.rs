@@ -47,6 +47,7 @@ mod tests {
         let cli = locate(None).unwrap();
         check(&cli).await.unwrap();
         let settings = ClaudeSettings {
+            effort: None,
             cli: None,
             model: Some("haiku".to_owned()),
             permission_mode: PermissionMode::Default,
@@ -146,6 +147,7 @@ mod tests {
         let cli = locate(None).unwrap();
         let version = check(&cli).await.unwrap();
         let settings = ClaudeSettings {
+            effort: None,
             cli: None,
             model: Some("haiku".to_owned()),
             permission_mode: PermissionMode::Default,

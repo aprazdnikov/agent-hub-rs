@@ -905,7 +905,7 @@ mod tests {
         let listed = set_mode(&mut settings, BackendKind::Pi, "").unwrap();
         assert!(listed.contains("high"));
         assert!(
-            set_mode(&mut settings, BackendKind::Opencode, "").unwrap().contains("режимов нет")
+            set_mode(&mut settings, BackendKind::Opencode, "").unwrap().contains("build, plan")
         );
     }
 

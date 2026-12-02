@@ -6,6 +6,7 @@ use tokio::{
     process::Command,
 };
 
+const MAX_PREVIEW: usize = 8 * 1024;
 const LIMIT: usize = 16 * 1024;
 const BASE_PATCH_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const TRUNCATED: &str = "… вывод сокращён …";
@@ -267,6 +268,108 @@ fn list<'a>(text: &mut String, title: &str, names: impl Iterator<Item = &'a Stri
     }
 }
 
+// Keep the captured content in the attempt diff, so line comments refer to the reviewed
+// revision even if the agent later changes or deletes the file.
+fn new_file_patch(cwd: &Path, name: &str) -> Option<String> {
+    use std::io::Read as _;
+    if name.chars().any(|c| c.is_control() || matches!(c, '\\' | '"'))
+        || name.split('/').any(|part| part.starts_with('.'))
+    {
+        return None;
+    }
+    let file = crate::chat_files::open_project_file(cwd, Path::new(name))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PREVIEW as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let truncated = bytes.len() > MAX_PREVIEW;
+    if truncated {
+        bytes.truncate(MAX_PREVIEW);
+        if let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
+            bytes.truncate(end + 1);
+        } else if let Err(error) = std::str::from_utf8(&bytes) {
+            if error.error_len().is_some() {
+                return None;
+            }
+            bytes.truncate(error.valid_up_to());
+        }
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    if text.chars().any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) {
+        return None;
+    }
+    let mut patch = format!("diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n");
+    if text.is_empty() {
+        patch.push_str("Пустой файл.\n");
+    } else {
+        let _ = writeln!(patch, "@@ -0,0 +1,{} @@", text.lines().count());
+        for line in text.lines() {
+            let _ = writeln!(patch, "+{line}");
+        }
+    }
+    if truncated {
+        let _ = writeln!(patch, "{TRUNCATED}");
+    }
+    Some(patch)
+}
+
+async fn new_files(cwd: &Path, tree: &StartTree, names: BTreeSet<String>, attempt: &mut String) {
+    if names.is_empty() {
+        return;
+    }
+    // A formerly tracked file removed from the index is untracked now, but is not new.
+    let mut git = command(cwd);
+    if let Some(storage) = &tree.objects {
+        git.env("GIT_OBJECT_DIRECTORY", storage.path().join("objects"));
+    }
+    let deleted = read(
+        git.args([
+            "diff",
+            "--relative",
+            "--no-renames",
+            "--diff-filter=D",
+            "--name-only",
+            "-z",
+            &tree.id,
+            "--",
+            ".",
+        ]),
+        None,
+        LIMIT,
+    )
+    .await
+    .and_then(Output::complete);
+    let Some(deleted) = deleted else {
+        list(attempt, NEW_FILES, names.iter());
+        return;
+    };
+    let cwd = cwd.to_owned();
+    let remaining = 48_000usize.saturating_sub(attempt.len());
+    let result = tokio::task::spawn_blocking(move || {
+        let deleted: BTreeSet<_> = deleted.split(|b| *b == 0).collect();
+        let mut patches = String::new();
+        let mut skipped = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            if index < 64
+                && patches.len() < remaining
+                && !deleted.contains(name.as_bytes())
+                && let Some(patch) = new_file_patch(&cwd, &name)
+                && patch.len() <= remaining - patches.len()
+            {
+                patches.push_str(&patch);
+            } else {
+                skipped.push(name);
+            }
+        }
+        list(&mut patches, NEW_FILES, skipped.iter());
+        patches
+    })
+    .await;
+    if let Ok(result) = result {
+        attempt.push_str(&result);
+    } else {
+        let _ = writeln!(attempt, "{TRUNCATED}");
+    }
+}
+
 fn capped(mut text: String) -> String {
     if text.len() > 60 * 1024 {
         let prefix = &text[..text.floor_char_boundary(60 * 1024)];
@@ -288,11 +391,11 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
     let files = untracked(cwd).await;
     let all_patch = patch(cwd, &base.head, None, &[], false).await;
     let mut all = if base.unborn {
-        "Рабочий каталог относительно пустого дерева Git: при старте попытки не было коммитов.\n"
+        "Рабочий каталог относительно пустого дерева Git: при старте запуска не было коммитов.\n"
             .into()
     } else {
         format!(
-            "Рабочий каталог относительно {} при старте попытки (включая ранее незакоммиченные правки).\n",
+            "Рабочий каталог относительно {} при старте запуска (включая ранее незакоммиченные правки).\n",
             &base.head[..12]
         )
     };
@@ -303,7 +406,7 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
     }
 
     let mut attempt = String::from(
-        "Рабочий каталог относительно начала попытки. У неотслеживаемых файлов сравниваются только имена.\n",
+        "Рабочий каталог относительно начала запуска. Новые текстовые файлы показаны на момент завершения.\n",
     );
     if let Some(tree) = &base.tree {
         // If a formerly untracked file becomes tracked, its old contents were never captured.
@@ -321,7 +424,13 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
         };
         append_patch(&mut attempt, start_patch.as_deref());
         if !base.files.incomplete {
-            list(&mut attempt, NEW_FILES, files.paths.difference(&base.files.paths));
+            new_files(
+                cwd,
+                tree,
+                files.paths.difference(&base.files.paths).cloned().collect(),
+                &mut attempt,
+            )
+            .await;
         }
         if !files.incomplete {
             list(&mut attempt, FORMER_FILES, base.files.paths.difference(&files.paths));
@@ -333,7 +442,7 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
             );
         }
     } else {
-        attempt.push_str("Сравнение за попытку недоступно: не удалось сохранить исходное состояние рабочего каталога (лимит исходного патча 4 МиБ).");
+        attempt.push_str("Сравнение за запуск недоступно: не удалось сохранить исходное состояние рабочего каталога (лимит исходного патча 4 МиБ).");
     }
     Comparison { all: capped(all), attempt: capped(attempt) }
 }
@@ -409,11 +518,40 @@ mod tests {
                 && diff.contains("+staged content")
                 && diff.contains("untracked")
         );
-        assert!(!diff.contains("untracked content"));
+        assert!(diff.contains("+++ b/untracked\n@@ -0,0 +1,1 @@\n+untracked content"));
         assert!(
             diff.contains("-already dirty"),
             "attempt must compare against working copy: {diff}"
         );
+    }
+
+    #[tokio::test]
+    async fn review_keeps_new_text_at_completion_and_lists_unpreviewed_files_by_name() {
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        run(cwd, &["init", "-q"]).await;
+        std::fs::write(cwd.join("retired"), "previously tracked secret").unwrap();
+        run(cwd, &["add", "retired"]).await;
+        run(cwd, &["commit", "-qm", "base"]).await;
+        let base = baseline(cwd).await.unwrap();
+        run(cwd, &["rm", "--cached", "retired"]).await;
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/new file.rs"), "первая\nвторая\n").unwrap();
+        std::fs::write(cwd.join(".env"), "SECRET=hidden").unwrap();
+        std::fs::write(cwd.join("image"), b"\0binary-data").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(".env", cwd.join("linked")).unwrap();
+        let snapshot = capture(cwd, Some(&base)).await;
+        std::fs::remove_file(cwd.join("src/new file.rs")).unwrap();
+        assert!(
+            snapshot.attempt.contains("+++ b/src/new file.rs\n@@ -0,0 +1,2 @@\n+первая\n+вторая")
+        );
+        assert!(snapshot.attempt.contains("  .env\n") && snapshot.attempt.contains("  image\n"));
+        assert!(
+            !snapshot.attempt.contains("SECRET=hidden")
+                && !snapshot.attempt.contains("binary-data")
+        );
+        assert!(!snapshot.attempt.contains("+previously tracked secret"));
     }
 
     #[tokio::test]

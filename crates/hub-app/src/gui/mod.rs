@@ -9,6 +9,9 @@ mod status;
 mod theme;
 mod topics;
 pub mod tray;
+mod window_controls;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod window_resize;
 mod workspace_design;
 
 pub use settings::home_or_root;

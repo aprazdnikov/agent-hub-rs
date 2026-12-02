@@ -44,7 +44,12 @@ fn topic(fixture: &Fixture, saved: Option<&str>) -> TopicSession {
 }
 
 fn settings() -> OpencodeSettings {
-    OpencodeSettings { cli: None, model: Some("opencode/test-model".to_owned()) }
+    OpencodeSettings {
+        effort: None,
+        mode: None,
+        cli: None,
+        model: Some("opencode/test-model".to_owned()),
+    }
 }
 
 fn conversation() -> (Conversation, mpsc::Receiver<AgentEvent>) {
@@ -61,9 +66,17 @@ fn conversation() -> (Conversation, mpsc::Receiver<AgentEvent>) {
 }
 
 async fn run(fixture: &Fixture, saved: Option<&str>) -> Vec<AgentEvent> {
+    run_configured(fixture, saved, settings()).await
+}
+
+async fn run_configured(
+    fixture: &Fixture,
+    saved: Option<&str>,
+    settings: OpencodeSettings,
+) -> Vec<AgentEvent> {
     let (conversation, mut received) = conversation();
     let (_send, inbox) = mpsc::channel(4);
-    let backend = OpencodeBackend::new(fixture.cli.clone(), settings());
+    let backend = OpencodeBackend::new(fixture.cli.clone(), settings);
     let _inbox = tokio::time::timeout(
         Duration::from_secs(15),
         backend.run(&topic(fixture, saved), prompt("hello"), inbox, conversation),
@@ -75,6 +88,32 @@ async fn run(fixture: &Fixture, saved: Option<&str>) -> Vec<AgentEvent> {
         events.push(event);
     }
     events
+}
+
+#[tokio::test]
+async fn requested_mode_model_and_effort_apply_in_order_on_resume() {
+    let fixture = Fixture::new("effort");
+    let settings = OpencodeSettings {
+        mode: Some(hub_core::settings::OpencodeMode::Plan),
+        effort: Some(hub_core::settings::ReasoningEffort::High),
+        ..settings()
+    };
+    let events = run_configured(&fixture, Some("s-1"), settings).await;
+    assert!(matches!(events.last(), Some(AgentEvent::Finished(_))));
+    let changes = fixture
+        .records()
+        .into_iter()
+        .filter(|record| record["method"] == "session/set_config_option")
+        .map(|record| record["params"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        changes,
+        [
+            json!({"sessionId":"s-1","configId":"mode","value":"plan"}),
+            json!({"sessionId":"s-1","configId":"model","value":"opencode/test-model"}),
+            json!({"sessionId":"s-1","configId":"effort","value":"high"}),
+        ]
+    );
 }
 
 fn methods(fixture: &Fixture) -> Vec<String> {
@@ -210,7 +249,7 @@ async fn launch_preserves_cwd_and_applies_the_configured_model() {
             .map(std::path::PathBuf::from),
         Some(cwd)
     );
-    // OpenCode keeps its own agent (mode) choice; the hub never forces one.
+    // An inherited mode leaves the session's own agent choice in effect.
     assert!(!methods(&fixture).iter().any(|method| method == "session/set_mode"));
     let model =
         records.iter().find(|record| record.get("method") == Some(&json!("session/set_model")));

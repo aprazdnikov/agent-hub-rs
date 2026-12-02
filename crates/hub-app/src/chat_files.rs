@@ -2,7 +2,7 @@
 //! history can travel through the same durable text fields as ordinary messages.
 pub(crate) mod ownership;
 mod storage;
-pub(crate) use storage::thumbnail;
+pub(crate) use storage::{open_project_file, thumbnail};
 
 use hub_core::attachments::{UPLOADS_DIR, uploads_dir};
 use hub_core::domain::Image;

@@ -137,7 +137,7 @@ async fn serve_with_memory(
     };
     emit(conversation, AgentEvent::SessionStarted(thread.clone())).await;
     let tracker = TurnTracker::new(thread.clone());
-    let rpc_thread = RpcThread::new(client.clone(), thread);
+    let rpc_thread = RpcThread::new(client.clone(), thread).with_effort(settings.effort);
     let (inbox, outcome) =
         converse(&rpc_thread, notifications, tracker, prompt, inbox, conversation).await;
     if let Err(error) = outcome {
@@ -424,6 +424,7 @@ mod tests {
 
     fn settings(api_key: Option<&str>) -> CodexSettings {
         CodexSettings {
+            effort: None,
             cli: None,
             model: None,
             sandbox: Sandbox::WorkspaceWrite,
@@ -553,7 +554,15 @@ mod tests {
     #[tokio::test]
     async fn saved_session_resumes_its_thread() {
         let resume = ok("thread/resume", json!({"thread": {"id": "t-1"}}));
-        let (events, seen) = run(settings(None), session(Some("t-1")), opened(resume)).await;
+        let configured = CodexSettings {
+            effort: Some(hub_core::settings::ReasoningEffort::High),
+            ..settings(None)
+        };
+        let (events, seen) = run(configured, session(Some("t-1")), opened(resume)).await;
+        assert!(
+            seen.iter().any(|message| message["method"] == "turn/start"
+                && message["params"]["effort"] == "high")
+        );
         assert_eq!(events.first(), Some(&AgentEvent::SessionStarted(thread())));
         assert!(methods(&seen).contains(&"thread/resume".to_owned()));
     }

@@ -147,7 +147,7 @@ impl UserChannel for Channel {
     fn send_file(&self, file: OutgoingFile) -> BoxFuture<'_, FileDelivery> {
         Box::pin(async move {
             let Some(target) = self.files.get().cloned() else {
-                return FileDelivery::Denied(Denied::new("Нет активной попытки"));
+                return FileDelivery::Denied(Denied::new("Нет активного запуска"));
             };
             let Some(dirs) = crate::dirs::AppDirs::locate() else {
                 return FileDelivery::Denied(Denied::new("Каталог данных недоступен"));

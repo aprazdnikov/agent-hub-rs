@@ -86,7 +86,7 @@ impl Control for SharedRuntime {
             lanes
                 .iter_mut()
                 .find(|r| !r.busy())
-                .ok_or("Исполнитель занят")?
+                .ok_or(hub_core::tasks::queue::CAPACITY_FULL)?
                 .dispatch_with_occupied(project, request, settings, &occupied)
         })?
     }

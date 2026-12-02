@@ -41,6 +41,7 @@ mod tests {
         fn request(&self) -> Request {
             Request {
                 project: self.work.clone(),
+                worktree_id: None,
                 preparation: Preparation {
                     policy: GitPolicy { remote: "origin".into(), base: "Dev".into() },
                     branch: "feat/task".into(),
@@ -79,6 +80,69 @@ mod tests {
         git(&repo.work, &["switch", "Dev"]);
         assert!(hub_app::git::run(request, CancellationToken::new()).await.is_err());
     }
+    #[tokio::test]
+    async fn two_worktrees_use_remote_base_and_preserve_dirty_main_checkout() {
+        let repo = Repo::new();
+        let original = git(&repo.work, &["rev-parse", "HEAD"]);
+        let remote = repo.advance();
+        std::fs::write(repo.work.join("README"), "private draft").unwrap();
+        let mut first = repo.request();
+        first.worktree_id = Some(1);
+        let mut second = first.clone();
+        second.worktree_id = Some(2);
+        second.preparation.branch = "task/second".into();
+        for request in [&mut first, &mut second] {
+            let sha = hub_app::git::run(request.clone(), CancellationToken::new()).await.unwrap();
+            assert_eq!(sha, remote);
+            request.preparation.sha = sha;
+            request.preparation.state = PreparationState::Ready;
+            request.verify_only = true;
+            hub_app::git::run(request.clone(), CancellationToken::new()).await.unwrap();
+        }
+        let one = repo.work.join(".agent-hub-worktrees/1");
+        let two = repo.work.join(".agent-hub-worktrees/2");
+        assert_eq!(git(&one, &["branch", "--show-current"]), first.preparation.branch);
+        assert_eq!(git(&two, &["branch", "--show-current"]), second.preparation.branch);
+        assert_eq!(git(&repo.work, &["branch", "--show-current"]), "Dev");
+        assert_eq!(git(&repo.work, &["rev-parse", "HEAD"]), original);
+        assert_eq!(std::fs::read_to_string(repo.work.join("README")).unwrap(), "private draft");
+        assert_eq!(std::fs::read_to_string(one.join("README")).unwrap(), "updated");
+        std::fs::write(one.join("README"), "task one").unwrap();
+        assert_eq!(std::fs::read_to_string(two.join("README")).unwrap(), "updated");
+        assert!(hub_app::git::run(first.clone(), CancellationToken::new()).await.is_err());
+        first.continuation = true;
+        hub_app::git::run(first.clone(), CancellationToken::new()).await.unwrap();
+        git(&one, &["switch", "-c", "different"]);
+        assert!(hub_app::git::run(first, CancellationToken::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_worktree_preparation_reuses_only_a_clean_matching_checkout() {
+        let repo = Repo::new();
+        let mut request = repo.request();
+        request.worktree_id = Some(8);
+        let prepare = || hub_app::git::run(request.clone(), CancellationToken::new());
+        let initial = prepare().await.unwrap();
+        // Simulate cancellation after Git has created the checkout, before Ready was persisted.
+        assert_eq!(prepare().await.unwrap(), initial);
+        let dir = repo.work.join(".agent-hub-worktrees/8");
+        let draft = dir.join("README");
+        std::fs::write(&draft, "private changes").unwrap();
+        assert!(prepare().await.is_err());
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "private changes");
+        git(&dir, &["restore", "README"]);
+        let newer = repo.advance();
+        assert_ne!(initial, newer);
+        assert!(prepare().await.is_err());
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), initial);
+        let other = repo.work.join(".agent-hub-worktrees/9");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("keep"), "foreign").unwrap();
+        request.worktree_id = Some(9);
+        assert!(hub_app::git::run(request, CancellationToken::new()).await.is_err());
+        assert_eq!(std::fs::read_to_string(other.join("keep")).unwrap(), "foreign");
+    }
+
     #[tokio::test]
     async fn dirty_existing_branch_wrong_case_and_ahead_base_are_refused() {
         let repo = Repo::new();

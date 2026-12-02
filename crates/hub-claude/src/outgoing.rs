@@ -107,6 +107,9 @@ pub fn cli_args_with_memory(
     if let Some(model) = &settings.model {
         args.extend(["--model".to_owned(), model.clone()]);
     }
+    if let Some(effort) = settings.effort {
+        args.extend(["--effort".to_owned(), effort.wire().to_owned()]);
+    }
     if let Some(budget) = settings.budget {
         args.extend(["--max-budget-usd".to_owned(), budget.amount().to_string()]);
     }
@@ -227,6 +230,7 @@ mod tests {
     #[test]
     fn optional_cli_args() {
         let draft = Draft {
+            effort: Some(hub_core::settings::ReasoningEffort::High),
             model: "claude-opus-5-5".to_owned(),
             budget: "2.50".to_owned(),
             permission_mode: PermissionMode::AcceptEdits,
@@ -236,6 +240,7 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--permission-mode acceptEdits"));
         assert!(joined.contains("--model claude-opus-5-5"));
+        assert!(joined.contains("--effort high"));
         assert!(joined.contains("--max-budget-usd 2.50"));
         assert!(args.contains(&"--resume=abc".to_owned()));
     }

@@ -125,7 +125,7 @@ impl Editor {
                         .max_chars(2048)
                         .width(ui.available_width()),
                 );
-                ui.small("Ревьюер меняется для новых запусков сразу после правки общих ролей; запущенная попытка доигрывает старую конфигурацию.");
+                ui.small("Новые запуски используют обновлённые роли. Текущий запуск завершится с прежним ревьюером.");
             }
             Some(WorkflowChoice::Custom(plan)) => {
                 ui.small("Применяется к запускам выбранного исполнителя из GUI и Telegram. После ошибки проверки допускается одна попытка исправления.");
@@ -168,6 +168,7 @@ impl Editor {
                 .placeholder("Например: перед новой задачей обновлять базовую ветку Dev и создавать рабочую ветку от неё.")
                 .max_chars(16384));
             self.workflow_settings(ui, project, roles);
+            ui.add(kylig_ui::Checkbox::new(&mut self.draft.isolate_new_tasks, "Отдельный Git worktree для новых задач"));
             let mut enabled = self.draft.git.is_some();
             if ui.add(kylig_ui::Checkbox::new(&mut enabled, "Требовать подготовку Git перед новой задачей")).changed() {
                 if enabled {
@@ -179,7 +180,11 @@ impl Editor {
             if let Some(git) = &mut self.draft.git {
                 ui.add(kylig_ui::TextField::new(&mut git.remote).label("Remote (имя, не URL)").id_salt(("git_remote", project)).width(ui.available_width()).max_chars(80));
                 ui.add(kylig_ui::TextField::new(&mut git.base).label("Базовая ветка — точное имя, например Dev или master").id_salt(("git_base", project)).width(ui.available_width()).max_chars(160));
-                ui.small("Перед новой задачей: чистый каталог › fetch › fast-forward базы › новая ветка. Без stash, reset и push.");
+                ui.small(if self.draft.isolate_new_tasks {
+                    "Рабочая копия создаётся от коммита удалённой базы. Ветка основного каталога сохраняется."
+                } else {
+                    "В основном каталоге подготовка проверяет чистоту, обновляет базу fast-forward и переключает ветку."
+                });
             }
         });
         if self.draft.revision != self.saved.revision {
@@ -202,7 +207,8 @@ impl Editor {
                 .clicked()
             {
                 request = Some(
-                    if self.draft.git == self.saved.git
+                    if self.draft.isolate_new_tasks == self.saved.isolate_new_tasks
+                        && self.draft.git == self.saved.git
                         && self.draft.workflow == self.saved.workflow
                     {
                         Request::SaveRules {
@@ -319,7 +325,12 @@ mod tests {
 
     fn rules(workflow: Option<WorkflowChoice>) -> ProjectRules {
         ProjectRules {
-            revision: 1, enabled: true, text: "Правила".into(), git: None, workflow
+            isolate_new_tasks: false,
+            revision: 1,
+            enabled: true,
+            text: "Правила".into(),
+            git: None,
+            workflow,
         }
     }
 
@@ -416,6 +427,7 @@ mod tests {
     fn refresh_preserves_draft_and_conflict_until_explicit_acceptance() {
         let mut editor = Editor::default();
         editor.observe(ProjectRules {
+            isolate_new_tasks: false,
             workflow: None,
             git: None,
             revision: 1,
@@ -424,6 +436,7 @@ mod tests {
         });
         editor.draft.text = "Typing".into();
         editor.observe(ProjectRules {
+            isolate_new_tasks: false,
             workflow: None,
             git: None,
             revision: 2,

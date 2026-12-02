@@ -167,7 +167,7 @@ impl Choices {
             "Параметры применятся при следующем запуске новой сессии."
         };
         let mut text = format!("⚙️ Новые параметры\n{}\n\n{consequence}", effective.describe());
-        if effective.mode.is_some_and(Mode::bypasses_approval) {
+        if effective.bypasses_approval() {
             text.push_str("\n⚠️ Этот режим разрешает действия без запросов подтверждения.");
         }
         let apply = self.button(
@@ -357,7 +357,11 @@ mod tests {
             settings.qwen.model = Some("model".to_owned());
             context.session.preferences.overrides = Overrides::parse(
                 backend,
-                &hub_core::options::OptionsDraft { model: "model".to_owned(), mode: String::new() },
+                &hub_core::options::OptionsDraft {
+                    model: "model".to_owned(),
+                    mode: String::new(),
+                    ..Default::default()
+                },
             )
             .unwrap();
             context.current = Some(context.session.clone());

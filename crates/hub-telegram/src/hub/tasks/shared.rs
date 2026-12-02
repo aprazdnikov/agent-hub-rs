@@ -5,7 +5,6 @@ use crate::inbound::{Inbound, Press};
 use crate::messenger::Target;
 use hub_core::{
     domain::{MessageId, TopicKey, TopicSession, UserId},
-    settings::ExecutionSettings,
     topics::{MAX_SUBSCRIPTIONS, Subscriptions, TaskSubscription},
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -136,7 +135,12 @@ pub(super) fn current_live(
 }
 
 impl<A: Agents> Hub<A> {
-    pub(super) fn available_workspace(&self, project: &Path, id: u64, isolated: bool) -> bool {
+    pub(super) fn check_workspace(
+        &self,
+        project: &Path,
+        id: u64,
+        isolated: bool,
+    ) -> Result<(), &'static str> {
         use crate::execution::Workspace;
         let mut occupied: Vec<_> = self
             .running
@@ -149,7 +153,7 @@ impl<A: Agents> Hub<A> {
                 execution.snapshots().into_iter().filter(|l| l.active).map(|l| l.workspace),
             );
         }
-        Workspace::for_task(project, id, isolated).can_start(&occupied)
+        Workspace::for_task(project, id, isolated).check_capacity(&occupied)
     }
 
     pub(in crate::hub) fn task_blocks_turn(&self, key: TopicKey) -> bool {
@@ -211,6 +215,15 @@ impl<A: Agents> Hub<A> {
         let book = self.tasks.read()?;
         let rules_revision = book.rules(project).revision;
         let (id, request) = match request {
+            Request::StartRelated { id, revision, rules_revision: expected, action } => (
+                id,
+                Request::StartRelated {
+                    id,
+                    revision,
+                    rules_revision: Some(expected.unwrap_or(rules_revision)),
+                    action,
+                },
+            ),
             Request::Start { id, revision, next } => {
                 (id, Request::StartChecked { id, revision, next, rules_revision })
             }
@@ -226,22 +239,23 @@ impl<A: Agents> Hub<A> {
         if task.project != project {
             return Err("Задача относится к другому проекту".into());
         }
-        let isolated = !matches!(&request, Request::PrepareGitChecked { .. })
-            && task.queue.as_ref().map_or(task.isolated, |queue| queue.isolated);
-        if !self.available_workspace(project, id, isolated) {
-            return Err("Каталог занят или уже выполняются две задачи.".into());
-        }
+        let isolated = task.selected_worktree();
+        self.check_workspace(project, id, isolated)?;
         let backend =
             hub_core::domain::BackendKind::parse(&task.backend).ok_or("Неизвестный агент")?;
-        let mut settings = (*self.settings.borrow()).as_ref().clone();
+        let mut settings = self.settings.borrow().task_execution(
+            task,
+            &book.rules(project),
+            &self.home,
+            session.map(|s| &s.preferences),
+        )?;
         if let Some(session) = session {
             if session.backend != backend {
                 return Err("Выберите тему с назначенным агентом задачи".into());
             }
             settings.memory.enabled = session.preferences.memory.unwrap_or(settings.memory.enabled);
-            session.preferences.resolve(backend, &settings)?.apply(&mut settings);
         }
-        execution.dispatch(project, request, Arc::new(ExecutionSettings::from(&settings)))?;
+        execution.dispatch(project, request, Arc::new(settings))?;
         super::manage::manage(&self.tasks, project, backend, Request::Get(id))
     }
     pub(in crate::hub) fn pump_queue(&mut self) {
@@ -256,7 +270,7 @@ impl<A: Agents> Hub<A> {
         let Some(execution) = self.execution.as_ref() else { return };
         let Some(pending) = self.tasks.pending_entries(true).into_iter().find(|pending| {
             if !execution.capacity(&pending.project, pending.id, pending.isolated)
-                || !self.available_workspace(&pending.project, pending.id, pending.isolated)
+                || self.check_workspace(&pending.project, pending.id, pending.isolated).is_err()
             {
                 return false;
             }
@@ -794,7 +808,7 @@ impl<A: Agents> Hub<A> {
         use hub_core::tasks::TaskStatus;
         let book = self.tasks.read()?;
         let task = book.get(live.id)?;
-        let run = task.runs.last().filter(|r| Some(r.id) == live.run).ok_or("Попытка устарела")?;
+        let run = task.runs.last().filter(|r| Some(r.id) == live.run).ok_or("Запуск устарел")?;
         if task.project != live.project
             || task.revision != revision
             || task.archived
@@ -817,7 +831,7 @@ impl<A: Agents> Hub<A> {
                 }
                 let diff = run.attempt_diff.as_deref().unwrap_or(&run.diff);
                 let patch = if diff.is_empty() {
-                    "Для этой попытки diff не сохранён"
+                    "Для этого запуска diff не сохранён"
                 } else {
                     diff
                 };
@@ -832,7 +846,7 @@ impl<A: Agents> Hub<A> {
                 Ok("Отправляю изменения".into())
             }
             "feedback" => {
-                self.say(Target::Topic(key), format!("Ответьте на карточку результата задачи #{} текстом замечания. Это запустит следующую попытку.", live.id));
+                self.say(Target::Topic(key), format!("Ответьте на карточку результата задачи #{} текстом замечания. Замечание станет новым шагом доработки.", live.id));
                 Ok("Ожидается замечание".into())
             }
             _ => Err("Кнопка устарела".into()),
@@ -870,7 +884,14 @@ impl<A: Agents> Hub<A> {
                     return Err("Ответьте текстом".into());
                 };
                 let id = follow.id;
-                let request = Request::Start { id, revision, next: Some(next.clone()) };
+                let run =
+                    follow.last.as_ref().and_then(|live| live.run).ok_or("Запуск не найден")?;
+                let request = Request::StartRelated {
+                    id,
+                    revision,
+                    rules_revision: None,
+                    action: hub_core::tasks::StepAction::Rework { run, instructions: next.clone() },
+                };
                 let project = follow.session.cwd.as_path().to_path_buf();
                 let assigned =
                     self.tasks.inspect(|book| book.get(id).map(|t| t.backend.clone()))??;
@@ -882,7 +903,7 @@ impl<A: Agents> Hub<A> {
                 if let Some(follow) = self.follows.entries.get_mut(&key) {
                     follow.review_revision = None;
                 }
-                return Ok("Сообщение передано, запущена следующая попытка".into());
+                return Ok("Замечание передано, доработка начата".into());
             }
             let execution = self.execution.as_ref().ok_or("Исполнитель недоступен")?;
             let live = execution

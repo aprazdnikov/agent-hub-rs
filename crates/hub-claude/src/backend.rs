@@ -137,6 +137,7 @@ mod tests {
 
     fn settings() -> ClaudeSettings {
         ClaudeSettings {
+            effort: None,
             cli: None,
             model: None,
             permission_mode: PermissionMode::Default,

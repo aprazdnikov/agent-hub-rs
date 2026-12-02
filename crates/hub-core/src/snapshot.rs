@@ -531,6 +531,7 @@ mod tests {
                 &OptionsDraft {
                     model: "model".to_owned(),
                     mode: "read-only/on-request".to_owned(),
+                    ..Default::default()
                 },
             )
             .unwrap(),

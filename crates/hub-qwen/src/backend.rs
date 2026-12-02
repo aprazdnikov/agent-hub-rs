@@ -19,7 +19,7 @@ use hub_agent::rpc::{
 use hub_agent::tools::TOOL_SUMMARY_LIMIT;
 use hub_core::domain::{AgentEvent, Prompt, SessionId, TopicSession};
 use hub_core::render::truncate;
-use hub_core::settings::QwenSettings;
+use hub_core::settings::{QwenSettings, ReasoningEffort};
 use tokio::io::AsyncRead;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -121,7 +121,7 @@ impl QwenBackend {
             prompt,
             inbox,
             &conversation,
-            self.memory.as_ref(),
+            SessionOptions { memory: self.memory.as_ref(), effort: self.settings.effort },
         )
         .await;
         agent.stop().await;
@@ -154,7 +154,14 @@ pub async fn serve(
     inbox: mpsc::Receiver<Prompt>,
     conversation: &Conversation,
 ) -> mpsc::Receiver<Prompt> {
-    serve_with_memory(link, tools, session, prompt, inbox, conversation, None).await
+    serve_with_memory(link, tools, session, prompt, inbox, conversation, SessionOptions::default())
+        .await
+}
+
+#[derive(Clone, Copy, Default)]
+struct SessionOptions<'a> {
+    memory: Option<&'a MemoryMcp>,
+    effort: Option<ReasoningEffort>,
 }
 
 async fn serve_with_memory(
@@ -164,13 +171,13 @@ async fn serve_with_memory(
     prompt: Prompt,
     inbox: mpsc::Receiver<Prompt>,
     conversation: &Conversation,
-    memory: Option<&MemoryMcp>,
+    options: SessionOptions<'_>,
 ) -> mpsc::Receiver<Prompt> {
     let Link { client, notifications, drains } = link;
     let opened = tokio::select! {
         biased;
         () = conversation.cancel.cancelled() => return inbox,
-        opened = open(client, notifications, tools, session, memory) => opened,
+        opened = open(client, notifications, tools, session, options) => opened,
     };
     let id = match opened {
         Ok(id) => id,
@@ -200,6 +207,7 @@ fn bounded(error: &dyn fmt::Debug) -> String {
 enum OpenError {
     NotAuthenticated,
     NotLoaded { session: SessionId, message: String },
+    Configuration(String),
     Rpc(RpcError),
 }
 
@@ -213,6 +221,7 @@ impl fmt::Display for OpenError {
                 session.as_str(),
                 truncate(message, TOOL_SUMMARY_LIMIT)
             ),
+            Self::Configuration(message) => f.write_str(message),
             Self::Rpc(error) => f.write_str(&session_failure(error)),
         }
     }
@@ -242,17 +251,32 @@ async fn open(
     notifications: &mut mpsc::UnboundedReceiver<Notification>,
     tools: &HubTools<'_>,
     session: &TopicSession,
-    memory: Option<&MemoryMcp>,
+    options: SessionOptions<'_>,
 ) -> Result<SessionId, OpenError> {
     client.request(Call::Initialize.method(), initialize_params(env!("CARGO_PKG_VERSION"))).await?;
-    let (call, params) = open_session_with_memory(session, tools, memory);
+    let (call, params) = open_session_with_memory(session, tools, options.memory);
     let opened = client.request(call.method(), params).await;
     // A loaded session replays its history as updates before the reply; none of it is news.
     while notifications.try_recv().is_ok() {}
     match (opened, &session.session) {
-        (Ok(result), None) => Ok(parse_session_id(&result)?),
-        // `session/load` does not repeat the id it was given.
-        (Ok(_), Some(saved)) => Ok(saved.clone()),
+        (Ok(result), saved) => {
+            let id = match saved {
+                Some(saved) => saved.clone(),
+                None => parse_session_id(&result)?,
+            };
+            if let Some(effort) = options.effort {
+                hub_agent::acp::configure_effort(client, &id, result, None, effort).await.map_err(
+                    |error| {
+                        let message = match error {
+                            RpcError::Protocol(message) => message,
+                            other => session_failure(&other),
+                        };
+                        OpenError::Configuration(message)
+                    },
+                )?;
+            }
+            Ok(id)
+        }
         (Err(RpcError::Remote { code: AUTH_REQUIRED, .. }), _) => Err(OpenError::NotAuthenticated),
         (Err(RpcError::Remote { message, .. }), Some(saved)) => {
             Err(OpenError::NotLoaded { session: saved.clone(), message })
@@ -508,6 +532,14 @@ mod tests {
 
     /// Runs `serve` against a fake Qwen; returns the events and everything Qwen saw.
     async fn run(topic: TopicSession, steps: Vec<Step>) -> (Vec<AgentEvent>, Vec<Value>) {
+        run_with_options(topic, steps, SessionOptions::default()).await
+    }
+
+    async fn run_with_options(
+        topic: TopicSession,
+        steps: Vec<Step>,
+        options: SessionOptions<'_>,
+    ) -> (Vec<AgentEvent>, Vec<Value>) {
         let (drain, mut drains) = drain_channel();
         let (mut connection, peer) =
             pair(handler(Arc::new(Scripted::default()), drain), Duration::from_secs(5));
@@ -519,12 +551,65 @@ mod tests {
             notifications: &mut connection.notifications,
             drains: &mut drains,
         };
-        let _inbox = serve(link, &tools(), &topic, prompt("hi"), inbox, &conversation).await;
+        let _inbox =
+            serve_with_memory(link, &tools(), &topic, prompt("hi"), inbox, &conversation, options)
+                .await;
         drop(conversation);
         // Qwen's input closes, so the fake has seen every message the client would ever send.
         connection.client.close();
         let seen = server.await.unwrap();
         (collect(received).await, seen)
+    }
+
+    #[tokio::test]
+    async fn resumed_session_applies_advertised_reasoning_before_the_prompt() {
+        let options = |current: &str| {
+            json!({"configOptions": [{
+                "category":"thought_level", "type":"select", "id":"reasoning_effort",
+                "currentValue":current, "options":[{"value":"low"}, {"value":"high"}]
+            }]})
+        };
+        let (events, seen) = run_with_options(
+            topic(Some("s-1")),
+            vec![
+                initialized(),
+                ok("session/load", options("low")),
+                ok("session/set_config_option", options("high")),
+                ok("session/prompt", end_turn()),
+            ],
+            SessionOptions { memory: None, effort: Some(ReasoningEffort::High) },
+        )
+        .await;
+        assert!(matches!(events.last(), Some(AgentEvent::Finished(_))));
+        assert_eq!(
+            sent(&seen, "session/set_config_option"),
+            Some(&json!({
+                "sessionId":"s-1", "configId":"reasoning_effort", "value":"high"
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_reasoning_reports_available_levels_before_prompting() {
+        let (events, seen) = run_with_options(
+            topic(None),
+            vec![
+                initialized(),
+                ok(
+                    "session/new",
+                    json!({"sessionId":"s-1", "configOptions": [{
+                        "id":"reasoning_effort", "category":"thought_level", "type":"select",
+                        "options":[{"value":"low"}]
+                    }]}),
+                ),
+            ],
+            SessionOptions { memory: None, effort: Some(ReasoningEffort::High) },
+        )
+        .await;
+        assert!(
+            matches!(events.as_slice(), [AgentEvent::Failed(message)] if message.contains("high") && message.contains("low"))
+        );
+        assert_eq!(methods(&seen), ["initialize", "session/new"]);
     }
 
     fn initialized() -> Step {

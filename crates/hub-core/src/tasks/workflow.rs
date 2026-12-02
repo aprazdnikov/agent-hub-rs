@@ -97,7 +97,14 @@ mod tests {
     }
 
     fn project(workflow: Option<WorkflowChoice>) -> ProjectRules {
-        ProjectRules { revision: 1, enabled: false, text: String::new(), git: None, workflow }
+        ProjectRules {
+            isolate_new_tasks: false,
+            revision: 1,
+            enabled: false,
+            text: String::new(),
+            git: None,
+            workflow,
+        }
     }
 
     #[test]

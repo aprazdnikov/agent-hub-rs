@@ -60,6 +60,7 @@ enabled = true
     )
     .with_session(saved.and_then(SessionId::parse));
     let settings = CodexSettings {
+        effort: None,
         cli: None,
         model: None,
         sandbox: Sandbox::ReadOnly,

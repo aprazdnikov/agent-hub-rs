@@ -251,7 +251,11 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&old).unwrap()["version"], 1);
         let options = Options::parse(
             topic.backend,
-            &OptionsDraft { model: "model".to_owned(), mode: "plan".to_owned() },
+            &OptionsDraft {
+                model: "model".to_owned(),
+                mode: "plan".to_owned(),
+                ..Default::default()
+            },
         )
         .unwrap();
         topic.preferences = Preferences::for_project("p", "Project", options);

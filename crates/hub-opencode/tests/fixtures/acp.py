@@ -78,6 +78,13 @@ for line in sys.stdin:
                 update({"sessionUpdate": "tool_call", "toolCallId": "old", "title": "old replay tool", "kind": "execute"})
             result = {"sessionId": "s-1", "configOptions": []} if method == "session/new" else {"configOptions": []}
             send({"id": message["id"], "result": result})
+    elif case == "effort" and method == "session/set_config_option":
+        ids = {"mode": "mode", "model": "model", "effort": "thought_level"}
+        key = message["params"]["configId"]
+        choices = [{"id": name, "category": category, "type": "select", "options": [{"value": "high"}],
+                    "currentValue": message["params"]["value"] if key == name else "default"}
+                   for name, category in ids.items()]
+        send({"id": message["id"], "result": {"configOptions": choices}})
     elif method == "session/set_model":
         send({"id": message["id"], "result": None if case == "model_null" else {}})
     elif method == "session/prompt":

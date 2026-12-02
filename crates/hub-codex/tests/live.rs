@@ -47,6 +47,7 @@ mod tests {
         let cli = locate(None).unwrap();
         check(&cli).await.unwrap();
         let settings = CodexSettings {
+            effort: None,
             cli: None,
             model: None,
             sandbox: Sandbox::ReadOnly,
@@ -155,6 +156,7 @@ mod tests {
         let cli = locate(None).unwrap();
         let version = check(&cli).await.unwrap();
         let settings = CodexSettings {
+            effort: None,
             cli: None,
             model: None,
             sandbox: Sandbox::ReadOnly,

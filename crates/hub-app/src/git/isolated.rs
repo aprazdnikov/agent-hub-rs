@@ -1,5 +1,5 @@
 //! Explicit opt-in worktrees live below the selected project and survive subsequent attempts.
-use super::{required, root_head};
+use super::{clean, required, root, root_head};
 use hub_core::tasks::Task;
 use std::{
     fs,
@@ -9,10 +9,99 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<PathBuf, String> {
-    let project = &task.project;
-    root_head(project, cancel).await?;
-    let dir = task.execution_dir();
+    let branch =
+        task.git.as_ref().map_or_else(|| format!("hub/task-{}", task.id), |git| git.branch.clone());
+    let base = (task.runs.is_empty() && task.git.is_none()).then_some("HEAD");
+    resolve(&task.project, task.id, &branch, base, cancel).await
+}
+
+pub(super) async fn resolve(
+    project: &Path,
+    id: u64,
+    branch: &str,
+    base: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, String> {
+    root(project, cancel).await?;
+    let dir = hub_core::tasks::queue::execution_dir(project, id, true);
     let home = dir.parent().ok_or("Не удалось определить каталог worktree")?;
+    prepare_home(project, home, base.is_some(), cancel).await?;
+    let base = match base {
+        Some(revision) => Some(
+            required(
+                project,
+                &["rev-parse", "--verify", revision],
+                cancel,
+                "Не удалось определить исходный коммит worktree.",
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    if let Some(sha) = &base {
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => (), // A previous attempt can stop just after worktree add.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
+                required(project, &["worktree", "add", "-b", branch, "--", path, sha], cancel,
+                    "Не удалось создать отдельный worktree от выбранного коммита. Проверьте каталог и имя ветки.").await?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    verify_home(home, project)?;
+    let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(id.to_string());
+    if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected
+        || root_head(&dir, cancel).await? != format!("refs/heads/{branch}")
+    {
+        return Err("Рабочий каталог или ветка задачи изменились.".into());
+    }
+    if common(project, cancel).await? != common(&dir, cancel).await? {
+        return Err("Worktree относится к другому репозиторию".into());
+    }
+    if let Some(sha) = base {
+        // Only a clean, registered checkout on exactly this base can complete first preparation.
+        let trees = required(
+            project,
+            &["worktree", "list", "--porcelain", "-z"],
+            cancel,
+            "Не удалось проверить регистрацию worktree.",
+        )
+        .await?;
+        let branch_field = format!("branch refs/heads/{branch}");
+        if !trees.split("\0\0").any(|entry| {
+            let fields = entry.split('\0');
+            fields.clone().any(|field| field == branch_field)
+                && fields
+                    .filter_map(|field| field.strip_prefix("worktree "))
+                    .any(|path| fs::canonicalize(path).ok().as_ref() == Some(&expected))
+        }) {
+            return Err("Каталог задачи не зарегистрирован как worktree проекта.".into());
+        }
+        let actual = required(
+            &dir,
+            &["rev-parse", "--verify", "HEAD"],
+            cancel,
+            "Не удалось проверить HEAD worktree.",
+        )
+        .await?;
+        if actual != sha {
+            return Err(
+                "Worktree уже существует и указывает на другой коммит. Проверьте ветку задачи."
+                    .into(),
+            );
+        }
+        clean(&dir, cancel).await?;
+    }
+    Ok(dir)
+}
+
+async fn prepare_home(
+    project: &Path,
+    home: &Path,
+    create: bool,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
     if !required(
         project,
         &["ls-files", "--", ".agent-hub-worktrees"],
@@ -26,11 +115,32 @@ pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<
             "Каталог .agent-hub-worktrees отслеживается Git; выберите другой проект.".into()
         );
     }
-    if let Err(error) = fs::create_dir(home)
+    if create
+        && let Err(error) = fs::create_dir(home)
         && error.kind() != ErrorKind::AlreadyExists
     {
         return Err(error.to_string());
     }
+    verify_home(home, project)?;
+    let ignore = home.join(".gitignore");
+    if create {
+        match fs::File::create_new(&ignore) {
+            Ok(mut file) => file.write_all(b"*\n").map_err(|e| e.to_string())?,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let metadata = fs::symlink_metadata(&ignore).map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || metadata.len() != 2
+        || fs::read(&ignore).map_err(|e| e.to_string())? != b"*\n"
+    {
+        return Err("Проверьте файл .agent-hub-worktrees/.gitignore".into());
+    }
+    Ok(())
+}
+
+fn verify_home(home: &Path, project: &Path) -> Result<(), String> {
     if fs::symlink_metadata(home).map_err(|e| e.to_string())?.file_type().is_symlink()
         || !home.is_dir()
         || fs::canonicalize(home).map_err(|e| e.to_string())?
@@ -38,37 +148,7 @@ pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<
     {
         return Err("Каталог worktree недоступен или является ссылкой.".into());
     }
-    let ignore = home.join(".gitignore");
-    match fs::File::create_new(&ignore) {
-        Ok(mut file) => file.write_all(b"*\n").map_err(|e| e.to_string())?,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(&ignore).map_err(|e| e.to_string())?;
-            if !metadata.is_file()
-                || metadata.len() != 2
-                || fs::read(&ignore).map_err(|e| e.to_string())? != b"*\n"
-            {
-                return Err("Проверьте файл .agent-hub-worktrees/.gitignore".into());
-            }
-        }
-        Err(error) => return Err(error.to_string()),
-    }
-    let branch = format!("hub/task-{}", task.id);
-    if task.runs.is_empty() {
-        if fs::symlink_metadata(&dir).is_ok() {
-            return Err(format!("Каталог {} уже занят. Проверьте прежние эффекты.", dir.display()));
-        }
-        required(project,&["worktree","add","-b",&branch,"--",dir.to_str().ok_or("Путь worktree не представлен UTF-8")?,"HEAD"],cancel,"Не удалось создать отдельный worktree от текущего HEAD. Проверьте каталог и имя ветки.").await?;
-    }
-    let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(task.id.to_string());
-    if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected
-        || root_head(&dir, cancel).await? != format!("refs/heads/{branch}")
-    {
-        return Err("Рабочий каталог или ветка задачи изменились.".into());
-    }
-    if common(project, cancel).await? != common(&dir, cancel).await? {
-        return Err("Worktree относится к другому репозиторию".into());
-    }
-    Ok(dir)
+    Ok(())
 }
 
 async fn common(cwd: &Path, cancel: &CancellationToken) -> Result<PathBuf, String> {

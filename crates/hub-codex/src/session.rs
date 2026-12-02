@@ -12,7 +12,7 @@ use hub_core::domain::{AgentEvent, Prompt, SessionId};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
-    Call, Translation, TurnId, TurnTracker, parse_turn_id, steer_params, turn_params,
+    Call, Translation, TurnId, TurnTracker, parse_turn_id, steer_params, turn_params_with_effort,
 };
 use hub_agent::rpc::{Notification, RpcClient, RpcError};
 
@@ -27,6 +27,7 @@ pub trait Thread: Send + Sync {
 }
 
 pub struct RpcThread {
+    effort: Option<hub_core::settings::ReasoningEffort>,
     client: RpcClient,
     thread: SessionId,
 }
@@ -34,14 +35,20 @@ pub struct RpcThread {
 impl RpcThread {
     #[must_use]
     pub fn new(client: RpcClient, thread: SessionId) -> Self {
-        Self { client, thread }
+        Self { client, thread, effort: None }
+    }
+
+    #[must_use]
+    pub fn with_effort(mut self, effort: Option<hub_core::settings::ReasoningEffort>) -> Self {
+        self.effort = effort;
+        self
     }
 }
 
 impl Thread for RpcThread {
     fn start_turn<'a>(&'a self, prompt: &'a Prompt) -> BoxFuture<'a, Result<TurnId, RpcError>> {
         Box::pin(async move {
-            let params = turn_params(&self.thread, prompt);
+            let params = turn_params_with_effort(&self.thread, prompt, self.effort);
             parse_turn_id(&self.client.request(Call::TurnStart.method(), params).await?)
         })
     }

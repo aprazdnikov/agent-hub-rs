@@ -1333,7 +1333,11 @@ impl<A: Agents> Hub<A> {
         };
         self.options.invalidate(key);
         let mut settings = Settings::clone(&self.settings.borrow());
-        let parameters = match session.preferences.resolve(session.backend, &settings) {
+        let resolved = match &first {
+            First::Task(_, _, parameters) => Ok(parameters.clone()),
+            _ => session.preferences.resolve(session.backend, &settings),
+        };
+        let parameters = match resolved {
             Ok(parameters) => parameters,
             Err(error) => {
                 self.say(Target::Topic(key), format!("⚠️ {error}"));
@@ -1341,7 +1345,7 @@ impl<A: Agents> Hub<A> {
             }
         };
         parameters.apply(&mut settings);
-        let task_memory = if let First::Task(_, memory) = &first { *memory } else { None };
+        let task_memory = if let First::Task(_, memory, _) = &first { *memory } else { None };
         settings.memory.enabled =
             task_memory.or(session.preferences.memory).unwrap_or(settings.memory.enabled);
         let settings = Arc::new(settings);
@@ -3251,7 +3255,11 @@ mod tests {
     fn seeded_topics(root: &std::path::Path) -> Topics {
         let options = hub_core::options::Options::parse(
             BackendKind::Claude,
-            &hub_core::options::OptionsDraft { model: "m".to_owned(), mode: String::new() },
+            &hub_core::options::OptionsDraft {
+                model: "m".to_owned(),
+                mode: String::new(),
+                ..Default::default()
+            },
         )
         .unwrap();
         let mut topics = Topics::new();
@@ -6976,6 +6984,88 @@ mod tests {
         assert_eq!(world.agents.prompts().len(), 1, "restart must not launch an agent");
     }
     #[tokio::test]
+    async fn managed_task_freezes_and_applies_its_model_without_changing_the_topic() {
+        let world =
+            world(FakeAgents::scripted(vec![Script::Say(vec![finished()]), Script::UntilStopped]));
+        let task = create_managed(&world).await;
+        let options = hub_core::options::OptionsDraft {
+            model: "task-model".into(),
+            effort: "high".into(),
+            ..Default::default()
+        };
+        let updated = task_op(
+            &world,
+            KEY,
+            tasks::Request::SetOptions { id: task.id, revision: task.revision, options },
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        task_op(
+            &world,
+            KEY,
+            tasks::Request::Start { id: task.id, revision: updated.revision, next: None },
+        )
+        .await
+        .unwrap();
+        eventually("task run ended", || !world.agents.prompts().is_empty() && !world.running())
+            .await;
+        let stored = task_op(&world, KEY, tasks::Request::Get(task.id)).await.unwrap().remove(0);
+        let actual = stored.runs[0].options.as_ref().unwrap();
+        assert_eq!(actual.model, "task-model");
+        assert_eq!(actual.effort, "high");
+        assert_eq!(
+            world.agents.parameters.lock().unwrap()[0].claude.model.as_deref(),
+            Some("task-model")
+        );
+        world.send(text(Some(7), 3, "Read")).await;
+        eventually("regular turn launched", || world.agents.prompts().len() == 2).await;
+        assert_ne!(
+            world.agents.parameters.lock().unwrap()[1].claude.model.as_deref(),
+            Some("task-model")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_and_rework_commands_launch_the_selected_step_with_the_persisted_reference() {
+        let world = world(FakeAgents::scripted(
+            (0..4)
+                .map(|_| {
+                    Script::Say(vec![AgentEvent::AssistantText("Saved result".into()), finished()])
+                })
+                .collect(),
+        ));
+        let mut task = create_managed(&world).await;
+        for (command, args) in [
+            ("run", ""),
+            ("retry", "1"),
+            ("retry", "1 Edited retry"),
+            ("rework", "1 Correct the result"),
+        ] {
+            let raw = format!("{command} {} {} {args}", task.id, task.revision);
+            let request = tasks::parse(&raw).unwrap();
+            let count = task.runs.len() + 1;
+            task_op(&world, KEY, request).await.unwrap();
+            eventually("new launch ended", || {
+                world.agents.prompts().len() == count && !world.running()
+            })
+            .await;
+            task = task_op(&world, KEY, tasks::Request::Get(task.id)).await.unwrap().remove(0);
+        }
+        assert_eq!(task.steps().len(), 2);
+        assert_eq!(task.runs[1].step, task.prompt);
+        assert_eq!(task.runs[2].step, "Edited retry");
+        assert_eq!(task.runs[2].retry_of, Some(1));
+        assert_eq!(task.runs[3].rework_of, Some(1));
+        let prompts = world.agents.prompts();
+        assert!(prompts[1].contains(&task.prompt) && prompts[2].contains("Edited retry"));
+        assert!(
+            prompts[3].contains("Доработка результата запуска #1")
+                && prompts[3].contains("Saved result")
+        );
+    }
+
+    #[tokio::test]
     async fn scoped_memory_topic_default_and_task_override_reach_the_agent() {
         let world =
             world(FakeAgents::scripted(vec![Script::Say(vec![finished()]), Script::UntilStopped]));
@@ -7249,25 +7339,31 @@ mod tests {
             request: tasks::Request,
             _: Arc<hub_core::settings::ExecutionSettings>,
         ) -> Result<(), String> {
+            use hub_core::tasks::StepAction;
             let mut live = self.live.lock().unwrap();
             if live.as_ref().is_some_and(|l| l.active) {
                 return Err("busy".into());
             }
             let (id, revision, next, queued) = match request {
                 tasks::Request::StartChecked { id, revision, next, .. } => {
-                    (id, revision, next, false)
+                    (id, revision, StepAction::Next(next), false)
                 }
-                tasks::Request::RunQueued { id, revision } => (id, revision, None, true),
+                tasks::Request::StartRelated { id, revision, action, .. } => {
+                    (id, revision, action, false)
+                }
+                tasks::Request::RunQueued { id, revision } => {
+                    (id, revision, StepAction::Next(None), true)
+                }
                 _ => return Err("unsupported".into()),
             };
             self.tasks.access(hub_core::tasks::service::Access::Internal, |book, _| {
                 if queued {
                     book.claim_queue(id, revision)?;
                 }
-                book.begin(
+                book.begin_step(
                     id,
                     revision,
-                    next.as_deref(),
+                    &next,
                     ts(),
                     &hub_core::settings::AgentRoles::default(),
                 )
@@ -7687,6 +7783,7 @@ mod tests {
         let runs = &book.get(task.id).unwrap().runs;
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[1].step, "answer");
+        assert_eq!(runs[1].rework_of, Some(1));
         assert_eq!(execution.launches.load(Ordering::SeqCst), 2);
     }
 
@@ -7706,6 +7803,7 @@ mod tests {
         let runs = &book.get(task.id).unwrap().runs;
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[1].step, "answer");
+        assert_eq!(runs[1].rework_of, Some(1));
     }
 
     #[tokio::test]

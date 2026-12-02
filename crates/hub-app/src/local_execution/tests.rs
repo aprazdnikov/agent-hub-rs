@@ -623,7 +623,7 @@ async fn host_workflow_repairs_once_preserves_evidence_and_requires_human_accept
         if fixable {
             let entry = reader.get(&format!("hub-task-{id}-run-1"), None).unwrap();
             assert_eq!(entry.author, "agent-hub");
-            assert_eq!(entry.sources, [format!("/task attempt {id} 1")]);
+            assert_eq!(entry.sources, [format!("/task history {id} 1")]);
             assert!(reader.recall().unwrap().contains("1/2"));
         }
         assert_eq!(calls.len(), if fixable { 3 } else { 2 });
@@ -969,7 +969,7 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
     ));
     let settings = Arc::new(hub_core::settings::Draft::default().execution(cwd).unwrap());
     let mut request = Request::StartChecked { id, revision: 1, next: None, rules_revision: 0 };
-    for round in 1..=3 {
+    for round in 1..=4 {
         runtime.dispatch(cwd, request.clone(), settings.clone()).unwrap();
         let live = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1035,11 +1035,23 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
                 next: Some("Ручное продолжение".into()),
                 rules_revision: 0,
             };
+        } else if round == 3 {
+            request = Request::StartRelated {
+                id,
+                revision: service.read().unwrap().get(id).unwrap().revision,
+                rules_revision: Some(0),
+                action: StepAction::Rework {
+                    run: 1,
+                    instructions: "Доработать первый результат".into(),
+                },
+            };
         }
     }
     let book = service.read().unwrap();
     let task = book.get(id).unwrap();
-    assert_eq!(task.runs.len(), 3);
+    assert_eq!(task.runs.len(), 4);
+    assert_eq!(task.runs[3].rework_of, Some(1));
+    assert_eq!(task.runs[3].step_number(), 4);
     assert_eq!(task.runs[1].step, "Проверить итог");
     assert!(task.messages.is_empty() && service.pending(false).is_none());
 }

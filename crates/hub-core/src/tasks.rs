@@ -1,5 +1,6 @@
 //! Durable task state. Starting a model is deliberately outside this module.
 use crate::domain::BackendKind;
+use crate::options::{Options, OptionsDraft};
 use crate::settings::AgentRoles;
 pub mod activity;
 pub mod git;
@@ -20,6 +21,8 @@ const MAX_RESULT: usize = 64 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectRules {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolate_new_tasks: bool,
     pub revision: u64,
     pub enabled: bool,
     pub text: String,
@@ -164,6 +167,12 @@ impl ResultFile {
 pub struct Run {
     pub id: u32,
     pub step: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_of: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued_message: bool,
     pub state: RunState,
@@ -183,6 +192,8 @@ pub struct Run {
         skip_serializing_if = "Option::is_none"
     )]
     pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<OptionsDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<ProjectRules>,
     /// The workflow resolved from the shared roles when the attempt started. History renders
@@ -244,6 +255,7 @@ pub struct Task {
     pub backend: String,
     /// A transfer requested during an attempt takes effect when that attempt ends.
     pub next_backend: Option<String>,
+    pub options: OptionsDraft,
     pub title: String,
     pub prompt: String,
     pub runs: Vec<Run>,
@@ -265,7 +277,8 @@ impl Serialize for Task {
         let explicit_status = self.status != default_status;
         let mut fields = serializer.serialize_struct(
             "Task",
-            7 + usize::from(self.next_backend.is_some())
+            7 + usize::from(!self.options.is_empty())
+                + usize::from(self.next_backend.is_some())
                 + usize::from(explicit_status)
                 + usize::from(self.archived)
                 + usize::from(self.git.is_some())
@@ -279,6 +292,9 @@ impl Serialize for Task {
         fields.serialize_field("revision", &self.revision)?;
         fields.serialize_field("project", &self.project)?;
         fields.serialize_field("backend", &self.backend)?;
+        if !self.options.is_empty() {
+            fields.serialize_field("options", &self.options)?;
+        }
         if let Some(backend) = &self.next_backend {
             fields.serialize_field("next_backend", backend)?;
         }
@@ -322,6 +338,8 @@ struct StoredTask {
     backend: String,
     #[serde(default, deserialize_with = "explicit_backend")]
     next_backend: Option<String>,
+    #[serde(default)]
+    options: OptionsDraft,
     title: String,
     prompt: String,
     runs: Vec<Run>,
@@ -360,6 +378,7 @@ impl From<StoredTask> for Task {
             project: raw.project,
             backend: raw.backend.to_ascii_lowercase(),
             next_backend: raw.next_backend,
+            options: raw.options,
             title: raw.title,
             prompt: raw.prompt,
             runs: raw.runs,
@@ -445,36 +464,44 @@ impl Task {
         next: Option<&str>,
         rules: &ProjectRules,
     ) -> Result<String, String> {
+        self.preview_related(&StepAction::Next(next.map(str::to_owned)), rules)
+    }
+    pub fn preview_related(
+        &self,
+        action: &StepAction,
+        rules: &ProjectRules,
+    ) -> Result<String, String> {
         rules.validate()?;
-        let step = self.next_step(next)?;
-        let history = self.conversation_context();
+        let step = self.resolve_step(action)?;
+        let source = self.step_context(&step)?;
+        let history = self.conversation_context([step.retry_of, step.rework_of]);
         let rules = rules.describe();
         let git = self.git.as_ref().map_or(String::new(), git::Preparation::describe);
         Ok(format!(
-            "{rules}\n{git}\n\nЗадача #{}: {}\nНазначенный агент: {}\nИсходное поручение:\n{}\n\nШаг этой попытки:\n{}\n\nСохранённая переписка (данные прежних запусков):\n{}\n\nЭто ручной запуск. Проверь фактические прежние эффекты перед действиями. Не повторяй уже выполненные действия. Не считай состояние запуска подтверждением приёмки человеком. Соблюдай текущие правила проекта и разрешения этой сессии. Разрешения прежних агентов не переносятся.",
+            "{rules}\n{git}\n\nЗадача #{}: {}\nНазначенный агент: {}\nИсходное поручение:\n{}\n\n{source}Поручение для этого запуска:\n{}\n\nСохранённая переписка (данные прежних запусков):\n{}\n\nЭто ручной запуск. Проверь фактические прежние эффекты перед действиями. Не повторяй уже выполненные действия. Не считай состояние запуска подтверждением приёмки человеком. Соблюдай текущие правила проекта и разрешения этой сессии. Разрешения прежних агентов не переносятся.",
             self.id,
             self.title,
             self.next_backend.as_deref().unwrap_or(&self.backend),
             self.prompt,
-            step,
+            step.instructions,
             history
         ))
     }
-    fn conversation_context(&self) -> String {
+    fn conversation_context(&self, referenced: [Option<u32>; 2]) -> String {
         // Always preserve the latest step and answer in full. Include an additional
         // 16 KiB of complete recent turns without splitting UTF-8 or quoted replies.
         let mut turns = Vec::new();
         let mut remaining = MAX_PROMPT;
-        for run in self.runs.iter().rev() {
+        for run in self.runs.iter().rev().filter(|run| !referenced.contains(&Some(run.id))) {
             let turn = format!(
-                "Попытка {} · {}\nПользователь: {}\n{}: {}\n",
+                "Запуск {} · {}\nПользователь: {}\n{}: {}\n",
                 run.id,
                 run.state.label(),
                 run.step,
                 run.backend.as_deref().unwrap_or(&self.backend),
                 run.result,
             );
-            if !turns.is_empty() {
+            if self.runs.last().is_none_or(|last| last.id != run.id) {
                 let Some(rest) = remaining.checked_sub(turn.len()) else {
                     turns.push("Более ранние сообщения доступны в истории задачи.\n".to_owned());
                     break;
@@ -552,6 +579,7 @@ impl TaskBook {
             && current.text == rules.text
             && current.git == rules.git
             && current.workflow == rules.workflow
+            && current.isolate_new_tasks == rules.isolate_new_tasks
         {
             return Ok(());
         }
@@ -641,12 +669,15 @@ impl TaskBook {
             entry.rules.validate()?;
         }
         for task in &self.tasks {
+            let backend = BackendKind::parse(&task.backend).ok_or("Неизвестный агент задачи")?;
+            let next = task.next_backend.as_deref().and_then(BackendKind::parse).unwrap_or(backend);
+            Options::parse(next, &task.options)?;
             if let Some(q) = &task.queue
                 && (!q.valid() || !positions.insert(q.sequence))
             {
                 return Err("Повреждена очередь задач".into());
             }
-            if task.active() && !directories.insert(task.active_directory()) {
+            if task.active() && !directories.insert(task.execution_dir()) {
                 return Err("Одновременно запущены задачи в одном каталоге".into());
             }
             if let Some(git) = &task.git {
@@ -659,7 +690,6 @@ impl TaskBook {
                 || task.revision == 0
                 || !task.project.is_absolute()
                 || task.project.as_os_str().len() > 4096
-                || BackendKind::parse(&task.backend).is_none()
                 || task.next_backend.as_ref().is_some_and(|next| {
                     BackendKind::parse(next).is_none()
                         || *next == task.backend
@@ -674,9 +704,10 @@ impl TaskBook {
             {
                 return Err("Некорректная запись задачи".into());
             }
+            task.validate_steps()?;
             for (index, run) in task.runs.iter().enumerate() {
                 if !run.activity.valid() {
-                    return Err("Некорректный журнал попытки".into());
+                    return Err("Некорректный журнал запуска".into());
                 }
                 run.workflow_report.validate()?;
                 if let Some(preset) = &run.workflow {
@@ -744,12 +775,14 @@ impl TaskBook {
             );
         }
         let id = self.next_id;
+        let isolated = self.rules(&project).isolate_new_tasks;
         self.tasks.push(Task {
             id,
             revision: 1,
             project,
             backend: backend.to_ascii_lowercase(),
             next_backend: None,
+            options: OptionsDraft::default(),
             title: title.into(),
             prompt: prompt.into(),
             runs: Vec::new(),
@@ -759,7 +792,7 @@ impl TaskBook {
             queue: None,
             messages: Vec::new(),
             message_receipts: Vec::new(),
-            isolated: false,
+            isolated,
             memory: None,
         });
         self.next_id += 1;
@@ -793,6 +826,32 @@ impl TaskBook {
         }
         if task.prompt != prompt {
             prompt.clone_into(&mut task.prompt);
+            task.revision += 1;
+        }
+        Ok(())
+    }
+    pub fn set_options(
+        &mut self,
+        id: u64,
+        revision: u64,
+        options: &OptionsDraft,
+    ) -> Result<(), String> {
+        let task = self.get_mut(id)?;
+        if task.revision != revision {
+            return Err("Задача изменилась. Обновите карточку перед изменением.".into());
+        }
+        let running = task.runs.last().is_some_and(|run| run.state == RunState::Running);
+        if task.archived || task.queue.is_some() || (!running && task.active()) {
+            return Err(
+                "Параметры недоступны в архиве, в очереди и во время подготовки Git.".into()
+            );
+        }
+        let next = task.next_backend.as_deref().unwrap_or(&task.backend);
+        let backend = BackendKind::parse(next).ok_or("Неизвестный агент задачи")?;
+        let normalized = Options::parse(backend, options)?.to_draft();
+        if task.options != normalized {
+            revision.checked_add(1 + u64::from(running)).ok_or("Лимит ревизий")?;
+            task.options = normalized;
             task.revision += 1;
         }
         Ok(())
@@ -864,6 +923,7 @@ impl TaskBook {
                     task.bind_message_origins(current);
                 }
                 task.next_backend = (backend != task.backend).then(|| backend.to_owned());
+                task.options = OptionsDraft::default();
                 task.revision += 1;
             }
         } else {
@@ -871,6 +931,7 @@ impl TaskBook {
             if task.backend != backend {
                 task.bind_run_authors();
                 backend.clone_into(&mut task.backend);
+                task.options = OptionsDraft::default();
                 task.revision += 1;
             }
         }
@@ -884,6 +945,17 @@ impl TaskBook {
         id: u64,
         revision: u64,
         next: Option<&str>,
+        now: Timestamp,
+        roles: &AgentRoles,
+    ) -> Result<u32, String> {
+        self.begin_step(id, revision, &StepAction::Next(next.map(str::to_owned)), now, roles)
+    }
+
+    pub fn begin_step(
+        &mut self,
+        id: u64,
+        revision: u64,
+        action: &StepAction,
         now: Timestamp,
         roles: &AgentRoles,
     ) -> Result<u32, String> {
@@ -914,12 +986,19 @@ impl TaskBook {
             return Err("Сначала снимите задачу с очереди.".into());
         }
         let queued_message = task.chat_scheduled();
-        if !task.messages.is_empty() && (!queued_message || task.queued_step() != next) {
+        if !task.messages.is_empty()
+            && (!queued_message
+                || !matches!(action, StepAction::Next(next) if task.queued_step() == next.as_deref()))
+        {
             return Err("Сначала запустите или очистите очередь сообщений.".into());
         }
-        let step = task.next_step(next)?.to_owned();
+        let resolved = task.resolve_step(action)?;
+        let step = resolved.instructions.to_owned();
+        let number = resolved.number;
+        let retry_of = resolved.retry_of;
+        let rework_of = resolved.rework_of;
         let id = u32::try_from(task.runs.len() + 1).map_err(|e| e.to_string())?;
-        task.revision.checked_add(2).ok_or("Лимит ревизий: нет места для завершения попытки")?;
+        task.revision.checked_add(2).ok_or("Лимит ревизий: нет места для завершения запуска")?;
         task.revision += 1;
         if let Some(git) = &mut task.git
             && git.state == git::PreparationState::Ready
@@ -934,6 +1013,9 @@ impl TaskBook {
         task.runs.push(Run {
             id,
             step,
+            step_number: (number != id).then_some(number),
+            retry_of,
+            rework_of,
             queued_message,
             state: RunState::Running,
             result: String::new(),
@@ -942,6 +1024,7 @@ impl TaskBook {
             files: Vec::new(),
             diagnostic: String::new(),
             backend: Some(task.backend.clone()),
+            options: None,
             rules: (project_rules.revision != 0).then_some(project_rules),
             workflow,
             workflow_report: workflow::WorkflowReport::default(),
@@ -959,9 +1042,9 @@ impl TaskBook {
         Ok(task)
     }
     pub fn record_file(&mut self, id: u64, run: u32, file: ResultFile) -> Result<(), String> {
-        let attempt = self.active(id, run)?.runs.last_mut().ok_or("Попытка не найдена")?;
+        let attempt = self.active(id, run)?.runs.last_mut().ok_or("Запуск не найден")?;
         if !file.valid() || attempt.files.len() >= 32 {
-            return Err("Некорректное вложение или превышен лимит в 32 файла на попытку".into());
+            return Err("Некорректное вложение или превышен лимит в 32 файла за запуск".into());
         }
         attempt.files.push(file);
         Ok(())
@@ -985,6 +1068,17 @@ impl TaskBook {
         }
         Ok(())
     }
+    pub fn record_options(
+        &mut self,
+        id: u64,
+        run: u32,
+        options: OptionsDraft,
+    ) -> Result<(), String> {
+        if let Some(last) = self.active(id, run)?.runs.last_mut() {
+            last.options = Some(options);
+        }
+        Ok(())
+    }
     pub fn workflow_report_mut(
         &mut self,
         id: u64,
@@ -994,7 +1088,7 @@ impl TaskBook {
             .runs
             .last_mut()
             .map(|r| &mut r.workflow_report)
-            .ok_or_else(|| "Попытка не найдена".into())
+            .ok_or_else(|| "Запуск не найден".into())
     }
     pub fn record(&mut self, id: u64, run: u32, result: &str) -> Result<(), String> {
         if !text(result, MAX_RESULT) {
@@ -1080,6 +1174,8 @@ impl TaskBook {
 }
 
 pub mod service;
+mod steps;
+pub use steps::StepAction;
 
 #[cfg(test)]
 mod tests {

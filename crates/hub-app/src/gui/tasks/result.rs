@@ -1,4 +1,6 @@
 //! Task review tabs and annotations against the saved patch of a particular attempt.
+mod history;
+
 use super::{markdown, quote, search::ChatSearch};
 use crate::gui::theme::{self, Tone, bubble, chip, tone_colors};
 use eframe::egui;
@@ -34,7 +36,7 @@ pub(super) struct View {
     anchor: Option<String>,
     note: String,
     run: Option<u32>,
-    history_attempt: Option<u32>,
+    selected_id: Option<u32>,
     file_error: Option<String>,
     preview: Option<FilePreview>,
     auto_previewed: bool,
@@ -140,7 +142,7 @@ impl View {
             Destination::Run(id) => match task.runs.iter().find(|run| run.id == id) {
                 Some(run) if task.runs.last().is_some_and(|last| last.id != id) => {
                     self.select(Tab::History, Some(task.id));
-                    self.history_attempt = Some(run.id);
+                    self.selected_id = Some(run.id);
                     return;
                 }
                 Some(run) if matches!(run.state, RunState::Failed | RunState::Interrupted) => {
@@ -188,7 +190,10 @@ impl View {
         next: &str,
         editable: bool,
     ) -> Option<String> {
-        let run = Self::review_run(task)?;
+        Self::review_run(task)?;
+        self.tab_bar(ui, task);
+        self.run_selector(ui, task);
+        let run = self.selected_run(task)?;
         if self.run != Some(run.id) {
             self.file_error = None;
             self.preview = None;
@@ -197,7 +202,6 @@ impl View {
             self.note.clear();
             self.run = Some(run.id);
         }
-        self.tab_bar(ui, task);
         ui.add_space(8.0);
         theme::card(ui)
             .show(ui, |ui| {
@@ -221,7 +225,7 @@ impl View {
                         None
                     }
                     Tab::History => {
-                        self.history(ui, task);
+                        self.history(ui, task, run);
                         None
                     }
                     // Chat and Parameters render their own screens; review bodies exist only for these five.
@@ -236,7 +240,7 @@ impl View {
             (Tab::Changes, "Изменения"),
             (Tab::Checks, "Проверки"),
             (Tab::Files, "Файлы"),
-            (Tab::History, "История"),
+            (Tab::History, "История работы"),
         ];
         if ui.available_width() > 500.0 {
             let mut index = SECTIONS.iter().position(|(tab, _)| *tab == self.tab).unwrap_or(0);
@@ -262,34 +266,11 @@ impl View {
         }
     }
 
-    fn history(&mut self, ui: &mut egui::Ui, task: &Task) {
-        let Some(latest) = task.runs.last() else { return };
-        let caption = |attempt: &Run| {
-            format!(
-                "Попытка {} · {}",
-                attempt.id,
-                display_agent(attempt.backend.as_deref().unwrap_or(&task.backend))
-            )
-        };
-        let mut id = self.history_attempt.unwrap_or(latest.id);
-        if task.runs.len() > 1 {
-            let choices: Vec<_> = task
-                .runs
-                .iter()
-                .rev()
-                .map(|run| theme::Choice::new(run.id, caption(run), run.state.label()))
-                .collect();
-            if let Some(value) = theme::detailed_select(ui, "Попытка", "", &id, &choices, 300.0)
-            {
-                id = *value;
-            }
-            self.history_attempt = (id != latest.id).then_some(id);
-        } else {
-            ui.strong(caption(latest));
-        }
-        let attempt = task.runs.iter().find(|run| run.id == id).unwrap_or(latest);
+    fn history(&mut self, ui: &mut egui::Ui, task: &Task, attempt: &Run) {
         ui.push_id((task.id, attempt.id), |ui| {
-            ui.small(attempt.state.label());
+            if let Some(source) = history::provenance(ui, task, attempt) {
+                self.selected_id = Some(source);
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.weak("Поручение");
@@ -301,13 +282,13 @@ impl View {
             }
             history_activity(ui, attempt);
             if !attempt.diagnostic.is_empty() {
-                ui.collapsing("Диагностика попытки", |ui| {
+                ui.collapsing("Диагностика запуска", |ui| {
                     ui.colored_label(ui.visuals().error_fg_color, &attempt.diagnostic);
                 });
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.weak("Итог попытки");
+                ui.weak("Ответ агента");
                 if !attempt.result.is_empty() {
                     copy_button(ui, &attempt.result, "Скопировать результат");
                 }
@@ -323,7 +304,7 @@ impl View {
                     report(ui, attempt);
                 });
             }
-            if !attempt.diff.is_empty() {
+            if !attempt.diff.is_empty() || attempt.attempt_diff.is_some() {
                 ui.collapsing("Сохранённые изменения", |ui| {
                     self.changes(ui, task, attempt, "", false);
                 });
@@ -476,7 +457,7 @@ impl View {
         run: &'a Run,
     ) -> Option<&'a str> {
         if run.diff.is_empty() && run.attempt_diff.is_none() {
-            ui.weak("Для этой попытки снимок изменений отсутствует.");
+            ui.weak("Для этого запуска снимок изменений отсутствует.");
             return None;
         }
         if self.patch_run != Some(run.id) {
@@ -489,14 +470,18 @@ impl View {
         }
         let previous_scope = self.patch_scope;
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Попытка {}", run.id));
+            ui.strong(format!("Запуск {}", run.id));
             ui.add_enabled_ui(run.attempt_diff.is_some(), |ui| {
-                ui.selectable_value(&mut self.patch_scope, DiffScope::Attempt, "За попытку");
+                ui.selectable_value(
+                    &mut self.patch_scope,
+                    DiffScope::Attempt,
+                    "Изменения за запуск",
+                );
             });
             ui.selectable_value(&mut self.patch_scope, DiffScope::All, "Все изменения");
         });
         if run.attempt_diff.is_none() {
-            ui.weak("Для этой попытки сохранено только сравнение с исходным коммитом.");
+            ui.weak("Для этого запуска сохранено только сравнение с исходным коммитом.");
         }
         if previous_scope != self.patch_scope {
             self.patch_file = None;
@@ -555,11 +540,11 @@ impl View {
                 for (i, line) in patch.lines().enumerate() {
                     if let Some((path, side, number)) = cursor.step(line) {
                         let scope = match self.patch_scope {
-                            DiffScope::Attempt => "за попытку",
+                            DiffScope::Attempt => "за запуск",
                             DiffScope::All => "все изменения",
                         };
                         let anchor = format!(
-                            "{path}:{number} ({side}), попытка {} · {scope}\n{line}",
+                            "{path}:{number} ({side}), запуск {} · {scope}\n{line}",
                             run.id
                         );
                         let tone = if line.starts_with('+') { Tone::Accent } else { Tone::Error };
@@ -812,31 +797,25 @@ fn agent_contents(ui: &mut egui::Ui, task: &Task, run: &Run, view: &mut View, fl
             ui.colored_label(tone_colors(ui, Tone::Error).1, &run.diagnostic);
         }
         let checks = &run.workflow_report.checks;
-        let latest = Some(run) == View::review_run(task);
-        if !run.files.is_empty() || !checks.is_empty() || latest {
+        if run.state != RunState::Running
+            || !run.result.is_empty()
+            || !run.files.is_empty()
+            || !checks.is_empty()
+        {
             ui.horizontal_wrapped(|ui| {
-                if latest && ui.link("Открыть результат").clicked() {
-                    view.select(Tab::Summary, Some(task.id));
+                if ui.link("Открыть результат").clicked() {
+                    view.select_run(Tab::Summary, task, run);
                 }
                 if !checks.is_empty() {
                     let passed = checks.iter().filter(|check| check.passed).count();
-                    let label = format!("Проверки {passed}/{}", checks.len());
-                    if latest {
-                        if ui.link(label).clicked() {
-                            view.select(Tab::Checks, Some(task.id));
-                        }
-                    } else {
-                        chip(ui, Tone::Neutral, &label);
+                    if ui.link(format!("Проверки {passed}/{}", checks.len())).clicked() {
+                        view.select_run(Tab::Checks, task, run);
                     }
                 }
-                if !run.files.is_empty() {
-                    if latest {
-                        if ui.link(format!("Файлов · {}", run.files.len())).clicked() {
-                            view.select(Tab::Files, Some(task.id));
-                        }
-                    } else {
-                        chip(ui, Tone::Neutral, &format!("Файлов · {}", run.files.len()));
-                    }
+                if !run.files.is_empty()
+                    && ui.link(format!("Файлов · {}", run.files.len())).clicked()
+                {
+                    view.select_run(Tab::Files, task, run);
                 }
             });
         }
@@ -867,7 +846,7 @@ fn annotate(next: &str, anchor: &str, note: &str) -> Option<String> {
 }
 fn summary(ui: &mut egui::Ui, run: &Run, cache: &mut markdown::Cache) {
     ui.horizontal(|ui| {
-        ui.strong(format!("Попытка {}", run.id));
+        ui.strong(format!("Запуск {}", run.id));
         if !run.result.is_empty() {
             copy_button(ui, &run.result, "Скопировать результат");
         }
@@ -881,7 +860,7 @@ fn summary(ui: &mut egui::Ui, run: &Run, cache: &mut markdown::Cache) {
         ui.colored_label(ui.visuals().error_fg_color, &run.diagnostic);
     }
     let checks = &run.workflow_report.checks;
-    let changed = patch_files(run.attempt_diff.as_deref().unwrap_or(&run.diff)).len();
+    let changed = changed_paths(run).len();
     if run.files.is_empty() && checks.is_empty() && changed == 0 {
         return;
     }
@@ -988,6 +967,13 @@ fn report(ui: &mut egui::Ui, run: &Run) {
             ui.label(&run.workflow_report.review);
         }
     }
+}
+
+pub(super) fn changed_paths(run: &Run) -> Vec<&str> {
+    patch_files(run.attempt_diff.as_deref().unwrap_or(&run.diff))
+        .into_iter()
+        .map(|file| file.name)
+        .collect()
 }
 
 struct PatchFile<'a> {
@@ -1404,7 +1390,7 @@ mod tests {
         frame(&ctx, &mut view, &task, vec![]);
         let out = frame(&ctx, &mut view, &task, vec![]);
         let texts = labels(&out);
-        for tab in ["Сводка", "Изменения", "Проверки", "Файлы", "История"]
+        for tab in ["Сводка", "Изменения", "Проверки", "Файлы", "История работы"]
         {
             assert!(texts.contains(&tab), "missing tab {tab}");
         }
@@ -1445,10 +1431,10 @@ mod tests {
             !texts.iter().any(|text| text.contains("новая строка")),
             "Проверки does not draw the diff"
         );
-        click(&ctx, &mut view, &task, "История");
+        click(&ctx, &mut view, &task, "История работы");
         let out = frame(&ctx, &mut view, &task, vec![]);
         let texts = labels(&out);
-        assert!(texts.iter().any(|text| text.starts_with("Попытка 1 ·")));
+        assert!(texts.iter().any(|text| text.starts_with("Запуск 1 ·")));
         assert!(
             texts.contains(&"report.txt") && texts.contains(&"Итог попытки"),
             "history opens the latest attempt"
@@ -1505,11 +1491,73 @@ mod tests {
         view.select(Tab::History, Some(task.id));
         let output = frame(&ctx, &mut view, &task, vec![]);
         assert!(labels(&output).contains(&"Второй ответ"));
-        click(&ctx, &mut view, &task, "Попытка 2 · Qwen Code");
-        click(&ctx, &mut view, &task, "Попытка 1 · Qwen Code");
+        click(&ctx, &mut view, &task, "Шаг 1 · Проверь");
         let output = frame(&ctx, &mut view, &task, vec![]);
         assert!(labels(&output).contains(&"Итог попытки"));
         assert!(!labels(&output).contains(&"Второй ответ"));
+    }
+
+    #[test]
+    fn history_groups_retries_and_keeps_the_selected_result_across_tabs() {
+        use hub_core::options::OptionsDraft;
+        use hub_core::tasks::StepAction;
+        let mut book = TaskBook::default();
+        let id = book
+            .create(std::env::temp_dir(), "qwen", "История", "Первое поручение\nДополнение")
+            .unwrap();
+        let roles = hub_core::settings::AgentRoles::default();
+        let mut launch = |action, answer: &str| {
+            let revision = book.get(id).unwrap().revision;
+            let number = book.begin_step(id, revision, &action, ts(), &roles).unwrap();
+            book.record(id, number, answer).unwrap();
+            book.finish(id, number, RunState::Completed, ts()).unwrap();
+            number
+        };
+        let first = launch(StepAction::Next(None), "Изначальный ответ");
+        launch(StepAction::Next(Some("Второй шаг".into())), "Другой ответ");
+        launch(
+            StepAction::Retry {
+                run: first, instructions: "Обновлённое поручение".into()
+            },
+            "Повторный ответ",
+        );
+        let mut task = book.get(id).unwrap().clone();
+        let original = task.runs.first_mut().unwrap();
+        original.options =
+            Some(OptionsDraft { model: "первая-модель".into(), ..Default::default() });
+        original.files = tabs_fixture().runs[0].files.clone();
+        original.attempt_diff = Some("diff --git a/исходник b/исходник\n".into());
+        original
+            .workflow_report
+            .checks
+            .push(CheckResult { passed: true, output: "первая проверка".into() });
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut view = View::default();
+        view.select(Tab::History, Some(id));
+        let out = frame(&ctx, &mut view, &task, vec![]);
+        let visible = labels(&out);
+        assert!(visible.contains(&"Шаг 1 · Первое поручение"));
+        assert!(visible.contains(&"Шаг 2 · Второй шаг"));
+        assert!(visible.contains(&"Запуск завершён · Qwen Code · 2 запуска"));
+        assert!(visible.contains(&"Повтор запуска 1"));
+        click(&ctx, &mut view, &task, "Запуск 1 · Qwen Code");
+        assert!(!view.is_latest_run(&task));
+        let out = frame(&ctx, &mut view, &task, vec![]);
+        assert!(labels(&out).contains(&"первая-модель"));
+        for (tab, text) in [
+            ("Сводка", "Изначальный ответ"),
+            ("Файлы", "report.txt"),
+            ("Изменения", "Изменения за запуск"),
+            ("Проверки", "Проверка 1 · прошла"),
+        ] {
+            click(&ctx, &mut view, &task, tab);
+            let out = frame(&ctx, &mut view, &task, vec![]);
+            assert!(labels(&out).contains(&text), "{tab} should show run 1");
+            assert_eq!(view.selected_run(&task).unwrap().id, first);
+        }
+        let selected = view.selected_run(&task).unwrap();
+        assert_eq!(changed_paths(selected), ["исходник"]);
     }
 
     #[test]
@@ -1538,7 +1586,8 @@ mod tests {
         };
         let output = render(vec![]);
         assert!(
-            labels(&output).contains(&"Раздел результата") && !labels(&output).contains(&"История")
+            labels(&output).contains(&"Раздел результата")
+                && !labels(&output).contains(&"История работы")
         );
         for target in ["Сводка", "Проверки"] {
             let output = render(vec![]);
@@ -1574,11 +1623,12 @@ mod tests {
         use hub_core::tasks::{ProjectRules, workflow::WorkflowChoice};
         let mut book = TaskBook::default();
         let project = std::env::temp_dir().join("agent-hub-gui-frozen-history");
-        let id = book.create(project.clone(), "hermes", "История", "Проверь").unwrap();
+        let id = book.create(project.clone(), "hermes", "История работы", "Проверь").unwrap();
         book.configure_rules(
             project,
             0,
             ProjectRules {
+                isolate_new_tasks: false,
                 revision: 0,
                 enabled: true,
                 text: "Правила".into(),

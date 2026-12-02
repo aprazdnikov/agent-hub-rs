@@ -7,6 +7,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug)]
 pub struct Request {
     pub project: PathBuf,
+    /// Task-owned linked checkout for isolated preparation and verification.
+    pub worktree_id: Option<u64>,
     pub preparation: Preparation,
     /// Read-only launch check; continuation permits the agent's own uncommitted edits.
     pub verify_only: bool,

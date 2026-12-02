@@ -40,6 +40,16 @@ fn task<'a>(book: &'a TaskBook, project: &Path, id: u64) -> Result<&'a Task, Str
     }
     Ok(task)
 }
+fn update(
+    book: &mut TaskBook,
+    project: &Path,
+    id: u64,
+    change: impl FnOnce(&mut TaskBook) -> Result<(), String>,
+) -> Result<Vec<Task>, String> {
+    task(book, project, id)?;
+    change(book)?;
+    Ok(vec![book.get(id)?.clone()])
+}
 fn apply(
     book: &mut TaskBook,
     project: &Path,
@@ -48,24 +58,19 @@ fn apply(
 ) -> Result<Vec<Task>, String> {
     match request {
         Request::Messages { id, revision, change } => {
-            task(book, project, id)?;
-            book.change_messages(id, revision, change)?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.change_messages(id, revision, change))
+        }
+        Request::SetOptions { id, revision, options } => {
+            update(book, project, id, |book| book.set_options(id, revision, &options))
         }
         Request::Memory { id, revision, enabled } => {
-            task(book, project, id)?;
-            book.set_memory(id, revision, enabled)?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.set_memory(id, revision, enabled))
         }
         Request::Queue { id, revision, isolated, next, origin } => {
-            task(book, project, id)?;
-            book.enqueue(id, revision, next, isolated, origin)?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.enqueue(id, revision, next, isolated, origin))
         }
         Request::Unqueue { id, revision } => {
-            task(book, project, id)?;
-            book.unqueue(id, revision)?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.unqueue(id, revision))
         }
         Request::RunQueued { .. } => Err("Запуск доступен только планировщику".into()),
         Request::List => Ok(book
@@ -84,7 +89,7 @@ fn apply(
         Request::Attempt { id, run } => {
             let task = task(book, project, id)?;
             if !task.runs.iter().any(|attempt| attempt.id == run) {
-                return Err("Попытка не найдена".into());
+                return Err("Запуск не найден".into());
             }
             Ok(vec![task.clone()])
         }
@@ -97,15 +102,24 @@ fn apply(
             let id = book.create(project.to_path_buf(), backend.name(), &title, &prompt)?;
             Ok(vec![book.get(id)?.clone()])
         }
-        Request::EditPrompt { id, revision, prompt } => {
-            task(book, project, id)?;
-            book.edit_prompt(id, revision, &prompt)?;
+        Request::CreateConfigured { title, prompt, isolated, options } => {
+            let id = book.create(project.to_owned(), backend.name(), &title, &prompt)?;
+            if let Some(isolated) = isolated {
+                book.set_workspace(id, book.get(id)?.revision, isolated)?;
+            }
+            if options != hub_core::options::OptionsDraft::default() {
+                book.set_options(id, book.get(id)?.revision, &options)?;
+            }
             Ok(vec![book.get(id)?.clone()])
         }
+        Request::SetWorkspace { id, revision, isolated } => {
+            update(book, project, id, |book| book.set_workspace(id, revision, isolated))
+        }
+        Request::EditPrompt { id, revision, prompt } => {
+            update(book, project, id, |book| book.edit_prompt(id, revision, &prompt))
+        }
         Request::Status { id, revision, status } => {
-            task(book, project, id)?;
-            book.set_status(id, revision, status)?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.set_status(id, revision, status))
         }
         Request::Delete { id, revision } => {
             task(book, project, id)?;
@@ -113,14 +127,10 @@ fn apply(
             Ok(Vec::new())
         }
         Request::Archive { id, revision, archived } => {
-            task(book, project, id)?;
-            book.set_archived(id, revision, archived)?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.set_archived(id, revision, archived))
         }
         Request::Assign { id, revision, backend } => {
-            task(book, project, id)?;
-            book.assign(id, revision, backend.name())?;
-            Ok(vec![book.get(id)?.clone()])
+            update(book, project, id, |book| book.assign(id, revision, backend.name()))
         }
         Request::Rules => Ok(Vec::new()),
         Request::SaveRules { revision, enabled, text } => {
@@ -138,6 +148,7 @@ fn apply(
             Ok(Vec::new())
         }
         Request::Start { .. }
+        | Request::StartRelated { .. }
         | Request::StartChecked { .. }
         | Request::PrepareGit { .. }
         | Request::PrepareGitChecked { .. }

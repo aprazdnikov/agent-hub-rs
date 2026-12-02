@@ -84,6 +84,7 @@ async fn hermes_snapshot_moves_to_another_directory_with_its_history() {
     let version = check(&cli).await.unwrap();
     let profile = std::env::var("AGENT_HUB_LIVE_HERMES_PROFILE").ok();
     let settings = HermesSettings {
+        effort: None,
         cli: None,
         profile: profile.clone(),
         model: None,

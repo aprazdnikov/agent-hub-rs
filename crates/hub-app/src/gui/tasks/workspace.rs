@@ -1,7 +1,8 @@
 //! Chat, result review and execution parameters for the selected durable task.
+use super::drafts::Source;
 use super::{
-    Availability, BackendKind, Command, Effect, LocalBlock, Page, QueueBlock, Request, Rework,
-    Scope, Snapshot, Task, TaskStatus, TasksView, attachments, quote, result,
+    Availability, BackendKind, Command, Effect, Page, QueueBlock, Request, Scope, Snapshot, Task,
+    TaskStatus, TasksView, attachments, quote, result,
 };
 use crate::chat_files::{self, Upload};
 use crate::gui::{
@@ -29,6 +30,20 @@ fn task_title(title: &str, body: &str, files: &[Upload]) -> String {
         .take_while(|(i, c)| i + c.len_utf8() <= 256)
         .map(|(_, c)| c)
         .collect()
+}
+
+fn channel_name(scope: &Scope, snapshot: &Snapshot) -> String {
+    scope.0.map_or_else(
+        || "Локально".to_owned(),
+        |key| {
+            let name =
+                snapshot.topics.iter().find(|t| t.key == key).and_then(|t| t.title.as_deref());
+            name.map_or_else(
+                || format!("Telegram · #{}", key.thread.0),
+                |s| format!("Telegram · {s}"),
+            )
+        },
+    )
 }
 
 fn memory_description(task: &Task, scope: &Scope, snapshot: &Snapshot) -> String {
@@ -217,6 +232,23 @@ struct ComposerGuards {
 }
 
 impl ComposerGuards {
+    fn launch_button(&self, ui: &mut egui::Ui, label: &str) -> bool {
+        ui.add_enabled(
+            self.blocked.is_none(),
+            kylig_ui::Button::new(label).icon(kylig_icons::PAPER_PLANE_TILT).primary(),
+        )
+        .on_disabled_hover_text(self.blocked.unwrap_or_default())
+        .clicked()
+    }
+
+    fn submit_shortcut(&self, ui: &mut egui::Ui, pressed: bool) -> bool {
+        ui.weak(ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND,
+            egui::Key::Enter,
+        )));
+        pressed && self.blocked.is_none()
+    }
+
     fn save_button(&self, ui: &mut egui::Ui, text: &str, editable: bool) -> bool {
         let enabled = self.dirty
             && !self.conflict
@@ -258,8 +290,11 @@ impl TasksView {
         let scope = self.resolved_scope(snapshot);
         self.set_scope(scope.clone());
         if let Some((_, project, _)) = &scope {
+            self.new_workspace_controls(ui, project);
             self.check_workspace(project, None, snapshot);
         }
+        let options_valid =
+            scope.as_ref().is_none_or(|scope| self.new_agent_options(ui, scope, snapshot));
         self.file_picker.retain(attachments::Target::New);
         self.refresh(send);
         let creating =
@@ -315,7 +350,8 @@ impl TasksView {
                         response.id,
                     );
                 });
-                let save = scope.is_some()
+                let save = options_valid
+                    && scope.is_some()
                     && valid
                     && !self.mutation_pending()
                     && !self.file_picker.pending();
@@ -336,24 +372,48 @@ impl TasksView {
             .inner;
         if let Some(reason) = blocked {
             ui.small(reason);
+            if self.local_block == Some(reason) {
+                self.show_blocking_tasks(ui, snapshot);
+            }
         }
         if let (Some(start), Some(scope)) = (choice, scope) {
-            // The creation request now owns these paths, even if the view closes
-            // before the backend confirms the write.
-            self.new_files.drain(..).for_each(chat_files::Imported::accept);
-            self.dispatch(
-                scope,
-                Request::Create { title, prompt: self.prompt.clone() },
-                Effect::Create {
-                    start_with_rules: start.then_some(self.rules.saved.revision),
-                    open: true,
-                },
-                send,
-            );
+            self.create_task(scope, title, start, send);
         }
         if let Some(batch) = self.file_picker.poll(&mut self.prompt) {
             self.new_files.extend(batch.individual());
         }
+    }
+
+    fn create_task(
+        &mut self,
+        scope: Scope,
+        title: String,
+        start: bool,
+        send: &mut impl FnMut(Command),
+    ) {
+        // The creation request now owns these paths, even if the view closes
+        // before the backend confirms the write.
+        self.new_files.drain(..).for_each(chat_files::Imported::accept);
+        let prompt = self.prompt.clone();
+        let request = if self.new_isolated.is_none() && self.new_options.is_empty() {
+            Request::Create { title, prompt }
+        } else {
+            Request::CreateConfigured {
+                title,
+                prompt,
+                isolated: self.new_isolated,
+                options: self.new_options.clone(),
+            }
+        };
+        self.dispatch(
+            scope,
+            request,
+            Effect::Create {
+                start_with_rules: start.then_some(self.rules.saved.revision),
+                open: true,
+            },
+            send,
+        );
     }
 
     // The single reason «Начать задачу» is held back, in the original chain order.
@@ -378,8 +438,8 @@ impl TasksView {
             Some("Сохраните черновик и подготовьте ветку Git в параметрах задачи.")
         } else if self.git_busy {
             Some("Дождитесь завершения операции Git.")
-        } else if self.local_context() && self.local_block == LocalBlock::Job {
-            Some("Локальный агент занят. Можно сохранить черновик.")
+        } else if self.local_block.is_some() {
+            self.local_block
         } else if scope.is_some_and(|s| topic_running(s, snapshot)) {
             Some("Тема занята. Можно сохранить черновик.")
         } else if self.refreshed.is_none() {
@@ -487,6 +547,29 @@ impl TasksView {
         }
     }
 
+    fn prompt_conflict(&mut self, ui: &mut egui::Ui, task: &Task, next: &mut String) {
+        let key = (task.project.clone(), task.id);
+        let Some(draft) = self
+            .prompt_drafts
+            .get_mut(&key)
+            .filter(|draft| draft.original != task.prompt && next != &task.prompt)
+        else {
+            return;
+        };
+        ui.strong("Поручение изменилось в другой сессии");
+        ui.label(&task.prompt);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(kylig_ui::Button::new("Использовать мой текст")).clicked()
+            {
+                draft.original.clone_from(&task.prompt);
+            }
+            if ui.add(kylig_ui::Button::new("Загрузить сохранённое")).clicked()
+            {
+                next.clone_from(&task.prompt);
+            }
+        });
+    }
+
     fn chat(
         &mut self,
         ui: &mut egui::Ui,
@@ -515,25 +598,7 @@ impl TasksView {
         }
         let draft = task.runs.is_empty() && !locked && !needs_answer;
         if draft {
-            let key = (task.project.clone(), task.id);
-            if let Some(draft) = self
-                .prompt_drafts
-                .get_mut(&key)
-                .filter(|draft| draft.original != task.prompt && next != &task.prompt)
-            {
-                ui.strong("Поручение изменилось в другой сессии");
-                ui.label(&task.prompt);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(kylig_ui::Button::new("Использовать мой текст")).clicked()
-                    {
-                        draft.original.clone_from(&task.prompt);
-                    }
-                    if ui.add(kylig_ui::Button::new("Загрузить сохранённое")).clicked()
-                    {
-                        next.clone_from(&task.prompt);
-                    }
-                });
-            }
+            self.prompt_conflict(ui, task, next);
             ui.add_space(6.0);
             self.composer(ui, task, available, next, false, send);
             return;
@@ -580,6 +645,11 @@ impl TasksView {
                         ui.add_space(12.0);
                     } else {
                         self.message_queue(ui, task, send);
+                        if self.drafts.source(task).is_none()
+                            && let Some(run) = task.runs.last()
+                        {
+                            self.recovery_actions(ui, task, run, next, available);
+                        }
                     }
                     self.composer(ui, task, available, next, inline_result, send);
                     // The bottom panel anchors its previous content height. Relayout
@@ -771,26 +841,24 @@ impl TasksView {
             Some(agent) => agent_title(agent),
             None => &task.backend,
         };
-        let target = scope.0.map_or_else(
-            || "Локально".to_owned(),
-            |key| {
-                let name =
-                    snapshot.topics.iter().find(|t| t.key == key).and_then(|t| t.title.as_deref());
-                name.map_or_else(
-                    || format!("Telegram · #{}", key.thread.0),
-                    |s| format!("Telegram · {s}"),
-                )
-            },
-        );
+        let target = channel_name(&scope, snapshot);
         let (state, severity) = task_badge(task, self.selected_live(snapshot));
         ui.horizontal_wrapped(|ui| {
             ui.add(kylig_ui::Badge::dot().severity(severity));
             ui.label(state);
             self.agent_menu(ui, task, agent, tab, send);
+            if tab == result::Tab::Chat {
+                let editable = !task.archived
+                    && task.queue.is_none()
+                    && !self.mutation_pending()
+                    && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
+                self.task_agent_options(ui, task, &scope, snapshot, editable, send);
+            }
             if let Some(next) = task.next_backend.as_deref().and_then(BackendKind::parse) {
                 ui.small(format!("Далее · {}", agent_title(next)));
             }
             ui.weak(target);
+            self.branch_label(ui, task);
             ui.small(memory_description(task, &scope, snapshot));
         });
         if tab != result::Tab::Chat || (!compact && !self.sidebar.chat_focus) {
@@ -892,6 +960,7 @@ impl TasksView {
             return;
         }
         if task.status == TaskStatus::NeedsReview
+            && self.drafts.source(task).is_none()
             && ui.add_enabled(available.edit, kylig_ui::Button::new("Принять")).clicked()
         {
             self.request(
@@ -1013,7 +1082,9 @@ impl TasksView {
                 .is_some_and(|draft| draft.original != task.prompt);
         let blocked = if conflict {
             Some("Сравните изменения поручения в чате.")
-        } else if self.queue_composer(task, available, backend) {
+        } else if self.drafts.source(task).is_none()
+            && self.queue_composer(task, available, backend)
+        {
             if self.file_picker.pending() {
                 Some(attachments::WAITING)
             } else if self.mutation_pending() || self.git_busy {
@@ -1025,7 +1096,7 @@ impl TasksView {
             } else if next.len() > 16384 {
                 Some("Сообщение должно помещаться в 16 КиБ.")
             } else if task.runs.len() + task.messages.len() >= 32 {
-                Some("Исчерпан лимит 32 попыток задачи с учётом очереди.")
+                Some("Исчерпан лимит 32 запусков задачи с учётом очереди.")
             } else {
                 None
             }
@@ -1052,8 +1123,9 @@ impl TasksView {
             && task.queue.is_none()
             && !task.archived
             && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
-        let enqueue = self.queue_composer(task, available, backend);
-        let button = if first {
+        let prepared = self.drafts.source(task);
+        let enqueue = prepared.is_none() && self.queue_composer(task, available, backend);
+        let button = if first || prepared.is_some() {
             "Запустить"
         } else if enqueue {
             "В очередь"
@@ -1061,6 +1133,9 @@ impl TasksView {
             "Отправить"
         };
         let editable = (!first || can_edit_prompt) && !self.mutation_pending();
+        if let Some(source) = prepared {
+            self.prepared_summary(ui, task, source, next);
+        }
         let (body, mut files) = chat_files::split(next);
         let mut body = body.to_owned();
         let editor = ui.make_persistent_id("task_message");
@@ -1100,15 +1175,7 @@ impl TasksView {
                         });
                         // The field and file controls have applied this frame's edits.
                         let guards = self.composer_guards(task, available, backend, next);
-                        let launch = ui
-                            .add_enabled(
-                                guards.blocked.is_none(),
-                                kylig_ui::Button::new(button)
-                                    .icon(kylig_icons::PAPER_PLANE_TILT)
-                                    .primary(),
-                            )
-                            .on_disabled_hover_text(guards.blocked.unwrap_or_default())
-                            .clicked();
+                        let launch = guards.launch_button(ui, button);
                         let saved = first
                             && guards.save_button(
                                 ui,
@@ -1118,11 +1185,8 @@ impl TasksView {
                         if inline_result && ui.button("Результат").clicked() {
                             self.result_view.select(result::Tab::Summary, Some(task.id));
                         }
-                        ui.weak(ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
-                            egui::Modifiers::COMMAND,
-                            egui::Key::Enter,
-                        )));
-                        (launch || (submit && guards.blocked.is_none()), saved, guards.blocked)
+                        let shortcut = prepared.is_none() && guards.submit_shortcut(ui, submit);
+                        (launch || shortcut, saved, guards.blocked)
                     })
                     .inner;
                 (launch, saved, blocked, field_bottom)
@@ -1170,7 +1234,22 @@ impl TasksView {
         }
         let first = task.runs.is_empty();
         let dirty = first && next != task.prompt;
-        let review = self.reworking.as_ref().is_some_and(|r| r.task == task.id);
+        let source = self.drafts.source(task);
+        let review = matches!(source, Some(Source::Rework(_)));
+        if let Some(action) = source.and_then(|source| source.action(next)) {
+            self.dispatch(
+                scope,
+                Request::StartRelated {
+                    id: task.id,
+                    revision: task.revision,
+                    rules_revision: Some(self.rules.saved.revision),
+                    action,
+                },
+                if review { Effect::Review { id: task.id, follow: true } } else { Effect::Edit },
+                send,
+            );
+            return;
+        }
         let rules_revision = self.rules.saved.revision;
         let (request, effect) = if dirty {
             (
@@ -1179,7 +1258,7 @@ impl TasksView {
                     revision: task.revision,
                     prompt: next.to_owned(),
                 },
-                Effect::StartAfterPrompt { id: task.id, rules_revision, review },
+                Effect::StartAfterPrompt { id: task.id, rules_revision },
             )
         } else {
             (
@@ -1189,7 +1268,7 @@ impl TasksView {
                     revision: task.revision,
                     next: (!first).then(|| next.to_owned()),
                 },
-                if review { Effect::Review { id: task.id, follow: true } } else { Effect::Edit },
+                Effect::Edit,
             )
         };
         self.dispatch(scope, request, effect, send);
@@ -1211,7 +1290,7 @@ impl TasksView {
             .min_scrolled_height(0.0)
             .max_height(max_height.min(available_height))
             .show(ui, |ui| {
-                let hint = if self.reworking.as_ref().is_some_and(|r| r.task == task.id) {
+                let hint = if matches!(self.drafts.source(task), Some(Source::Rework(_))) {
                     "Что нужно доработать?"
                 } else if task.runs.is_empty() {
                     "Что поручить агенту?"
@@ -1233,10 +1312,8 @@ impl TasksView {
                                 .inner_margin(COMPOSER_FIELD_MARGIN),
                         ),
                 );
-                if let Some(r) = &mut self.reworking
-                    && r.task == task.id
-                    && std::mem::take(&mut r.focus)
-                {
+                if self.focus_step == Some(task.id) {
+                    self.focus_step = None;
                     field.request_focus();
                 }
             });
@@ -1275,11 +1352,9 @@ impl TasksView {
         if self.resolved_scope(snapshot) != self.scope {
             return;
         }
-        if self.rules.saved.git.is_some() || task.git.is_some() || task.isolated {
-            crate::gui::theme::card(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.git_controls(ui, task, send);
-            });
+        let preparation = self.rules.saved.git.is_some() || task.git.is_some();
+        if preparation {
+            self.workspace_card(ui, task, send);
         }
         if self.selected_live(snapshot).is_some_and(|live| live.active) {
             self.local_panels(ui, snapshot, send);
@@ -1287,10 +1362,20 @@ impl TasksView {
         crate::gui::theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Управление задачей");
-            self.show_queue_controls(ui, task, next, send);
+            self.show_queue_controls(ui, task, next, snapshot, send);
             self.workflow_controls(ui, task, !available.edit || task.queue.is_some(), send);
         });
         self.next_run_context(ui, task, next, snapshot);
+        if !preparation {
+            self.workspace_card(ui, task, send);
+        }
+    }
+
+    fn workspace_card(&mut self, ui: &mut egui::Ui, task: &Task, send: &mut impl FnMut(Command)) {
+        crate::gui::theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.git_controls(ui, task, send);
+        });
     }
 
     fn next_run_context(
@@ -1360,10 +1445,17 @@ impl TasksView {
                     } else {
                         task
                     };
-                    match task.preview_with_rules(
-                        (!task.runs.is_empty()).then_some(step),
-                        &self.rules.saved,
-                    ) {
+                    let preview = if let Some(action) =
+                        self.drafts.source(task).and_then(|source| source.action(step))
+                    {
+                        task.preview_related(&action, &self.rules.saved)
+                    } else {
+                        task.preview_with_rules(
+                            (!task.runs.is_empty()).then_some(step),
+                            &self.rules.saved,
+                        )
+                    };
+                    match preview {
                         Ok(text) => {
                             ui.add(egui::Label::new(text).wrap().selectable(true));
                         }
@@ -1378,6 +1470,90 @@ impl TasksView {
         }
     }
 
+    fn prepared_summary(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        source: Source,
+        next: &mut String,
+    ) {
+        let Some(run) = task.runs.iter().find(|r| r.id == source.run()) else { return };
+        let label = match source {
+            Source::Retry(_) => format!("Повтор шага {} · запуск #{}", run.step_number(), run.id),
+            Source::New(_) => format!("Новый шаг после запуска #{}", run.id),
+            Source::Rework(_) => format!("Доработка результата запуска #{}", run.id),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(label);
+            if ui.link("Вернуться к сообщению").clicked() {
+                self.drafts.leave_prepared(task);
+                *next = self.drafts.get(task).unwrap_or_default().into();
+            }
+        });
+        let paths = result::changed_paths(run);
+        if !paths.is_empty() {
+            let heading = if run.attempt_diff.is_some() {
+                "Изменённые файлы"
+            } else {
+                "Все изменения"
+            };
+            ui.collapsing(
+                format!(
+                    "{heading} ({}) · {}",
+                    paths.len(),
+                    hub_core::render::truncate(
+                        &paths.iter().take(2).copied().collect::<Vec<_>>().join(", "),
+                        72
+                    )
+                ),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("prepared-paths", run.id))
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            for path in paths {
+                                ui.monospace(path);
+                            }
+                        });
+                },
+            );
+        }
+    }
+
+    fn prepare_step(&mut self, task: &Task, source: Source, next: &mut String) {
+        self.drafts.prepare(task, source);
+        *next = self.drafts.get(task).unwrap_or_default().into();
+        self.result_view.select(result::Tab::Chat, Some(task.id));
+        self.focus_step = Some(task.id);
+    }
+
+    fn recovery_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: &Task,
+        run: &hub_core::tasks::Run,
+        next: &mut String,
+        available: &Availability,
+    ) {
+        if !matches!(run.state, RunState::Failed | RunState::Interrupted)
+            || task.archived
+            || task.queue.is_some()
+            || !task.messages.is_empty()
+            || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
+        {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, available.edit, "Повторить шаг").clicked() {
+                self.prepare_step(task, Source::Retry(run.id), next);
+            }
+            if ui.add_enabled(available.edit, kylig_ui::Button::new("Новый шаг")).clicked()
+            {
+                self.prepare_step(task, Source::New(run.id), next);
+            }
+        });
+    }
+
     fn review(
         &mut self,
         ui: &mut egui::Ui,
@@ -1386,21 +1562,9 @@ impl TasksView {
         available: &Availability,
         send: &mut impl FnMut(Command),
     ) {
-        let failed = task
-            .runs
-            .last()
-            .is_some_and(|run| matches!(run.state, RunState::Failed | RunState::Interrupted));
-        if failed
-            && !task.archived
-            && task.queue.is_none()
-            && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
-        {
-            ui.weak("Перед повторным запуском проверьте результат и опишите следующий шаг.");
-            if primary_button(ui, available.edit, "Подготовить повторный запуск").clicked()
-            {
-                self.result_view.select(result::Tab::Chat, Some(task.id));
-                self.reworking = Some(Rework { task: task.id, focus: true });
-            }
+        let source = self.result_view.selected_run(task);
+        if let Some(run) = source {
+            self.recovery_actions(ui, task, run, next, available);
         }
         if task.status == TaskStatus::NeedsReview && !task.archived && task.queue.is_none() {
             egui::Panel::bottom(ui.scope_id().with("review_actions"))
@@ -1409,7 +1573,8 @@ impl TasksView {
                 .show(ui, |ui| {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if primary_button(ui, available.edit, "Принять результат").clicked()
+                        if self.result_view.is_latest_run(task)
+                            && primary_button(ui, available.edit, "Принять результат").clicked()
                             && let Some(scope) = self.scope.clone()
                         {
                             self.dispatch(
@@ -1423,12 +1588,12 @@ impl TasksView {
                                 send,
                             );
                         }
-                        if ui
-                            .add_enabled(available.edit, kylig_ui::Button::new("На доработку"))
-                            .clicked()
+                        if let Some(run) = source.filter(|run| run.state != RunState::Running)
+                            && ui
+                                .add_enabled(available.edit, kylig_ui::Button::new("На доработку"))
+                                .clicked()
                         {
-                            self.result_view.select(result::Tab::Chat, Some(task.id));
-                            self.reworking = Some(Rework { task: task.id, focus: true });
+                            self.prepare_step(task, Source::Rework(run.id), next);
                         }
                     });
                 });
@@ -1438,11 +1603,18 @@ impl TasksView {
         }
         let _ = scroll_body(ui, "review_body", false, |ui| {
             if result::View::review_run(task).is_none() {
-                ui.weak("Сохранённых попыток пока нет.");
+                ui.weak("Сохранённых запусков пока нет.");
             }
-            if let Some(annotated) = self.result_view.show(ui, task, next, available.edit) {
+            let feedback = source.map_or("", |run| self.drafts.rework_text(task, run.id));
+            let editable = available.edit
+                && !task.archived
+                && task.queue.is_none()
+                && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
+            if let Some(annotated) = self.result_view.show(ui, task, feedback, editable)
+                && let Some(run) = self.result_view.selected_run(task)
+            {
+                self.prepare_step(task, Source::Rework(run.id), next);
                 *next = annotated;
-                self.result_view.select(result::Tab::Chat, Some(task.id));
             }
         });
     }

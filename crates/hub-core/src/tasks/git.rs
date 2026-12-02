@@ -112,7 +112,7 @@ impl TaskBook {
         Ok(())
     }
     pub fn prepare_git(&mut self, id: u64, revision: u64, branch: &str) -> Result<(), String> {
-        self.check_capacity(id, &self.get(id)?.project)?;
+        self.check_capacity(id, &self.get(id)?.execution_dir())?;
         let policy = self
             .rules(&self.get(id)?.project)
             .git
@@ -131,6 +131,13 @@ impl TaskBook {
             || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
         {
             return Err("Подготовка новой ветки доступна только для новой задачи в работе, до первого запуска.".into());
+        }
+        if task.isolated
+            && task.git.as_ref().is_some_and(|git| git.state == PreparationState::Ready)
+        {
+            return Err(
+                "Worktree задачи уже подготовлен. Для другой ветки создайте новую задачу.".into()
+            );
         }
         task.revision.checked_add(2).ok_or("Лимит ревизий")?;
         task.git = Some(preparation);

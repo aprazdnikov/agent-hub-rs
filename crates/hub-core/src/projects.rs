@@ -212,6 +212,7 @@ mod tests {
         form.options = OptionsDraft {
             model: "project-model".to_owned(),
             mode: "read-only/on-request".to_owned(),
+            ..Default::default()
         };
         let project = parse(&[form.clone()], &[]).unwrap().remove(0);
         assert_eq!(project.to_draft().options, form.options);

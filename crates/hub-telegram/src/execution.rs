@@ -58,14 +58,20 @@ impl Workspace {
 
     #[must_use]
     pub fn can_start<'a>(&self, occupied: impl IntoIterator<Item = &'a Self>) -> bool {
-        let mut count = 0;
-        for other in occupied {
-            count += 1;
-            if count >= hub_core::tasks::queue::MAX_ACTIVE || self.conflicts(other) {
-                return false;
+        self.check_capacity(occupied).is_ok()
+    }
+    pub fn check_capacity<'a>(
+        &self,
+        occupied: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), &'static str> {
+        let mut conflict = false;
+        for (index, other) in occupied.into_iter().enumerate() {
+            if index + 1 >= hub_core::tasks::queue::MAX_ACTIVE {
+                return Err(hub_core::tasks::queue::CAPACITY_FULL);
             }
+            conflict |= self.conflicts(other);
         }
-        true
+        if conflict { Err(hub_core::tasks::queue::CHECKOUT_BUSY) } else { Ok(()) }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

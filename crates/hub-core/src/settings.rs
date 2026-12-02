@@ -164,11 +164,12 @@ pub enum QwenApproval {
     Plan,
     Default,
     AutoEdit,
+    Auto,
     Yolo,
 }
 
 impl QwenApproval {
-    pub const ALL: [Self; 4] = [Self::Plan, Self::Default, Self::AutoEdit, Self::Yolo];
+    pub const ALL: [Self; 5] = [Self::Plan, Self::Default, Self::AutoEdit, Self::Auto, Self::Yolo];
 
     #[must_use]
     pub const fn wire(self) -> &'static str {
@@ -176,6 +177,7 @@ impl QwenApproval {
             Self::Plan => "plan",
             Self::Default => "default",
             Self::AutoEdit => "auto-edit",
+            Self::Auto => "auto",
             Self::Yolo => "yolo",
         }
     }
@@ -326,9 +328,72 @@ impl TelegramSettings {
     }
 }
 
+/// Reasoning tiers supported by the adapter. ACP models advertise a subset per session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+    Ultra,
+}
+
+impl ReasoningEffort {
+    #[must_use]
+    pub const fn for_backend(backend: BackendKind) -> &'static [Self] {
+        use ReasoningEffort::{High, Low, Max, Medium, Minimal, None, Ultra, Xhigh};
+        match backend {
+            BackendKind::Claude => &[Low, Medium, High, Xhigh, Max],
+            BackendKind::Codex | BackendKind::Opencode | BackendKind::Hermes => {
+                &[None, Minimal, Low, Medium, High, Xhigh, Max, Ultra]
+            }
+            BackendKind::Qwen => &[None, Low, Medium, High, Xhigh, Max],
+            BackendKind::Pi => &[],
+        }
+    }
+
+    #[must_use]
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpencodeMode {
+    Build,
+    Plan,
+}
+
+impl OpencodeMode {
+    pub const ALL: [Self; 2] = [Self::Build, Self::Plan];
+
+    #[must_use]
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Plan => "plan",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeSettings {
     pub cli: Option<PathBuf>,
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub permission_mode: PermissionMode,
     pub budget: Option<Budget>,
@@ -337,6 +402,7 @@ pub struct ClaudeSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexSettings {
     pub cli: Option<PathBuf>,
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub sandbox: Sandbox,
     pub approval: Approval,
@@ -347,6 +413,7 @@ pub struct CodexSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QwenSettings {
     pub cli: Option<PathBuf>,
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub approval: QwenApproval,
     /// None: Qwen uses its own setup (`/auth`, `~/.qwen/settings.json`, environment).
@@ -358,6 +425,7 @@ pub struct QwenSettings {
 pub struct HermesSettings {
     pub cli: Option<PathBuf>,
     pub profile: Option<String>,
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub approval: HermesApproval,
 }
@@ -367,6 +435,8 @@ pub struct HermesSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpencodeSettings {
     pub cli: Option<PathBuf>,
+    pub effort: Option<ReasoningEffort>,
+    pub mode: Option<OpencodeMode>,
     pub model: Option<String>,
 }
 
@@ -585,6 +655,7 @@ pub struct FieldError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CodexDraft {
     pub cli: String,
+    pub effort: Option<ReasoningEffort>,
     pub model: String,
     pub sandbox: Sandbox,
     pub approval: Approval,
@@ -595,6 +666,7 @@ impl Default for CodexDraft {
     fn default() -> Self {
         Self {
             cli: String::new(),
+            effort: None,
             model: String::new(),
             sandbox: Sandbox::WorkspaceWrite,
             approval: Approval::OnRequest,
@@ -605,9 +677,10 @@ impl Default for CodexDraft {
 
 impl fmt::Debug for CodexDraft {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { cli, model, sandbox, approval, api_key: _api_key } = self;
+        let Self { cli, effort, model, sandbox, approval, api_key: _api_key } = self;
         f.debug_struct("CodexDraft")
             .field("cli", cli)
+            .field("effort", effort)
             .field("model", model)
             .field("sandbox", sandbox)
             .field("approval", approval)
@@ -619,6 +692,7 @@ impl fmt::Debug for CodexDraft {
 #[derive(Clone, PartialEq, Eq)]
 pub struct QwenDraft {
     pub cli: String,
+    pub effort: Option<ReasoningEffort>,
     pub model: String,
     pub approval: QwenApproval,
     pub base_url: String,
@@ -629,6 +703,7 @@ impl Default for QwenDraft {
     fn default() -> Self {
         Self {
             cli: String::new(),
+            effort: None,
             model: String::new(),
             approval: QwenApproval::Default,
             base_url: String::new(),
@@ -639,9 +714,10 @@ impl Default for QwenDraft {
 
 impl fmt::Debug for QwenDraft {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { cli, model, approval, base_url, api_key: _api_key } = self;
+        let Self { cli, effort, model, approval, base_url, api_key: _api_key } = self;
         f.debug_struct("QwenDraft")
             .field("cli", cli)
+            .field("effort", effort)
             .field("model", model)
             .field("approval", approval)
             .field("base_url", base_url)
@@ -655,18 +731,25 @@ impl fmt::Debug for QwenDraft {
 pub struct HermesDraft {
     pub cli: String,
     pub profile: String,
+    pub effort: Option<ReasoningEffort>,
     pub model: String,
     pub approval: HermesApproval,
 }
 
 impl HermesDraft {
     fn parse(&self, home: &Path, errors: &mut Vec<FieldError>) -> Option<HermesSettings> {
-        let Self { cli, profile, model, approval } = self;
+        let Self { cli, profile, effort, model, approval } = self;
         let cli = check(errors, Field::Hermes(HermesField::Cli), parse_cli(cli, home));
         let profile = check(errors, Field::Hermes(HermesField::Profile), parse_profile(profile));
         let model = check(errors, Field::Hermes(HermesField::Model), parse_model(model));
         // `approval` needs no check: the form holds the total enum, so no text can reach it.
-        Some(HermesSettings { cli: cli?, profile: profile?, model: model?, approval: *approval })
+        Some(HermesSettings {
+            effort: *effort,
+            cli: cli?,
+            profile: profile?,
+            model: model?,
+            approval: *approval,
+        })
     }
 }
 
@@ -674,15 +757,17 @@ impl HermesDraft {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpencodeDraft {
     pub cli: String,
+    pub effort: Option<ReasoningEffort>,
+    pub mode: Option<OpencodeMode>,
     pub model: String,
 }
 
 impl OpencodeDraft {
     fn parse(&self, home: &Path, errors: &mut Vec<FieldError>) -> Option<OpencodeSettings> {
-        let Self { cli, model } = self;
+        let Self { cli, effort, model, mode } = self;
         let cli = check(errors, Field::Opencode(OpencodeField::Cli), parse_cli(cli, home));
         let model = check(errors, Field::Opencode(OpencodeField::Model), parse_model(model));
-        Some(OpencodeSettings { cli: cli?, model: model? })
+        Some(OpencodeSettings { effort: *effort, mode: *mode, cli: cli?, model: model? })
     }
 }
 
@@ -722,6 +807,7 @@ pub struct Draft {
     pub default_backend: BackendKind,
     pub roles: AgentRoles,
     pub cli: String,
+    pub effort: Option<ReasoningEffort>,
     pub model: String,
     pub permission_mode: PermissionMode,
     pub budget: String,
@@ -752,6 +838,7 @@ impl Default for Draft {
             default_backend: BackendKind::Claude,
             roles: AgentRoles::default(),
             cli: String::new(),
+            effort: None,
             model: String::new(),
             permission_mode: PermissionMode::Default,
             budget: String::new(),
@@ -784,6 +871,7 @@ impl fmt::Debug for Draft {
             default_backend,
             roles,
             cli,
+            effort,
             model,
             permission_mode,
             budget,
@@ -811,6 +899,7 @@ impl fmt::Debug for Draft {
             .field("default_backend", default_backend)
             .field("roles", roles)
             .field("cli", cli)
+            .field("effort", effort)
             .field("model", model)
             .field("permission_mode", permission_mode)
             .field("budget", budget)
@@ -832,6 +921,7 @@ impl CodexDraft {
         let model = check(errors, Field::Codex(CodexField::Model), parse_model(&self.model));
         let api_key = check(errors, Field::Codex(CodexField::ApiKey), parse_api_key(&self.api_key));
         Some(CodexSettings {
+            effort: self.effort,
             cli: cli?,
             model: model?,
             api_key: api_key?,
@@ -842,9 +932,32 @@ impl CodexDraft {
 }
 
 impl Draft {
+    fn effort_errors(&self) -> Vec<FieldError> {
+        [
+            (BackendKind::Claude, self.effort, Field::Model),
+            (BackendKind::Codex, self.codex.effort, Field::Codex(CodexField::Model)),
+            (BackendKind::Qwen, self.qwen.effort, Field::Qwen(QwenField::Model)),
+            (BackendKind::Hermes, self.hermes.effort, Field::Hermes(HermesField::Model)),
+            (BackendKind::Opencode, self.opencode.effort, Field::Opencode(OpencodeField::Model)),
+        ]
+        .into_iter()
+        .filter_map(|(backend, effort, field)| {
+            let value = effort?;
+            (!ReasoningEffort::for_backend(backend).contains(&value)).then(|| FieldError {
+                field,
+                message: format!(
+                    "Уровень рассуждений «{}» не поддерживается для {}",
+                    value.wire(),
+                    backend.name()
+                ),
+            })
+        })
+        .collect()
+    }
+
     /// Parses every field and reports all errors at once, in form order.
     pub fn execution(&self, home: &Path) -> Result<ExecutionSettings, Vec<FieldError>> {
-        let mut errors = Vec::new();
+        let mut errors = self.effort_errors();
         let cli = check(&mut errors, Field::Cli, parse_cli(&self.cli, home));
         let model = check(&mut errors, Field::Model, parse_model(&self.model));
         let budget = check(&mut errors, Field::Budget, parse_budget(&self.budget));
@@ -883,13 +996,23 @@ impl Draft {
         else {
             return Err(errors);
         };
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         Ok(ExecutionSettings {
             memory_project: None,
             memory: self.memory,
             roles: self.roles,
-            claude: ClaudeSettings { cli, model, permission_mode: self.permission_mode, budget },
+            claude: ClaudeSettings {
+                cli,
+                model,
+                effort: self.effort,
+                permission_mode: self.permission_mode,
+                budget,
+            },
             codex,
             qwen: QwenSettings {
+                effort: self.qwen.effort,
                 cli: qwen_cli,
                 model: qwen_model,
                 approval: self.qwen.approval,
@@ -903,7 +1026,7 @@ impl Draft {
     }
 
     pub fn parse(&self, home: &Path) -> Result<Settings, Vec<FieldError>> {
-        let mut errors = Vec::new();
+        let mut errors = self.effort_errors();
         let actions = check(&mut errors, Field::Actions, actions::parse(&self.actions, home));
         let projects = check(
             &mut errors,
@@ -960,6 +1083,9 @@ impl Draft {
         let (Some(actions), Some(projects), Some(speech)) = (actions, projects, speech) else {
             return Err(errors);
         };
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         Ok(Settings {
             mini_app_port: self.mini_app_port,
             memory: self.memory,
@@ -972,9 +1098,16 @@ impl Draft {
             snapshots_dir,
             default_backend: self.default_backend,
             roles: self.roles,
-            claude: ClaudeSettings { cli, model, permission_mode: self.permission_mode, budget },
+            claude: ClaudeSettings {
+                cli,
+                model,
+                effort: self.effort,
+                permission_mode: self.permission_mode,
+                budget,
+            },
             codex,
             qwen: QwenSettings {
+                effort: self.qwen.effort,
                 cli: qwen_cli,
                 model: qwen_model,
                 approval: self.qwen.approval,
@@ -1015,6 +1148,7 @@ impl Draft {
             default_backend: settings.default_backend,
             roles: settings.roles,
             cli: cli_text(settings.claude.cli.as_deref()),
+            effort: settings.claude.effort,
             model: settings.claude.model.clone().unwrap_or_default(),
             permission_mode: settings.claude.permission_mode,
             budget: settings
@@ -1024,6 +1158,7 @@ impl Draft {
                 .unwrap_or_default(),
             codex: CodexDraft {
                 cli: cli_text(settings.codex.cli.as_deref()),
+                effort: settings.codex.effort,
                 model: settings.codex.model.clone().unwrap_or_default(),
                 sandbox: settings.codex.sandbox,
                 approval: settings.codex.approval,
@@ -1036,6 +1171,7 @@ impl Draft {
             },
             qwen: QwenDraft {
                 cli: cli_text(settings.qwen.cli.as_deref()),
+                effort: settings.qwen.effort,
                 model: settings.qwen.model.clone().unwrap_or_default(),
                 approval: settings.qwen.approval,
                 base_url: settings
@@ -1054,11 +1190,14 @@ impl Draft {
             hermes: HermesDraft {
                 cli: cli_text(settings.hermes.cli.as_deref()),
                 profile: settings.hermes.profile.clone().unwrap_or_default(),
+                effort: settings.hermes.effort,
                 model: settings.hermes.model.clone().unwrap_or_default(),
                 approval: settings.hermes.approval,
             },
             opencode: OpencodeDraft {
                 cli: cli_text(settings.opencode.cli.as_deref()),
+                effort: settings.opencode.effort,
+                mode: settings.opencode.mode,
                 model: settings.opencode.model.clone().unwrap_or_default(),
             },
             pi: PiDraft {
@@ -1281,6 +1420,8 @@ pub struct WorkspaceFile {
 #[serde(deny_unknown_fields)]
 pub struct ClaudeFile {
     pub cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub permission_mode: Option<String>,
     pub budget: Option<String>,
@@ -1326,6 +1467,8 @@ impl AgentsFile {
 #[serde(deny_unknown_fields)]
 pub struct CodexFile {
     pub cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub sandbox: Option<String>,
     pub approval: Option<String>,
@@ -1336,6 +1479,8 @@ pub struct CodexFile {
 #[serde(deny_unknown_fields)]
 pub struct QwenFile {
     pub cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub approval: Option<String>,
     pub base_url: Option<String>,
@@ -1347,6 +1492,8 @@ pub struct QwenFile {
 pub struct HermesFile {
     pub cli: Option<String>,
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
     pub model: Option<String>,
     pub approval: Option<String>,
 }
@@ -1356,6 +1503,10 @@ pub struct HermesFile {
 #[serde(deny_unknown_fields)]
 pub struct OpencodeFile {
     pub cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OpencodeMode>,
     pub model: Option<String>,
 }
 
@@ -1431,18 +1582,21 @@ impl SettingsFile {
             },
             claude: ClaudeFile {
                 cli: settings.claude.cli.as_ref().map(|cli| cli.display().to_string()),
+                effort: settings.claude.effort,
                 model: settings.claude.model.clone(),
                 permission_mode: Some(settings.claude.permission_mode.wire().to_owned()),
                 budget: settings.claude.budget.map(|budget| budget.amount().to_string()),
             },
             codex: CodexFile {
                 cli: settings.codex.cli.as_ref().map(|cli| cli.display().to_string()),
+                effort: settings.codex.effort,
                 model: settings.codex.model.clone(),
                 sandbox: Some(settings.codex.sandbox.wire().to_owned()),
                 approval: Some(settings.codex.approval.wire().to_owned()),
             },
             qwen: QwenFile {
                 cli: settings.qwen.cli.as_ref().map(|cli| cli.display().to_string()),
+                effort: settings.qwen.effort,
                 model: settings.qwen.model.clone(),
                 approval: Some(settings.qwen.approval.wire().to_owned()),
                 base_url: settings
@@ -1454,11 +1608,14 @@ impl SettingsFile {
             hermes: HermesFile {
                 cli: settings.hermes.cli.as_ref().map(|cli| cli.display().to_string()),
                 profile: settings.hermes.profile.clone(),
+                effort: settings.hermes.effort,
                 model: settings.hermes.model.clone(),
                 approval: Some(settings.hermes.approval.wire().to_owned()),
             },
             opencode: OpencodeFile {
                 cli: settings.opencode.cli.as_ref().map(|cli| cli.display().to_string()),
+                effort: settings.opencode.effort,
+                mode: settings.opencode.mode,
                 model: settings.opencode.model.clone(),
             },
             pi: PiFile {
@@ -1505,11 +1662,13 @@ impl SettingsFile {
             default_backend: modes.default_backend,
             roles,
             cli: self.claude.cli.clone().unwrap_or_default(),
+            effort: self.claude.effort,
             model: self.claude.model.clone().unwrap_or_default(),
             permission_mode: modes.permission_mode,
             budget: self.claude.budget.clone().unwrap_or_default(),
             codex: CodexDraft {
                 cli: self.codex.cli.clone().unwrap_or_default(),
+                effort: self.codex.effort,
                 model: self.codex.model.clone().unwrap_or_default(),
                 sandbox: modes.sandbox,
                 approval: modes.approval,
@@ -1517,6 +1676,7 @@ impl SettingsFile {
             },
             qwen: QwenDraft {
                 cli: self.qwen.cli.clone().unwrap_or_default(),
+                effort: self.qwen.effort,
                 model: self.qwen.model.clone().unwrap_or_default(),
                 approval: modes.qwen_approval,
                 base_url: self.qwen.base_url.clone().unwrap_or_default(),
@@ -1525,11 +1685,14 @@ impl SettingsFile {
             hermes: HermesDraft {
                 cli: self.hermes.cli.clone().unwrap_or_default(),
                 profile: self.hermes.profile.clone().unwrap_or_default(),
+                effort: self.hermes.effort,
                 model: self.hermes.model.clone().unwrap_or_default(),
                 approval: modes.hermes_approval,
             },
             opencode: OpencodeDraft {
                 cli: self.opencode.cli.clone().unwrap_or_default(),
+                effort: self.opencode.effort,
+                mode: self.opencode.mode,
                 model: self.opencode.model.clone().unwrap_or_default(),
             },
             pi: PiDraft {
@@ -1655,6 +1818,32 @@ mod tests {
 
     fn home() -> PathBuf {
         PathBuf::from(if cfg!(windows) { r"C:\Users\me" } else { "/home/me" })
+    }
+
+    #[test]
+    fn reasoning_effort_roundtrips_in_each_backend_section() {
+        let raw = toml::to_string(&SettingsFile::from_settings(
+            &draft().parse(&home()).unwrap(),
+            &home(),
+        ))
+        .unwrap();
+        for section in ["claude", "codex", "qwen", "hermes", "opencode"] {
+            let name = format!("[{section}]");
+            let configured = raw.replace(&name, &format!("{name}\neffort = \"high\""));
+            let file: SettingsFile = toml::from_str(&configured).unwrap();
+            let form = file
+                .to_draft(Keys {
+                    token: draft().token,
+                    api_key: String::new(),
+                    qwen_key: String::new(),
+                    speech_key: String::new(),
+                })
+                .unwrap();
+            let settings = form.parse(&home()).unwrap();
+            let saved =
+                toml::Value::try_from(SettingsFile::from_settings(&settings, &home())).unwrap();
+            assert_eq!(saved[section]["effort"].as_str(), Some("high"));
+        }
     }
 
     #[test]
@@ -2137,6 +2326,7 @@ backend = "codex"
             (
                 "hermes",
                 HermesSettings {
+                    effort: None,
                     cli: Some(home().join("bin/hermes")),
                     profile: Some("work".to_owned()),
                     model: Some("test-model".to_owned()),
@@ -2185,6 +2375,7 @@ backend = "codex"
         assert_eq!(
             draft().parse(&home()).unwrap().hermes,
             HermesSettings {
+                effort: None,
                 cli: None,
                 profile: None,
                 model: None,
@@ -2198,6 +2389,7 @@ backend = "codex"
         let input = Draft {
             default_backend: BackendKind::Hermes,
             hermes: HermesDraft {
+                effort: None,
                 cli: " ~/bin/hermes ".to_owned(),
                 profile: " work ".to_owned(),
                 model: " test-model ".to_owned(),
@@ -2301,6 +2493,8 @@ backend = "codex"
             (
                 "opencode",
                 OpencodeSettings {
+                    effort: None,
+                    mode: None,
                     cli: Some(home().join("bin/opencode")),
                     model: Some("opencode/big-pickle".to_owned()),
                 }
@@ -2312,7 +2506,7 @@ backend = "codex"
     fn opencode_defaults_preserve_the_operators_setup() {
         assert_eq!(
             draft().parse(&home()).unwrap().opencode,
-            OpencodeSettings { cli: None, model: None }
+            OpencodeSettings { effort: None, mode: None, cli: None, model: None }
         );
     }
 
@@ -2321,6 +2515,8 @@ backend = "codex"
         let input = Draft {
             default_backend: BackendKind::Opencode,
             opencode: OpencodeDraft {
+                effort: None,
+                mode: None,
                 cli: " ~/bin/opencode ".to_owned(),
                 model: " anthropic/claude-sonnet-4 ".to_owned(),
             },
@@ -2345,8 +2541,8 @@ backend = "codex"
     }
 
     #[rstest]
-    #[case::relative_cli(OpencodeDraft { cli: "opencode".to_owned(), model: String::new() }, OpencodeField::Cli)]
-    #[case::spaced_model(OpencodeDraft { cli: String::new(), model: "bad model".to_owned() }, OpencodeField::Model)]
+    #[case::relative_cli(OpencodeDraft { effort: None, mode: None, cli: "opencode".to_owned(), model: String::new() }, OpencodeField::Cli)]
+    #[case::spaced_model(OpencodeDraft { effort: None, mode: None, cli: String::new(), model: "bad model".to_owned() }, OpencodeField::Model)]
     fn opencode_invalid_values_report_their_field(
         #[case] opencode: OpencodeDraft,
         #[case] field: OpencodeField,
@@ -2482,6 +2678,7 @@ backend = "codex"
         Draft {
             default_backend: BackendKind::Codex,
             codex: CodexDraft {
+                effort: None,
                 cli: "~/bin/codex".to_owned(),
                 model: " gpt-5.5-codex ".to_owned(),
                 sandbox: Sandbox::ReadOnly,
@@ -2577,7 +2774,7 @@ approval = \"always\"
     )]
     #[case(
         "[qwen]
-approval = \"auto\"
+approval = \"unknown\"
 ",
         Field::Qwen(QwenField::Approval)
     )]
@@ -2606,6 +2803,7 @@ root = \"~/w\"
         Draft {
             default_backend: BackendKind::Qwen,
             qwen: QwenDraft {
+                effort: None,
                 cli: "~/bin/qwen".to_owned(),
                 model: " qwen3-coder-plus ".to_owned(),
                 approval: QwenApproval::AutoEdit,
@@ -2685,8 +2883,8 @@ root = \"~/w\"
     #[test]
     fn qwen_approvals_have_wire_names() {
         let names: Vec<_> = QwenApproval::ALL.into_iter().map(QwenApproval::wire).collect();
-        assert_eq!(names, ["plan", "default", "auto-edit", "yolo"]);
-        assert_eq!(QwenApproval::parse("auto"), None);
+        assert_eq!(names, ["plan", "default", "auto-edit", "auto", "yolo"]);
+        assert_eq!(QwenApproval::parse("auto"), Some(QwenApproval::Auto));
     }
 
     #[rstest]

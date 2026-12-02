@@ -11,7 +11,7 @@ use hub_core::{
     domain::{BackendKind, Prompt, TopicSession},
     questions::Button,
     settings::AgentRoles,
-    tasks::{ProjectRules, RunState, Task, TaskBook, TaskFilter, TaskStatus},
+    tasks::{ProjectRules, RunState, StepAction, Task, TaskBook, TaskFilter, TaskStatus},
 };
 use jiff::Timestamp;
 
@@ -30,7 +30,36 @@ pub fn result_buttons(revision: u64) -> Vec<Vec<Button>> {
     ]
 }
 
-pub const HELP: &str = "/task — задачи всех проектов\n/task rules\n/task git РЕДАКЦИЯ REMOTE БАЗОВАЯ_ВЕТКА\n/task git РЕДАКЦИЯ off\n/task prepare ID РЕВИЗИЯ НОВАЯ_ВЕТКА\n/task git-stop\n/task rules-set РЕДАКЦИЯ on|off | ТЕКСТ\n/task create Название | Поручение\n/task list [all|planned|review|accepted|deferred|archived] [поиск]\n/task get ID\n/task follow ID — управление общей задачей\n/task unfollow\n/task memory ID РЕВИЗИЯ on|off|inherit\n/task assign ID РЕВИЗИЯ АГЕНТ\n/task preview ID [Следующий шаг]\n/task attempt ID ПОПЫТКА\n/task status ID РЕВИЗИЯ planned|review|accepted|deferred\n/task archive ID РЕВИЗИЯ\n/task restore ID РЕВИЗИЯ\n/task delete ID РЕВИЗИЯ confirm — удалить задачу и историю\n/task queue ID РЕВИЗИЯ [следующий шаг] — очередь\n/task worktree ID РЕВИЗИЯ [следующий шаг] — очередь в отдельной копии репозитория\n/task unqueue ID РЕВИЗИЯ — снять с очереди\n/task run ID РЕВИЗИЯ\n/task resume ID РЕВИЗИЯ Следующий шаг после проверки прежних эффектов\nПри создании агент и каталог берутся из текущей темы. Повторный запуск всегда требует явного следующего шага; автоматического повтора нет. Результат запуска не означает приёмку пользователем.";
+pub const HELP: &str = concat!(
+    "/task — задачи всех проектов\n",
+    "/task rules\n",
+    "/task git РЕДАКЦИЯ REMOTE БАЗОВАЯ_ВЕТКА\n",
+    "/task git РЕДАКЦИЯ off\n",
+    "/task prepare ID РЕВИЗИЯ НОВАЯ_ВЕТКА\n",
+    "/task git-stop\n",
+    "/task rules-set РЕДАКЦИЯ on|off | ТЕКСТ\n",
+    "/task create Название | Поручение\n",
+    "/task list [all|planned|review|accepted|deferred|archived] [поиск]\n",
+    "/task get ID\n",
+    "/task follow ID — управление общей задачей\n",
+    "/task unfollow\n",
+    "/task memory ID РЕВИЗИЯ on|off|inherit\n",
+    "/task assign ID РЕВИЗИЯ АГЕНТ\n",
+    "/task preview ID [Следующий шаг]\n",
+    "/task history ID НОМЕР_ЗАПУСКА\n",
+    "/task status ID РЕВИЗИЯ planned|review|accepted|deferred\n",
+    "/task archive ID РЕВИЗИЯ\n",
+    "/task restore ID РЕВИЗИЯ\n",
+    "/task delete ID РЕВИЗИЯ confirm — удалить задачу и историю\n",
+    "/task queue ID РЕВИЗИЯ [следующий шаг] — очередь\n",
+    "/task worktree ID РЕВИЗИЯ [следующий шаг] — очередь в отдельной копии репозитория\n",
+    "/task unqueue ID РЕВИЗИЯ — снять с очереди\n",
+    "/task run ID РЕВИЗИЯ\n",
+    "/task resume ID РЕВИЗИЯ ПОРУЧЕНИЕ — новый шаг\n",
+    "/task retry ID РЕВИЗИЯ ЗАПУСК [уточнённое поручение] — повторить шаг\n",
+    "/task rework ID РЕВИЗИЯ ЗАПУСК ЗАМЕЧАНИЕ — отправить на доработку\n",
+    "При создании агент и каталог берутся из текущей темы.",
+);
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub tasks: Vec<Task>,
@@ -43,6 +72,11 @@ pub enum Request {
         id: u64,
         revision: u64,
         change: hub_core::tasks::messages::Change,
+    },
+    SetOptions {
+        id: u64,
+        revision: u64,
+        options: hub_core::options::OptionsDraft,
     },
     Memory {
         id: u64,
@@ -92,6 +126,12 @@ pub enum Request {
         enabled: bool,
         text: String,
     },
+    StartRelated {
+        id: u64,
+        revision: u64,
+        rules_revision: Option<u64>,
+        action: StepAction,
+    },
     StartChecked {
         id: u64,
         revision: u64,
@@ -134,6 +174,17 @@ pub enum Request {
         title: String,
         prompt: String,
     },
+    CreateConfigured {
+        title: String,
+        prompt: String,
+        isolated: Option<bool>,
+        options: hub_core::options::OptionsDraft,
+    },
+    SetWorkspace {
+        id: u64,
+        revision: u64,
+        isolated: bool,
+    },
     EditPrompt {
         id: u64,
         revision: u64,
@@ -157,6 +208,25 @@ fn word(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some(raw.split_once(char::is_whitespace).unwrap_or((raw, "")))
+}
+fn parse_step_action(command: &str, tail: &str) -> Result<Request, String> {
+    let (id, tail) = word(tail).ok_or(HELP)?;
+    let (revision, tail) = word(tail).ok_or(HELP)?;
+    let (run, instructions) = word(tail).ok_or(HELP)?;
+    let run = run.parse().map_err(|_| HELP)?;
+    let action = match command {
+        "retry" => StepAction::Retry { run, instructions: instructions.to_owned() },
+        "rework" if !instructions.trim().is_empty() => {
+            StepAction::Rework { run, instructions: instructions.to_owned() }
+        }
+        _ => return Err(HELP.into()),
+    };
+    Ok(Request::StartRelated {
+        id: id.parse().map_err(|_| HELP)?,
+        revision: revision.parse().map_err(|_| HELP)?,
+        rules_revision: None,
+        action,
+    })
 }
 fn parse_rules(tail: &str) -> Result<Request, String> {
     let (revision, tail) = word(tail).ok_or(HELP)?;
@@ -261,7 +331,7 @@ pub fn parse(raw: &str) -> Result<Request, String> {
         "rules-set" => parse_rules(tail),
         "list" if tail.trim().is_empty() => Ok(Request::List),
         "list" => parse_search(tail),
-        "status" | "archive" | "restore" | "attempt" => {
+        "status" | "archive" | "restore" | "attempt" | "history" => {
             let (id, tail) = word(tail).ok_or(HELP)?;
             let (number, rest) = word(tail).ok_or(HELP)?;
             let id = id.parse().map_err(|_| HELP)?;
@@ -275,7 +345,7 @@ pub fn parse(raw: &str) -> Result<Request, String> {
             if !rest.trim().is_empty() {
                 return Err(HELP.into());
             }
-            if command == "attempt" {
+            if matches!(command, "attempt" | "history") {
                 Ok(Request::Attempt { id, run: number.parse().map_err(|_| HELP)? })
             } else {
                 Ok(Request::Archive {
@@ -293,7 +363,7 @@ pub fn parse(raw: &str) -> Result<Request, String> {
                 id: id.parse().map_err(|_| HELP)?,
                 revision: revision.parse().map_err(|_| HELP)?,
                 backend: BackendKind::parse(backend.trim()).ok_or(
-                    "Неизвестный агент: используйте codex, claude, qwen, hermes или opencode",
+                    "Неизвестный агент: используйте codex, claude, qwen, hermes, opencode или pi",
                 )?,
             })
         }
@@ -319,6 +389,7 @@ pub fn parse(raw: &str) -> Result<Request, String> {
             Ok(Request::Get(id.parse().map_err(|_| HELP)?))
         }
         "queue" | "worktree" | "unqueue" => parse_queue(command, tail),
+        "retry" | "rework" => parse_step_action(command, tail),
         "run" | "resume" => {
             let (id, tail) = word(tail).ok_or(HELP)?;
             let (revision, step) = word(tail).ok_or(HELP)?;
@@ -337,6 +408,28 @@ pub fn parse(raw: &str) -> Result<Request, String> {
     }
 }
 
+fn describe_history(task: &Task) -> String {
+    use std::fmt::Write as _;
+    let mut history = String::new();
+    for (number, runs) in task.steps() {
+        let Some(first) = runs.first() else { continue };
+        let title = first.step.trim().lines().next().unwrap_or_default();
+        let _ = writeln!(history, "Шаг {number} · {}", hub_core::render::truncate(title, 80));
+        for run in runs {
+            let _ = writeln!(
+                history,
+                "  Запуск {} · {} · {} · /task history {} {}",
+                run.id,
+                run.state.label(),
+                run.backend.as_deref().unwrap_or(&task.backend),
+                task.id,
+                run.id
+            );
+        }
+    }
+    history
+}
+
 #[must_use]
 pub fn describe(task: &Task) -> String {
     let status = task.status.label();
@@ -349,23 +442,19 @@ pub fn describe(task: &Task) -> String {
             )
         })
     });
+    let workspace = if task.selected_worktree() {
+        let dir = hub_core::tasks::queue::execution_dir(&task.project, task.id, true);
+        let branch = task
+            .git
+            .as_ref()
+            .map_or_else(|| format!("hub/task-{}", task.id), |git| git.branch.clone());
+        format!("\nWorktree: {} · {}", branch, dir.display())
+    } else {
+        String::new()
+    };
     let memory = hub_core::options::memory_label(task.memory);
     let archive = if task.archived { " · В архиве" } else { "" };
-    let history = task
-        .runs
-        .iter()
-        .map(|run| {
-            format!(
-                "Попытка {}: {} · {} · /task attempt {} {}",
-                run.id,
-                run.state.label(),
-                run.backend.as_deref().unwrap_or(&task.backend),
-                task.id,
-                run.id
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let history = describe_history(task);
     let result = task.runs.last().map_or("Запусков ещё нет", |run| {
         if run.result.is_empty() {
             "Сохранённого текста результата нет"
@@ -376,24 +465,35 @@ pub fn describe(task: &Task) -> String {
     let report = task.runs.last().map(|r| r.workflow_report.describe()).unwrap_or_default();
     let diagnostic = task.runs.last().map_or("", |run| run.diagnostic.as_str());
     let git = task.git.as_ref().map_or(String::new(), hub_core::tasks::git::Preparation::describe);
+    let id = task.id;
+    let revision = task.revision;
+    let actions = if task.active()
+        || task.archived
+        || task.queue.is_some()
+        || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
+    {
+        String::new()
+    } else if let Some(run) = task.runs.last() {
+        let mut actions = format!("\nНовый шаг: /task resume {id} {revision} ПОРУЧЕНИЕ");
+        if matches!(run.state, RunState::Failed | RunState::Interrupted) {
+            use std::fmt::Write as _;
+            let _ = write!(actions, "\nПовторить шаг: /task retry {id} {revision} {}", run.id);
+        }
+        actions
+    } else {
+        format!("\nПервый запуск: /task run {id} {revision}")
+    };
     format!(
-        "Задача #{} · r{} · {} · {status}{archive}\n{queue}\n{git}\n{}\nПроект: {}\nПамять задачи: {memory}\nПоручение: {}\n{}\n\nПоследний результат:\n{}\n{diagnostic}\n{report}\n\nДля первого запуска: /task run {} {}\nДля продолжения: /task resume {} {} СЛЕДУЮЩИЙ ШАГ\nЗавершение запуска не означает приёмку задачи.",
-        task.id,
-        task.revision,
+        "Задача #{id} · r{revision} · {} · {status}{archive}\n{queue}\n{git}\n{}\nПроект: {}{workspace}\nПамять задачи: {memory}\nПоручение: {}\n{history}\nПоследний результат:\n{result}\n{diagnostic}\n{report}{actions}",
         task.backend,
         task.title,
         task.project.display(),
-        task.prompt,
-        history,
-        result,
-        task.id,
-        task.revision,
-        task.id,
-        task.revision
+        task.prompt
     )
 }
 pub fn describe_attempt(task: &Task, run: u32) -> Result<String, String> {
-    let attempt = task.runs.iter().find(|attempt| attempt.id == run).ok_or("Попытка не найдена")?;
+    use std::fmt::Write as _;
+    let attempt = task.runs.iter().find(|attempt| attempt.id == run).ok_or("Запуск не найден")?;
     let result = if attempt.result.is_empty() {
         "Сохранённого текста результата нет"
     } else {
@@ -403,15 +503,35 @@ pub fn describe_attempt(task: &Task, run: u32) -> Result<String, String> {
     let described = attempt.described_rules().unwrap_or_else(|| {
         "Редакция правил не сохранена (старый запуск или правила ещё не задавались)".into()
     });
+    let parameters = attempt
+        .options
+        .as_ref()
+        .map_or_else(String::new, |options| format!("\nПараметры запуска · {}", options.summary()));
     let report = attempt.workflow_report.describe();
-    let changes = if attempt.diff.is_empty() {
-        String::new()
-    } else {
-        format!("\nИзменения:\n{}", attempt.diff)
+    let changes = match attempt.attempt_diff.as_deref() {
+        Some("") => "\nИзменения за запуск отсутствуют.".to_owned(),
+        Some(diff) => format!("\nИзменения за запуск:\n{diff}"),
+        None if !attempt.diff.is_empty() => format!("\nВсе изменения:\n{}", attempt.diff),
+        None => String::new(),
     };
+    let mut origin = String::new();
+    if let Some(source) = attempt.retry_of {
+        let _ = write!(origin, "\nПовтор запуска {source}");
+    }
+    if let Some(source) = attempt.rework_of {
+        let _ = write!(origin, "\nДоработка по результату запуска {source}");
+    }
+    let mut files = String::new();
+    if !attempt.files.is_empty() {
+        files.push_str("\nФайлы запуска:");
+        for file in &attempt.files {
+            let _ = write!(files, "\n{}", file.name);
+        }
+    }
     Ok(format!(
-        "Задача #{} · попытка {} · {} · {}\nШаг:\n{}\nРезультат:\n{}\n{}\n{described}\n{report}{changes}",
+        "Задача #{} · шаг {} · запуск {} · {} · {}{origin}{parameters}\nПоручение:\n{}\nРезультат:\n{}\n{}\n{described}\n{report}{files}{changes}",
         task.id,
+        attempt.step_number(),
         run,
         attempt.state.label(),
         attempt.backend.as_deref().unwrap_or(&task.backend),
@@ -464,7 +584,9 @@ impl<A: Agents> Hub<A> {
             return;
         }
         let request = parse(raw).and_then(|mut request| {
-            if let Request::Queue { origin, .. } = &mut request {
+            if let Request::Queue { id, isolated, origin, .. } = &mut request {
+                // The plain Telegram queue command keeps the workspace selected for the task.
+                *isolated |= self.tasks.read()?.get(*id)?.isolated;
                 let user = user.ok_or("Неизвестный пользователь")?;
                 *origin = Some(hub_core::tasks::queue::Origin {
                     chat: key.chat.0,
@@ -480,6 +602,7 @@ impl<A: Agents> Hub<A> {
             && result.is_ok()
             && let Ok(
                 Request::Start { id, .. }
+                | Request::StartRelated { id, .. }
                 | Request::StartChecked { id, .. }
                 | Request::PrepareGit { id, .. }
                 | Request::PrepareGitChecked { id, .. },
@@ -543,6 +666,7 @@ impl<A: Agents> Hub<A> {
             && matches!(
                 request,
                 Request::Start { .. }
+                    | Request::StartRelated { .. }
                     | Request::StartChecked { .. }
                     | Request::PrepareGit { .. }
                     | Request::PrepareGitChecked { .. }
@@ -553,6 +677,7 @@ impl<A: Agents> Hub<A> {
         if !matches!(
             request,
             Request::Start { .. }
+                | Request::StartRelated { .. }
                 | Request::StartChecked { .. }
                 | Request::PrepareGit { .. }
                 | Request::PrepareGitChecked { .. }
@@ -616,6 +741,15 @@ impl<A: Agents> Hub<A> {
                 }
                 self.prepare_git(key, &session, id, revision, &branch, &book)
             }
+            Request::StartRelated { id, revision, rules_revision, action } => {
+                let book = self.tasks.read()?;
+                if rules_revision
+                    .is_some_and(|expected| book.rules(session.cwd.as_path()).revision != expected)
+                {
+                    return Err("Правила изменились. Проверьте контекст перед запуском.".into());
+                }
+                self.start_task(key, &session, id, revision, &action, book)
+            }
             Request::StartChecked { id, revision, next, rules_revision } => {
                 let book = self.tasks.read()?;
                 if book.rules(session.cwd.as_path()).revision != rules_revision {
@@ -624,11 +758,16 @@ impl<A: Agents> Hub<A> {
                             .into(),
                     );
                 }
-                self.start_task(key, &session, id, revision, next.as_deref(), book)
+                self.start_task(key, &session, id, revision, &StepAction::Next(next), book)
             }
-            Request::Start { id, revision, next } => {
-                self.start_task(key, &session, id, revision, next.as_deref(), self.tasks.read()?)
-            }
+            Request::Start { id, revision, next } => self.start_task(
+                key,
+                &session,
+                id,
+                revision,
+                &StepAction::Next(next),
+                self.tasks.read()?,
+            ),
             request => manage::manage(&self.tasks, session.cwd.as_path(), session.backend, request)
                 .map(|snapshot| snapshot.tasks),
         }
@@ -639,7 +778,7 @@ impl<A: Agents> Hub<A> {
         session: &TopicSession,
         id: u64,
         revision: u64,
-        next: Option<&str>,
+        next: &StepAction,
         book: TaskBook,
     ) -> Result<Vec<Task>, String> {
         if book.get(id)?.isolated || book.get(id)?.queue.is_some() {
@@ -657,7 +796,7 @@ impl<A: Agents> Hub<A> {
         session: &TopicSession,
         id: u64,
         revision: u64,
-        next: Option<&str>,
+        next: &StepAction,
         book: &TaskBook,
     ) -> Result<Vec<Task>, String> {
         let project = session.cwd.as_path();
@@ -665,14 +804,21 @@ impl<A: Agents> Hub<A> {
         if task.project != project || task.backend != session.backend.name() {
             return Err("Выберите тему с тем же каталогом и агентом, что указаны в задаче".into());
         }
-        if !self.available_workspace(project, id, false)
-            || self.running.contains_key(&key)
+        self.check_workspace(project, id, false)?;
+        if self.running.contains_key(&key)
             || self.handoff_busy(key)
             || self.snapshotting.contains(&key)
             || self.is_reserved(session)
         {
             return Err("Тема или сессия занята. Дождитесь завершения либо остановите её.".into());
         }
+        let parameters = self.settings.borrow().task_parameters(
+            session.backend,
+            project,
+            &self.home,
+            Some(&session.preferences),
+            &task.options,
+        )?;
         let expected_rules = book.rules(project).revision;
         let roles = self.settings.borrow().roles;
         let (task, run, prompt) = self.tasks.access(Access::Internal, |book, _| {
@@ -680,12 +826,13 @@ impl<A: Agents> Hub<A> {
                 return Err("Правила изменились. Проверьте контекст перед запуском.".into());
             }
             let prompt =
-                Prompt::new(book.get(id)?.preview_with_rules(next, &book.rules(project))?, vec![])
+                Prompt::new(book.get(id)?.preview_related(next, &book.rules(project))?, vec![])
                     .ok_or("Пустое поручение")?;
-            let run = book.begin(id, revision, next, Timestamp::now(), &roles)?;
+            let run = book.begin_step(id, revision, next, Timestamp::now(), &roles)?;
+            book.record_options(id, run, parameters.to_draft())?;
             Ok((book.get(id)?.clone(), run, prompt))
         })?; // Durable attempt BEFORE launching the model.
-        self.launch(key, First::Task(prompt, task.memory), None);
+        self.launch(key, First::Task(prompt, task.memory, parameters), None);
         if let Some(live) = self.running.get(&key) {
             self.task_runs.insert(key, ManagedRun { task: id, run, generation: live.generation });
             Ok(vec![task])
@@ -693,7 +840,7 @@ impl<A: Agents> Hub<A> {
             self.tasks.access(Access::Internal, |book, _| {
                 book.finish(id, run, RunState::Interrupted, Timestamp::now())
             })?;
-            Err("Запуск не начат. Попытка отмечена прерванной; проверьте сообщение темы.".into())
+            Err("Запуск не начат. Запуск отмечен прерванным; проверьте сообщение темы.".into())
         }
     }
     pub(super) fn record_task(&mut self, key: TopicKey, generation: u64, result: &str) {
@@ -934,6 +1081,7 @@ mod tests {
         let service = TaskService::new(Box::new(Store));
         let project = std::env::temp_dir();
         let inherited = ProjectRules {
+            isolate_new_tasks: false,
             revision: 0,
             enabled: true,
             text: "Правила".into(),
@@ -983,6 +1131,7 @@ mod tests {
                     project.clone(),
                     0,
                     ProjectRules {
+                        isolate_new_tasks: false,
                         revision: 0,
                         enabled: true,
                         text: "Правила".into(),

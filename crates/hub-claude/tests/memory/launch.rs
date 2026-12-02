@@ -72,6 +72,7 @@ async fn launches_with_session_scoped_memory_and_preserves_chat_mcp(
         limits: Limits::new(Duration::from_secs(1)),
     };
     let settings = ClaudeSettings {
+        effort: None,
         cli: None,
         model: None,
         permission_mode: PermissionMode::Default,

@@ -13,7 +13,7 @@ use hub_core::{
     domain::{AbsolutePath, AgentEvent, BackendKind, Prompt, TopicSession},
     settings::ExecutionSettings,
     tasks::{
-        RunState, Task,
+        RunState, StepAction, Task,
         service::{Access, TaskService},
     },
 };
@@ -183,12 +183,18 @@ impl Runtime {
                     id,
                     revision,
                     q.rules_revision,
-                    Action::Start(book.get(id)?.queued_step().map(str::to_owned)),
+                    Action::Start(StepAction::Next(book.get(id)?.queued_step().map(str::to_owned))),
                 )
             }
             Request::StartChecked { id, revision, next, rules_revision } => {
-                (id, revision, rules_revision, Action::Start(next))
+                (id, revision, rules_revision, Action::Start(StepAction::Next(next)))
             }
+            Request::StartRelated {
+                id,
+                revision,
+                rules_revision: Some(rules_revision),
+                action,
+            } => (id, revision, rules_revision, Action::Start(action)),
             Request::PrepareGitChecked { id, revision, branch, rules_revision } => {
                 (id, revision, rules_revision, Action::Prepare(branch))
             }
@@ -231,12 +237,9 @@ impl Runtime {
             backend,
             AbsolutePath::new(project.to_path_buf()).ok_or("Нужен абсолютный каталог")?,
         );
-        let isolated = matches!(action, Action::Start(_))
-            && task.queue.as_ref().map_or(task.isolated, |queue| queue.isolated);
+        let isolated = task.selected_worktree();
         let workspace = hub_telegram::execution::Workspace::for_task(project, id, isolated);
-        if !workspace.can_start(occupied) {
-            return Err("Каталог занят или уже запущены две задачи.".into());
-        }
+        workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
         let lease = self.service.reserve_project(project)?;
         let roles = settings.roles;
@@ -255,12 +258,15 @@ impl Runtime {
                     book.prepare_git(id, revision, branch)?;
                 }
                 Action::Start(next) => {
-                    book.clone().begin(id, revision, next.as_deref(), Timestamp::now(), &roles)?;
+                    book.clone().begin_step(id, revision, next, Timestamp::now(), &roles)?;
                 }
             }
             Ok(book.get(id)?.clone())
         })?;
         let frozen = Arc::make_mut(&mut settings);
+        let mut parameters = hub_core::options::Effective::global(backend, frozen);
+        parameters.apply_task_options(&task.options)?;
+        parameters.apply_execution(frozen);
         frozen.memory.enabled = task.memory.unwrap_or(frozen.memory.enabled);
         frozen.memory_project = Some(session.cwd.clone());
         let token = Uuid::new_v4();
@@ -315,7 +321,7 @@ impl Runtime {
 }
 enum Action {
     Prepare(String),
-    Start(Option<String>),
+    Start(StepAction),
 }
 struct Worker {
     activity: watch::Sender<Activity>,
@@ -432,7 +438,8 @@ impl Worker {
             Action::Start(next) => next,
             Action::Prepare(_) => return self.prepare_git(&task).await,
         };
-        if self.service.read()?.rules(&task.project).git.is_some() {
+        let verify_preparation = self.service.read()?.rules(&task.project).git.is_some();
+        if verify_preparation {
             self.status("Проверка Git перед запуском…");
             let preparation = task.git.clone().ok_or("Сначала подготовьте Git")?;
             let result = self
@@ -440,6 +447,7 @@ impl Worker {
                 .run(
                     hub_telegram::git::Request {
                         project: task.project.clone(),
+                        worktree_id: task.isolated.then_some(task.id),
                         preparation,
                         verify_only: true,
                         continuation: !task.runs.is_empty(),
@@ -456,26 +464,30 @@ impl Worker {
         }
         let mut session = session;
         if task.isolated {
-            if self.service.read()?.rules(&task.project).git.is_some() {
-                return Err("Проект требует подготовку ветки в основном каталоге.".into());
-            }
             self.status("Проверка отдельного worktree…");
-            let cwd = crate::git::worktree(&task, &self.cancel).await?;
+            let cwd = if verify_preparation {
+                task.execution_dir()
+            } else {
+                crate::git::worktree(&task, &self.cancel).await?
+            };
             session.cwd = AbsolutePath::new(cwd).ok_or("Нужен абсолютный путь worktree")?;
         }
         if self.cancel.is_cancelled() {
             return Err("Запуск остановлен до начала работы агента.".into());
         }
-        let (run, text, workflow) = self.service.access(Access::Internal, |book, _| {
+        let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if book.rules(&task.project).revision != rules_revision {
                 return Err("Правила изменились. Проверьте контекст.".into());
             }
-            let text = book
-                .get(task.id)?
-                .preview_with_rules(next.as_deref(), &book.rules(&task.project))?;
+            let text = book.get(task.id)?.preview_related(&next, &book.rules(&task.project))?;
             let roles = settings.roles;
             let now = Timestamp::now();
-            let run = book.begin(task.id, task.revision, next.as_deref(), now, &roles)?;
+            let run = book.begin_step(task.id, task.revision, &next, now, &roles)?;
+            book.record_options(
+                task.id,
+                run,
+                hub_core::options::Effective::global(session.backend, &settings).to_draft(),
+            )?;
             book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
@@ -484,7 +496,8 @@ impl Worker {
                 .effective_workflow(&settings.roles)
                 .filter(|preset| preset.implementer == session.backend)
                 .map(std::borrow::Cow::into_owned);
-            Ok((run, text, workflow))
+            let step = book.get(task.id)?.runs.last().ok_or("Запуск не найден")?.step.clone();
+            Ok((run, step, text, workflow))
         })?;
         self.view.send_modify(|view| {
             if let Some(view) = view {
@@ -506,15 +519,15 @@ impl Worker {
                 task: task.id,
                 run,
             }))
-            .map_err(|_| "Повторная привязка файлов попытки")?;
+            .map_err(|_| "Повторная привязка файлов запуска")?;
         drop(lease);
         if self.cancel.is_cancelled() {
             // begin() can block on persistence while a stop arrives. Dropping
             // the attempt marks it interrupted before any Git or CLI work.
             return Ok(RunState::Interrupted.label().into());
         }
-        let step = next.as_deref().unwrap_or(&task.prompt);
-        let prompt = self.prepare_prompt(&task.project, &session, step, text, &mut attempt).await?;
+        let prompt =
+            self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 
@@ -526,6 +539,7 @@ impl Worker {
             .run(
                 hub_telegram::git::Request {
                     project: task.project.clone(),
+                    worktree_id: task.isolated.then_some(task.id),
                     preparation,
                     verify_only: false,
                     continuation: false,
@@ -630,12 +644,12 @@ impl Worker {
         if let Err(error) = self.service.access(Access::Internal, |book, _| {
             book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))
         }) {
-            tracing::warn!(%error, "Не удалось сохранить изменения попытки");
+            tracing::warn!(%error, "Не удалось сохранить изменения запуска");
         }
         let checkpoint = self.service.access(Access::Internal, |book, _| {
             attempt.finish(book, state)?;
             let task = book.get(attempt.id)?;
-            let run = task.runs.last().ok_or("Нет попытки задачи")?;
+            let run = task.runs.last().ok_or("У задачи нет запусков")?;
             let passed = run.workflow_report.checks.iter().filter(|check| check.passed).count();
             let checks = run.workflow_report.checks.len();
             let review = if run.workflow_report.review.is_empty() { "нет" } else { "сохранено" };
@@ -643,9 +657,9 @@ impl Worker {
                 key: format!("hub-task-{}-run-{}", task.id, run.id),
                 expected_revision: 0,
                 kind: hub_memory::EntryKind::Progress,
-                title: format!("Задача #{} · попытка {}", task.id, run.id),
+                title: format!("Задача #{} · запуск {}", task.id, run.id),
                 body: format!("{} · {}. Состояние: {}. Проверки пройдены: {passed}/{checks}. Ревью: {review}.", task.title, session.backend.name(), state.label()),
-                sources: vec![format!("/task attempt {} {}", task.id, run.id)],
+                sources: vec![format!("/task history {} {}", task.id, run.id)],
             })
         })?;
         attempt.finished = true;

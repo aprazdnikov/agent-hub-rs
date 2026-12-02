@@ -121,7 +121,7 @@ impl super::TaskBook {
     }
 
     fn store_latest_activity(&mut self, id: u64, history: &History) -> Result<(), String> {
-        let attempt = self.get_mut(id)?.runs.last_mut().ok_or("Попытка не найдена")?;
+        let attempt = self.get_mut(id)?.runs.last_mut().ok_or("Запуск не найден")?;
         if &attempt.activity == history {
             return Ok(());
         }
@@ -132,7 +132,7 @@ impl super::TaskBook {
         if serde_json::to_vec(self).map_err(|e| e.to_string())?.len()
             > self.size_limit().saturating_sub(reserve)
         {
-            let attempt = self.get_mut(id)?.runs.last_mut().ok_or("Попытка не найдена")?;
+            let attempt = self.get_mut(id)?.runs.last_mut().ok_or("Запуск не найден")?;
             attempt.activity = old;
         }
         Ok(())

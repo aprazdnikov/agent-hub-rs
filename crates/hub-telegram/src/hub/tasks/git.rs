@@ -1,5 +1,5 @@
 //! The actor owns durable preparation; workers only execute Git and report evidence.
-use super::{Agents, Hub, Task, TaskBook, TopicKey, TopicSession};
+use super::{Agents, Hub, StepAction, Task, TaskBook, TopicKey, TopicSession};
 use crate::{git::Request, hub::HubMessage, messenger::Target};
 use futures::FutureExt;
 use hub_core::tasks::service::{Access, BusyLease};
@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 enum Intent {
     Prepare,
-    Start { next: Option<String> },
+    Start { next: StepAction },
 }
 
 pub(in crate::hub) struct Job {
@@ -101,7 +101,7 @@ impl<A: Agents> Hub<A> {
         session: &TopicSession,
         id: u64,
         revision: u64,
-        next: Option<&str>,
+        next: &StepAction,
         mut book: TaskBook,
     ) -> Result<Vec<Task>, String> {
         self.git_idle(session)?;
@@ -114,12 +114,12 @@ impl<A: Agents> Hub<A> {
         let rules_revision = book.rules(session.cwd.as_path()).revision;
         // Validate all pure preconditions without publishing an attempt before verification.
         let task = book.get(id)?.clone();
-        book.begin(id, revision, next, Timestamp::now(), &self.settings.borrow().roles)?;
+        book.begin_step(id, revision, next, Timestamp::now(), &self.settings.borrow().roles)?;
         self.spawn_git(
             key,
             session,
             &task,
-            Intent::Start { next: next.map(str::to_owned) },
+            Intent::Start { next: next.clone() },
             lease,
             rules_revision,
         )?;
@@ -137,6 +137,7 @@ impl<A: Agents> Hub<A> {
         let preparation = task.git.clone().ok_or("Сначала подготовьте ветку Git.")?;
         let request = Request {
             project: task.project.clone(),
+            worktree_id: task.isolated.then_some(task.id),
             preparation,
             verify_only: matches!(intent, Intent::Start { .. }),
             continuation: !task.runs.is_empty(),
@@ -220,9 +221,8 @@ impl<A: Agents> Hub<A> {
             })?;
             return Err(message);
         }
-        let next = match &job.intent {
-            Intent::Start { next } => next.as_deref(),
-            Intent::Prepare => None,
+        let Intent::Start { next } = &job.intent else {
+            return Err("Отсутствует поручение запуска".into());
         };
         self.launch_task(job.key, &job.session, job.id, job.revision, next, &book)?;
         Ok("Git проверен; задача запущена.".into())

@@ -16,6 +16,7 @@ mod git;
 mod local;
 mod markdown;
 mod message_queue;
+mod parameters;
 mod quote;
 mod result;
 mod rules;
@@ -55,6 +56,7 @@ fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> 
         Request::Assign { .. } => {
             ("Назначаем исполнителя…", "Исполнитель следующего шага сохранён.")
         }
+        Request::SetOptions { .. } => ("Сохраняем параметры агента…", "Параметры сохранены."),
         Request::Memory { .. } => {
             ("Сохраняем настройки памяти…", "Настройки памяти задачи сохранены.")
         }
@@ -83,11 +85,17 @@ fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> 
         | Request::SaveGitPolicy { .. } => {
             ("Сохраняем правила проекта…", "Правила проекта сохранены.")
         }
-        Request::Start { .. } | Request::StartChecked { .. } | Request::RunQueued { .. } => {
-            ("Передаём поручение агенту…", "Поручение передано агенту.")
-        }
+        Request::Start { .. }
+        | Request::StartChecked { .. }
+        | Request::StartRelated { .. }
+        | Request::RunQueued { .. } => ("Передаём поручение агенту…", "Поручение передано агенту."),
         Request::EditPrompt { .. } => ("Сохраняем поручение…", "Поручение сохранено."),
-        Request::Create { .. } => ("Создаём задачу…", "Задача создана."),
+        Request::SetWorkspace { .. } => {
+            ("Сохраняем рабочую копию…", "Рабочая копия задачи сохранена.")
+        }
+        Request::Create { .. } | Request::CreateConfigured { .. } => {
+            ("Создаём задачу…", "Задача создана.")
+        }
         Request::List
         | Request::Search { .. }
         | Request::Rules
@@ -104,7 +112,7 @@ enum Effect {
     MessageEdited(u64),
     Delete(u64),
     Create { start_with_rules: Option<u64>, open: bool },
-    StartAfterPrompt { id: u64, rules_revision: u64, review: bool },
+    StartAfterPrompt { id: u64, rules_revision: u64 },
     Review { id: u64, follow: bool },
 }
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -113,10 +121,6 @@ enum Page {
     Task,
     New,
     Rules,
-}
-struct Rework {
-    task: u64,
-    focus: bool,
 }
 struct PromptDraft {
     original: String,
@@ -129,7 +133,7 @@ pub struct TasksView {
     result_view: result::View,
     review_from_inbox: bool,
     inbox_return: bool,
-    reworking: Option<Rework>,
+    focus_step: Option<u64>,
     page: Page,
     rules_back: Page,
     focused: Option<u64>,
@@ -137,8 +141,11 @@ pub struct TasksView {
     confirm_delete: Option<(u64, u64)>,
     local_mode: Option<bool>,
     local_panel: local::Panel,
-    local_block: LocalBlock,
-    workspace_cache: Option<((PathBuf, u64), hub_telegram::execution::Workspace)>,
+    local_block: Option<&'static str>,
+    new_isolated: Option<bool>,
+    branch: git::BranchStatus,
+    workspace_opener: crate::gui::folder::Opener,
+    workspace_cache: Option<((PathBuf, Option<u64>), hub_telegram::execution::Workspace)>,
     local_project: context::LocalProject,
     rules: rules::Editor,
     git_busy: bool,
@@ -150,6 +157,9 @@ pub struct TasksView {
     refreshed: Option<Instant>,
     title: String,
     prompt: String,
+    agent_defaults: parameters::Defaults,
+    new_options: hub_core::options::OptionsDraft,
+    parameter_editor: Option<parameters::Editor>,
     file_picker: attachments::Picker,
     image_previews: attachments::Previews,
     upload_store: Option<PathBuf>,
@@ -162,12 +172,6 @@ pub struct TasksView {
     read_error: Option<String>,
     notice: Option<(PathBuf, &'static str, Instant)>,
 }
-#[derive(Default, PartialEq, Eq)]
-enum LocalBlock {
-    #[default]
-    Free,
-    Job,
-}
 struct Availability {
     edit: bool,
     launch: bool,
@@ -178,6 +182,7 @@ enum QueueBlock {
     SavePrompt,
     NeedStep,
     RulesDirty,
+    PrepareGit,
     Busy,
 }
 impl QueueBlock {
@@ -188,6 +193,7 @@ impl QueueBlock {
             Self::NeedStep => {
                 "Чтобы поставить продолжение в очередь, введите следующий шаг в чате (до 16 КиБ)."
             }
+            Self::PrepareGit => "Сначала подготовьте ветку Git в параметрах задачи.",
             Self::RulesDirty => "Сначала сохраните правила проекта перед постановкой в очередь.",
             Self::Busy => "Дождитесь завершения текущего изменения.",
         }
@@ -222,7 +228,7 @@ impl TasksView {
                 && !task.archived
                 && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
                 && (self.local_context() || task.backend == backend.name())
-                && !(self.local_context() && self.local_block != LocalBlock::Free),
+                && self.local_block.is_none(),
         }
     }
     fn request(&mut self, request: Request, send: &mut impl FnMut(Command)) {
@@ -244,7 +250,9 @@ impl TasksView {
             }
             Request::SaveRules { .. } | Request::SaveProjectRules { .. } => Effect::SaveRules,
             Request::Delete { id, .. } => Effect::Delete(id),
-            Request::Create { .. } => Effect::Create { start_with_rules: None, open: true },
+            Request::Create { .. } | Request::CreateConfigured { .. } => {
+                Effect::Create { start_with_rules: None, open: true }
+            }
             _ => Effect::Edit,
         };
         self.dispatch(scope, request, effect, send);
@@ -336,8 +344,7 @@ impl TasksView {
                     return;
                 };
                 if current {
-                    self.title.clear();
-                    self.prompt.clear();
+                    self.reset_new_task();
                     if open {
                         self.navigate(&pending.scope.1, Some(id), result::Tab::Chat);
                     }
@@ -351,18 +358,16 @@ impl TasksView {
                     );
                 }
             }
-            Effect::StartAfterPrompt { id, rules_revision, review } => {
+            Effect::StartAfterPrompt { id, rules_revision } => {
                 let Some((_, revision)) = saved_task else {
                     self.error =
                         Some("Сервис не подтвердил изменение поручения. Обновите проект.".into());
                     return;
                 };
-                let effect =
-                    if review { Effect::Review { id, follow: true } } else { Effect::Edit };
                 self.dispatch(
                     pending.scope,
                     Request::StartChecked { id, revision, rules_revision, next: None },
-                    effect,
+                    Effect::Edit,
                     send,
                 );
             }
@@ -372,7 +377,7 @@ impl TasksView {
                 }
                 self.inbox_return = self.review_from_inbox;
                 self.review_from_inbox = false;
-                self.reworking = None;
+                self.focus_step = None;
                 self.result_view.select(result::Tab::Chat, Some(id));
             }
             _ => {}
@@ -429,14 +434,20 @@ impl TasksView {
         self.notification_target = None;
         self.review_from_inbox = false;
         self.inbox_return = false;
-        self.reworking = None;
+        self.focus_step = None;
         match self.pending.as_mut().map(|p| &mut p.effect) {
             Some(Effect::Create { open, .. }) => *open = false,
             Some(Effect::Review { follow, .. }) => *follow = false,
-            Some(Effect::StartAfterPrompt { review, .. }) => *review = false,
             _ => {}
         }
     }
+    fn reset_new_task(&mut self) {
+        self.title.clear();
+        self.prompt.clear();
+        self.new_isolated = None;
+        self.new_options = hub_core::options::OptionsDraft::default();
+    }
+
     fn set_scope(&mut self, scope: Option<Scope>) {
         if scope == self.scope {
             return;
@@ -447,15 +458,17 @@ impl TasksView {
             self.tasks.clear();
             self.confirm_delete = None;
             self.git_branches.clear();
+            self.new_isolated = None;
             self.git_busy = false;
             self.rules = rules::Editor::default();
             self.assignees.clear();
         }
         if !same_project && self.scope.is_some() {
-            self.title.clear();
-            self.prompt.clear();
+            self.reset_new_task();
             self.new_files.clear();
         }
+        self.parameter_editor = None;
+        self.new_options = hub_core::options::OptionsDraft::default();
         self.scope = scope;
         self.file_picker = attachments::Picker::default();
         self.error = None;
@@ -479,25 +492,35 @@ impl TasksView {
         task: Option<&Task>,
         snapshot: &Snapshot,
     ) {
-        let mut occupied = attention::jobs(snapshot).filter(|live| live.active).peekable();
-        if occupied.peek().is_none() {
+        let occupied: Vec<_> = attention::jobs(snapshot)
+            .filter(|live| live.active)
+            .map(|live| &live.workspace)
+            .collect();
+        if occupied.is_empty() {
             self.workspace_cache = None;
-            self.local_block = LocalBlock::Free;
+            self.local_block = None;
             return;
         }
-        let isolated = task.is_some_and(|task| task.isolated);
+        let isolated = task.map_or_else(
+            || self.new_isolated.unwrap_or(self.rules.saved.isolate_new_tasks),
+            Task::selected_worktree,
+        );
         let id = task.filter(|_| isolated).map_or(0, |task| task.id);
-        let key = (project.to_owned(), id);
+        let key = (project.to_owned(), isolated.then_some(id));
         if self.workspace_cache.as_ref().is_none_or(|(old, _)| old != &key) {
             self.workspace_cache =
                 Some((key, hub_telegram::execution::Workspace::for_task(project, id, isolated)));
         }
-        let free = self.workspace_cache.as_ref().is_some_and(|(_, workspace)| {
-            workspace.can_start(occupied.map(|live| &live.workspace))
-        });
-        self.local_block = if free { LocalBlock::Free } else { LocalBlock::Job };
+        self.local_block = self
+            .workspace_cache
+            .as_ref()
+            .and_then(|(_, workspace)| workspace.check_capacity(occupied).err());
     }
     pub fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, send: &mut impl FnMut(Command)) {
+        self.workspace_opener.poll(ui.ctx());
+        if let Some(error) = self.workspace_opener.take_error() {
+            self.error = Some(error);
+        }
         let scope = self.resolved_scope(snapshot);
         self.set_scope(scope);
         self.update(send);
@@ -820,7 +843,8 @@ impl TasksView {
         task: &Task,
         next: &str,
     ) -> Vec<(bool, &'static str, Option<QueueBlock>)> {
-        if task.active()
+        if self.drafts.source(task).is_some()
+            || task.active()
             || task.archived
             || !matches!(task.status, TaskStatus::Planned | TaskStatus::NeedsReview)
         {
@@ -835,33 +859,58 @@ impl TasksView {
             Some(QueueBlock::NeedStep)
         } else if self.rules.dirty() {
             Some(QueueBlock::RulesDirty)
+        } else if self.rules.saved.git.as_ref().is_some_and(|policy| {
+            !task.git.as_ref().is_some_and(|git| {
+                git.state == hub_core::tasks::git::PreparationState::Ready && git.policy == *policy
+            })
+        }) {
+            Some(QueueBlock::PrepareGit)
         } else if self.mutation_pending() {
             Some(QueueBlock::Busy)
         } else {
             None
         };
-        [(false, "В очередь"), (true, "В очередь в отдельном worktree")]
+        let main_label = if task.isolated {
+            "В очередь в основном каталоге"
+        } else {
+            "В очередь"
+        };
+        [(false, main_label), (true, "В очередь в отдельном worktree")]
             .into_iter()
-            .filter(|(isolated, _)| {
-                (first || *isolated == task.isolated)
-                    && (!*isolated || self.rules.saved.git.is_none())
-            })
+            .filter(|(isolated, _)| (first && task.git.is_none()) || *isolated == task.isolated)
             .map(|(isolated, label)| (isolated, label, block))
             .collect()
     }
+    fn show_blocking_tasks(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let Some((_, workspace)) = &self.workspace_cache else { return };
+        let full = self.local_block == Some(hub_core::tasks::queue::CAPACITY_FULL);
+        let target = attention::jobs(snapshot)
+            .filter(|job| job.active && (full || !workspace.can_start([&job.workspace])))
+            .find(|job| ui.link(format!("Открыть задачу #{}", job.id)).clicked());
+        if let Some(job) = target {
+            self.navigate(&job.project, Some(job.id), result::Tab::Chat);
+        }
+    }
+
     fn show_queue_controls(
         &mut self,
         ui: &mut egui::Ui,
         task: &Task,
         next: &str,
+        snapshot: &Snapshot,
         send: &mut impl FnMut(Command),
     ) {
         if let Some(q) = &task.queue {
             ui.label(format!("В очереди · №{}", q.sequence));
             if let Some(error) = &q.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
+            } else if self.git_busy {
+                ui.weak("Ожидает завершения подготовки или проверки Git в проекте.");
+            } else if let Some(reason) = self.local_block {
+                ui.weak(reason);
+                self.show_blocking_tasks(ui, snapshot);
             } else if q.isolated {
-                ui.weak("Для запуска будет создана отдельная рабочая копия.");
+                ui.weak("Запуск в отдельной рабочей копии.");
             } else {
                 ui.weak("Ожидает свободного исполнителя.");
             }
@@ -873,7 +922,10 @@ impl TasksView {
         let first = task.runs.is_empty();
         let offers = self.queue_offer(task, next);
         if let Some(block) = offers.first().and_then(|(_, _, block)| *block)
-            && matches!(block, QueueBlock::SavePrompt | QueueBlock::NeedStep)
+            && matches!(
+                block,
+                QueueBlock::SavePrompt | QueueBlock::NeedStep | QueueBlock::PrepareGit
+            )
         {
             ui.small(block.label());
         }
@@ -910,10 +962,8 @@ impl TasksView {
             .is_some_and(|run| run.state == hub_core::tasks::RunState::Running)
         {
             Some("Агент работает. Следующее сообщение можно отправить после завершения.")
-        } else if self.local_context() && self.local_block == LocalBlock::Job {
-            Some(
-                "Локальная работа выполняется. Дождитесь завершения или остановите её в параметрах задачи.",
-            )
+        } else if self.local_block.is_some() {
+            self.local_block
         } else if self.mutation_pending() {
             Some("Сохраняем изменения. Дождитесь подтверждения.")
         } else if self.git_busy {
@@ -1056,6 +1106,16 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing text: {text}"));
+        click_at(ctx, view, snapshot, position, commands);
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        view: &mut TasksView,
+        snapshot: &Snapshot,
+        position: egui::Pos2,
+        commands: &mut Vec<Command>,
+    ) {
         for pressed in [true, false] {
             input_frame(
                 ctx,
@@ -1282,10 +1342,11 @@ mod tests {
     fn new_replies_preserve_history_position_and_jump_to_the_first_unread() {
         let (_, _, snapshot, mut view) = review_fixture();
         let template = view.tasks[0].runs[0].clone();
-        let run = |id| hub_core::tasks::Run {
-            id,
-            result: format!("Ответ номер {id:02}"),
-            ..template.clone()
+        let run = |id| {
+            let mut run = template.clone();
+            run.id = id;
+            run.result = format!("Ответ номер {id:02}");
+            run
         };
         view.tasks[0].runs = (1..=15).map(run).collect();
         let ctx = egui::Context::default();
@@ -1845,7 +1906,7 @@ mod tests {
     }
 
     #[test]
-    fn result_link_only_on_latest_reviewable_run() {
+    fn each_reviewable_chat_run_opens_its_own_result() {
         let (mut book, id, snapshot, mut view) = review_fixture();
         let revision = view.tasks[0].revision;
         let second = book
@@ -1866,9 +1927,14 @@ mod tests {
         let texts = labels(&out);
         assert_eq!(
             texts.iter().filter(|label| **label == "Открыть результат").count(),
-            1,
-            "only the latest reviewable run links to its result"
+            2,
+            "both runs link to their saved results"
         );
+        click_text(&ctx, &mut view, &snapshot, "Открыть результат", &mut commands);
+        assert_eq!(view.result_view.selected_run(&view.tasks[0]).unwrap().id, 1);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(labels(&out).contains(&"Ответ агента"));
+        assert!(!labels(&out).contains(&"Ответ второго запуска"));
     }
 
     #[test]
@@ -2093,25 +2159,32 @@ mod tests {
             "tab {:?}, focus {:?}, rework {:?}",
             view.result_view.tab(&view.tasks[0]),
             ctx.memory(egui::Memory::focused),
-            view.reworking.as_ref().map(|r| (r.task, r.focus))
+            view.focus_step
         );
         for succeeds in [false, true] {
-            click_text(&ctx, &mut view, &snapshot, "Отправить", &mut commands);
+            click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
             let Command::Tasks {
-                request: Request::StartChecked { id: requested, revision, next, .. },
+                request: Request::StartRelated { id: requested, revision, action, .. },
                 reply,
                 ..
             } = commands.pop().unwrap()
             else {
                 panic!("feedback")
             };
-            assert_eq!((requested, next.as_deref()), (id, Some("Проверьте итог")));
+            assert_eq!(requested, id);
+            assert_eq!(
+                action,
+                hub_core::tasks::StepAction::Rework {
+                    run: 1,
+                    instructions: "Проверьте итог".into()
+                }
+            );
             assert!(!view.take_inbox_return());
             if succeeds {
-                book.begin(
+                book.begin_step(
                     id,
                     revision,
-                    next.as_deref(),
+                    &action,
                     ts(),
                     &hub_core::settings::AgentRoles::default(),
                 )
@@ -2125,9 +2198,94 @@ mod tests {
             view.update(&mut |c| commands.push(c));
             assert_eq!(view.take_inbox_return(), succeeds);
             if !succeeds {
-                assert_eq!(view.drafts.get(&view.tasks[0]), next.as_deref());
+                assert_eq!(view.drafts.get(&view.tasks[0]), Some("Проверьте итог"));
             }
         }
+    }
+
+    fn historical_review() -> (Snapshot, TasksView) {
+        let (mut book, id, snapshot, mut view) = review_fixture();
+        let revision = book.get(id).unwrap().revision;
+        book.begin(
+            id,
+            revision,
+            Some("Прочитать второй файл"),
+            ts(),
+            &hub_core::settings::AgentRoles::default(),
+        )
+        .unwrap();
+        book.finish(id, 2, RunState::Completed, ts()).unwrap();
+        view.tasks = book.tasks().to_vec();
+        view.result_view
+            .open_notification(&view.tasks[0], crate::notifications::Destination::Run(1));
+        (snapshot, view)
+    }
+
+    #[test]
+    fn selected_earlier_result_can_be_reworked_without_accepting_the_latest() {
+        let (snapshot, mut view) = historical_review();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(!labels(&out).contains(&"Принять результат"));
+        click_text(&ctx, &mut view, &snapshot, "На доработку", &mut commands);
+        input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("Уточнить первый ответ".into())],
+            &mut commands,
+        );
+        assert!(commands.is_empty());
+        assert!(view.queue_offer(&view.tasks[0], "Уточнить первый ответ").is_empty());
+        click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
+        assert!(matches!(
+            commands.as_slice(), [Command::Tasks { request: Request::StartRelated {
+                action: hub_core::tasks::StepAction::Rework { run: 1, instructions }, ..
+            }, .. }] if instructions == "Уточнить первый ответ"
+        ));
+    }
+
+    #[test]
+    fn patch_annotation_prepares_rework_for_the_selected_historical_run() {
+        let (snapshot, mut view) = historical_review();
+        view.tasks[0].runs[0].attempt_diff = Some(
+            "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -0,0 +1 @@\n+hello\n"
+                .into(),
+        );
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Изменения", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "   1  +hello", &mut commands);
+        let frame = input_frame(&ctx, &mut view, &snapshot, Vec::new(), &mut commands);
+        let note = text_rect_containing(&frame, "Замечание к строке 1")
+            .expect("annotation field below its label")
+            .center_bottom()
+            + egui::vec2(0.0, 17.0);
+        click_at(&ctx, &mut view, &snapshot, note, &mut commands);
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("Уточнить пример".into())],
+            &mut commands,
+        );
+        click_text(&ctx, &mut view, &snapshot, "Добавить в следующий шаг", &mut commands);
+        assert!(commands.is_empty());
+        assert!(matches!(view.drafts.source(&view.tasks[0]), Some(drafts::Source::Rework(1))));
+        let composer = input_frame(&ctx, &mut view, &snapshot, Vec::new(), &mut commands);
+        assert!(labels(&composer).contains(&"Изменённые файлы (1) · README"));
+        let text = view.drafts.get(&view.tasks[0]).unwrap().to_owned();
+        assert!(
+            text.contains("README:1")
+                && text.contains("+hello")
+                && text.contains("Уточнить пример")
+        );
+        click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
+        assert!(matches!(commands.as_slice(), [Command::Tasks { request: Request::StartRelated {
+            action: hub_core::tasks::StepAction::Rework { run: 1, instructions }, ..
+        }, .. }] if instructions == &text));
     }
 
     #[test]
@@ -2215,6 +2373,78 @@ mod tests {
             ..Default::default()
         };
         (snapshot, view)
+    }
+
+    #[test]
+    fn new_task_can_override_project_worktree_default_before_start() {
+        let (snapshot, mut view) = new_task_topic_form();
+        view.rules.accept(hub_core::tasks::ProjectRules {
+            isolate_new_tasks: true,
+            revision: 1,
+            ..Default::default()
+        });
+        view.prompt = "Проверь изменения".into();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Отдельный Git worktree", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            Command::Tasks { request: Request::CreateConfigured { isolated: Some(false), .. }, .. }
+        )));
+    }
+
+    #[test]
+    fn chat_model_editor_applies_the_next_attempt_options() {
+        let (_, id, snapshot, mut view) = saved_prompt_fixture();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Модель CLI", &mut commands);
+        // Let the modal finish its entrance animation before hit-testing its text field.
+        for _ in 0..24 {
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        }
+        let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(labels(&output).contains(&"ID модели"));
+        click_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            "ID модели или пусто для наследования",
+            &mut commands,
+        );
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("team/fast".into())],
+            &mut commands,
+        );
+        let frame = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(
+            labels(&frame).contains(&"team/fast"),
+            "dialog state after typing: {:?}",
+            labels(&frame)
+        );
+        click_text(&ctx, &mut view, &snapshot, "Сохранить параметры", &mut commands);
+        assert!(commands.iter().any(|cmd| matches!(cmd, Command::Tasks {
+            request: Request::SetOptions {id: target, options, ..}, ..
+        } if *target == id && options.model == "team/fast")));
+    }
+
+    #[test]
+    fn new_task_sends_model_choice_with_the_first_create_request() {
+        let (snapshot, mut view) = new_task_topic_form();
+        let ctx = egui::Context::default();
+        view.prompt = "Проверь результат".into();
+        view.new_options.model = "project/custom".into();
+        view.new_options.effort = "high".into();
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(commands.iter().any(|cmd| matches!(cmd, Command::Tasks {
+            request: Request::CreateConfigured {options, ..}, ..
+        } if options.model == "project/custom" && options.effort == "high")));
     }
 
     #[test]
@@ -3205,6 +3435,7 @@ mod tests {
         let ctx = egui::Context::default();
         view.result_view.select(result::Tab::Parameters, Some(id));
         view.rules.accept(hub_core::tasks::ProjectRules {
+            isolate_new_tasks: false,
             revision: 3,
             enabled: true,
             text: "Правила".into(),
@@ -3242,6 +3473,7 @@ mod tests {
             ..Default::default()
         };
         view.rules.accept(ProjectRules {
+            isolate_new_tasks: false,
             workflow: None,
             git: None,
             revision: 1,
@@ -3272,6 +3504,7 @@ mod tests {
                 git_busy: false,
                 tasks: vec![],
                 rules: ProjectRules {
+                    isolate_new_tasks: false,
                     workflow: None,
                     git: None,
                     revision: 1,
@@ -3314,6 +3547,7 @@ mod tests {
             ..Default::default()
         };
         let rules = ProjectRules {
+            isolate_new_tasks: false,
             workflow: None,
             git: None,
             revision: 1,
@@ -3366,7 +3600,14 @@ mod tests {
             .send(Ok(TaskSnapshot {
                 git_busy: false,
                 tasks: vec![],
-                rules: ProjectRules { workflow: None, git: None, revision: 2, enabled: true, text },
+                rules: ProjectRules {
+                    isolate_new_tasks: false,
+                    workflow: None,
+                    git: None,
+                    revision: 2,
+                    enabled: true,
+                    text,
+                },
             }))
             .unwrap();
         input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
@@ -3603,7 +3844,7 @@ mod tests {
             "Изменения",
             "Проверки",
             "Файлы",
-            "История",
+            "История работы",
             "Принять результат",
             "На доработку",
         ] {
@@ -3612,7 +3853,7 @@ mod tests {
         click_text(&ctx, &mut view, &snapshot, "Изменения", &mut commands);
         let output = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
         assert!(
-            labels(&output).contains(&"Для этой попытки снимок изменений отсутствует."),
+            labels(&output).contains(&"Для этого запуска снимок изменений отсутствует."),
             "the empty diff section says so"
         );
         assert!(
@@ -4556,7 +4797,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_run_offers_investigation_from_header() {
+    fn failed_run_offers_investigation_and_editable_recovery_actions() {
         let project = test_project();
         let key = TopicKey { chat: ChatId(-100), thread: ThreadId(7) };
         let mut book = hub_core::tasks::TaskBook::default();
@@ -4585,6 +4826,43 @@ mod tests {
         click_text(&ctx, &mut view, &snapshot, "Разобрать запуск", &mut commands);
         assert!(commands.is_empty(), "investigation is navigation, not a request");
         assert_eq!(view.result_view.tab(&view.tasks[0]), result::Tab::Checks);
+        click_text(&ctx, &mut view, &snapshot, "Повторить шаг", &mut commands);
+        assert_eq!(view.drafts.get(&view.tasks[0]), Some("Прочитать README"));
+        assert!(commands.is_empty());
+        assert!(view.queue_offer(&view.tasks[0], "Прочитать README").is_empty());
+        click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
+        let Some(Command::Tasks {
+            request: Request::StartRelated { action, rules_revision: Some(_), .. },
+            reply,
+            ..
+        }) = commands.pop()
+        else {
+            panic!("retry")
+        };
+        assert_eq!(
+            action,
+            hub_core::tasks::StepAction::Retry {
+                run: 1, instructions: "Прочитать README".into()
+            }
+        );
+        reply.send(Err("Временно занято".into())).unwrap();
+        view.update(&mut |c| commands.push(c));
+        click_text(&ctx, &mut view, &snapshot, "Вернуться к сообщению", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "Новый шаг", &mut commands);
+        assert_eq!(view.drafts.get(&view.tasks[0]), Some(""));
+        input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        input_frame(
+            &ctx,
+            &mut view,
+            &snapshot,
+            vec![egui::Event::Text("Добавить пример".into())],
+            &mut commands,
+        );
+        assert!(commands.is_empty());
+        click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
+        assert!(
+            matches!(commands.as_slice(), [Command::Tasks { request: Request::StartChecked { next: Some(text), .. }, .. }] if text == "Добавить пример")
+        );
     }
 
     #[test]
