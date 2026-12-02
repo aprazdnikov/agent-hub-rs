@@ -122,9 +122,11 @@ where
     (origin, seen)
 }
 
+#[cfg(unix)]
 pub(in crate::automation) async fn review_server() -> (String, Arc<Mutex<Vec<Value>>>) {
     scoped_review_server("group/sub/project", "main", "Feature").await
 }
+#[cfg(unix)]
 pub(in crate::automation) async fn scoped_review_server(
     repository: &'static str,
     branch: &'static str,
