@@ -1,5 +1,8 @@
 use super::*;
 
+// Each stage can launch dozens of real Git processes on a shared Windows runner.
+const GIT_STAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn git(project: &Path, args: &[&str]) -> String {
     let result =
         std::process::Command::new("git").current_dir(project).args(args).output().unwrap();
@@ -44,13 +47,13 @@ fn start(runtime: &SharedRuntime, task: &Task) {
 }
 
 async fn wait_for_finish(runtime: &SharedRuntime) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(GIT_STAGE_TIMEOUT, async {
         while runtime.busy() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("Git worktree task did not finish");
 }
 
 fn snapshot(runtime: &SharedRuntime) -> crate::supervisor::Snapshot {
@@ -114,18 +117,7 @@ async fn failed_isolated_starts_remain_on_their_drafts_across_slot_reuse_and_ret
     git(project.path(), &["branch", "-m", &branch, "other-task"]);
     start(&runtime, &a);
     assert!(snapshot(&runtime).start_error(&a).is_none());
-    let live = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let live = runtime.snapshot_for(&a.project, a.id).unwrap();
-            if live.interaction.is_some() {
-                break live;
-            }
-            assert!(live.active, "{}", live.status);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let live = wait_for_input(&runtime, &a).await;
     runtime.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
     wait_for_finish(&runtime).await;
     assert_eq!(service.read().unwrap().get(a.id).unwrap().runs[0].state, RunState::Completed);
@@ -157,18 +149,18 @@ impl Executor for WriteBranch {
 }
 
 async fn wait_for_input(runtime: &SharedRuntime, task: &Task) -> Live {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(GIT_STAGE_TIMEOUT, async {
         loop {
             let live = runtime.snapshot_for(&task.project, task.id).unwrap();
             if live.interaction.is_some() {
                 return live;
             }
             assert!(live.active, "{}", live.status);
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap()
+    .expect("Git worktree task did not request input")
 }
 
 #[tokio::test]
