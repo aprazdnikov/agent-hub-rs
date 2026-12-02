@@ -1,0 +1,8 @@
+protocol_version = 1
+id = "review-inbox"
+name = "Локальные заявки на ревью"
+event_kinds = ["review_request"]
+publish_kinds = ["review_request"]
+capabilities = ["poll", "inspect", "read_context", "publish_idempotent"]
+runtime = "python3"
+command = "review_inbox.py"

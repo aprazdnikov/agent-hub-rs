@@ -78,14 +78,7 @@ pub fn status_text(status: &BotStatus) -> String {
 
 #[must_use]
 pub const fn agent_title(kind: BackendKind) -> &'static str {
-    match kind {
-        BackendKind::Claude => "Claude Code",
-        BackendKind::Codex => "Codex",
-        BackendKind::Qwen => "Qwen Code",
-        BackendKind::Hermes => "Hermes",
-        BackendKind::Opencode => "OpenCode",
-        BackendKind::Pi => "Pi",
-    }
+    kind.title()
 }
 
 #[must_use]

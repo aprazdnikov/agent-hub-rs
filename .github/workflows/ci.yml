@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: macOS authorization script regression tests
         run: node --test scripts/test-macos-authorization.mjs
+      - name: Mini App Markdown regression tests
+        run: node --test scripts/test-mini-markdown.mjs
       - name: macOS installer regression tests
         if: runner.os == 'macOS'
         run: bash scripts/test-install-macos.sh

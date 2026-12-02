@@ -66,6 +66,8 @@ impl Outgoing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    /// A notification in the configured chat's main conversation.
+    Chat(ChatId),
     Topic(TopicKey),
     /// A reply to a message outside any topic, e.g. in the General topic.
     Reply {

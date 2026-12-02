@@ -3,7 +3,8 @@
 use super::{Agents, Hub, board::visible};
 use crate::{
     execution::Live,
-    mini_data::{DataReply, Edit, Error, Operation},
+    mini_data::{DataReply, Edit, Error, Operation, ReviewRequest},
+    review_control::{self, Scope},
 };
 use hub_core::{
     domain::{AbsolutePath, ChatId, UserId},
@@ -25,23 +26,66 @@ fn detail(
 }
 
 impl<A: Agents> Hub<A> {
-    pub(in crate::hub) fn mini_app(
+    pub(in crate::hub) fn handle_mini_app(
         &self,
         owner: UserId,
         chat: ChatId,
         start_param: &str,
         op: Operation,
+        reply: tokio::sync::oneshot::Sender<Result<DataReply, Error>>,
+    ) {
+        let Some(root) = self.mini_app_root(owner, chat, start_param) else {
+            let _ = reply.send(Err(Error::Denied));
+            return;
+        };
+        if let Operation::Review(request) = op {
+            let Some(reviews) = &self.reviews else {
+                let _ = reply.send(Err(Error::Unavailable));
+                return;
+            };
+            let scope = Scope { chat, bot: self.bot_id };
+            let result = match request {
+                ReviewRequest::List => Ok(DataReply::Reviews { reviews: reviews.list(scope) }),
+                ReviewRequest::Detail(id) => {
+                    reviews.detail(scope, &id).map(Box::new).map(DataReply::ReviewCard)
+                }
+                ReviewRequest::Decide(decision) => {
+                    let result = reviews.apply(scope, owner, decision);
+                    tokio::spawn(async move {
+                        let _ = reply.send(
+                            result
+                                .await
+                                .map(Box::new)
+                                .map(DataReply::ReviewCard)
+                                .map_err(review_error),
+                        );
+                    });
+                    return;
+                }
+            };
+            let _ = reply.send(result.map_err(review_error));
+            return;
+        }
+        let _ = reply.send(self.mini_tasks(owner, chat, &root, op));
+    }
+
+    fn mini_tasks(
+        &self,
+        owner: UserId,
+        chat: ChatId,
+        root: &AbsolutePath,
+        op: Operation,
     ) -> Result<DataReply, Error> {
-        let root = self.mini_app_root(owner, chat, start_param).ok_or(Error::Denied)?;
         let live = self.execution.as_ref().map(|control| control.snapshots()).unwrap_or_default();
         let id = match &op {
+            Operation::Review(_) => return Err(Error::Invalid),
             Operation::List => {
                 return self
                     .tasks
                     .inspect(|book| {
                         DataReply::board(
-                            book.tasks().iter().filter(|t| visible(t, &root)),
-                            &root,
+                            book.tasks().iter().filter(|t| visible(t, root)),
+                            root,
                             &live,
                         )
                     })
@@ -65,7 +109,7 @@ impl<A: Agents> Hub<A> {
                 return self
                     .tasks
                     .inspect(|book| {
-                        Ok(detail(book, visible_task(book, &root, id)?, &root, &live, topic_url))
+                        Ok(detail(book, visible_task(book, root, id)?, root, &live, topic_url))
                     })
                     .map_err(|_| Error::Unavailable)?;
             }
@@ -80,19 +124,29 @@ impl<A: Agents> Hub<A> {
                 Edit::Message(input.submission(owner, chat, self.bot_id, origin))
             }
             Operation::Agent(_, input) => Edit::Agent(input),
-            Operation::List => return Err(Error::Invalid),
+            Operation::List | Operation::Review(_) => return Err(Error::Invalid),
         };
 
         let project = self
             .tasks
-            .inspect(|book| visible_task(book, &root, id).map(|t| t.project.clone()))
+            .inspect(|book| visible_task(book, root, id).map(|t| t.project.clone()))
             .map_err(|_| Error::Unavailable)??;
         self.tasks
             .edit_project(&project, |book| {
-                visible_task(book, &root, id)?;
+                visible_task(book, root, id)?;
                 edit.apply(book, id)?;
-                Ok(detail(book, book.get(id).map_err(|_| Error::Missing)?, &root, &live, topic_url))
+                Ok(detail(book, book.get(id).map_err(|_| Error::Missing)?, root, &live, topic_url))
             })
             .map_err(|_| Error::Unavailable)?
+    }
+}
+
+fn review_error(error: review_control::Error) -> Error {
+    match error {
+        review_control::Error::Denied => Error::Denied,
+        review_control::Error::Missing => Error::Missing,
+        review_control::Error::Conflict => Error::Conflict,
+        review_control::Error::Invalid => Error::Invalid,
+        review_control::Error::Unavailable => Error::Unavailable,
     }
 }

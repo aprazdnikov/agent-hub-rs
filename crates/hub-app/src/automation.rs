@@ -1,0 +1,197 @@
+//! Durable, opt-in rules for external events. Only the provider can publish a review.
+mod bots;
+mod brief;
+pub mod external;
+mod source;
+pub use bots::{Binding, Bot, EventAction, Profile, SecretEdits, Trigger};
+pub mod gitlab;
+pub mod hooks;
+pub mod package;
+pub mod protocol;
+mod remote;
+mod review;
+mod runtime;
+mod store;
+
+use hub_core::{domain::BackendKind, options::OptionsDraft};
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::{mpsc, watch};
+
+pub use runtime::{prepare, spawn};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Publication {
+    #[default]
+    Manual,
+    Automatic,
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub plugin: String,
+    pub kind: String,
+    pub repositories: Vec<String>,
+    pub branches: Vec<String>,
+    pub ignore_drafts: bool,
+    pub agent: BackendKind,
+    pub options: OptionsDraft,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub emoji: String,
+    pub automatic_start: bool,
+    pub publication: Publication,
+    pub instruction: String,
+    #[serde(default)]
+    pub telegram: Option<hub_telegram::review_control::Scope>,
+    #[serde(default)]
+    pub profile: Profile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Pending,
+    Queued,
+    Running,
+    Review,
+    Publishing,
+    Done,
+    Skipped,
+    Stale,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftFinding {
+    pub body: String,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub selected: bool,
+    pub url: Option<String>,
+    pub sent: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub rule_name: String,
+    pub repository: String,
+    pub event: protocol::Event,
+    pub agent: BackendKind,
+    pub status: Status,
+    pub summary: String,
+    pub findings: Vec<DraftFinding>,
+    pub error: Option<String>,
+    pub local_only: bool,
+    // Snapshot the triggering rule. Changing the live rule must never silently
+    // grant publication rights to a review already in the inbox.
+    rule: Rule,
+    origin: String,
+    positions: Vec<Option<protocol::Position>>,
+    publish_approved: bool,
+    // Index of the one prepared external write without a durable receipt.
+    in_flight: Option<usize>,
+    #[serde(default)]
+    reconcile_requested: bool,
+    #[serde(default)]
+    receipts: std::collections::BTreeMap<usize, protocol::Receipt>,
+    #[serde(default)]
+    revision: u64,
+    // Keep the exact outgoing payload stable when a plugin reconciles a previous write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginView {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub kinds: Vec<String>,
+    pub publish_kinds: Vec<String>,
+}
+#[derive(Clone, Default)]
+pub struct View {
+    pub(crate) registrations: std::collections::BTreeMap<String, String>,
+    pub bots: Vec<Bot>,
+    pub hook_port: u16,
+    pub hooks_error: Option<String>,
+    pub binding_tokens: std::collections::BTreeSet<String>,
+    pub poll_errors: Vec<String>,
+    pub plugins: Vec<PluginView>,
+    pub jobs: Vec<Job>,
+    pub notice: Option<String>,
+}
+
+pub enum Command {
+    SaveBot {
+        bot: Box<Bot>,
+        secrets: SecretEdits,
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    },
+    RemoveBot(String),
+    PollBinding(String),
+    RunBot(String),
+    HookSecret {
+        binding: String,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+    Checked {
+        revision: String,
+        command: Box<Command>,
+    },
+    Remote {
+        scope: hub_telegram::review_control::Scope,
+        owner: hub_core::domain::UserId,
+        decision: hub_telegram::review_control::Decision,
+        reply: tokio::sync::oneshot::Sender<
+            Result<hub_telegram::review_control::Card, hub_telegram::review_control::Error>,
+        >,
+    },
+    Install(PathBuf),
+    Uninstall(String),
+    Enable {
+        plugin: String,
+        enabled: bool,
+    },
+    #[cfg(test)]
+    SaveRule(Box<Rule>),
+    Start(String),
+    Skip(String),
+    Retry(String),
+    Revise(String),
+    Edit {
+        id: String,
+        findings: Vec<DraftFinding>,
+    },
+    Publish(String),
+    Poll,
+}
+
+#[derive(Clone)]
+pub struct Handle {
+    view: watch::Receiver<Arc<View>>,
+    commands: mpsc::Sender<Command>,
+}
+impl Handle {
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<View> {
+        self.view.borrow().clone()
+    }
+    pub fn send(&self, command: Command) -> Result<(), String> {
+        self.commands.try_send(command).map_err(|_| "Очередь автоматизации недоступна".to_owned())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_handle(view: View) -> (Handle, mpsc::Receiver<Command>) {
+    let (_, view) = watch::channel(Arc::new(view));
+    let (commands, rx) = mpsc::channel(8);
+    (Handle { view, commands }, rx)
+}
+
+#[cfg(test)]
+mod tests;

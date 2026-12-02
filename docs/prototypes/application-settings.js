@@ -458,7 +458,7 @@
         system.update = 'current'; redraw();
       })));
     } else {
-      note(updates, system.update === 'current' ? 'Проверка завершена. Демонстрационная сборка актуальна.' : 'Версия 1.4.1');
+      note(updates, system.update === 'current' ? 'Проверка завершена. Демонстрационная сборка актуальна.' : 'Версия 1.5.0');
       actions(updates, button(system.update === 'current' ? 'Проверить снова' : 'Проверить обновления', () => { system.update = 'available'; redraw(); }));
     }
   }

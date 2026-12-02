@@ -217,9 +217,10 @@ enum Step {
     Invalid(Value),
     SendFile { id: Value, arguments: Value },
     AskUser { id: Value, arguments: Value },
+    Repository { id: Value, arguments: Value },
 }
 
-fn dispatch(message: &Value, tools: Tools) -> Step {
+fn dispatch(message: &Value, tools: Tools, repositories: bool) -> Step {
     let Some(object) = message.as_object() else {
         return Step::Invalid(rpc_error(&Value::Null, INVALID_REQUEST, "Invalid request"));
     };
@@ -245,9 +246,15 @@ fn dispatch(message: &Value, tools: Tools) -> Step {
             ))
         }
         "ping" => Step::Reply(rpc_result(&id, &json!({}))),
-        "tools/list" => Step::Reply(rpc_result(&id, &json!({"tools": tool_schemas(tools)}))),
+        "tools/list" => {
+            Step::Reply(rpc_result(&id, &json!({"tools": tool_schemas(tools, repositories)})))
+        }
         "tools/call" => match message.pointer("/params/name").and_then(Value::as_str) {
             Some(SEND_FILE) => Step::SendFile {
+                id,
+                arguments: message.pointer("/params/arguments").cloned().unwrap_or(Value::Null),
+            },
+            Some(crate::repositories::NAME) if repositories => Step::Repository {
                 id,
                 arguments: message.pointer("/params/arguments").cloned().unwrap_or(Value::Null),
             },
@@ -310,12 +317,16 @@ async fn respond(request: Request<Incoming>, state: &State) -> Response<Full<Byt
             &rpc_error(&Value::Null, PARSE_ERROR, "Parse error"),
         );
     };
-    match dispatch(&message, state.tools) {
+    match dispatch(&message, state.tools, state.channel.repository_tool().is_some()) {
         Step::Reply(reply) => json_response(StatusCode::OK, &reply),
         Step::Accepted => empty(StatusCode::ACCEPTED),
         Step::Invalid(reply) => json_response(StatusCode::BAD_REQUEST, &reply),
         Step::SendFile { id, arguments } => {
             let result = deliver_file(&arguments, state.channel.as_ref()).await;
+            json_response(StatusCode::OK, &rpc_result(&id, &tool_result(result)))
+        }
+        Step::Repository { id, arguments } => {
+            let result = crate::repositories::call(state.channel.as_ref(), &arguments).await;
             json_response(StatusCode::OK, &rpc_result(&id, &tool_result(result)))
         }
         Step::AskUser { id, arguments } => {
@@ -325,9 +336,9 @@ async fn respond(request: Request<Incoming>, state: &State) -> Response<Full<Byt
     }
 }
 
-fn tool_schemas(tools: Tools) -> Vec<Value> {
+fn tool_schemas(tools: Tools, repositories: bool) -> Vec<Value> {
     let file = json!({"name": SEND_FILE, "description": SEND_FILE_DESCRIPTION, "inputSchema": send_file_schema()});
-    match tools {
+    let mut schemas = match tools {
         Tools::Files => vec![file],
         Tools::FilesAndQuestions => vec![
             file,
@@ -335,7 +346,11 @@ fn tool_schemas(tools: Tools) -> Vec<Value> {
                 "name": ASK_USER, "description": ASK_USER_DESCRIPTION, "inputSchema": ask_user_schema(),
             }),
         ],
+    };
+    if repositories {
+        schemas.push(crate::repositories::definition());
     }
+    schemas
 }
 
 async fn ask_user(arguments: &Value, channel: &dyn UserChannel) -> ToolResult {
@@ -523,14 +538,14 @@ mod tests {
     #[case::send_file(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "send_file", "arguments": {"path": "a.txt"}}}), Step::SendFile { id: json!(5), arguments: json!({"path": "a.txt"}) })]
     #[case::not_an_object(json!([1]), Step::Invalid(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Invalid request"}})))]
     fn messages_are_dispatched(#[case] message: Value, #[case] expected: Step) {
-        assert_eq!(dispatch(&message, Tools::Files), expected);
+        assert_eq!(dispatch(&message, Tools::Files, false), expected);
     }
 
     #[test]
     fn initialize_echoes_the_protocol_and_names_the_server() {
         let message = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                              "params": {"protocolVersion": "2025-03-26", "capabilities": {}}});
-        let Step::Reply(reply) = dispatch(&message, Tools::Files) else {
+        let Step::Reply(reply) = dispatch(&message, Tools::Files, false) else {
             panic!("expected a reply")
         };
         assert_eq!(
@@ -545,9 +560,11 @@ mod tests {
 
     #[test]
     fn tools_list_offers_only_send_file() {
-        let Step::Reply(reply) =
-            dispatch(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), Tools::Files)
-        else {
+        let Step::Reply(reply) = dispatch(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            Tools::Files,
+            false,
+        ) else {
             panic!("expected a reply")
         };
         assert_eq!(reply.pointer("/result/tools/0/name"), Some(&json!("send_file")));

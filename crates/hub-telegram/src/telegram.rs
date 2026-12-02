@@ -648,6 +648,7 @@ impl Messenger for TelegramMessenger {
                 ));
             }
             let request = match target {
+                Target::Chat(chat) => self.bot.send_message(tg::ChatId(chat.0), text),
                 Target::Topic(key) => {
                     let request = self
                         .bot

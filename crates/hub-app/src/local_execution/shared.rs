@@ -6,7 +6,11 @@ use std::{
 use uuid::Uuid;
 
 /// Shared admission and routing for the two local execution slots.
-pub struct SharedRuntime(Mutex<Option<Vec<Runtime>>>);
+pub struct SharedRuntime {
+    start_errors: tokio::sync::watch::Receiver<Vec<super::StartError>>,
+    lanes: Mutex<Option<Vec<Runtime>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
 impl SharedRuntime {
     pub(crate) fn activities(&self) -> std::collections::HashMap<Uuid, super::Activity> {
         self.access(|lanes| {
@@ -23,17 +27,28 @@ impl SharedRuntime {
 
     #[must_use]
     pub fn new(runtime: Runtime) -> Self {
-        let second =
+        Self::with_slots(runtime, Arc::new(tokio::sync::Semaphore::new(2)))
+    }
+    pub(crate) fn with_slots(runtime: Runtime, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        let mut second =
             Runtime::new(runtime.service.clone(), runtime.executor.clone(), runtime.git.clone());
-        Self(Mutex::new(Some(vec![runtime, second])))
+        second.start_errors = runtime.start_errors.clone();
+        Self {
+            start_errors: runtime.start_errors.subscribe(),
+            lanes: Mutex::new(Some(vec![runtime, second])),
+            slots,
+        }
+    }
+    pub(crate) fn start_errors(&self) -> Vec<super::StartError> {
+        self.start_errors.borrow().clone()
     }
     fn access<T>(&self, operation: impl FnOnce(&mut [Runtime]) -> T) -> Result<T, String> {
         let mut guard =
-            self.0.lock().map_err(|_| "Исполнитель недоступен; перезапустите приложение")?;
+            self.lanes.lock().map_err(|_| "Исполнитель недоступен; перезапустите приложение")?;
         Ok(operation(guard.as_mut().ok_or("Приложение завершает работу")?))
     }
     pub async fn shutdown(&self) {
-        let runtimes = self.0.lock().ok().and_then(|mut guard| guard.take());
+        let runtimes = self.lanes.lock().ok().and_then(|mut guard| guard.take());
         if let Some(runtimes) = runtimes {
             futures::future::join_all(
                 runtimes.into_iter().map(|mut r| async move { r.shutdown().await }),
@@ -53,12 +68,12 @@ impl Control for SharedRuntime {
     fn busy(&self) -> bool {
         self.access(|r| r.iter().any(Runtime::busy)).unwrap_or(true)
     }
-    fn capacity(&self, project: &Path, id: u64, isolated: bool) -> bool {
+    fn capacity_for(&self, workspace: &hub_telegram::execution::Workspace) -> bool {
         self.access(|lanes| {
             let occupied = occupied(lanes);
-            occupied.len() < lanes.len()
-                && hub_telegram::execution::Workspace::for_task(project, id, isolated)
-                    .can_start(&occupied)
+            self.slots.available_permits() > 0
+                && occupied.len() < lanes.len()
+                && workspace.can_start(&occupied)
         })
         .unwrap_or(false)
     }
@@ -83,11 +98,16 @@ impl Control for SharedRuntime {
     ) -> Result<(), String> {
         self.access(|lanes| {
             let occupied = occupied(lanes);
+            let permit = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| hub_core::tasks::queue::CAPACITY_FULL)?;
             lanes
                 .iter_mut()
                 .find(|r| !r.busy())
                 .ok_or(hub_core::tasks::queue::CAPACITY_FULL)?
-                .dispatch_with_occupied(project, request, settings, &occupied)
+                .dispatch_with_occupied(project, request, settings, &occupied, Some(permit))
         })?
     }
     fn stop(&self, token: Uuid) -> Result<(), String> {

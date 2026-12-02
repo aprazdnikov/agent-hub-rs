@@ -422,7 +422,7 @@ fn project_menu(
 fn workspace_row(
     ui: &mut egui::Ui,
     row: &TaskRow,
-    state: &str,
+    subtitle: &str,
     selected: bool,
     priority: u8,
 ) -> egui::Response {
@@ -433,12 +433,10 @@ fn workspace_row(
         3 => kylig_icons::LIST_CHECKS,
         _ => kylig_icons::CLOCK,
     };
-    let agent = hub_core::domain::BackendKind::parse(&row.backend)
-        .map_or(row.backend.as_str(), |kind| crate::gui::look::agent_title(kind));
     kylig_ui::ListItem::new(&row.title)
         .id_salt((&row.project, row.id))
         .icon(glyph)
-        .subtitle(format!("{agent} · {state}"))
+        .subtitle(egui::RichText::new(subtitle).small())
         .selected(selected)
         .clickable(true)
         .options(kylig_ui::ListItemOptions {
@@ -449,18 +447,15 @@ fn workspace_row(
         })
         .show(ui)
         .response
-        .on_hover_text(format!("{} · #{}\n{state}", row.project.display(), row.id))
 }
 
-fn active_row(
+fn classic_row(
     ui: &mut egui::Ui,
     project: &str,
     row: &TaskRow,
-    state: &str,
+    subtitle: &str,
     selected: bool,
 ) -> egui::Response {
-    let agent = hub_core::domain::BackendKind::parse(&row.backend)
-        .map_or(row.backend.as_str(), |kind| crate::gui::look::agent_title(kind));
     ui.scope_builder(
         egui::UiBuilder::new().id_salt((&row.project, row.id)).sense(egui::Sense::click()),
         |ui| {
@@ -482,13 +477,42 @@ fn active_row(
                             .selectable(false)
                             .truncate(),
                     );
-                    let detail = egui::RichText::new(format!("{agent} · {state}")).small().weak();
+                    let detail = egui::RichText::new(subtitle).small().weak();
                     ui.add(egui::Label::new(detail).selectable(false).truncate());
                 });
         },
     )
     .response
-    .on_hover_text(format!("{} · #{}\n{state}", row.project.display(), row.id))
+}
+
+fn active_row(
+    ui: &mut egui::Ui,
+    project: &str,
+    row: &TaskRow,
+    state: &str,
+    selected: bool,
+    priority: u8,
+    workspace: bool,
+) -> egui::Response {
+    let agent = hub_core::domain::BackendKind::parse(&row.backend)
+        .map_or(row.backend.as_str(), |kind| crate::gui::look::agent_title(kind));
+    let caption = if state == "Агент выполняет задачу" {
+        "Выполняется"
+    } else {
+        state
+    };
+    let subtitle = format!("{caption} · {agent}");
+    let response = if workspace {
+        workspace_row(ui, row, &subtitle, selected, priority)
+    } else {
+        classic_row(ui, project, row, &subtitle, selected)
+    };
+    response.on_hover_text(format!(
+        "{}\n{agent} · {state}\n{} · #{}",
+        row.title,
+        row.project.display(),
+        row.id
+    ))
 }
 
 impl State {
@@ -733,38 +757,60 @@ impl State {
             rows.sort_by(|a, b| (a.0, a.1, a.2.id).cmp(&(b.0, b.1, b.2.id)));
         }
         let mut intent = None;
-        egui::CollapsingHeader::new(format!("В работе · {}", rows.len()))
-            .id_salt("active-tasks")
-            .default_open(true)
+        let visuals = ui.visuals();
+        let fill = if workspace {
+            visuals.panel_fill.lerp_to_gamma(visuals.selection.bg_fill, 0.18)
+        } else {
+            visuals.panel_fill
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(visuals.widgets.noninteractive.bg_stroke)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("active-list")
-                    .max_height((ui.available_height() * 0.32).max(56.0))
-                    .show(ui, |ui| {
-                        let mut previous = None;
-                        for (priority, project, row, state, tab) in rows {
-                            if workspace && previous != Some(&row.project) {
-                                ui.horizontal(|ui| {
-                                    workspace_design::project_mark(ui, &row.project);
-                                    ui.strong(project)
+                ui.set_width(ui.available_width());
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(format!("В работе · {}", rows.len())).strong(),
+                )
+                .id_salt("active-tasks")
+                .default_open(true)
+                .show_unindented(ui, |ui| {
+                    let available = theme::remaining_height(ui);
+                    // Leave room for the filters and at least one project row in short windows.
+                    let height = (available * 0.32).min(available - 145.0).clamp(34.0, 192.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("active-list")
+                        .max_height(height)
+                        .min_scrolled_height(height.min(40.0))
+                        .show(ui, |ui| {
+                            let mut previous = None;
+                            for (priority, project, row, state, tab) in rows {
+                                if workspace && previous != Some(&row.project) {
+                                    ui.horizontal(|ui| {
+                                        workspace_design::project_mark(ui, &row.project);
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(project).strong())
+                                                .truncate(),
+                                        )
                                         .on_hover_text(row.project.display().to_string());
-                                });
-                                previous = Some(&row.project);
+                                    });
+                                    previous = Some(&row.project);
+                                }
+                                let selected = current.in_tasks
+                                    && current.project == Some(row.project.as_path())
+                                    && current.focused == Some(row.id);
+                                let response = active_row(
+                                    ui, project, row, state, selected, priority, workspace,
+                                );
+                                if response.clicked() {
+                                    intent = Some(Intent::Active(row.project.clone(), row.id, tab));
+                                }
                             }
-                            let selected = current.in_tasks
-                                && current.project == Some(row.project.as_path())
-                                && current.focused == Some(row.id);
-                            let response = if workspace {
-                                workspace_row(ui, row, state, selected, priority)
-                            } else {
-                                active_row(ui, project, row, state, selected)
-                            };
-                            if response.clicked() {
-                                intent = Some(Intent::Active(row.project.clone(), row.id, tab));
-                            }
-                        }
-                    });
+                        });
+                });
             });
+        ui.add_space(6.0);
         intent
     }
 
@@ -776,19 +822,20 @@ impl State {
     ) -> Option<Intent> {
         let workspace = theme::workspace_design(ui.ctx());
         let show_active = !self.archive && self.query.trim().is_empty();
-        let mut intent =
-            if workspace && show_active { self.active_tasks(ui, snapshot, current) } else { None };
+        let mut intent = if show_active { self.active_tasks(ui, snapshot, current) } else { None };
         ui.horizontal(|ui| {
             if workspace {
                 ui.add(
                     kylig_icons::Icon::new(kylig_icons::FOLDERS)
-                        .size(19.0)
-                        .color(ui.visuals().hyperlink_color),
+                        .size(16.0)
+                        .color(ui.visuals().weak_text_color()),
                 );
             }
-            ui.heading("Проекты");
+            ui.label(egui::RichText::new("Проекты").size(15.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(kylig_ui::IconButton::new(kylig_icons::PLUS, "Новая задача")).clicked()
+                if ui
+                    .add(IconButton::new(kylig_icons::PLUS, "Новая задача").size(MENU_SIZE))
+                    .clicked()
                 {
                     let project = current
                         .project
@@ -800,7 +847,8 @@ impl State {
                     && ui
                         .add_enabled(
                             self.picker.is_none(),
-                            kylig_ui::IconButton::new(kylig_icons::FOLDER_OPEN, "Открыть папку…"),
+                            IconButton::new(kylig_icons::FOLDER_OPEN, "Открыть папку…")
+                                .size(MENU_SIZE),
                         )
                         .clicked()
                 {
@@ -820,7 +868,7 @@ impl State {
         });
         kylig_ui::SearchField::new(&mut self.query)
             .id_salt("tree-search")
-            .placeholder("Найти задачу или проект")
+            .placeholder("Задача или проект")
             .width(ui.available_width())
             .show(ui)
             .response
@@ -842,13 +890,6 @@ impl State {
                 .clicked()
         {
             self.pick(ui.ctx());
-        }
-        if !workspace
-            && !self.archive
-            && self.query.trim().is_empty()
-            && let Some(open) = self.active_tasks(ui, snapshot, current)
-        {
-            intent = Some(open);
         }
         intent.or_else(|| self.tree(ui, snapshot, current))
     }
@@ -1080,22 +1121,7 @@ impl TasksView {
             let mut action = None;
             theme::workspace_panes(ui, "task-panes", |ui, sidebar| {
                 if sidebar {
-                    if theme::workspace_design(ui.ctx()) {
-                        let fill = ui
-                            .visuals()
-                            .panel_fill
-                            .lerp_to_gamma(ui.visuals().selection.bg_fill, 0.34);
-                        ui.painter().rect_filled(
-                            ui.max_rect().intersect(ui.clip_rect()),
-                            8.0,
-                            fill,
-                        );
-                        egui::Frame::new().inner_margin(8).show(ui, |ui| {
-                            action = self.project_navigation(ui, snapshot);
-                        });
-                    } else {
-                        action = self.project_navigation(ui, snapshot);
-                    }
+                    action = self.project_navigation(ui, snapshot);
                 } else {
                     body(self, ui);
                 }
@@ -1294,6 +1320,113 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(egui::Theme::Light, 195.0)]
+    #[case(egui::Theme::Dark, 246.0)]
+    fn busy_sidebar_keeps_search_and_tree_in_view_when_collapsed_or_scrolled(
+        #[case] theme: egui::Theme,
+        #[case] width: f32,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let path = checked_project(project.path(), None).unwrap();
+        let mut book = TaskBook::default();
+        for n in 1..=16 {
+            book.create(path.clone(), "codex", &format!("Запуск {n}"), "Проверка").unwrap();
+        }
+        let snapshot = Snapshot {
+            task_index: Ok(book
+                .tasks()
+                .iter()
+                .map(|task| TaskRow {
+                    progress: Some(TaskProgress::Running),
+                    ..TaskRow::from(task)
+                })
+                .collect()),
+            ..Default::default()
+        };
+        let mut sidebar = State::default();
+        sidebar.catalog.projects.insert(path, "Atlas".into());
+        let current = Current { project: None, focused: None, loaded: None, in_tasks: false };
+        let ctx = egui::Context::default();
+        crate::gui::configure_theme(&ctx);
+        theme::set_design(&ctx, theme::Design::Kylig);
+        ctx.set_theme(theme);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let size = egui::vec2(width, 296.0);
+        let mut frame = |events: Vec<_>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    sidebar.contents(ui, &snapshot, current);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let bounds = |out: &egui::FullOutput, label: &str| {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let rect = t.visual_bounding_rect();
+                        s.clip_rect.contains(rect.center()).then_some(rect)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        frame(vec![]);
+        let before = frame(vec![]);
+        let heading = bounds(&before, "Проекты")[0];
+        let search = bounds(&before, "Задача или проект")[0];
+        let project = bounds(&before, "Atlas").pop().unwrap(); // Last occurrence is in the tree.
+        assert!(heading.height() <= 16.0 && heading.bottom() < search.top());
+        assert!(search.bottom() < project.top() && project.bottom() < size.y);
+        assert!(bounds(&before, kylig_icons::PLUS)[0].right() <= size.x);
+
+        let pointer = bounds(&before, "Запуск 1")[0].center();
+        frame(vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -180.0),
+                source: egui::MouseWheelSource::Unknown,
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..15 {
+            frame(vec![]);
+        }
+        let scrolled = frame(vec![]);
+        assert_eq!(bounds(&scrolled, "Задача или проект"), vec![search]);
+        assert!(
+            bounds(&scrolled, "Запуск 1").iter().all(|r| r.top() > search.bottom()),
+            "the top list can scroll independently of the tree"
+        );
+
+        let toggle = bounds(&scrolled, "В работе · 16")[0].center();
+        frame(vec![egui::Event::PointerMoved(toggle)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: toggle,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let collapsed = frame(vec![]);
+        assert!(bounds(&collapsed, "Проекты")[0].top() < heading.top() - 24.0);
+        assert!(
+            bounds(&collapsed, "Atlas")[0].top()
+                > bounds(&collapsed, "Задача или проект")[0].bottom()
+        );
+    }
+
+    #[rstest::rstest]
     #[case(theme::Design::Classic, "Orbit · Вторая задача")]
     #[case(theme::Design::Kylig, "Вторая задача")]
     fn active_list_opens_another_projects_result_and_shortcut_returns_to_chat(
@@ -1397,7 +1530,7 @@ mod tests {
         screen.view.navigate(&atlas, None, Tab::Chat);
         screen.view.set_scope(Some((None, atlas.clone(), BackendKind::Codex)));
         screen.view.refreshed = Some(Instant::now());
-        screen.click("Найти задачу или проект", 0);
+        screen.click("Задача или проект", 0);
         screen.draw(vec![egui::Event::Text("СОБРАТЬ".into())]);
         screen.click("Первая", 0);
         assert_eq!(screen.last, Some(SidebarAction::Tasks));

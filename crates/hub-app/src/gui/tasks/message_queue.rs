@@ -174,8 +174,11 @@ impl TasksView {
         else {
             return;
         };
-        ui.add(
-            egui::TextEdit::multiline(&mut edit.body).desired_rows(2).desired_width(f32::INFINITY),
+        let editor = ui.add(
+            egui::TextEdit::multiline(&mut edit.body)
+                .id_salt(("queue-editor", task.id, edit.index))
+                .desired_rows(2)
+                .desired_width(f32::INFINITY),
         );
         for file in &edit.files {
             ui.small(file.name());
@@ -184,18 +187,20 @@ impl TasksView {
         if !current {
             ui.small("Очередь изменилась. Выберите сообщение заново.");
         }
-        let text = chat_files::compose(&edit.body, &edit.files);
         let index = edit.index;
-        let (save, cancel) = ui
-            .horizontal(|ui| {
-                (
-                    ui.add_enabled(
+        let (text, save, cancel) = ui
+            .horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(current, |ui| {
+                    crate::gui::emoji::picker(ui, editor.id, &mut edit.body)
+                });
+                let text = chat_files::compose(&edit.body, &edit.files);
+                let save = ui
+                    .add_enabled(
                         current && !text.trim().is_empty() && text.len() <= 16384,
                         egui::Button::new("Сохранить сообщение"),
                     )
-                    .clicked(),
-                    ui.button("Отмена").clicked(),
-                )
+                    .clicked();
+                (text, save, ui.button("Отмена").clicked())
             })
             .inner;
         if save {

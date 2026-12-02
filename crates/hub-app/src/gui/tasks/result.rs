@@ -562,7 +562,7 @@ impl View {
                                 self.note.clear();
                             }
                             if self.anchor.as_ref() == Some(&anchor) {
-                                ui.add(
+                                let editor = ui.add(
                                     kylig_ui::TextArea::new(&mut self.note)
                                         .id_salt("annotation")
                                         .label(format!("Замечание к строке {number}"))
@@ -570,6 +570,14 @@ impl View {
                                         .rows(2)
                                         .width(width),
                                 );
+                                ui.add_enabled_ui(editable, |ui| {
+                                    crate::gui::emoji::picker_limited(
+                                        ui,
+                                        editor.id,
+                                        &mut self.note,
+                                        2048,
+                                    )
+                                });
                                 let draft = annotate(next, &anchor, &self.note);
                                 if ui
                                     .add_enabled(
@@ -987,22 +995,37 @@ fn git_path(text: &str) -> &str {
 }
 
 fn patch_files(patch: &str) -> Vec<PatchFile<'_>> {
+    #[derive(PartialEq, Eq)]
+    enum Part {
+        Outside,
+        Header,
+        Hunk,
+        FileList,
+    }
     let mut files: Vec<PatchFile<'_>> = Vec::new();
-    let mut list = false;
-    let mut header = false;
+    let mut part = Part::Outside;
     let mut offset = 0;
     for raw in patch.split_inclusive('\n') {
         let start = offset;
         offset += raw.len();
         let line = raw.trim_end_matches('\n');
-        if matches!(
+        if line.starts_with(crate::task_diff::REPOSITORY_HEADER) {
+            part = Part::Outside;
+        } else if matches!(
             line,
             crate::task_diff::NEW_FILES
                 | crate::task_diff::FORMER_FILES
                 | "Новые файлы (содержимое не включено):"
         ) {
-            list = true;
-        } else if list {
+            part = Part::FileList;
+        } else if let Some(paths) = line.strip_prefix("diff --git ") {
+            let name = paths
+                .split_once(" b/")
+                .or_else(|| paths.split_once(" \"b/"))
+                .map_or(paths, |(_, new)| new.trim_end_matches('"'));
+            files.push(PatchFile { name, span: start..offset });
+            part = Part::Header;
+        } else if part == Part::FileList {
             if !line.is_empty()
                 && line != crate::task_diff::TRUNCATED
                 && !line.starts_with("Список неотслеживаемых файлов неполон.")
@@ -1012,19 +1035,14 @@ fn patch_files(patch: &str) -> Vec<PatchFile<'_>> {
                     span: start..offset,
                 });
             }
-        } else if let Some(paths) = line.strip_prefix("diff --git ") {
-            let name = paths
-                .split_once(" b/")
-                .or_else(|| paths.split_once(" \"b/"))
-                .map_or(paths, |(_, new)| new.trim_end_matches('"'));
-            files.push(PatchFile { name, span: start..offset });
-            header = true;
-        } else if let Some(file) = files.last_mut() {
+        } else if matches!(part, Part::Header | Part::Hunk)
+            && let Some(file) = files.last_mut()
+        {
             file.span.end = offset;
             if line.starts_with("@@ ") {
-                header = false;
+                part = Part::Hunk;
             }
-            if header {
+            if part == Part::Header {
                 if let Some(path) = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ "))
                 {
                     if path != "/dev/null" {
@@ -1121,6 +1139,20 @@ mod tests {
                 && !removed.contains("rename")
                 && !removed.contains(crate::task_diff::NEW_FILES)
         );
+    }
+
+    #[test]
+    fn file_navigation_keeps_collection_diff_sections_separate() {
+        let patch = format!(
+            "Репозиторий: back\n{}\n  back/new.rs\n\nРепозиторий: front\nИзменения запуска\ndiff --git a/front/app.ts b/front/app.ts\n@@ -1 +1 @@\n-old\n+new\nРепозиторий: docs\nНет изменений.\n",
+            crate::task_diff::NEW_FILES,
+        );
+        let files = patch_files(&patch);
+        assert_eq!(
+            files.iter().map(|file| file.name).collect::<Vec<_>>(),
+            ["back/new.rs", "front/app.ts"]
+        );
+        assert!(files.iter().all(|file| !patch[file.span.clone()].contains(crate::task_diff::REPOSITORY_HEADER)));
     }
 
     #[test]

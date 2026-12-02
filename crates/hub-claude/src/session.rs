@@ -360,8 +360,15 @@ async fn answer(request: ControlRequest, channel: &dyn UserChannel) -> Result<Va
             })
         }
         ControlRequest::McpMessage { server_name, message } => {
-            let reply = match mcp::handle(&server_name, &message) {
+            let reply = match mcp::handle_scoped(
+                &server_name,
+                &message,
+                channel.repository_tool().is_some(),
+            ) {
                 McpStep::Reply(reply) => reply,
+                McpStep::Repository { id, arguments } => {
+                    mcp::tool_reply(id, hub_agent::repositories::call(channel, &arguments).await)
+                }
                 McpStep::SendFile { id, file } => {
                     let path = file.path.clone();
                     mcp::send_file_reply(id, &path, channel.send_file(file).await)

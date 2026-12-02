@@ -19,18 +19,22 @@ pub enum Section {
     Projects,
     Actions,
     Speech,
+    Plugins,
+    Bots,
     Application,
     Diagnostics,
 }
 
 impl Section {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Telegram,
         Self::Workspace,
         Self::Agents,
         Self::Projects,
         Self::Actions,
         Self::Speech,
+        Self::Plugins,
+        Self::Bots,
         Self::Application,
         Self::Diagnostics,
     ];
@@ -39,8 +43,8 @@ impl Section {
         match self {
             Self::Telegram => kylig_icons::PAPER_PLANE_TILT,
             Self::Workspace => kylig_icons::FOLDERS,
-            Self::Agents => kylig_icons::ROBOT,
-            Self::Projects => kylig_icons::STACK,
+            Self::Agents | Self::Bots => kylig_icons::ROBOT,
+            Self::Projects | Self::Plugins => kylig_icons::STACK,
             Self::Actions => kylig_icons::TERMINAL_WINDOW,
             Self::Speech => kylig_icons::MICROPHONE,
             Self::Application => kylig_icons::SLIDERS_HORIZONTAL,
@@ -56,6 +60,8 @@ impl Section {
             Self::Projects => "Проекты",
             Self::Actions => "Действия",
             Self::Speech => "Голосовые сообщения",
+            Self::Plugins => "Плагины",
+            Self::Bots => "Боты",
             Self::Application => "Запуск и обновления",
             Self::Diagnostics => "Диагностика",
         }
@@ -69,6 +75,8 @@ impl Section {
             Self::Projects => "Каталоги, агенты, команды и проверки ресурсов проектов.",
             Self::Actions => "Именованные команды для запуска через /actions в Telegram.",
             Self::Speech => "Распознавание аудио в голосовых задачах.",
+            Self::Plugins => "Установленные инструменты, их возможности и справка для авторов.",
+            Self::Bots => "Специалисты, их поручения, расписания и подключения к инструментам.",
             Self::Application => "Оформление, запуск при входе и обновления приложения.",
             Self::Diagnostics => "Подключения, доступность агентов и журнал приложения.",
         }
@@ -284,8 +292,14 @@ pub fn sidebar(ui: &mut egui::Ui, section: &mut Section, errors: &[FieldError]) 
         }))
     };
     let sections = [
-        group("Подключения", &[Section::Telegram, Section::Workspace, Section::Agents]),
-        group("Рабочие процессы", &[Section::Projects, Section::Actions, Section::Speech]),
+        group(
+            "Подключения",
+            &[Section::Telegram, Section::Workspace, Section::Agents, Section::Plugins],
+        ),
+        group(
+            "Рабочие процессы",
+            &[Section::Projects, Section::Actions, Section::Speech, Section::Bots],
+        ),
         group("Приложение", &[Section::Application, Section::Diagnostics]),
     ];
     SourceList::new(section, &sections).id_salt("settings-navigation").show(ui);

@@ -21,7 +21,7 @@ pub enum Route {
 
 #[must_use]
 pub fn route(tool: &str, input: &Value) -> Route {
-    if tool == SEND_FILE_TOOL {
+    if matches!(tool, SEND_FILE_TOOL | "mcp__agent-hub__task_repositories") {
         // Only reaches the user's own chat, which already sees everything the agent prints.
         return Route::Allow;
     }

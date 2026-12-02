@@ -6,6 +6,7 @@ pub mod activity;
 pub mod git;
 pub mod messages;
 pub mod queue;
+pub mod repository;
 pub mod workflow;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -253,6 +254,10 @@ pub struct Task {
     pub revision: u64,
     pub project: PathBuf,
     pub backend: String,
+    /// Path from the parent project to the repository selected for isolated work.
+    pub repository: Option<PathBuf>,
+    /// The agent can attach multiple child repositories to its isolated workspace.
+    pub agent_worktrees: bool,
     /// A transfer requested during an attempt takes effect when that attempt ends.
     pub next_backend: Option<String>,
     pub options: OptionsDraft,
@@ -278,6 +283,8 @@ impl Serialize for Task {
         let mut fields = serializer.serialize_struct(
             "Task",
             7 + usize::from(!self.options.is_empty())
+                + usize::from(self.repository.is_some())
+                + usize::from(self.agent_worktrees)
                 + usize::from(self.next_backend.is_some())
                 + usize::from(explicit_status)
                 + usize::from(self.archived)
@@ -291,6 +298,12 @@ impl Serialize for Task {
         fields.serialize_field("id", &self.id)?;
         fields.serialize_field("revision", &self.revision)?;
         fields.serialize_field("project", &self.project)?;
+        if let Some(repository) = &self.repository {
+            fields.serialize_field("repository", repository)?;
+        }
+        if self.agent_worktrees {
+            fields.serialize_field("agent_worktrees", &true)?;
+        }
         fields.serialize_field("backend", &self.backend)?;
         if !self.options.is_empty() {
             fields.serialize_field("options", &self.options)?;
@@ -335,6 +348,10 @@ struct StoredTask {
     id: u64,
     revision: u64,
     project: PathBuf,
+    #[serde(default)]
+    repository: Option<PathBuf>,
+    #[serde(default)]
+    agent_worktrees: bool,
     backend: String,
     #[serde(default, deserialize_with = "explicit_backend")]
     next_backend: Option<String>,
@@ -376,6 +393,8 @@ impl From<StoredTask> for Task {
             id: raw.id,
             revision: raw.revision,
             project: raw.project,
+            repository: raw.repository,
+            agent_worktrees: raw.agent_worktrees,
             backend: raw.backend.to_ascii_lowercase(),
             next_backend: raw.next_backend,
             options: raw.options,
@@ -669,6 +688,7 @@ impl TaskBook {
             entry.rules.validate()?;
         }
         for task in &self.tasks {
+            task.validate_repository()?;
             let backend = BackendKind::parse(&task.backend).ok_or("Неизвестный агент задачи")?;
             let next = task.next_backend.as_deref().and_then(BackendKind::parse).unwrap_or(backend);
             Options::parse(next, &task.options)?;
@@ -780,6 +800,8 @@ impl TaskBook {
             id,
             revision: 1,
             project,
+            repository: None,
+            agent_worktrees: false,
             backend: backend.to_ascii_lowercase(),
             next_backend: None,
             options: OptionsDraft::default(),
@@ -960,14 +982,7 @@ impl TaskBook {
         roles: &AgentRoles,
     ) -> Result<u32, String> {
         let project_rules = self.rules(&self.get(id)?.project);
-        if let Some(policy) = &project_rules.git {
-            let prepared = self.get(id)?.git.as_ref().is_some_and(|git| {
-                git.state == git::PreparationState::Ready && git.policy == *policy
-            });
-            if !prepared {
-                return Err("Сначала подготовьте Git по текущим правилам проекта.".into());
-            }
-        }
+        self.get(id)?.require_git_preparation(project_rules.git.as_ref())?;
         self.check_capacity(id, &self.get(id)?.execution_dir())?;
         let task = self.get_mut(id)?;
         if task.revision != revision {

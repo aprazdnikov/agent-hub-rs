@@ -17,7 +17,7 @@ pub(super) struct Workflow<'a> {
     pub preset: &'a WorkflowPreset,
     pub original: &'a Prompt,
     pub session: &'a TopicSession,
-    pub baseline: Option<&'a crate::task_diff::Baseline>,
+    pub baseline: &'a crate::task_diff::TaskBaseline,
 }
 
 impl Worker {
@@ -56,7 +56,7 @@ impl Worker {
                 return Ok(RunState::Interrupted);
             }
             if passed {
-                let diff = crate::task_diff::capture(cwd, flow.baseline).await;
+                let diff = crate::task_diff::capture_for_task(cwd, flow.baseline).await;
                 let implementation = self.service.access(Access::Internal, |book, _| {
                     book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))?;
                     Ok(book

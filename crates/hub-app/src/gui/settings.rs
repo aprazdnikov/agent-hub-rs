@@ -31,6 +31,8 @@ use crate::gui::look::{add_user, telegram_changed, use_chat};
 use crate::supervisor::{Command, Snapshot};
 
 pub(super) enum SystemPage {
+    Plugins,
+    Bots,
     Diagnostics { unsaved: bool },
     Updates,
 }
@@ -185,7 +187,6 @@ pub(in crate::gui) fn runtime_options(
     draft: &mut OptionsDraft,
 ) {
     use hub_core::options::Mode;
-    use hub_core::settings::ReasoningEffort;
     let label = match backend {
         BackendKind::Pi => "Уровень размышлений",
         BackendKind::Codex => "Песочница / одобрения",
@@ -197,6 +198,29 @@ pub(in crate::gui) fn runtime_options(
     if backend == BackendKind::Pi {
         pi_permissions(ui, draft);
     }
+    reasoning_override(ui, backend, draft);
+}
+
+pub(in crate::gui) fn review_options(
+    ui: &mut egui::Ui,
+    backend: BackendKind,
+    draft: &mut OptionsDraft,
+) {
+    ui.label("Текстовое ревью без исполнения инструментов");
+    if backend == BackendKind::Pi {
+        use hub_core::options::Mode;
+        choose_value(
+            ui,
+            "Уровень размышлений",
+            &mut draft.mode,
+            Mode::all(backend).into_iter().map(Mode::wire),
+        );
+    }
+    reasoning_override(ui, backend, draft);
+}
+
+fn reasoning_override(ui: &mut egui::Ui, backend: BackendKind, draft: &mut OptionsDraft) {
+    use hub_core::settings::ReasoningEffort;
     choose_value(
         ui,
         "Усилие рассуждения",
@@ -383,7 +407,9 @@ impl SettingsForm {
         } else {
             navigation::compact(ui, &mut self.section, &errors);
         }
-        if wide || self.has_unsaved() || self.save_progress != SaveProgress::Idle {
+        if !matches!(self.section, Section::Plugins | Section::Bots)
+            && (wide || self.has_unsaved() || self.save_progress != SaveProgress::Idle)
+        {
             self.save_bar(ui, &errors, sessions, home, snapshot, send);
         }
         if !compact {
@@ -393,6 +419,10 @@ impl SettingsForm {
             if sidebar {
                 navigation::sidebar(ui, &mut self.section, &errors);
             } else {
+                if self.section == Section::Bots {
+                    system_controls(ui, SystemPage::Bots, send);
+                    return;
+                }
                 let width = ui.available_width();
                 egui::ScrollArea::vertical()
                     .id_salt(("settings_content", self.section))
@@ -407,6 +437,10 @@ impl SettingsForm {
                             );
                             ui.weak(self.section.description());
                             ui.add_space(12.0);
+                        }
+                        if self.section == Section::Plugins {
+                            system_controls(ui, SystemPage::Plugins, send);
+                            return;
                         }
                         if self.diagnostics_open() {
                             let page = SystemPage::Diagnostics { unsaved: self.has_unsaved() };
@@ -462,7 +496,7 @@ impl SettingsForm {
             Section::Actions => self.actions(ui, errors),
             Section::Speech => self.speech(ui, errors),
             // These pages render live system controls outside the draft editor.
-            Section::Diagnostics | Section::Application => {}
+            Section::Diagnostics | Section::Application | Section::Plugins | Section::Bots => {}
             Section::Agents => match self.agent_page {
                 AgentPage::General => {
                     theme::card(ui).show(ui, |ui| {

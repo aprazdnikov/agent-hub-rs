@@ -5,6 +5,7 @@ use crate::snapshot::{NameError, SnapshotName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    Reviews,
     Task,
     Memory,
     Actions,
@@ -29,7 +30,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::New,
         Self::Backend,
         Self::Model,
@@ -46,6 +47,7 @@ impl Command {
         Self::Outbox,
         Self::Memory,
         Self::Task,
+        Self::Reviews,
         Self::Save,
         Self::Saves,
         Self::Restore,
@@ -56,6 +58,7 @@ impl Command {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Reviews => "reviews",
             Self::Task => "task",
             Self::Memory => "memory",
             Self::Actions => "actions",
@@ -83,6 +86,7 @@ impl Command {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
+            Self::Reviews => "Поручения ботов и результаты их работы",
             Self::Task => "задачи всех проектов и переход в тему",
             Self::Memory => "Память проекта",
             Self::Actions => "запуск и остановка пользовательских действий",
@@ -118,6 +122,7 @@ impl Command {
             Self::Save => " [имя]",
             Self::Restore => " <имя> [каталог]",
             Self::Help
+            | Self::Reviews
             | Self::Reset
             | Self::Stop
             | Self::Status
@@ -299,7 +304,7 @@ mod tests {
             assert!((1..=256).contains(&command.description().chars().count()));
             assert_eq!(Command::parse(name), Some(command));
         }
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 22);
     }
 
     #[test]
@@ -309,8 +314,8 @@ mod tests {
             names,
             [
                 "new", "backend", "model", "mode", "cwd", "reset", "stop", "status", "limits",
-                "actions", "projects", "doctor", "last", "outbox", "memory", "task", "save",
-                "saves", "restore", "handoff", "help"
+                "actions", "projects", "doctor", "last", "outbox", "memory", "task", "reviews",
+                "save", "saves", "restore", "handoff", "help"
             ]
         );
     }

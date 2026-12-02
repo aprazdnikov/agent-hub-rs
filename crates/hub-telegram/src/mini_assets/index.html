@@ -9,6 +9,10 @@
   <link rel="stylesheet" href="/kylig-icons.css">
   <link rel="stylesheet" href="/app.css">
   <script defer src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <script defer src="/markdown-it.min.js"></script>
+  <script defer src="/markdown.js"></script>
+  <script defer src="/emoji.js"></script>
+  <script defer src="/reviews.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -21,6 +25,10 @@
       <span class="connection" id="connection" role="status" data-state="connecting"><i class="ki ki-circle-notch" aria-hidden="true"></i> Подключение</span>
     </header>
 
+    <nav id="sections" class="sections" aria-label="Раздел панели" hidden>
+      <button id="tasks-tab" type="button" aria-pressed="true"><i class="ki ki-kanban" aria-hidden="true"></i>Задачи</button>
+      <button id="reviews-tab" type="button" aria-pressed="false"><i class="ki ki-robot" aria-hidden="true"></i>Бот</button>
+    </nav>
     <div class="page">
       <div class="toolbar">
         <h1 id="board-title" tabindex="-1">Задачи</h1>
@@ -40,6 +48,15 @@
         <div id="groups"></div>
       </section>
 
+      <section id="reviews" aria-labelledby="reviews-tab" hidden>
+        <div id="review-filters" class="review-filters" aria-label="Фильтр поручений">
+          <button type="button" id="review-queue" aria-pressed="true">Очередь</button>
+          <button type="button" id="review-history" aria-pressed="false">История</button>
+        </div>
+        <div id="review-list"></div>
+        <article id="review-card" aria-labelledby="review-title" hidden></article>
+      </section>
+
       <article id="detail" hidden aria-labelledby="task-title">
         <div class="sheet task-heading">
           <div class="crumb"><span id="project-icon" class="project-icon" aria-hidden="true"></span><span id="project-name"></span></div>
@@ -48,17 +65,19 @@
           <a id="topic" class="topic" rel="noreferrer" hidden><i class="ki ki-chat-circle-dots" aria-hidden="true"></i> Открыть тему в Telegram <i class="ki ki-arrow-square-out" aria-hidden="true"></i></a>
           <details id="prompt-section" hidden>
             <summary><i class="ki ki-caret-right" aria-hidden="true"></i> Постановка задачи</summary>
-            <p id="prompt" class="prose"></p>
+            <div id="prompt" class="markdown"></div>
           </details>
         </div>
 
         <section id="result-section" class="sheet" hidden>
           <h2><i class="ki ki-list-checks" aria-hidden="true"></i> Последний результат</h2>
-          <p id="result" class="prose"></p>
+          <div id="result" class="markdown"></div>
         </section>
 
         <form id="message-form" class="sheet" hidden>
-          <label for="message"><i class="ki ki-pencil-simple" aria-hidden="true"></i> Следующий шаг</label>
+          <div class="field-heading" id="message-heading">
+            <label for="message"><i class="ki ki-pencil-simple" aria-hidden="true"></i> Следующий шаг</label>
+          </div>
           <textarea id="message" rows="3" placeholder="Напишите поручение агенту" required></textarea>
           <p id="draft-note" class="hint" hidden></p>
           <button type="submit" class="primary" id="send"><i class="ki ki-list-plus" aria-hidden="true"></i> Поставить в очередь</button>
@@ -82,5 +101,15 @@
       </article>
     </div>
   </main>
+  <dialog id="emoji-dialog" aria-labelledby="emoji-title">
+    <div class="emoji-content">
+      <div class="field-heading">
+        <h2 id="emoji-title">Выберите эмодзи</h2>
+        <button type="button" class="ghost" id="emoji-close" aria-label="Закрыть палитру" autofocus>×</button>
+      </div>
+      <p class="hint" id="emoji-status" role="status">Загрузка эмодзи…</p>
+      <div id="emoji-options"></div>
+    </div>
+  </dialog>
 </body>
 </html>

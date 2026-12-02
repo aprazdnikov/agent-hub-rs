@@ -222,6 +222,7 @@ struct Polled {
 }
 
 pub struct HubSetup<A> {
+    pub reviews: Option<Arc<dyn crate::review_control::Control>>,
     pub mini_app: watch::Receiver<Option<(std::num::NonZeroU16, crate::mini_http::PanelLinks)>>,
     pub execution: Option<Arc<dyn crate::execution::Control>>,
     pub memory_control: Option<Arc<dyn crate::memory::MemoryControl>>,
@@ -270,6 +271,8 @@ struct Live {
 }
 
 struct Hub<A> {
+    reviews: Option<Arc<dyn crate::review_control::Control>>,
+    review_chat: crate::review_chat::Reviews,
     execution: Option<Arc<dyn crate::execution::Control>>,
     follows: tasks::shared::Followers,
     boards: tasks::board::Boards,
@@ -331,7 +334,9 @@ struct Hub<A> {
 
 #[must_use]
 pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
+    let review_chat = crate::review_chat::Reviews::spawn(&setup);
     let HubSetup {
+        reviews,
         mini_app,
         execution,
         memory_control,
@@ -363,6 +368,8 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
         let _ = tasks.recover();
     }
     let hub = Hub {
+        review_chat,
+        reviews,
         mini_app,
         telegram_identity,
         bot_id,
@@ -486,6 +493,12 @@ impl<A: Agents> Hub<A> {
         {
             return;
         }
+        if pressed.data.starts_with(crate::review_chat::PREFIX) {
+            if self.shutdown.is_none() {
+                self.review_chat.press(pressed);
+            }
+            return;
+        }
         if pressed.data.starts_with(tasks::board::PREFIX) {
             self.board_press(pressed);
             return;
@@ -574,7 +587,7 @@ impl<A: Agents> Hub<A> {
         self.memory.refresh(&self.settings.borrow(), &self.topics);
         match message {
             HubMessage::MiniApp { owner, chat, start_param, op, reply } => {
-                let _ = reply.send(self.mini_app(owner, chat, &start_param, op));
+                self.handle_mini_app(owner, chat, &start_param, op, reply);
             }
             HubMessage::SharedTasks { project, request, reply } => {
                 let _ = reply.send(self.shared_task(&project, request, None));
@@ -671,6 +684,7 @@ impl<A: Agents> Hub<A> {
     }
 
     fn begin_shutdown(&mut self, done: oneshot::Sender<()>) {
+        self.review_chat.shutdown();
         self.follows.stop_delivery();
         if let Some(job) = &self.git_job {
             job.cancel.cancel();
@@ -716,7 +730,9 @@ impl<A: Agents> Hub<A> {
         if self.shutdown.is_some() {
             return;
         }
-        if inbound.key().is_some_and(|key| self.topic_unavailable(key)) {
+        if inbound.key().is_some_and(|key| self.topic_unavailable(key))
+            || self.review_chat.inbound(&inbound, &self.bot)
+        {
             return;
         }
         self.handoffs.refresh(&self.settings.borrow(), &self.topics);
@@ -956,6 +972,7 @@ impl<A: Agents> Hub<A> {
     ) {
         match command {
             Command::Task
+            | Command::Reviews
             | Command::Memory
             | Command::Handoff
             | Command::Last
@@ -2543,6 +2560,7 @@ mod tests {
         }
     }
     struct World {
+        reviews: Option<Arc<dyn crate::review_control::Control>>,
         mini_app: watch::Sender<Option<(std::num::NonZeroU16, crate::mini_http::PanelLinks)>>,
         execution: Option<Arc<dyn crate::execution::Control>>,
         handle: HubHandle,
@@ -2570,6 +2588,7 @@ mod tests {
                 )));
             }
             self.handle = spawn(HubSetup {
+                reviews: self.reviews.clone(),
                 mini_app: self.mini_app.subscribe(),
                 execution: self.execution.clone(),
                 tasks: self.tasks.clone(),
@@ -2651,6 +2670,7 @@ mod tests {
         let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(store.clone())));
         let (mini_app, mini_links) = watch::channel(None);
         let handle = spawn(HubSetup {
+            reviews: None,
             mini_app: mini_links,
             execution: None,
             tasks: tasks.clone(),
@@ -2676,6 +2696,7 @@ mod tests {
             bot: "agent_hub_bot".to_owned(),
         });
         World {
+            reviews: None,
             mini_app,
             execution: None,
             handle,
@@ -5856,6 +5877,42 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
         eventually("one turn", || world.agents.prompts() == ["смотри"]).await;
+    }
+
+    #[tokio::test]
+    async fn review_menu_routes_in_general_and_topics_without_starting_agent_sessions() {
+        let mut world = world(FakeAgents::default());
+        let telegram = Draft {
+            token: "101:test".into(),
+            chat: "-100".into(),
+            users: "1".into(),
+            ..Draft::default()
+        }
+        .telegram_settings()
+        .unwrap();
+        world.settings.send_modify(|current| Arc::make_mut(current).telegram = telegram);
+        world.restart().await;
+        world.send(text(None, 1, "/reviews")).await;
+        world.send(text(Some(7), 2, "/reviews@agent_hub_bot")).await;
+        let unavailable = crate::review_control::Error::Unavailable.to_string();
+        eventually("review menus", || {
+            world.texts().iter().filter(|s| **s == unavailable).count() == 2
+        })
+        .await;
+        let targets = world
+            .messenger
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Send { target, message, .. } if message.text == unavailable => Some(target),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [Target::Reply { chat: KEY.chat, message: MessageId(1) }, Target::Topic(KEY)]
+        );
+        assert!(world.agents.prompts().is_empty());
     }
 
     #[tokio::test]

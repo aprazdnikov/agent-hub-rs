@@ -32,6 +32,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+type WorkspaceKey = (PathBuf, Option<PathBuf>, Option<u64>);
 type Scope = (Option<TopicKey>, PathBuf, BackendKind);
 
 /// The next unsent draft stays in the composer while scheduled turns advance.
@@ -48,11 +49,16 @@ type Reply = oneshot::Receiver<Result<TaskSnapshot, String>>;
 struct Pending {
     scope: Scope,
     effect: Effect,
-    feedback: Option<(&'static str, &'static str)>,
+    feedback: Option<MutationFeedback>,
     reply: Reply,
 }
-fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> {
-    Some(match request {
+struct MutationFeedback {
+    pending: &'static str,
+    confirmed: Option<&'static str>,
+}
+
+fn mutation_feedback(request: &Request) -> Option<MutationFeedback> {
+    let (pending, confirmed) = match request {
         Request::Assign { .. } => {
             ("Назначаем исполнителя…", "Исполнитель следующего шага сохранён.")
         }
@@ -88,9 +94,16 @@ fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> 
         Request::Start { .. }
         | Request::StartChecked { .. }
         | Request::StartRelated { .. }
-        | Request::RunQueued { .. } => ("Передаём поручение агенту…", "Поручение передано агенту."),
+        | Request::RunQueued { .. } => {
+            // The acknowledgement precedes Git preparation and the actual agent run.
+            return Some(MutationFeedback {
+                pending: "Запрашиваем запуск…", confirmed: None
+            });
+        }
         Request::EditPrompt { .. } => ("Сохраняем поручение…", "Поручение сохранено."),
-        Request::SetWorkspace { .. } => {
+        Request::SetWorkspace { .. }
+        | Request::SetRepository { .. }
+        | Request::SetAgentWorktrees { .. } => {
             ("Сохраняем рабочую копию…", "Рабочая копия задачи сохранена.")
         }
         Request::Create { .. } | Request::CreateConfigured { .. } => {
@@ -102,7 +115,22 @@ fn mutation_feedback(request: &Request) -> Option<(&'static str, &'static str)> 
         | Request::Attempt { .. }
         | Request::Get(_)
         | Request::Preview { .. } => return None,
-    })
+    };
+    Some(MutationFeedback { pending, confirmed: Some(confirmed) })
+}
+
+fn error_message(ui: &mut egui::Ui, message: &str) {
+    egui::ScrollArea::vertical()
+        .id_salt("task_error")
+        .min_scrolled_height(0.0)
+        .max_height(54.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(message).color(ui.visuals().error_fg_color))
+                    .wrap()
+                    .selectable(true),
+            );
+        });
 }
 enum Effect {
     List { complete: bool },
@@ -143,9 +171,11 @@ pub struct TasksView {
     local_panel: local::Panel,
     local_block: Option<&'static str>,
     new_isolated: Option<bool>,
+    new_repository: Option<PathBuf>,
+    draft_worktree_block: Option<&'static str>,
     branch: git::BranchStatus,
     workspace_opener: crate::gui::folder::Opener,
-    workspace_cache: Option<((PathBuf, Option<u64>), hub_telegram::execution::Workspace)>,
+    workspace_cache: Option<(WorkspaceKey, hub_telegram::execution::Workspace)>,
     local_project: context::LocalProject,
     rules: rules::Editor,
     git_busy: bool,
@@ -330,7 +360,7 @@ impl TasksView {
         if current {
             self.read_error = None;
             self.apply_snapshot(snapshot, &pending.effect);
-            if let Some((_, confirmed)) = pending.feedback {
+            if let Some(confirmed) = pending.feedback.and_then(|feedback| feedback.confirmed) {
                 self.notice = Some((pending.scope.1.clone(), confirmed, Instant::now()));
             }
         }
@@ -445,6 +475,7 @@ impl TasksView {
         self.title.clear();
         self.prompt.clear();
         self.new_isolated = None;
+        self.new_repository = None;
         self.new_options = hub_core::options::OptionsDraft::default();
     }
 
@@ -459,6 +490,7 @@ impl TasksView {
             self.confirm_delete = None;
             self.git_branches.clear();
             self.new_isolated = None;
+            self.new_repository = None;
             self.git_busy = false;
             self.rules = rules::Editor::default();
             self.assignees.clear();
@@ -489,6 +521,7 @@ impl TasksView {
     fn check_workspace(
         &mut self,
         project: &std::path::Path,
+        repository: Option<&std::path::Path>,
         task: Option<&Task>,
         snapshot: &Snapshot,
     ) {
@@ -506,10 +539,16 @@ impl TasksView {
             Task::selected_worktree,
         );
         let id = task.filter(|_| isolated).map_or(0, |task| task.id);
-        let key = (project.to_owned(), isolated.then_some(id));
+        let key =
+            (project.to_owned(), repository.map(std::path::Path::to_owned), isolated.then_some(id));
         if self.workspace_cache.as_ref().is_none_or(|(old, _)| old != &key) {
-            self.workspace_cache =
-                Some((key, hub_telegram::execution::Workspace::for_task(project, id, isolated)));
+            let workspace = match repository {
+                None => hub_telegram::execution::Workspace::for_collection(project, id),
+                Some(root) => {
+                    hub_telegram::execution::Workspace::for_repository(project, root, id, isolated)
+                }
+            };
+            self.workspace_cache = Some((key, workspace));
         }
         self.local_block = self
             .workspace_cache
@@ -641,11 +680,11 @@ impl TasksView {
 
     fn feedback(&self, ui: &mut egui::Ui) {
         if let Some(pending) = &self.pending
-            && let Some((message, _)) = pending.feedback
+            && let Some(feedback) = &pending.feedback
         {
             ui.horizontal_wrapped(|ui| {
                 ui.add(kylig_ui::ProgressRing::indeterminate().size(20.0));
-                ui.strong(message);
+                ui.strong(feedback.pending);
                 if self.scope.as_ref() != Some(&pending.scope) {
                     ui.weak(pending.scope.1.display().to_string());
                 }
@@ -659,19 +698,7 @@ impl TasksView {
             .or(self.read_error.as_ref())
             .or(self.drafts.error.as_ref())
         {
-            egui::ScrollArea::vertical()
-                .id_salt("task_error")
-                .min_scrolled_height(0.0)
-                .max_height(54.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(error).color(ui.visuals().error_fg_color),
-                        )
-                        .wrap()
-                        .selectable(true),
-                    );
-                });
+            error_message(ui, error);
         }
     }
     fn confirmation(&self, ui: &mut egui::Ui, project: Option<&std::path::Path>) {
@@ -859,17 +886,23 @@ impl TasksView {
             Some(QueueBlock::NeedStep)
         } else if self.rules.dirty() {
             Some(QueueBlock::RulesDirty)
-        } else if self.rules.saved.git.as_ref().is_some_and(|policy| {
-            !task.git.as_ref().is_some_and(|git| {
-                git.state == hub_core::tasks::git::PreparationState::Ready && git.policy == *policy
+        } else if !task.agent_worktrees
+            && self.rules.saved.git.as_ref().is_some_and(|policy| {
+                !task.git.as_ref().is_some_and(|git| {
+                    git.state == hub_core::tasks::git::PreparationState::Ready
+                        && git.policy == *policy
+                })
             })
-        }) {
+        {
             Some(QueueBlock::PrepareGit)
         } else if self.mutation_pending() {
             Some(QueueBlock::Busy)
         } else {
             None
         };
+        if task.agent_worktrees {
+            return vec![(true, "В очередь с выбором репозиториев агентом", block)];
+        }
         let main_label = if task.isolated {
             "В очередь в основном каталоге"
         } else {
@@ -909,6 +942,8 @@ impl TasksView {
             } else if let Some(reason) = self.local_block {
                 ui.weak(reason);
                 self.show_blocking_tasks(ui, snapshot);
+            } else if task.agent_worktrees {
+                ui.weak("Агент выберет репозитории и подключит их рабочие копии.");
             } else if q.isolated {
                 ui.weak("Запуск в отдельной рабочей копии.");
             } else {
@@ -962,17 +997,22 @@ impl TasksView {
             .is_some_and(|run| run.state == hub_core::tasks::RunState::Running)
         {
             Some("Агент работает. Следующее сообщение можно отправить после завершения.")
+        } else if self.draft_worktree_block.is_some() {
+            self.draft_worktree_block
         } else if self.local_block.is_some() {
             self.local_block
         } else if self.mutation_pending() {
             Some("Сохраняем изменения. Дождитесь подтверждения.")
         } else if self.git_busy {
             Some("Подготовка или проверка Git выполняется. Дождитесь результата.")
-        } else if self.rules.saved.git.as_ref().is_some_and(|policy| {
-            !task.git.as_ref().is_some_and(|git| {
-                git.state == hub_core::tasks::git::PreparationState::Ready && git.policy == *policy
+        } else if !task.agent_worktrees
+            && self.rules.saved.git.as_ref().is_some_and(|policy| {
+                !task.git.as_ref().is_some_and(|git| {
+                    git.state == hub_core::tasks::git::PreparationState::Ready
+                        && git.policy == *policy
+                })
             })
-        }) {
+        {
             Some("Сначала подготовьте Git по сохранённым правилам проекта.")
         } else if self.rules.dirty() {
             Some("Сохраните правила проекта или загрузите сохранённую редакцию перед запуском.")
@@ -2394,6 +2434,356 @@ mod tests {
         )));
     }
 
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    fn worktree_creation_explains_non_git_project_before_capacity_and_allows_draft(
+        #[case] isolated_by_default: bool,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let (_, snapshot, mut view) = local_running_project(
+            hub_telegram::paths::workspace_root(project.path()).unwrap().as_path(),
+        );
+        view.page = Page::New;
+        view.rules.accept(hub_core::tasks::ProjectRules {
+            isolate_new_tasks: isolated_by_default,
+            ..Default::default()
+        });
+        view.prompt = "Проверь версию протокола".into();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        if !isolated_by_default {
+            click_text(&ctx, &mut view, &snapshot, "Отдельный Git worktree", &mut commands);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let frame = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            let text = labels(&frame);
+            if text
+                .iter()
+                .any(|label| label.contains("Git-репозитор") && label.contains("worktree"))
+            {
+                assert!(!text.contains(&hub_core::tasks::queue::CHECKOUT_BUSY));
+                break;
+            }
+            assert!(Instant::now() < deadline, "Missing Git worktree explanation: {text:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(commands.is_empty());
+        click_text(&ctx, &mut view, &snapshot, "Сохранить черновик", &mut commands);
+        let Some(Command::LocalTasks { request, .. }) = commands.last() else {
+            panic!("expected local draft creation")
+        };
+        assert!(matches!(
+            (isolated_by_default, request),
+            (true, Request::Create { .. })
+                | (false, Request::CreateConfigured { isolated: Some(true), .. })
+        ));
+    }
+
+    fn container_project(names: &[&str]) -> tempfile::TempDir {
+        let project = tempfile::tempdir_in(test_project()).unwrap();
+        for name in names {
+            let child = project.path().join(name);
+            std::fs::create_dir_all(&child).unwrap();
+            let git = |args: &[&str]| {
+                assert!(
+                    crate::git::repository_command(&child)
+                        .args(args)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            };
+            git(&["init", "-q"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ]);
+        }
+        project
+    }
+
+    fn wait_for_form_text(
+        ctx: &egui::Context,
+        view: &mut TasksView,
+        snapshot: &Snapshot,
+        commands: &mut Vec<Command>,
+        expected: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let frame = input_frame(ctx, view, snapshot, vec![], commands);
+            let visible = labels(&frame);
+            if visible.contains(&expected) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Missing {expected}: {visible:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn worktree_creation_binds_only_child_in_busy_parent() {
+        let project = container_project(&["billing"]);
+        let (_, snapshot, mut view) = local_running_project(project.path());
+        view.page = Page::New;
+        view.prompt = "Проверь отчёт".into();
+        view.rules.accept(hub_core::tasks::ProjectRules {
+            isolate_new_tasks: true,
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Репозиторий · billing");
+        wait_for_form_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            &mut commands,
+            "Новая ветка от текущего коммита в .agent-hub-worktrees/ID.",
+        );
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(matches!(commands.last(), Some(Command::LocalTasks {
+            project: parent,
+            request: Request::CreateConfigured { repository: Some(child), .. }, ..
+        }) if parent == project.path() && child == std::path::Path::new("billing")));
+    }
+
+    #[rstest::rstest]
+    #[case("Проверь отчёт")]
+    #[case("Исправь billing/src/tax.rs")]
+    #[case("Согласуй billing и catalog")]
+    fn agent_chooses_repositories_for_a_collection(#[case] prompt: &str) {
+        let project = container_project(&["billing", "catalog"]);
+        let (_, snapshot, mut view) = local_running_project(project.path());
+        view.page = Page::New;
+        view.prompt = prompt.into();
+        view.new_isolated = Some(true);
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Агент выберет репозитории");
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(matches!(commands.last(), Some(Command::LocalTasks {
+            project: parent,
+            request: Request::CreateConfigured { agent_worktrees: true, repository: None, .. }, ..
+        }) if parent == project.path()));
+    }
+
+    #[test]
+    fn managed_worktrees_use_git_policy_on_attach_and_allow_queued_start() {
+        let project = container_project(&["billing", "catalog"]);
+        let (_, snapshot, mut view) = local_running_project(project.path());
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().to_owned(), "qwen", "Отчёт", "Проверь отчёт").unwrap();
+        let mut rules = book.rules(project.path());
+        rules.git =
+            Some(hub_core::tasks::git::GitPolicy { remote: "origin".into(), base: "dev".into() });
+        rules.isolate_new_tasks = true;
+        book.configure_rules(project.path().to_owned(), 0, rules).unwrap();
+        view.rules.accept(book.rules(project.path()));
+        view.page = Page::New;
+        view.prompt = "Проверь отчёт".into();
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        wait_for_form_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            &mut commands,
+            "Базовая ветка для каждого репозитория · origin/dev",
+        );
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(matches!(
+            commands.last(),
+            Some(Command::LocalTasks {
+                request: Request::CreateConfigured { agent_worktrees: true, .. },
+                ..
+            })
+        ));
+        book.set_agent_worktrees(id, book.get(id).unwrap().revision).unwrap();
+        let task = book.get(id).unwrap();
+        let queue =
+            TasksView { rules: view.rules, ..Default::default() }.queue_offer(task, &task.prompt);
+        assert!(matches!(queue.as_slice(), [(true, _, None)]));
+    }
+
+    #[test]
+    fn collection_can_pin_one_repo_instead_of_agent_selection() {
+        let project = container_project(&["billing", "catalog"]);
+        let (_, snapshot, mut view) = local_running_project(project.path());
+        view.page = Page::New;
+        view.prompt = "Проверь billing и catalog".into();
+        view.new_isolated = Some(true);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut commands = Vec::new();
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Агент выберет репозитории");
+        click_text(&ctx, &mut view, &snapshot, "Агент выберет репозитории", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "catalog", &mut commands);
+        wait_for_form_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            &mut commands,
+            "Новая ветка от текущего коммита в .agent-hub-worktrees/ID.",
+        );
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
+        assert!(matches!(commands.last(), Some(Command::LocalTasks {
+            project: parent,
+            request: Request::CreateConfigured { repository: Some(child), .. }, ..
+        }) if parent == project.path() && child == std::path::Path::new("catalog")));
+    }
+
+    #[tokio::test]
+    async fn collection_header_reopens_the_attached_branches() {
+        let project = container_project(&["billing", "catalog", "docs"]);
+        let (_, mut snapshot, mut view) = local_running_project(project.path());
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().to_owned(), "qwen", "Отчёт", "Проверь отчёт").unwrap();
+        book.set_agent_worktrees(id, 1).unwrap();
+        let task = book.get(id).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cwd = crate::git::collection::open(task, None, &cancel).await.unwrap();
+        for name in ["billing", "catalog"] {
+            crate::git::collection::attach(&cwd, std::path::Path::new(name), &cancel)
+                .await
+                .unwrap();
+        }
+        let restored = hub_core::tasks::TaskBook::decode(&book.encode().unwrap()).unwrap();
+        view.tasks = restored.tasks().to_vec();
+        snapshot.task_index =
+            Ok(view.tasks.iter().map(crate::desktop_tasks::TaskRow::from).collect());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut commands = Vec::new();
+        wait_for_form_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            &mut commands,
+            "Подключённые репозитории · 2",
+        );
+        click_text(&ctx, &mut view, &snapshot, "Подключённые репозитории · 2", &mut commands);
+        let frame = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        let labels = labels(&frame).join("\n");
+        assert!(
+            labels.contains("billing · hub/task-1") && labels.contains("catalog · hub/task-1"),
+            "{labels}"
+        );
+        assert!(!labels.contains("docs ·"));
+    }
+
+    #[test]
+    fn legacy_draft_in_collection_can_delegate_repository_choice() {
+        let project = container_project(&["billing", "catalog"]);
+        let (_, mut snapshot, mut view) = local_running_project(project.path());
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().to_owned(), "qwen", "Отчёт", "Проверь отчёт").unwrap();
+        book.set_workspace(id, 1, true).unwrap();
+        let revision = book.get(id).unwrap().revision;
+        view.tasks = book.tasks().to_vec();
+        snapshot.task_index =
+            Ok(view.tasks.iter().map(crate::desktop_tasks::TaskRow::from).collect());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut commands = Vec::new();
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Выберите режим…");
+        click_text(&ctx, &mut view, &snapshot, "Выберите режим…", &mut commands);
+        click_text(&ctx, &mut view, &snapshot, "Агент выберет репозитории", &mut commands);
+        let Some(Command::LocalTasks {
+            request: Request::SetAgentWorktrees { id: target, revision: seen },
+            reply,
+            ..
+        }) = commands.pop()
+        else {
+            panic!("expected managed draft")
+        };
+        assert_eq!((target, seen), (id, revision));
+        book.set_agent_worktrees(id, revision).unwrap();
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        view.update(&mut |c| commands.push(c));
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Репозитории выбирает агент");
+        click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
+        assert!(matches!(commands.last(), Some(Command::LocalTasks {
+            request: Request::StartChecked { id: target, .. }, ..
+        }) if *target == id));
+    }
+
+    #[test]
+    fn saved_parent_worktree_draft_can_bind_a_child_in_chat() {
+        let project = container_project(&["billing"]);
+        let (_, mut snapshot, mut view) = local_running_project(project.path());
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().to_owned(), "qwen", "Отчёт", "Проверь отчёт").unwrap();
+        book.set_workspace(id, 1, true).unwrap();
+        view.tasks = book.tasks().to_vec();
+        let revision = book.get(id).unwrap().revision;
+        snapshot.local = None;
+        snapshot.task_index =
+            Ok(view.tasks.iter().map(crate::desktop_tasks::TaskRow::from).collect());
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Использовать billing");
+        click_text(&ctx, &mut view, &snapshot, "Использовать billing", &mut commands);
+        let Some(Command::LocalTasks {
+            request: Request::SetRepository { id: target, revision: seen, repository: Some(child) },
+            reply,
+            ..
+        }) = commands.pop()
+        else {
+            panic!("expected repository binding")
+        };
+        assert_eq!((target, seen), (id, revision));
+        book.set_repository(id, revision, Some(child)).unwrap();
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        view.update(&mut |c| commands.push(c));
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Репозиторий · billing");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while view.draft_worktree_block.is_some() {
+            assert!(Instant::now() < deadline);
+            input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        click_text(&ctx, &mut view, &snapshot, "Запустить", &mut commands);
+        assert!(matches!(commands.last(), Some(Command::LocalTasks {
+            request: Request::StartChecked { id: target, .. }, ..
+        }) if *target == id));
+    }
+
+    #[test]
+    fn worktree_creation_shows_preflight_failure_in_task_chat() {
+        let (mut book, id, mut snapshot, mut view) = saved_prompt_fixture();
+        let project = test_project();
+        book.set_workspace(id, 1, true).unwrap();
+        view.tasks = book.tasks().to_vec();
+        view.result_view.select(result::Tab::Chat, Some(id));
+        let detail = "Ветка hub/task-1 уже существует.";
+        snapshot.start_errors.push(crate::local_execution::StartError {
+            project,
+            id,
+            revision: book.get(id).unwrap().revision,
+            message: detail.into(),
+        });
+        let output =
+            input_frame(&egui::Context::default(), &mut view, &snapshot, vec![], &mut vec![]);
+        assert!(labels(&output).iter().any(|text| text.contains(detail)));
+    }
+
     #[test]
     fn chat_model_editor_applies_the_next_attempt_options() {
         let (_, id, snapshot, mut view) = saved_prompt_fixture();
@@ -2457,6 +2847,54 @@ mod tests {
             input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
             let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
             assert!(labels(&out).contains(&kylig_icons::PAPERCLIP));
+        }
+    }
+
+    #[test]
+    fn emoji_inserts_in_new_task_and_chat_without_dispatch_and_keeps_keyboard_focus() {
+        let (_, _, chat_snapshot, chat) = review_fixture();
+        for (snapshot, mut view) in [new_task_topic_form(), (chat_snapshot, chat)] {
+            let ctx = egui::Context::default();
+            crate::gui::configure_theme(&ctx);
+            let mut commands = Vec::new();
+            let hint = if view.page == Page::New {
+                "Опишите задачу и условия готовности"
+            } else {
+                "Сообщение агенту…"
+            };
+            click_text(&ctx, &mut view, &snapshot, hint, &mut commands);
+            input_frame(
+                &ctx,
+                &mut view,
+                &snapshot,
+                vec![egui::Event::Text("До и после".into())],
+                &mut commands,
+            );
+            let editor = ctx.memory(egui::Memory::focused).unwrap();
+            let mut state = egui::TextEdit::load_state(&ctx, editor).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(3),
+                egui::text::CCursor::new(4),
+            )));
+            state.store(&ctx, editor);
+            commands.clear();
+            click_text(&ctx, &mut view, &snapshot, kylig_icons::SMILEY, &mut commands);
+            click_text(&ctx, &mut view, &snapshot, "🚀", &mut commands);
+            assert!(ctx.memory(|m| m.has_focus(editor)));
+            input_frame(
+                &ctx,
+                &mut view,
+                &snapshot,
+                vec![egui::Event::Text("!".into())],
+                &mut commands,
+            );
+            let text = if view.page == Page::New {
+                view.prompt.as_str()
+            } else {
+                view.drafts.get(&view.tasks[0]).unwrap()
+            };
+            assert_eq!(text, "До 🚀! после");
+            assert!(commands.is_empty());
         }
     }
 
@@ -4318,17 +4756,21 @@ mod tests {
     }
 
     fn local_running_fixture() -> (uuid::Uuid, Snapshot, TasksView) {
-        let project = test_project();
+        local_running_project(&test_project())
+    }
+
+    fn local_running_project(project: &std::path::Path) -> (uuid::Uuid, Snapshot, TasksView) {
         let mut book = hub_core::tasks::TaskBook::default();
-        let id =
-            book.create(project.clone(), "qwen", "Локальный запуск", "Прочитать README").unwrap();
+        let id = book
+            .create(project.to_owned(), "qwen", "Локальный запуск", "Прочитать README")
+            .unwrap();
         book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
         let token = uuid::Uuid::new_v4();
         let snapshot = Snapshot {
             local: Some(crate::local_execution::Live {
                 token,
-                project: project.clone(),
-                workspace: hub_telegram::execution::Workspace::for_task(&project, id, false),
+                project: project.to_owned(),
+                workspace: hub_telegram::execution::Workspace::for_task(project, id, false),
                 id,
                 run: Some(1),
                 active: true,
@@ -4340,13 +4782,13 @@ mod tests {
         };
         let mut view = TasksView {
             local_mode: Some(true),
-            scope: Some((None, project.clone(), BackendKind::Qwen)),
+            scope: Some((None, project.to_owned(), BackendKind::Qwen)),
             tasks: book.tasks().to_vec(),
             focused: Some(id),
             refreshed: Some(Instant::now()),
             ..Default::default()
         };
-        view.local_project.choose(&project);
+        view.local_project.choose(project);
         (token, snapshot, view)
     }
 

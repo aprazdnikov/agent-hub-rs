@@ -124,6 +124,7 @@ pub struct Snapshot {
     pub bot: BotStatus,
     pub local: Option<crate::local_execution::Live>,
     pub local_jobs: Vec<crate::local_execution::Live>,
+    pub start_errors: Vec<crate::local_execution::StartError>,
     pub task_activity: HashMap<uuid::Uuid, crate::local_execution::Activity>,
     pub chat_access: Option<hub_telegram::telegram::ChatAccess>,
     pub outbox: OutboxStatus,
@@ -145,6 +146,7 @@ impl Default for Snapshot {
             bot: BotStatus::Unconfigured,
             local: None,
             local_jobs: Vec::new(),
+            start_errors: Vec::new(),
             task_activity: HashMap::new(),
             chat_access: None,
             outbox: OutboxStatus::Unknown,
@@ -156,6 +158,20 @@ impl Default for Snapshot {
             saved: None,
             notice: None,
         }
+    }
+}
+
+impl Snapshot {
+    #[must_use]
+    pub fn start_error(&self, task: &hub_core::tasks::Task) -> Option<&str> {
+        self.start_errors
+            .iter()
+            .find(|error| {
+                error.id == task.id
+                    && error.project == task.project
+                    && error.revision == task.revision
+            })
+            .map(|error| error.message.as_str())
     }
 }
 
@@ -256,6 +272,7 @@ pub trait Connector: Send + 'static {
 
 pub struct SupervisorSetup<C> {
     pub connector: C,
+    pub slots: Arc<tokio::sync::Semaphore>,
     pub store: Box<dyn SettingsStore>,
     pub save_guard: Option<Arc<crate::instance::InstanceLock>>,
     pub home: PathBuf,
@@ -293,6 +310,7 @@ pub struct Supervisor<C: Connector> {
     outbox_next: Instant,
     task_index_next: Instant,
     local: Result<Arc<crate::local_execution::SharedRuntime>, String>,
+    slots: Arc<tokio::sync::Semaphore>,
     state: Snapshot,
     snapshot: watch::Sender<Snapshot>,
     repaint: Repaint,
@@ -301,13 +319,16 @@ pub struct Supervisor<C: Connector> {
 fn make_execution<C: Connector>(
     connector: &C,
     service: Arc<hub_core::tasks::service::TaskService>,
+    slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<Arc<crate::local_execution::SharedRuntime>, String> {
-    let runtime =
-        Arc::new(crate::local_execution::SharedRuntime::new(crate::local_execution::Runtime::new(
+    let runtime = Arc::new(crate::local_execution::SharedRuntime::with_slots(
+        crate::local_execution::Runtime::new(
             service,
             connector.local_executor()?,
             Arc::new(crate::git::LocalGitRunner),
-        )));
+        ),
+        slots,
+    ));
     connector.attach_execution(runtime.clone())?;
     Ok(runtime)
 }
@@ -414,8 +435,16 @@ enum Event<E> {
 impl<C: Connector> Supervisor<C> {
     #[must_use]
     pub fn new(setup: SupervisorSetup<C>) -> Self {
-        let SupervisorSetup { connector, store, save_guard, home, loaded, snapshot, repaint } =
-            setup;
+        let SupervisorSetup {
+            connector,
+            slots,
+            store,
+            save_guard,
+            home,
+            loaded,
+            snapshot,
+            repaint,
+        } = setup;
         let settings_load_error = loaded.as_ref().err().map(ToString::to_string);
         let mut state = Snapshot::default();
         let settings = match loaded {
@@ -444,10 +473,11 @@ impl<C: Connector> Supervisor<C> {
         let local = connector
             .task_service()
             .ok_or_else(|| "Локальный сервис задач недоступен".to_owned())
-            .and_then(|service| make_execution(&connector, service));
+            .and_then(|service| make_execution(&connector, service, slots.clone()));
         Self {
             connector,
             local,
+            slots,
             store: Some(store),
             save_guard,
             saving: None,
@@ -557,9 +587,12 @@ impl<C: Connector> Supervisor<C> {
                 }
                 let local = self.local.as_ref().ok().and_then(|local| local.snapshot());
                 let jobs = self.local.as_ref().map(|r| r.snapshots()).unwrap_or_default();
+                let start_errors =
+                    self.local.as_ref().map(|r| r.start_errors()).unwrap_or_default();
                 let activity = self.local.as_ref().map(|r| r.activities()).unwrap_or_default();
                 if local != self.state.local
                     || jobs != self.state.local_jobs
+                    || start_errors != self.state.start_errors
                     || activity != self.state.task_activity
                 {
                     self.notifications.requests(
@@ -568,6 +601,7 @@ impl<C: Connector> Supervisor<C> {
                         self.state.task_index.as_deref().unwrap_or_default(),
                     );
                     self.state.local_jobs = jobs;
+                    self.state.start_errors = start_errors;
                     self.state.local = local;
                     self.state.task_activity = activity;
                     self.publish();
@@ -674,7 +708,7 @@ impl<C: Connector> Supervisor<C> {
         let Some(pending) = service
             .pending_entries(false)
             .into_iter()
-            .find(|entry| runtime.capacity(&entry.project, entry.id, entry.isolated))
+            .find(|entry| runtime.capacity_for(&hub_telegram::execution::Workspace::from(entry)))
         else {
             return;
         };
@@ -729,7 +763,7 @@ impl<C: Connector> Supervisor<C> {
                 &self.home,
             )?;
             if self.local.is_err() {
-                self.local = make_execution(&self.connector, service.clone());
+                self.local = make_execution(&self.connector, service.clone(), self.slots.clone());
             }
             let queued = matches!(request, Request::RunQueued { .. });
             self.local.as_mut().map_err(|error| error.clone())?.dispatch(
@@ -1060,6 +1094,7 @@ impl<C: Connector> Supervisor<C> {
         }
         let result = self.local_request(&project, backend, request);
         self.state.local = self.local.as_ref().ok().and_then(|local| local.snapshot());
+        self.state.start_errors = self.local.as_ref().map(|r| r.start_errors()).unwrap_or_default();
         self.publish();
         let _ = reply.send(result);
     }
@@ -1909,6 +1944,7 @@ mod tests {
         let (snapshot, watched) = watch::channel(Snapshot::default());
         let (commands, inbox) = mpsc::channel(8);
         let supervisor = Supervisor::new(SupervisorSetup {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
             connector: FakeConnector {
                 probe: Arc::clone(&probe),
                 outcomes: StdMutex::new(outcomes.iter().copied().collect()),
@@ -1957,6 +1993,7 @@ mod tests {
     ) {
         let (snapshot, watched) = watch::channel(Snapshot::default());
         let _supervisor = Supervisor::new(SupervisorSetup {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
             connector: FakeConnector {
                 probe: Arc::new(Probe::default()),
                 outcomes: StdMutex::new(VecDeque::new()),

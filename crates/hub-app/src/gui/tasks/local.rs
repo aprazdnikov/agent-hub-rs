@@ -304,18 +304,22 @@ impl QuestionDraft {
                 }
             });
         }
-        if ui
-            .add(
-                kylig_ui::TextArea::new(&mut self.text)
-                    .id_salt("answer")
-                    .rows(1)
-                    .max_rows(Some(4))
-                    .width(ui.available_width())
-                    .placeholder("Ответ или свой вариант"),
-            )
-            .changed()
-            && question.selection() == Selection::Single
-        {
+        let changed = ui
+            .horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x - 40.0).max(1.0);
+                let editor = ui.add(
+                    kylig_ui::TextArea::new(&mut self.text)
+                        .id_salt("answer")
+                        .rows(1)
+                        .max_rows(Some(4))
+                        .width(width)
+                        .placeholder("Ответ или свой вариант"),
+                );
+                let inserted = crate::gui::emoji::picker(ui, editor.id, &mut self.text);
+                editor.changed() || inserted
+            })
+            .inner;
+        if changed && question.selection() == Selection::Single {
             self.choices.clear();
         }
     }

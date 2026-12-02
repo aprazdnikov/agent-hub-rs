@@ -135,20 +135,23 @@ impl<A: Agents> Hub<A> {
         rules_revision: u64,
     ) -> Result<(), String> {
         let preparation = task.git.clone().ok_or("Сначала подготовьте ветку Git.")?;
-        let request = Request {
-            project: task.project.clone(),
+        let request = task.checked_workspace_project().map(|project| Request {
+            project,
             worktree_id: task.isolated.then_some(task.id),
             preparation,
             verify_only: matches!(intent, Intent::Start { .. }),
             continuation: !task.runs.is_empty(),
-        };
+        });
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
         let runner = self.git_runner.clone();
         let mailbox = self.mailbox.clone();
         let ticket = uuid::Uuid::new_v4();
         let worker = tokio::spawn(async move {
-            let result = std::panic::AssertUnwindSafe(runner.run(request, worker_cancel))
+            let result =
+                std::panic::AssertUnwindSafe(
+                    async move { runner.run(request?, worker_cancel).await },
+                )
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| {

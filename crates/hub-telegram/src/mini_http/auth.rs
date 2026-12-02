@@ -40,6 +40,18 @@ impl PanelLinks {
         format!("https://t.me/{username}?startapp={}", self.start_param(user))
     }
 
+    /// Open the shared inbox or a specific review with the same operator and workspace binding.
+    #[must_use]
+    pub fn review_link(&self, username: &str, user: UserId, id: Option<&str>) -> Option<String> {
+        let target = match id {
+            Some(id) => uuid::Uuid::parse_str(id).ok()?.simple().to_string(),
+            None => "inbox".into(),
+        };
+        let binding = review_binding(user, &target);
+        let tag = hmac::sign(&key(self.scope.as_ref()), &binding);
+        Some(format!("https://t.me/{username}?startapp=r1_{target}_{}", hex::encode(tag)))
+    }
+
     #[must_use]
     pub fn start_param(&self, user: UserId) -> String {
         let tag = hmac::sign(&key(self.scope.as_ref()), &user.0.to_be_bytes());
@@ -57,15 +69,32 @@ impl PanelLinks {
         }
         let user: User = serde_json::from_str(fields.get("user").ok_or(AuthError::Invalid)?)
             .map_err(|_| AuthError::Invalid)?;
-        let route = fields
-            .get("start_param")
-            .and_then(|s| s.strip_prefix("p1_"))
-            .and_then(tag)
-            .ok_or(AuthError::Denied)?;
-        hmac::verify(&key(self.scope.as_ref()), &user.id.to_be_bytes(), &route)
-            .map_err(|_| AuthError::Denied)?;
+        let param = fields.get("start_param").ok_or(AuthError::Denied)?;
+        let (binding, route) = if let Some(raw) = param.strip_prefix("p1_") {
+            (user.id.to_be_bytes().to_vec(), raw)
+        } else {
+            let (target, raw) = param
+                .strip_prefix("r1_")
+                .and_then(|v| v.split_once('_'))
+                .ok_or(AuthError::Denied)?;
+            if target != "inbox"
+                && !(target.len() == 32 && target.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(AuthError::Denied);
+            }
+            (review_binding(UserId(user.id), target), raw)
+        };
+        let route = tag(route).ok_or(AuthError::Denied)?;
+        hmac::verify(&key(self.scope.as_ref()), &binding, &route).map_err(|_| AuthError::Denied)?;
         Ok(UserId(user.id))
     }
+}
+
+fn review_binding(user: UserId, target: &str) -> Vec<u8> {
+    let mut bytes = b"agent-hub:reviews:v1\0".to_vec();
+    bytes.extend_from_slice(&user.0.to_be_bytes());
+    bytes.extend_from_slice(target.as_bytes());
+    bytes
 }
 
 #[derive(Debug, PartialEq, Eq)]

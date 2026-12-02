@@ -124,33 +124,36 @@ fn run() -> anyhow::Result<()> {
     let window = commands.clone();
     let memory_program = program.clone();
     let ui_settings = dirs.ui_settings();
-    let options = window_options();
     let save_guard = Arc::clone(&lock);
     eframe::run_native(
         "agent-hub",
-        options,
+        window_options(),
         Box::new(move |creation| {
-            hub_app::gui::configure_theme(&creation.egui_ctx);
-            hub_app::gui::scale::apply_saved(&creation.egui_ctx, &ui_settings);
-            #[cfg(target_os = "linux")]
-            hub_app::gui::follow_system_theme(&core, creation.egui_ctx.clone());
-            let context = creation.egui_ctx.clone();
-            let repaint: Repaint = Arc::new(move || context.request_repaint());
+            let repaint = window_repaint(&core, creation.egui_ctx.clone(), &ui_settings, &logs);
             let (notifications, notification_clicks) =
                 hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
+            let slots = Arc::new(tokio::sync::Semaphore::new(2));
+            let (automation, engine) = hub_app::automation::prepare(
+                dirs.automation(),
+                home.clone(),
+                watched.clone(),
+                slots.clone(),
+                Arc::clone(&repaint),
+            );
             let connector = TelegramConnector::with_notifications(
                 home.clone(),
                 dirs.topics(),
                 notifications.clone(),
             )
+            .with_reviews(automation.remote(watched.clone()))
             .with_memory_program(memory_program)
             .with_memory_control(Arc::new(hub_app::memory::Control {
                 commands: window.clone(),
                 snapshot: watched.clone(),
             }));
-            logs.on_change(deferred_log_repaint(&core, Arc::clone(&repaint)));
             let supervisor = Supervisor::new(SupervisorSetup {
                 connector,
+                slots,
                 store: Box::new(store),
                 save_guard: Some(save_guard),
                 home: home.clone(),
@@ -158,6 +161,7 @@ fn run() -> anyhow::Result<()> {
                 snapshot,
                 repaint: Arc::clone(&repaint),
             });
+            core.spawn(engine);
             core.spawn(supervisor.with_notifications(notifications).run(inbox));
             spawn_updater(&core, checks, update_state, update_inbox, Arc::clone(&repaint));
             let tray = Tray::create(repaint)
@@ -178,7 +182,7 @@ fn run() -> anyhow::Result<()> {
                 update_commands,
                 exit: window_exit,
             });
-            Ok(Box::new(app.with_task_storage(&dirs)))
+            Ok(Box::new(app.with_task_storage(&dirs).with_automation(automation)))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;
@@ -221,6 +225,21 @@ fn restart_allowed(requested: bool, save_status: hub_app::supervisor::SaveStatus
 
 // Font fallback and rendering can log while holding the egui context lock. Notify the
 // event loop from the runtime after the log callback returns, coalescing bursts of lines.
+fn window_repaint(
+    core: &tokio::runtime::Handle,
+    context: egui::Context,
+    ui_settings: &std::path::Path,
+    logs: &LogBuffer,
+) -> Repaint {
+    hub_app::gui::configure_theme(&context);
+    hub_app::gui::scale::apply_saved(&context, ui_settings);
+    #[cfg(target_os = "linux")]
+    hub_app::gui::follow_system_theme(core, context.clone());
+    let repaint: Repaint = Arc::new(move || context.request_repaint());
+    logs.on_change(deferred_log_repaint(core, Arc::clone(&repaint)));
+    repaint
+}
+
 fn deferred_log_repaint(core: &tokio::runtime::Handle, repaint: Repaint) -> Repaint {
     let (sender, mut receiver) = mpsc::channel(1);
     core.spawn(async move {

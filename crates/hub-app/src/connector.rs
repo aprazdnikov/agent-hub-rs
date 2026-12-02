@@ -225,6 +225,7 @@ pub fn statuses(
 }
 
 pub struct TelegramConnector {
+    reviews: Option<Arc<dyn hub_telegram::review_control::Control>>,
     execution: std::sync::Mutex<Option<Arc<dyn hub_telegram::execution::Control>>>,
     home: PathBuf,
     topics: PathBuf,
@@ -251,6 +252,7 @@ impl TelegramConnector {
             FileTopics::new(topics.clone()).with_notifications(notifications),
         )));
         Self {
+            reviews: None,
             execution: std::sync::Mutex::new(None),
             home,
             topics,
@@ -259,6 +261,12 @@ impl TelegramConnector {
             memory_program: None,
             memory_control: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_reviews(mut self, reviews: Arc<dyn hub_telegram::review_control::Control>) -> Self {
+        self.reviews = Some(reviews);
+        self
     }
 
     #[must_use]
@@ -324,6 +332,7 @@ impl Connector for TelegramConnector {
         let execution = self.execution.lock().ok().and_then(|execution| execution.clone());
         let memory_program = self.memory_program.clone();
         let memory_control = self.memory_control.clone();
+        let reviews = self.reviews.clone();
         Box::pin(async move {
             let memory_program = match memory_program {
                 Some(program) => program,
@@ -370,6 +379,7 @@ impl Connector for TelegramConnector {
             let mobile_settings = settings.clone();
             let HubHandle { mailbox, views, registries: _registries, task } =
                 hub::spawn(HubSetup {
+                    reviews,
                     mini_app: mini_links,
                     execution,
                     tasks,

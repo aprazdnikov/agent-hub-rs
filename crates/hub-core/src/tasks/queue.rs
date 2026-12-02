@@ -65,7 +65,12 @@ impl Task {
 
     #[must_use]
     pub fn execution_dir(&self) -> PathBuf {
-        execution_dir(&self.project, self.id, self.isolated)
+        self.execution_dir_for(self.isolated)
+    }
+
+    #[must_use]
+    pub fn execution_dir_for(&self, isolated: bool) -> PathBuf {
+        execution_dir(&self.workspace_project_for(isolated), self.id, isolated)
     }
 }
 impl TaskBook {
@@ -91,12 +96,12 @@ impl TaskBook {
     }
 
     pub fn set_workspace(&mut self, id: u64, revision: u64, isolated: bool) -> Result<(), String> {
-        let task = self.editable(id, revision)?;
-        if task.archived || !task.runs.is_empty() || task.queue.is_some() || task.git.is_some() {
-            return Err("Рабочую копию можно выбрать до подготовки Git и первого запуска.".into());
-        }
+        let task = self.editable_workspace(id, revision)?;
         if task.isolated != isolated {
             task.isolated = isolated;
+            if !isolated {
+                task.agent_worktrees = false;
+            }
             task.revision += 1;
         }
         Ok(())
@@ -126,14 +131,11 @@ impl TaskBook {
                     .into(),
             );
         }
-        let rules = self.rules(&task.project);
-        if rules.git.as_ref().is_some_and(|policy| {
-            !task.git.as_ref().is_some_and(|git| {
-                git.state == super::git::PreparationState::Ready && git.policy == *policy
-            })
-        }) {
-            return Err("Сначала подготовьте Git по текущим правилам проекта.".into());
+        if task.agent_worktrees && !isolated {
+            return Err("Для этой задачи выбрана очередь в отдельных worktree.".into());
         }
+        let rules = self.rules(&task.project);
+        task.require_git_preparation(rules.git.as_ref())?;
         task.preview_with_rules(next.as_deref(), &rules)?;
         let sequence = self.next_queue_position()?;
         let revision = revision.checked_add(1).ok_or("Лимит ревизий")?;

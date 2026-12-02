@@ -2,22 +2,22 @@
 
 Agent Hub объединяет задачи Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi в одном окне. Два агента могут работать параллельно даже в одном репозитории, каждый в своей ветке и рабочей папке. Когда вы отходите от компьютера, откройте список задач в Telegram командой `/task`, чтобы ответить агенту или передать следующее поручение.
 
-**[Скачать для Windows, macOS и Linux](https://github.com/aprazdnikov/agent-hub-rs/releases/latest)** · [Что нового в 1.4.1](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.4.1) · [Полное руководство](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/README.md) · [Сайт](https://aprazdnikov.github.io/agent-hub-rs/)
+**[Скачать для Windows, macOS и Linux](https://github.com/aprazdnikov/agent-hub-rs/releases/latest)** · [Что нового в 1.5.0](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.0) · [Полное руководство](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/README.md) · [Сайт](https://aprazdnikov.github.io/agent-hub-rs/)
 
 ![Рабочее окно Agent Hub в оформлении Kylig. Слева задачи Atlas и Витрины, справа чат формы заказа с выбором следующего исполнителя](site/screenshots/active-projects.png)
 
-## Что нового в 1.4.1
+## Что нового в 1.5.0
 
-- **Модель для следующего запуска.** При создании задачи раскройте «Параметры агента». В открытом чате нажмите на модель рядом с именем исполнителя. Можно выбрать модель или ввести её ID, задать режим работы и уровень рассуждений из доступных для этого агента. [Параметры шести агентов](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/agents.md) · [Модель и уровень рассуждений Codex на снимке экрана](site/screenshots/settings-models.png)
-- **Две задачи в одном репозитории.** Включите «Отдельный Git worktree» при создании задачи. Этот выбор можно задать по умолчанию в правилах проекта. У каждой такой задачи будет своя рабочая копия. Ветка видна в шапке чата, а в параметрах можно открыть рабочую папку. [Рабочие копии и очередь](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/tasks.md#queue) · [Правило для новых задач на снимке экрана](site/screenshots/project-worktree.png)
-- **Повтор и доработка.** После сбоя «Повторить шаг» открывает исходное поручение для правки. Нажмите «Запустить», чтобы продолжить в той же рабочей копии. Для нового поручения выберите «Новый шаг». При проверке результата «На доработку» связывает замечание с выбранным запуском. Все запуски одного шага видны в «Истории работы». [История шагов и запусков](site/screenshots/task-history.png)
-- **Управление окном.** Вкладки и кнопки окна теперь собраны в одной верхней панели. Потяните за свободное место рядом с вкладками, чтобы переместить окно. На Windows и Linux можно тянуть за край или угол, на macOS системные кнопки находятся слева. [Оформление окна](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/settings.md#дизайн-приложения)
+- **Одна задача на несколько репозиториев.** Откройте общую папку, включите «Отдельный Git worktree» и оставьте «Агент выберет репозитории». Агент может изучить проекты и создать ветку в каждом, где нужны правки. Следующий шаг продолжится в тех же рабочих копиях. [Работа с несколькими репозиториями](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/tasks.md#agent-worktrees)
+- **Боты для ревью GitLab.** Задайте боту проекты, целевые ветки и правила ревью. Запуск агента и публикацию замечаний можно подтверждать отдельно. Подпись к комментариям задаётся для каждого бота. [Настройка бота](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/automation.md)
+- **Плагины из ZIP.** Установите инструмент в **Настройки → Плагины** и назначьте его нужным ботам. У каждого подключения свои настройки. В приложении есть справка по формату плагина. [Внешний протокол и пример архива](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/plugin-protocol.md)
+- **Ревью с телефона.** Откройте `/reviews` в Telegram или вкладку «Бот» в Mini App. В карточке MR можно выбрать и отредактировать замечания перед публикацией. Результаты задач и замечания поддерживают Markdown. [Мобильная панель](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/telegram-mini-app.md#бот)
 
 ## Первая задача на компьютере
 
-1. Установите приложение и войдите в CLI хотя бы одного агента. Подойдут Windows x64, macOS на Apple Silicon или Intel и Linux x64. [Инструкция по установке и требования](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/getting-started.md)
+1. Установите приложение и войдите в CLI хотя бы одного агента. Подойдут Windows x64, macOS на Apple Silicon или Intel и Linux x64. [Инструкция по установке и требования](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/getting-started.md)
 2. В хабе нажмите «Открыть папку…», выберите проект и нажмите «Новая задача». Выберите «Локально» и агента. Для первого запуска подойдёт поручение «Прочитай README и объясни, как запустить проект». Нажмите «Начать задачу».
-3. Если агент задаст вопрос, ответьте во «Входящих». После завершения нажмите «Проверить результат», посмотрите ответ, файлы и изменения. Примите результат или нажмите «На доработку». [Подробнее о задачах](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/tasks.md)
+3. Если агент задаст вопрос, ответьте во «Входящих». После завершения нажмите «Проверить результат», посмотрите ответ, файлы и изменения. Примите результат или нажмите «На доработку». [Подробнее о задачах](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/tasks.md)
 
 Чтобы говорить с агентом в терминале — на сервере, по SSH или на Raspberry Pi — запустите `agent-hub --cli`. [Консольный режим](docs/guide/console.md)
 
@@ -50,15 +50,16 @@ Agent Hub объединяет задачи Claude Code, Codex, Qwen Code, Herme
 
 | Что вы хотите сделать | Где посмотреть |
 |---|---|
-| После изменений запустить тесты и передать результат агенту-ревьюеру | [Правила проекта и автоматические проверки](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/tasks.md#automation) |
-| Поставить задачи в очередь или параллельно работать в отдельных Git worktree | [Очередь и рабочие копии](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/tasks.md#queue) |
-| Передать решения и контекст между агентами, включить память для задачи или темы | [Память проекта](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/memory.md) |
-| Отправлять файлы и голосовые, восстановить сессию или посмотреть журнал | [Каталог руководств](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/README.md) |
+| Назначить боту GitLab и плагины из ZIP, получать ревью MR и сводки по нескольким источникам, согласовывать замечания по `/reviews` или в Mini App | [Настройка ботов](docs/guide/automation.md) · [Webhook](docs/guide/automation-hooks.md) · [Пример плагина](docs/guide/plugin-protocol.md) |
+| После изменений запустить тесты и передать результат агенту-ревьюеру | [Правила проекта и автоматические проверки](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/tasks.md#automation) |
+| Поставить задачи в очередь или параллельно работать в отдельных Git worktree | [Очередь и рабочие копии](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/tasks.md#queue) |
+| Передать решения и контекст между агентами, включить память для задачи или темы | [Память проекта](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/memory.md) |
+| Отправлять файлы и голосовые, восстановить сессию или посмотреть журнал | [Каталог руководств](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/README.md) |
 | Говорить с агентом в терминале без окна — сервер, SSH, Raspberry Pi | [Консольный режим](docs/guide/console.md) |
 
-Агенты работают с правами вашей учётной записи. Доступные файлы и действия зависят от настроек CLI и проекта. [Права доступа и хранение данных](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/guide/security.md)
+Агенты работают с правами вашей учётной записи. Доступные файлы и действия зависят от настроек CLI и проекта. [Права доступа и хранение данных](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/guide/security.md)
 
-[Сборка из исходников и разработка](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/docs/development.md) · [Лицензия MIT](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.4.1/LICENSE)
+[Сборка из исходников и разработка](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/docs/development.md) · [Лицензия MIT](https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.0/LICENSE)
 
 [![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/aprazdnikov/agent-hub-rs?utm_source=readme&utm_medium=badge)
 [![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/aprazdnikov/badge.svg)](https://hub.xerj.org/contributors/aprazdnikov)

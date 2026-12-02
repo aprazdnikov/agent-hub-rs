@@ -932,6 +932,12 @@ impl CodexDraft {
 }
 
 impl Draft {
+    /// Validate the Telegram identity independently of other desktop settings.
+    #[must_use]
+    pub fn telegram_settings(&self) -> Option<TelegramSettings> {
+        TelegramSettings::from_draft(self, &mut Vec::new())
+    }
+
     fn effort_errors(&self) -> Vec<FieldError> {
         [
             (BackendKind::Claude, self.effort, Field::Model),

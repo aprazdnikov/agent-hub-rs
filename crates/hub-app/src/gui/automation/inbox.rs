@@ -1,0 +1,313 @@
+//! Decisions, editable review comments, and the publication history.
+use super::{actionable, bot_title, send};
+use crate::automation::{Command, DraftFinding, Handle, Job, Status, View};
+use crate::gui::theme;
+use eframe::egui;
+
+fn status_label(status: Status) -> &'static str {
+    match status {
+        Status::Pending => "Ждёт согласования",
+        Status::Queued => "В очереди",
+        Status::Running => "Агент работает",
+        Status::Review => "Результат готов",
+        Status::Publishing => "Публикуется",
+        Status::Done => "Завершено",
+        Status::Skipped => "Пропущено",
+        Status::Stale => "Устарело",
+        Status::Failed => "Ошибка",
+    }
+}
+
+fn http_link(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Feed {
+    #[default]
+    Current,
+    History,
+}
+
+#[derive(Default)]
+pub(super) struct Reviews {
+    feed: Feed,
+    editing: Option<FindingEditor>,
+}
+
+struct FindingEditor {
+    id: String,
+    revision: String,
+    original: Vec<DraftFinding>,
+    draft: Vec<DraftFinding>,
+}
+
+fn location(finding: &DraftFinding) -> Option<String> {
+    let path = finding.path.as_deref()?;
+    Some(finding.line.map_or_else(|| path.to_owned(), |line| format!("{path}:{line}")))
+}
+
+fn findings(ui: &mut egui::Ui, values: &[DraftFinding]) {
+    for finding in values {
+        if let Some(position) = location(finding) {
+            ui.monospace(position);
+        }
+        ui.label(&finding.body);
+        if let Some(url) = finding.url.as_deref().filter(|url| http_link(url)) {
+            ui.hyperlink_to("Открыть замечание", url);
+        } else if finding.sent {
+            ui.small("Опубликовано");
+        } else if !finding.selected {
+            ui.small("Исключено из публикации");
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn decide(handle: &Handle, error: &mut Option<String>, job: &Job, command: Command) {
+    send(handle, error, Command::Checked { revision: job.revision(), command: Box::new(command) });
+}
+
+impl Reviews {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        handle: &Handle,
+        view: &View,
+        error: &mut Option<String>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.feed, Feed::Current, "Текущие");
+            ui.selectable_value(&mut self.feed, Feed::History, "История");
+            if ui.button("Проверить события").clicked() {
+                send(handle, error, Command::Poll);
+            }
+        });
+        let mut count = 0;
+        egui::ScrollArea::vertical().id_salt("automation-feed").show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for job in view.jobs.iter().rev() {
+                let current = actionable(job)
+                    || matches!(job.status, Status::Running | Status::Queued | Status::Publishing);
+                let visible = match self.feed {
+                    Feed::Current => current,
+                    Feed::History => !current || job.status == Status::Stale,
+                };
+                if !visible {
+                    continue;
+                }
+                count += 1;
+                ui.push_id(&job.id, |ui| {
+                    theme::card(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.job(ui, handle, job, error);
+                    })
+                });
+            }
+            if count == 0 {
+                ui.label(if self.feed == Feed::Current {
+                    "Текущих событий нет."
+                } else {
+                    "История пока пуста."
+                });
+            }
+        });
+    }
+
+    fn job(&mut self, ui: &mut egui::Ui, handle: &Handle, job: &Job, error: &mut Option<String>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&job.event.title);
+            if http_link(&job.event.url) {
+                ui.hyperlink_to("Открыть в источнике", &job.event.url);
+            }
+        });
+        ui.label(format!(
+            "{} · {}",
+            bot_title(job.rule(), &job.rule_name),
+            crate::gui::look::agent_title(job.agent)
+        ));
+        ui.label(format!("{} · {}", job.repository, status_label(job.status)));
+        let branches = match (&job.event.source_branch, &job.event.target_branch) {
+            (Some(source), Some(target)) => format!("{source} → {target}"),
+            (src, dst) => src.as_ref().or(dst.as_ref()).cloned().unwrap_or_default(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            if !branches.is_empty() {
+                ui.small(branches);
+            }
+            if !job.event.version.is_empty() {
+                let short: String = job.display_revision().chars().take(12).collect();
+                ui.monospace(short).on_hover_text(&job.event.version);
+            }
+        });
+        if !job.summary.is_empty() {
+            ui.label(&job.summary);
+        }
+        if let Some(message) = &job.error {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        match job.status {
+            Status::Pending => {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Запустить агента").clicked() {
+                        decide(handle, error, job, Command::Start(job.id.clone()));
+                    }
+                    if ui.button("Пропустить").clicked() {
+                        decide(handle, error, job, Command::Skip(job.id.clone()));
+                    }
+                });
+            }
+            Status::Review if !job.local_only => self.review(ui, handle, job, error),
+            Status::Review => {
+                findings(ui, &job.findings);
+                if ui.button("Прочитано").clicked() {
+                    decide(handle, error, job, Command::Skip(job.id.clone()));
+                }
+            }
+            Status::Failed => {
+                findings(ui, &job.findings);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Повторить").clicked() {
+                        decide(handle, error, job, Command::Retry(job.id.clone()));
+                    }
+                    if job.can_revise() && ui.button("Изменить выбор").clicked() {
+                        decide(handle, error, job, Command::Revise(job.id.clone()));
+                    }
+                    if ui.button("Закрыть").clicked() {
+                        decide(handle, error, job, Command::Skip(job.id.clone()));
+                    }
+                });
+            }
+            Status::Stale => {
+                findings(ui, &job.findings);
+                if job.needs_reconciliation() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Сверить отправку").clicked() {
+                            decide(handle, error, job, Command::Retry(job.id.clone()));
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            decide(handle, error, job, Command::Skip(job.id.clone()));
+                        }
+                    });
+                }
+            }
+            Status::Skipped if job.can_lookup_receipt() => {
+                findings(ui, &job.findings);
+                if ui.button("Сверить отправку").clicked() {
+                    decide(handle, error, job, Command::Retry(job.id.clone()));
+                }
+            }
+            Status::Done | Status::Skipped | Status::Publishing => findings(ui, &job.findings),
+            Status::Running | Status::Queued => {}
+        }
+    }
+
+    fn review(
+        &mut self,
+        ui: &mut egui::Ui,
+        handle: &Handle,
+        job: &Job,
+        error: &mut Option<String>,
+    ) {
+        if let Some(editor) = self.editing.as_mut().filter(|draft| draft.id == job.id) {
+            if editor.revision != job.revision() {
+                if editor.draft == job.findings && editor.original != job.findings {
+                    self.editing = None;
+                } else {
+                    ui.weak("Карточка изменилась в другом окне или чате. Перечитайте замечания перед сохранением.");
+                    if ui.button("Перечитать замечания").clicked() {
+                        *editor = FindingEditor::open(job);
+                    }
+                }
+                return;
+            }
+            if editor.show(ui, handle, error) {
+                self.editing = None;
+            }
+            return;
+        }
+        findings(ui, &job.findings);
+        let count = job.findings.iter().filter(|f| f.selected && !f.sent).count();
+        ui.horizontal_wrapped(|ui| {
+            if job.findings.iter().any(|f| !f.sent) && ui.button("Изменить замечания").clicked()
+            {
+                self.editing = Some(FindingEditor::open(job));
+            }
+            if ui
+                .add_enabled(count > 0, egui::Button::new(format!("Опубликовать · {count}")))
+                .clicked()
+            {
+                decide(handle, error, job, Command::Publish(job.id.clone()));
+            }
+            if ui.button("Пропустить публикацию").clicked() {
+                decide(handle, error, job, Command::Skip(job.id.clone()));
+            }
+        });
+    }
+}
+
+impl FindingEditor {
+    fn open(job: &Job) -> Self {
+        Self {
+            id: job.id.clone(),
+            revision: job.revision(),
+            original: job.findings.clone(),
+            draft: job.findings.clone(),
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, handle: &Handle, error: &mut Option<String>) -> bool {
+        for (i, finding) in self.draft.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                if finding.sent {
+                    findings(ui, std::slice::from_ref(finding));
+                    return;
+                }
+                if let Some(position) = location(finding) {
+                    ui.monospace(position);
+                }
+                ui.checkbox(&mut finding.selected, "Включить в публикацию");
+                super::prose(ui, "Текст замечания", &mut finding.body, "", 2);
+            });
+        }
+        let valid = self.draft.iter().all(|f| !f.body.trim().is_empty());
+        ui.horizontal_wrapped(|ui| {
+            let save = ui
+                .add_enabled(
+                    valid && self.draft != self.original,
+                    egui::Button::new("Сохранить замечания"),
+                )
+                .clicked();
+            if save {
+                send(
+                    handle,
+                    error,
+                    Command::Checked {
+                        revision: self.revision.clone(),
+                        command: Box::new(Command::Edit {
+                            id: self.id.clone(),
+                            findings: self.draft.clone(),
+                        }),
+                    },
+                );
+            }
+            ui.button("Отменить правку").clicked()
+        })
+        .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn external_links_require_http_and_exclude_credentials() {
+        assert!(super::http_link("https://git.example/acme/ui/-/merge_requests/8"));
+        assert!(!super::http_link("https://private-token@git.example"));
+        assert!(!super::http_link("file:///etc/passwd"));
+    }
+}

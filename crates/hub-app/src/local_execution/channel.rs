@@ -4,6 +4,7 @@ use hub_core::domain::{
     Decision, Denied, FileDelivery, OutgoingFile, Question, QuestionAnswer, QuestionsOutcome,
     ToolRequest,
 };
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -17,6 +18,7 @@ struct Pending {
     reply: oneshot::Sender<Answer>,
 }
 pub struct Channel {
+    pub(super) worktree_workspace: OnceLock<PathBuf>,
     pub(super) files: OnceLock<Arc<super::files::FileTarget>>,
     pending: Mutex<Option<Pending>>,
     view: watch::Sender<Option<Interaction>>,
@@ -27,6 +29,7 @@ impl Channel {
     pub fn new(timeout: Duration, cancel: CancellationToken) -> Self {
         Self {
             files: OnceLock::new(),
+            worktree_workspace: OnceLock::new(),
             pending: Mutex::new(None),
             view: watch::Sender::new(None),
             cancel,
@@ -98,7 +101,22 @@ impl Channel {
         result
     }
 }
+impl hub_agent::repositories::RepositoryTool for Channel {
+    fn execute(
+        &self,
+        action: hub_agent::repositories::Action,
+    ) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            let workspace =
+                self.worktree_workspace.get().ok_or("Репозитории не связаны с этой задачей")?;
+            crate::worktree_tool::execute(workspace, action, &self.cancel).await
+        })
+    }
+}
 impl UserChannel for Channel {
+    fn repository_tool(&self) -> Option<&dyn hub_agent::repositories::RepositoryTool> {
+        self.worktree_workspace.get().map(|_| self as &dyn hub_agent::repositories::RepositoryTool)
+    }
     fn request(&self, tool: ToolRequest) -> BoxFuture<'_, Decision> {
         Box::pin(async move {
             if tool.tool.len() > 1024 || tool.summary.len() > 16384 {

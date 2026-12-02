@@ -289,10 +289,6 @@ impl TasksView {
         self.context_controls(ui, snapshot, true);
         let scope = self.resolved_scope(snapshot);
         self.set_scope(scope.clone());
-        if let Some((_, project, _)) = &scope {
-            self.new_workspace_controls(ui, project);
-            self.check_workspace(project, None, snapshot);
-        }
         let options_valid =
             scope.as_ref().is_none_or(|scope| self.new_agent_options(ui, scope, snapshot));
         self.file_picker.retain(attachments::Target::New);
@@ -338,7 +334,17 @@ impl TasksView {
             && !title.is_empty()
             && title.len() <= 256
             && self.prompt.len() <= 16384;
-        let (choice, blocked) = ui
+        let workspace = scope.as_ref().map_or_else(Default::default, |(_, project, _)| {
+            self.new_workspace(ui, project, snapshot)
+        });
+        let blocked = self.create_block(scope.as_ref(), snapshot, &title, &workspace);
+        if let Some(reason) = blocked {
+            ui.label(reason);
+            if self.local_block == Some(reason) {
+                self.show_blocking_tasks(ui, snapshot);
+            }
+        }
+        let choice = ui
             .horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!creating, |ui| {
                     self.file_picker.button(
@@ -349,13 +355,15 @@ impl TasksView {
                         &files,
                         response.id,
                     );
+                    if crate::gui::emoji::picker(ui, response.id, &mut body) {
+                        self.prompt = chat_files::compose(&body, &files);
+                    }
                 });
                 let save = options_valid
                     && scope.is_some()
                     && valid
                     && !self.mutation_pending()
                     && !self.file_picker.pending();
-                let blocked = self.create_block(scope.as_ref(), snapshot, &title);
                 let start = save && blocked.is_none();
                 let launch = primary_button(ui, start, "Начать задачу")
                     .on_disabled_hover_text(blocked.unwrap_or_default())
@@ -367,17 +375,11 @@ impl TasksView {
                 if scope.is_some() && ui.link("Правила проекта").clicked() {
                     self.open_rules();
                 }
-                ((launch || save_draft).then_some(launch), blocked)
+                (launch || save_draft).then_some(launch)
             })
             .inner;
-        if let Some(reason) = blocked {
-            ui.small(reason);
-            if self.local_block == Some(reason) {
-                self.show_blocking_tasks(ui, snapshot);
-            }
-        }
         if let (Some(start), Some(scope)) = (choice, scope) {
-            self.create_task(scope, title, start, send);
+            self.create_task(scope, title, workspace.choice, start, send);
         }
         if let Some(batch) = self.file_picker.poll(&mut self.prompt) {
             self.new_files.extend(batch.individual());
@@ -388,6 +390,7 @@ impl TasksView {
         &mut self,
         scope: Scope,
         title: String,
+        choice: super::git::RepositoryChoice,
         start: bool,
         send: &mut impl FnMut(Command),
     ) {
@@ -395,13 +398,23 @@ impl TasksView {
         // before the backend confirms the write.
         self.new_files.drain(..).for_each(chat_files::Imported::accept);
         let prompt = self.prompt.clone();
-        let request = if self.new_isolated.is_none() && self.new_options.is_empty() {
+        let agent_worktrees = choice.agent_selects();
+        let request = if self.new_isolated.is_none()
+            && self.new_options.is_empty()
+            && choice == super::git::RepositoryChoice::Project
+        {
             Request::Create { title, prompt }
         } else {
             Request::CreateConfigured {
                 title,
                 prompt,
                 isolated: self.new_isolated,
+                agent_worktrees,
+                repository: if let super::git::RepositoryChoice::Single(path) = choice {
+                    Some(path)
+                } else {
+                    None
+                },
                 options: self.new_options.clone(),
             }
         };
@@ -423,6 +436,7 @@ impl TasksView {
         scope: Option<&Scope>,
         snapshot: &Snapshot,
         title: &str,
+        workspace: &super::git::NewWorkspace,
     ) -> Option<&'static str> {
         if scope.is_none() {
             Some("Выберите каталог проекта или тему Telegram.")
@@ -434,7 +448,9 @@ impl TasksView {
             Some("Сократите название до 256 байт.")
         } else if self.rules.dirty() {
             Some("Сохраните правила проекта перед запуском.")
-        } else if self.rules.saved.git.is_some() {
+        } else if workspace.block.is_some() {
+            workspace.block
+        } else if self.rules.saved.git.is_some() && !workspace.choice.agent_selects() {
             Some("Сохраните черновик и подготовьте ветку Git в параметрах задачи.")
         } else if self.git_busy {
             Some("Дождитесь завершения операции Git.")
@@ -457,7 +473,9 @@ impl TasksView {
         snapshot: &Snapshot,
         send: &mut impl FnMut(Command),
     ) {
-        self.check_workspace(&task.project, Some(task), snapshot);
+        self.draft_worktree_block = self.draft_worktree_block(task);
+        let repository = (!task.agent_worktrees).then(|| task.workspace_project());
+        self.check_workspace(&task.project, repository.as_deref(), Some(task), snapshot);
         let Some(scope) = self.scope.as_ref() else { return };
         let available = self.availability(task, backend, topic_running(scope, snapshot));
         self.file_picker.retain_task(task);
@@ -482,8 +500,20 @@ impl TasksView {
                         self.inbox_return = true;
                     }
                     self.chat_header(ui, task, &available, next.as_str(), snapshot, send);
+                    if let Some(error) = snapshot.start_error(task) {
+                        ui.strong("Не удалось запустить задачу");
+                        super::error_message(ui, error);
+                    }
                     let tab = self.result_view.tab(task);
                     if tab == result::Tab::Chat {
+                        if self.draft_worktree_block == Some(super::git::LINK_DRAFT)
+                            && task.queue.is_none()
+                            && !task.archived
+                        {
+                            ui.add_enabled_ui(!self.mutation_pending(), |ui| {
+                                self.draft_repository_picker(ui, task, &next, send);
+                            });
+                        }
                         self.chat(ui, task, &available, &mut next, snapshot, send);
                     }
                     tab
@@ -1159,7 +1189,6 @@ impl TasksView {
                     Some(&task.project),
                     &mut self.image_previews,
                 );
-                *next = chat_files::compose(&body, &files);
                 ui.separator();
                 let (launch, saved, blocked) = ui
                     .horizontal_wrapped(|ui| {
@@ -1172,8 +1201,9 @@ impl TasksView {
                                 &files,
                                 editor,
                             );
+                            crate::gui::emoji::picker_limited(ui, editor, &mut body, 16384);
                         });
-                        // The field and file controls have applied this frame's edits.
+                        *next = chat_files::compose(&body, &files);
                         let guards = self.composer_guards(task, available, backend, next);
                         let launch = guards.launch_button(ui, button);
                         let saved = first

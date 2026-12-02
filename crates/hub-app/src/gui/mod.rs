@@ -1,5 +1,7 @@
 pub mod app;
+mod automation;
 mod autostart;
+mod emoji;
 mod folder;
 mod log;
 pub mod look;

@@ -29,6 +29,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const PREPARING: &str = "Подготовка запуска…";
+
 pub trait Executor: Send + Sync + 'static {
     fn memory_base(&self) -> Option<PathBuf> {
         None
@@ -70,6 +72,16 @@ impl Executor for CliExecutor {
     }
 }
 pub use hub_telegram::execution::{Control, Live};
+
+/// A start request can fail before a durable run exists. Keep its reason on the draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartError {
+    pub id: u64,
+    pub project: PathBuf,
+    pub revision: u64,
+    pub message: String,
+}
+
 struct Job {
     token: Uuid,
     activity: watch::Receiver<Activity>,
@@ -85,6 +97,7 @@ impl Drop for Job {
     }
 }
 pub struct Runtime {
+    start_errors: watch::Sender<Vec<StartError>>,
     service: Arc<TaskService>,
     executor: Arc<dyn Executor>,
     git: Arc<dyn GitRunner>,
@@ -99,6 +112,7 @@ impl Runtime {
         git: Arc<dyn GitRunner>,
     ) -> Self {
         Self {
+            start_errors: watch::Sender::new(Vec::new()),
             service,
             executor,
             git,
@@ -207,7 +221,7 @@ impl Runtime {
         request: Request,
         settings: Arc<ExecutionSettings>,
     ) -> Result<(), String> {
-        self.dispatch_with_occupied(project, request, settings, &[])
+        self.dispatch_with_occupied(project, request, settings, &[], None)
     }
     fn dispatch_with_occupied(
         &mut self,
@@ -215,6 +229,7 @@ impl Runtime {
         request: Request,
         mut settings: Arc<ExecutionSettings>,
         occupied: &[hub_telegram::execution::Workspace],
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), String> {
         if self.busy() {
             return Err(
@@ -237,8 +252,7 @@ impl Runtime {
             backend,
             AbsolutePath::new(project.to_path_buf()).ok_or("Нужен абсолютный каталог")?,
         );
-        let isolated = task.selected_worktree();
-        let workspace = hub_telegram::execution::Workspace::for_task(project, id, isolated);
+        let workspace = hub_telegram::execution::Workspace::from(task);
         workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
         let lease = self.service.reserve_project(project)?;
@@ -273,9 +287,8 @@ impl Runtime {
         let cancel = CancellationToken::new();
         let channel = Arc::new(Channel::new(settings.timeouts.approval, cancel.clone()));
         self.retain_completed();
-        let preparing = "Подготовка запуска…";
         let mut activity = Activity::default();
-        activity.stage(preparing);
+        activity.stage(PREPARING);
         let (activity_tx, activity_rx) = watch::channel(activity);
         self.view.send_replace(Some(Live {
             token,
@@ -284,10 +297,11 @@ impl Runtime {
             id,
             run: None,
             active: true,
-            status: preparing.into(),
+            status: PREPARING.into(),
             interaction: None,
         }));
         let worker = Worker {
+            start_errors: self.start_errors.clone(),
             activity: activity_tx,
             service: self.service.clone(),
             executor: self.executor.clone(),
@@ -301,19 +315,15 @@ impl Runtime {
             id,
             revision: task.revision,
         });
+        let starting = matches!(action, Action::Start(_));
+        self.start_errors.send_modify(|errors| errors.retain(|e| e.id != id));
         let job = tokio::spawn(async move {
             let _cleanup = cleanup;
+            let _permit = permit;
+            let mut task = task;
             let outcome =
-                worker.execute(task, session, action, settings, rules_revision, lease).await;
-            if queued && let Err(error) = &outcome {
-                let _ = worker.service.access(Access::Internal, |book, _| {
-                    if book.get(id)?.queue.is_some() {
-                        book.pause_queue(id, revision, error)?;
-                    }
-                    Ok(())
-                });
-            }
-            worker.finish(outcome);
+                worker.execute(&mut task, session, action, settings, rules_revision, lease).await;
+            worker.finish(&task, outcome, queued.then_some(revision), starting);
         });
         self.job = Some(Job { token, activity: activity_rx, cancel, channel, task: job });
         Ok(())
@@ -324,6 +334,7 @@ enum Action {
     Start(StepAction),
 }
 struct Worker {
+    start_errors: watch::Sender<Vec<StartError>>,
     activity: watch::Sender<Activity>,
     service: Arc<TaskService>,
     executor: Arc<dyn Executor>,
@@ -398,7 +409,36 @@ impl Drop for Attempt {
     }
 }
 impl Worker {
-    fn finish(&self, outcome: Result<String, String>) {
+    fn finish(
+        &self,
+        task: &Task,
+        outcome: Result<String, String>,
+        queue_revision: Option<u64>,
+        starting: bool,
+    ) {
+        if let Err(error) = &outcome {
+            if let Some(revision) = queue_revision {
+                let _ = self.service.access(Access::Internal, |book, _| {
+                    if book.get(task.id)?.queue.is_some() {
+                        book.pause_queue(task.id, revision, error)?;
+                    }
+                    Ok(())
+                });
+            } else if starting && self.view.borrow().as_ref().is_some_and(|v| v.run.is_none()) {
+                self.start_errors.send_modify(|errors| {
+                    // Tasks can be deleted; cap diagnostics at the maximum number of tasks.
+                    if errors.len() == 100 {
+                        errors.remove(0);
+                    }
+                    errors.push(StartError {
+                        id: task.id,
+                        project: task.project.clone(),
+                        revision: task.revision,
+                        message: error.clone(),
+                    });
+                });
+            }
+        }
         self.channel.close();
         self.view.send_modify(|view| {
             if let Some(view) = view {
@@ -427,7 +467,7 @@ impl Worker {
     }
     async fn execute(
         &self,
-        task: Task,
+        task: &mut Task,
         session: TopicSession,
         action: Action,
         settings: Arc<ExecutionSettings>,
@@ -436,28 +476,17 @@ impl Worker {
     ) -> Result<String, String> {
         let next = match action {
             Action::Start(next) => next,
-            Action::Prepare(_) => return self.prepare_git(&task).await,
+            Action::Prepare(_) => return self.prepare_git(task).await,
         };
-        let verify_preparation = self.service.read()?.rules(&task.project).git.is_some();
+        let policy = self.service.read()?.rules(&task.project).git;
+        let verify_preparation = policy.is_some() && !task.agent_worktrees;
         if verify_preparation {
             self.status("Проверка Git перед запуском…");
-            let preparation = task.git.clone().ok_or("Сначала подготовьте Git")?;
-            let result = self
-                .git
-                .run(
-                    hub_telegram::git::Request {
-                        project: task.project.clone(),
-                        worktree_id: task.isolated.then_some(task.id),
-                        preparation,
-                        verify_only: true,
-                        continuation: !task.runs.is_empty(),
-                    },
-                    self.cancel.clone(),
-                )
-                .await;
+            let result = self.run_preparation(task, true).await;
             if let Err(error) = result {
-                self.service.access(Access::Internal, |book, _| {
-                    book.note_git(task.id, task.revision, &error)
+                task.revision = self.service.access(Access::Internal, |book, _| {
+                    book.note_git(task.id, task.revision, &error)?;
+                    Ok(book.get(task.id)?.revision)
                 })?;
                 return Err(error);
             }
@@ -465,10 +494,18 @@ impl Worker {
         let mut session = session;
         if task.isolated {
             self.status("Проверка отдельного worktree…");
-            let cwd = if verify_preparation {
+            let cwd = if task.agent_worktrees {
+                self.status("Подготовка рабочей области репозиториев…");
+                let workspace = crate::git::collection::open(task, policy, &self.cancel).await?;
+                self.channel
+                    .worktree_workspace
+                    .set(workspace.clone())
+                    .map_err(|_| "Повторная привязка рабочей области задачи.")?;
+                workspace
+            } else if verify_preparation {
                 task.execution_dir()
             } else {
-                crate::git::worktree(&task, &self.cancel).await?
+                crate::git::worktree(task, &self.cancel).await?
             };
             session.cwd = AbsolutePath::new(cwd).ok_or("Нужен абсолютный путь worktree")?;
         }
@@ -528,25 +565,35 @@ impl Worker {
         }
         let prompt =
             self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
+        let prompt = if task.agent_worktrees {
+            prompt.with_prefix(&format!(
+                "{}\n\n",
+                crate::worktree_tool::instructions(session.cwd.as_path())?
+            ))
+        } else {
+            prompt
+        };
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 
-    async fn prepare_git(&self, task: &Task) -> Result<String, String> {
-        let preparation = task.git.clone().ok_or("Нет параметров Git")?;
-        self.status("Подготовка Git…");
-        let result = self
-            .git
+    async fn run_preparation(&self, task: &Task, verify_only: bool) -> Result<String, String> {
+        self.git
             .run(
                 hub_telegram::git::Request {
-                    project: task.project.clone(),
+                    project: task.checked_workspace_project()?,
                     worktree_id: task.isolated.then_some(task.id),
-                    preparation,
-                    verify_only: false,
-                    continuation: false,
+                    preparation: task.git.clone().ok_or("Сначала подготовьте Git")?,
+                    verify_only,
+                    continuation: verify_only && !task.runs.is_empty(),
                 },
                 self.cancel.clone(),
             )
-            .await;
+            .await
+    }
+
+    async fn prepare_git(&self, task: &Task) -> Result<String, String> {
+        self.status("Подготовка Git…");
+        let result = self.run_preparation(task, false).await;
         let message = result.as_ref().map_or_else(Clone::clone, |_| {
             "Ветка подготовлена. Запустите задачу отдельной кнопкой.".into()
         });
@@ -619,7 +666,11 @@ impl Worker {
         } else {
             None
         };
-        let baseline = crate::task_diff::baseline(cwd).await;
+        let baseline = crate::task_diff::baseline_for_task(
+            cwd,
+            self.channel.worktree_workspace.get().is_some(),
+        )
+        .await;
         let mut state = self
             .run(session, prompt.clone(), settings.clone(), &attempt, Output::Implementation)
             .await?;
@@ -628,19 +679,14 @@ impl Worker {
         {
             state = self
                 .verify(
-                    workflow::Workflow {
-                        preset,
-                        original: &prompt,
-                        session,
-                        baseline: baseline.as_ref(),
-                    },
+                    workflow::Workflow { preset, original: &prompt, session, baseline: &baseline },
                     settings,
                     &attempt,
                 )
                 .await?;
         }
         self.status("Сохранение результата…");
-        let diff = crate::task_diff::capture(cwd, baseline.as_ref()).await;
+        let diff = crate::task_diff::capture_for_task(cwd, &baseline).await;
         if let Err(error) = self.service.access(Access::Internal, |book, _| {
             book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))
         }) {
@@ -728,6 +774,20 @@ impl Worker {
                 },
                 ()=&mut future=>{while let Ok(event)=received.try_recv(){self.event(event,attempt,&mut state,output)?;} break;},
             }
+        }
+        if state == RunState::Completed
+            && let Some(workspace) = self.channel.worktree_workspace.get()
+            && let Err(error) =
+                crate::git::collection::validate_result(workspace, &self.cancel).await
+        {
+            if self.cancel.is_cancelled() {
+                return Ok(RunState::Interrupted);
+            }
+            self.activity.send_modify(|activity| activity.error(&error));
+            self.service.access(Access::Internal, |book, _| {
+                book.unavailable(attempt.id, attempt.run, &hub_core::render::truncate(&error, 128))
+            })?;
+            return Ok(RunState::Failed);
         }
         Ok(state)
     }

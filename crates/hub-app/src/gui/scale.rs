@@ -108,6 +108,7 @@ pub struct Control {
     path: Option<PathBuf>,
     saved: Scale,
     draft: Scale,
+    preview_pending: bool,
     error: Option<String>,
     warning: Option<String>,
 }
@@ -123,6 +124,7 @@ impl Control {
             path: Some(path),
             saved: prefs.scale,
             draft: prefs.scale,
+            preview_pending: false,
             design: prefs.design,
             error: None,
             warning,
@@ -160,21 +162,81 @@ impl Control {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        ui.label("Масштаб интерфейса");
+    fn picker(&mut self, ui: &mut egui::Ui) {
+        let label = ui.label("Масштаб интерфейса");
         let mut percent = self.draft.percent();
-        ui.horizontal_wrapped(|ui| {
-            if ui.add(egui::Slider::new(&mut percent, 75..=150).step_by(5.0).suffix("%")).changed()
-                && let Some(scale) = Scale::new(percent)
-            {
-                self.draft = scale;
-                self.draft.apply(ui.ctx());
-            }
-            if ui.add(kylig_ui::Button::new("Сбросить до 100%")).clicked() {
-                self.draft = Scale::default();
-                self.draft.apply(ui.ctx());
-            }
-        });
+        let row_height =
+            ui.spacing().interact_size.y.max(kylig_ui::ButtonOptions::default().height);
+        let row_size = egui::vec2(ui.available_width(), row_height);
+        let row_layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+        let slider = ui
+            .allocate_ui_with_layout(row_size, row_layout, |ui| {
+                ui.spacing_mut().interact_size.y = row_height;
+                let slider = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - 145.0).clamp(72.0, 252.0);
+                        ui.spacing_mut().slider_rail_height = 6.0;
+                        let visuals = ui.visuals_mut();
+                        visuals.widgets.inactive.bg_fill =
+                            visuals.weak_text_color().lerp_to_gamma(visuals.panel_fill, 0.25);
+                        visuals.selection.bg_fill = visuals.hyperlink_color;
+                        ui.add(
+                            egui::Slider::new(&mut percent, 75..=150)
+                                .step_by(5.0)
+                                .smart_aim(false)
+                                .format(
+                                    egui::ValueFormat::default()
+                                        .suffix("%")
+                                        .fixed_decimals(0)
+                                        .update_while_editing(false),
+                                )
+                                .trailing_fill(true)
+                                .handle_shape(egui::style::HandleShape::Circle),
+                        )
+                        .labelled_by(label.id)
+                    })
+                    .inner;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(percent > 75, kylig_ui::Button::new("−"))
+                        .on_hover_text("Уменьшить масштаб на 5%")
+                        .clicked()
+                    {
+                        percent -= 5;
+                    }
+                    if ui
+                        .add_enabled(percent < 150, kylig_ui::Button::new("+"))
+                        .on_hover_text("Увеличить масштаб на 5%")
+                        .clicked()
+                    {
+                        percent += 5;
+                    }
+                });
+                if ui.add(kylig_ui::Button::new("Сбросить до 100%")).clicked() {
+                    percent = Scale::default().percent();
+                }
+                slider
+            })
+            .inner;
+        if ui.ctx().drag_started_id() == Some(slider.id) {
+            slider.request_focus();
+        }
+        if percent != self.draft.percent()
+            && let Some(scale) = Scale::new(percent)
+        {
+            self.draft = scale;
+            self.preview_pending = true;
+        }
+        // Zoom changes egui's pointer coordinates as well as the size of the rail.
+        if self.preview_pending && !slider.is_pointer_button_down_on() {
+            self.draft.apply(ui.ctx());
+            self.preview_pending = false;
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.picker(ui);
         ui.horizontal_wrapped(|ui| {
             let changed = self.draft != self.saved;
             if ui
@@ -310,6 +372,93 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn slider_previews_at_release_without_moving_the_window_under_the_pointer(
+        #[values(egui::Theme::Light, egui::Theme::Dark)] mode: egui::Theme,
+        #[values(Design::Classic, Design::Kylig)] design: Design,
+    ) {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        theme::set_design(&ctx, design);
+        ctx.set_theme(mode);
+        let mut control = Control::default();
+        let output = frame(&ctx, &mut control, vec![]);
+        let track = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() >= 200.0 && r.rect.height() <= 9.0 => {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .expect("horizontal track");
+        assert_ne!(track.fill, ctx.global_style().visuals.panel_fill);
+        let rail = track.rect;
+        let mut pos = rail.center();
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut control, vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        pos.x = rail.right() - 1.0;
+        frame(&ctx, &mut control, vec![egui::Event::PointerMoved(pos)]);
+        frame(&ctx, &mut control, vec![]);
+        assert_eq!(control.draft.percent(), 150);
+        assert!((ctx.zoom_factor() - 1.0).abs() < f32::EPSILON, "drag must preserve the viewport");
+        frame(&ctx, &mut control, vec![press(pos, false)]);
+        frame(&ctx, &mut control, vec![]);
+        assert!((ctx.zoom_factor() - 1.5).abs() < f32::EPSILON);
+        frame(
+            &ctx,
+            &mut control,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(control.draft.percent(), 145, "the rail accepts arrow keys after a drag");
+        assert_eq!(control.saved, Scale::default());
+    }
+
+    #[test]
+    fn entered_percent_and_step_buttons_preview_without_saving() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut control = Control::default();
+        for (old, typed) in [("100", 75), ("75", 100), ("100", 150)] {
+            click(&ctx, &mut control, old);
+            frame(&ctx, &mut control, vec![egui::Event::Text(typed.to_string())]);
+            assert_ne!(control.draft.percent(), typed);
+            frame(
+                &ctx,
+                &mut control,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            frame(&ctx, &mut control, vec![]);
+            assert_eq!(control.draft.percent(), typed);
+            assert!((ctx.zoom_factor() - f32::from(typed) / 100.0).abs() < f32::EPSILON);
+        }
+        click(&ctx, &mut control, "−");
+        assert_eq!(control.draft.percent(), 145);
+        click(&ctx, &mut control, "+");
+        assert_eq!(control.draft.percent(), 150);
+        click(&ctx, &mut control, "+");
+        assert_eq!(control.draft.percent(), 150);
+        assert_eq!(control.saved.percent(), 100);
     }
 
     #[test]

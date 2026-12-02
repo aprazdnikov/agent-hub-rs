@@ -29,6 +29,11 @@ impl AppDirs {
     }
 
     #[must_use]
+    pub fn automation(&self) -> PathBuf {
+        self.data.join("automation-v1.json")
+    }
+
+    #[must_use]
     pub fn topics(&self) -> PathBuf {
         self.data.join("topics.json")
     }

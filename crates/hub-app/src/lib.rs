@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod atomic;
+pub mod automation;
 pub mod autostart;
 mod chat_files;
 pub mod cli;
@@ -33,3 +34,5 @@ pub mod desktop_tasks;
 pub mod local_execution;
 
 mod task_diff;
+
+pub(crate) mod worktree_tool;

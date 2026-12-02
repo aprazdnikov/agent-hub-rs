@@ -6,6 +6,11 @@ use tokio::{
     process::Command,
 };
 
+mod collection;
+pub(super) use collection::{TaskBaseline, baseline_for_task, capture_for_task};
+
+pub(crate) const REPOSITORY_HEADER: &str = "Репозиторий: ";
+const MAX_CAPTURE: usize = 60 * 1024;
 const MAX_PREVIEW: usize = 8 * 1024;
 const LIMIT: usize = 16 * 1024;
 const BASE_PATCH_LIMIT: usize = 4 * 1024 * 1024;
@@ -218,6 +223,7 @@ async fn patch(
     objects: Option<&TempDir>,
     exclude: &[String],
     omit_additions: bool,
+    prefix: &str,
 ) -> Option<String> {
     let mut cmd = command(cwd);
     if let Some(objects) = objects {
@@ -225,6 +231,11 @@ async fn patch(
         cmd.env("GIT_OBJECT_DIRECTORY", objects.path().join("objects"));
     }
     cmd.arg("diff");
+    if !prefix.is_empty() && !omit_additions {
+        // Git emits rename metadata without --src-prefix/--dst-prefix; showing
+        // deletion and addition keeps every path relative to the collection.
+        cmd.arg("--no-renames");
+    }
     if omit_additions {
         cmd.args(["--no-renames", "--diff-filter=a"]);
     }
@@ -234,8 +245,8 @@ async fn patch(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
+            &format!("--src-prefix=a/{prefix}"),
+            &format!("--dst-prefix=b/{prefix}"),
             sha,
             "--",
             ".",
@@ -248,7 +259,7 @@ async fn patch(
     .map(Output::text)
 }
 
-fn list<'a>(text: &mut String, title: &str, names: impl Iterator<Item = &'a String>) {
+fn list<'a>(text: &mut String, title: &str, prefix: &str, names: impl Iterator<Item = &'a String>) {
     let mut names = names.peekable();
     if names.peek().is_none() {
         return;
@@ -257,7 +268,7 @@ fn list<'a>(text: &mut String, title: &str, names: impl Iterator<Item = &'a Stri
     for name in names {
         // One displayed line per name, including filenames containing tabs or newlines.
         text.push_str("  ");
-        for c in name.chars() {
+        for c in prefix.chars().chain(name.chars()) {
             if c.is_control() || c == '\\' {
                 text.extend(c.escape_default());
             } else {
@@ -270,9 +281,9 @@ fn list<'a>(text: &mut String, title: &str, names: impl Iterator<Item = &'a Stri
 
 // Keep the captured content in the attempt diff, so line comments refer to the reviewed
 // revision even if the agent later changes or deletes the file.
-fn new_file_patch(cwd: &Path, name: &str) -> Option<String> {
+fn new_file_patch(cwd: &Path, name: &str, prefix: &str) -> Option<String> {
     use std::io::Read as _;
-    if name.chars().any(|c| c.is_control() || matches!(c, '\\' | '"'))
+    if prefix.chars().chain(name.chars()).any(|c| c.is_control() || matches!(c, '\\' | '"'))
         || name.split('/').any(|part| part.starts_with('.'))
     {
         return None;
@@ -296,7 +307,9 @@ fn new_file_patch(cwd: &Path, name: &str) -> Option<String> {
     if text.chars().any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) {
         return None;
     }
-    let mut patch = format!("diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n");
+    let mut patch = format!(
+        "diff --git a/{prefix}{name} b/{prefix}{name}\n--- /dev/null\n+++ b/{prefix}{name}\n"
+    );
     if text.is_empty() {
         patch.push_str("Пустой файл.\n");
     } else {
@@ -311,7 +324,13 @@ fn new_file_patch(cwd: &Path, name: &str) -> Option<String> {
     Some(patch)
 }
 
-async fn new_files(cwd: &Path, tree: &StartTree, names: BTreeSet<String>, attempt: &mut String) {
+async fn new_files(
+    cwd: &Path,
+    tree: &StartTree,
+    names: BTreeSet<String>,
+    prefix: &str,
+    attempt: &mut String,
+) {
     if names.is_empty() {
         return;
     }
@@ -338,10 +357,11 @@ async fn new_files(cwd: &Path, tree: &StartTree, names: BTreeSet<String>, attemp
     .await
     .and_then(Output::complete);
     let Some(deleted) = deleted else {
-        list(attempt, NEW_FILES, names.iter());
+        list(attempt, NEW_FILES, prefix, names.iter());
         return;
     };
     let cwd = cwd.to_owned();
+    let prefix = prefix.to_owned();
     let remaining = 48_000usize.saturating_sub(attempt.len());
     let result = tokio::task::spawn_blocking(move || {
         let deleted: BTreeSet<_> = deleted.split(|b| *b == 0).collect();
@@ -351,7 +371,7 @@ async fn new_files(cwd: &Path, tree: &StartTree, names: BTreeSet<String>, attemp
             if index < 64
                 && patches.len() < remaining
                 && !deleted.contains(name.as_bytes())
-                && let Some(patch) = new_file_patch(&cwd, &name)
+                && let Some(patch) = new_file_patch(&cwd, &name, &prefix)
                 && patch.len() <= remaining - patches.len()
             {
                 patches.push_str(&patch);
@@ -359,7 +379,7 @@ async fn new_files(cwd: &Path, tree: &StartTree, names: BTreeSet<String>, attemp
                 skipped.push(name);
             }
         }
-        list(&mut patches, NEW_FILES, skipped.iter());
+        list(&mut patches, NEW_FILES, &prefix, skipped.iter());
         patches
     })
     .await;
@@ -371,8 +391,8 @@ async fn new_files(cwd: &Path, tree: &StartTree, names: BTreeSet<String>, attemp
 }
 
 fn capped(mut text: String) -> String {
-    if text.len() > 60 * 1024 {
-        let prefix = &text[..text.floor_char_boundary(60 * 1024)];
+    if text.len() > MAX_CAPTURE {
+        let prefix = &text[..text.floor_char_boundary(MAX_CAPTURE)];
         text.truncate(prefix.rfind('\n').unwrap_or(0));
         let _ = writeln!(text, "\n{TRUNCATED}");
     }
@@ -383,16 +403,18 @@ pub(super) struct Comparison {
     pub all: String,
     pub attempt: String,
 }
-pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
+pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>, prefix: &str) -> Comparison {
     let Some(base) = base else {
         let reason = "Снимок Git недоступен: не удалось прочитать исходное состояние репозитория.";
         return Comparison { all: reason.into(), attempt: reason.into() };
     };
     let files = untracked(cwd).await;
-    let all_patch = patch(cwd, &base.head, None, &[], false).await;
+    let all_patch = patch(cwd, &base.head, None, &[], false, prefix).await;
     let mut all = if base.unborn {
         "Рабочий каталог относительно пустого дерева Git: при старте запуска не было коммитов.\n"
             .into()
+    } else if !prefix.is_empty() {
+        format!("Рабочий каталог относительно исходного коммита ветки {}.\n", &base.head[..12])
     } else {
         format!(
             "Рабочий каталог относительно {} при старте запуска (включая ранее незакоммиченные правки).\n",
@@ -400,7 +422,7 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
         )
     };
     append_patch(&mut all, all_patch.as_deref());
-    list(&mut all, NEW_FILES, files.paths.iter());
+    list(&mut all, NEW_FILES, prefix, files.paths.iter());
     if files.incomplete {
         let _ = writeln!(all, "Список неотслеживаемых файлов неполон.\n{TRUNCATED}");
     }
@@ -420,7 +442,8 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
         let start_patch = if tree.id == base.head && exclude.is_empty() && !base.files.incomplete {
             all_patch
         } else {
-            patch(cwd, &tree.id, tree.objects.as_ref(), &exclude, base.files.incomplete).await
+            patch(cwd, &tree.id, tree.objects.as_ref(), &exclude, base.files.incomplete, prefix)
+                .await
         };
         append_patch(&mut attempt, start_patch.as_deref());
         if !base.files.incomplete {
@@ -428,12 +451,13 @@ pub(super) async fn capture(cwd: &Path, base: Option<&Baseline>) -> Comparison {
                 cwd,
                 tree,
                 files.paths.difference(&base.files.paths).cloned().collect(),
+                prefix,
                 &mut attempt,
             )
             .await;
         }
         if !files.incomplete {
-            list(&mut attempt, FORMER_FILES, base.files.paths.difference(&files.paths));
+            list(&mut attempt, FORMER_FILES, prefix, base.files.paths.difference(&files.paths));
         }
         if base.files.incomplete || files.incomplete {
             let _ = writeln!(
@@ -478,6 +502,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collection_diff_tracks_late_attachments_and_retry_boundaries() {
+        use crate::git::collection::{attach, open};
+        use hub_core::tasks::TaskBook;
+        use std::fs;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        for relative in ["team/api", "client app", "unused"] {
+            let repo = parent.join(relative);
+            fs::create_dir_all(&repo).unwrap();
+            run(&repo, &["init", "-q"]).await;
+            fs::write(repo.join("config"), "base\n").unwrap();
+            run(&repo, &["add", "config"]).await;
+            run(&repo, &["commit", "-qm", "base"]).await;
+        }
+        let mut book = TaskBook::default();
+        let id = book.create(parent.into(), "qwen", "Test", "Fix").unwrap();
+        book.set_agent_worktrees(id, 1).unwrap();
+        let cancel = CancellationToken::new();
+        let workspace = open(book.get(id).unwrap(), None, &cancel).await.unwrap();
+        let first = baseline_for_task(&workspace, true).await;
+        assert!(capture_for_task(&workspace, &first).await.attempt.contains("не подключил"));
+
+        // The first checkout appears after the baseline and receives a commit during the run.
+        let api = attach(&workspace, Path::new("team/api"), &cancel).await.unwrap();
+        fs::write(api.join("config"), "first\n").unwrap();
+        run(&api, &["commit", "-qam", "first"]).await;
+        let diff = capture_for_task(&workspace, &first).await;
+        assert!(diff.attempt.contains("+++ b/team/api/config") && diff.attempt.contains("+first"));
+        fs::write(api.join("old untracked"), "prior\n").unwrap();
+        fs::write(api.join("config"), "previously dirty\n").unwrap();
+
+        // On the next run the old checkout is dirty, and a new one is attached later.
+        let next = baseline_for_task(&workspace, true).await;
+        let client = attach(&workspace, Path::new("client app"), &cancel).await.unwrap();
+        fs::write(api.join("config"), "next\n").unwrap();
+        fs::write(client.join("config"), "client\n").unwrap();
+        fs::write(client.join("new.txt"), "added\n").unwrap();
+        let diff = capture_for_task(&workspace, &next).await;
+        assert!(diff.attempt.contains("-previously dirty\n+next"));
+        assert!(!diff.attempt.contains("old untracked") && !diff.all.contains("unused"));
+        assert!(diff.all.contains("-base\n+next") && diff.all.contains("  team/api/old untracked"));
+        assert!(diff.attempt.contains("+++ b/team/api/config"));
+        assert!(diff.attempt.contains("+++ b/client app/config"));
+        assert!(
+            diff.attempt.contains("+++ b/client app/new.txt") && diff.attempt.contains("+added")
+        );
+        assert!(diff.all.contains("  client app/new.txt"));
+    }
+
+    #[tokio::test]
     async fn includes_committed_staged_and_untracked_changes_since_start() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -504,7 +580,7 @@ mod tests {
         std::fs::write(cwd.join("staged"), "staged content\n").unwrap();
         run(cwd, &["add", "staged"]).await;
         std::fs::write(cwd.join("untracked"), "untracked content").unwrap();
-        let comparison = capture(cwd, Some(&base)).await;
+        let comparison = capture(cwd, Some(&base), "").await;
         let diff = &comparison.attempt;
         assert!(comparison.all.contains("-original") && comparison.all.contains("+user edit"));
         assert!(
@@ -541,7 +617,7 @@ mod tests {
         std::fs::write(cwd.join("image"), b"\0binary-data").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(".env", cwd.join("linked")).unwrap();
-        let snapshot = capture(cwd, Some(&base)).await;
+        let snapshot = capture(cwd, Some(&base), "").await;
         std::fs::remove_file(cwd.join("src/new file.rs")).unwrap();
         assert!(
             snapshot.attempt.contains("+++ b/src/new file.rs\n@@ -0,0 +1,2 @@\n+первая\n+вторая")
@@ -564,7 +640,7 @@ mod tests {
         let base = baseline(cwd).await.unwrap();
         std::fs::write(cwd.join("first"), "committed\n").unwrap();
         run(cwd, &["commit", "-qam", "first"]).await;
-        let result = capture(cwd, Some(&base)).await;
+        let result = capture(cwd, Some(&base), "").await;
         assert!(
             result.attempt.contains("-initial") && result.attempt.contains("+committed"),
             "{}",
@@ -590,7 +666,7 @@ mod tests {
         run(&cwd, &["mv", "old name", "new name"]).await;
         std::fs::remove_file(cwd.join("gone")).unwrap();
         std::fs::write(root.join("outside"), "out of scope\n").unwrap();
-        let result = capture(&cwd, Some(&base)).await;
+        let result = capture(&cwd, Some(&base), "").await;
         assert!(
             result.attempt.contains("-dirty before deletion")
                 && result.attempt.contains("new name"),
@@ -600,7 +676,7 @@ mod tests {
         assert!(!result.attempt.contains("out of scope") && !result.attempt.contains("sub/"));
         let long = "long line\n".repeat(10_000);
         std::fs::write(cwd.join("new name"), long).unwrap();
-        let result = capture(&cwd, Some(&base)).await;
+        let result = capture(&cwd, Some(&base), "").await;
         assert!(result.attempt.lines().any(|l| l == TRUNCATED));
         assert!(result.attempt.len() < 64 * 1024);
     }

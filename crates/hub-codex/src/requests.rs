@@ -67,6 +67,9 @@ async fn call_tool(channel: &dyn UserChannel, params: &Value) -> Result<ToolResu
     })?;
     let arguments = params.get("arguments").filter(|arguments| arguments.is_object());
     Ok(match (tool, arguments) {
+        (hub_agent::repositories::NAME, Some(arguments)) => {
+            hub_agent::repositories::call(channel, arguments).await
+        }
         (SEND_FILE, Some(arguments)) => deliver_file(arguments, channel).await,
         (ASK_USER, Some(arguments)) => ask(channel, arguments).await,
         (tool, Some(_) | None) => {

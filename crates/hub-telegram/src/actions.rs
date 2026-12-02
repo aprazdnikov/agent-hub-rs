@@ -288,7 +288,7 @@ impl Drop for Actions {
 fn chat(target: Target) -> ChatId {
     match target {
         Target::Topic(key) => key.chat,
-        Target::Reply { chat, .. } => chat,
+        Target::Reply { chat, .. } | Target::Chat(chat) => chat,
     }
 }
 

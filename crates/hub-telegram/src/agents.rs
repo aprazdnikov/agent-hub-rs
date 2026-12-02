@@ -1,5 +1,8 @@
 //! The agent backends behind the hub; adding one is a new `BackendKind` variant and a match arm.
 
+mod review;
+pub use review::review_material;
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

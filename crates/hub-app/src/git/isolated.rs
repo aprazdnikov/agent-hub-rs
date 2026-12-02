@@ -1,5 +1,5 @@
 //! Explicit opt-in worktrees live below the selected project and survive subsequent attempts.
-use super::{clean, required, root, root_head};
+use super::{clean, command, required, root, root_head};
 use hub_core::tasks::Task;
 use std::{
     fs,
@@ -12,7 +12,7 @@ pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<
     let branch =
         task.git.as_ref().map_or_else(|| format!("hub/task-{}", task.id), |git| git.branch.clone());
     let base = (task.runs.is_empty() && task.git.is_none()).then_some("HEAD");
-    resolve(&task.project, task.id, &branch, base, cancel).await
+    resolve(&task.checked_workspace_project()?, task.id, &branch, base, cancel).await
 }
 
 pub(super) async fn resolve(
@@ -25,26 +25,41 @@ pub(super) async fn resolve(
     root(project, cancel).await?;
     let dir = hub_core::tasks::queue::execution_dir(project, id, true);
     let home = dir.parent().ok_or("Не удалось определить каталог worktree")?;
-    prepare_home(project, home, base.is_some(), cancel).await?;
     let base = match base {
         Some(revision) => Some(
             required(
                 project,
                 &["rev-parse", "--verify", revision],
                 cancel,
-                "Не удалось определить исходный коммит worktree.",
+                if revision == "HEAD" {
+                    "Для отдельного worktree нужен исходный коммит. Проверьте HEAD проекта или выберите общую рабочую копию."
+                } else {
+                    "Не удалось определить исходный коммит worktree."
+                },
             )
             .await?,
         ),
         None => None,
     };
+    prepare_home(project, home, base.is_some(), cancel).await?;
     if let Some(sha) = &base {
         match fs::symlink_metadata(&dir) {
             Ok(_) => (), // A previous attempt can stop just after worktree add.
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
-                required(project, &["worktree", "add", "-b", branch, "--", path, sha], cancel,
-                    "Не удалось создать отдельный worktree от выбранного коммита. Проверьте каталог и имя ветки.").await?;
+                let add = ["worktree", "add", "-b", branch, "--", path, sha];
+                if !command(project, &add, cancel).await?.0 {
+                    let target = format!("refs/heads/{branch}");
+                    let exists = ["show-ref", "--verify", "--quiet", &target];
+                    if command(project, &exists, cancel).await?.0 {
+                        return Err(format!(
+                            "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
+                        ));
+                    }
+                    return Err(format!(
+                        "Не удалось создать worktree для ветки {branch}. Проверьте каталог .agent-hub-worktrees/{id}."
+                    ));
+                }
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -61,23 +76,7 @@ pub(super) async fn resolve(
     }
     if let Some(sha) = base {
         // Only a clean, registered checkout on exactly this base can complete first preparation.
-        let trees = required(
-            project,
-            &["worktree", "list", "--porcelain", "-z"],
-            cancel,
-            "Не удалось проверить регистрацию worktree.",
-        )
-        .await?;
-        let branch_field = format!("branch refs/heads/{branch}");
-        if !trees.split("\0\0").any(|entry| {
-            let fields = entry.split('\0');
-            fields.clone().any(|field| field == branch_field)
-                && fields
-                    .filter_map(|field| field.strip_prefix("worktree "))
-                    .any(|path| fs::canonicalize(path).ok().as_ref() == Some(&expected))
-        }) {
-            return Err("Каталог задачи не зарегистрирован как worktree проекта.".into());
-        }
+        registered(project, &expected, branch, cancel).await?;
         let actual = required(
             &dir,
             &["rev-parse", "--verify", "HEAD"],
@@ -96,7 +95,7 @@ pub(super) async fn resolve(
     Ok(dir)
 }
 
-async fn prepare_home(
+pub(super) async fn prepare_home(
     project: &Path,
     home: &Path,
     create: bool,
@@ -151,7 +150,33 @@ fn verify_home(home: &Path, project: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn common(cwd: &Path, cancel: &CancellationToken) -> Result<PathBuf, String> {
+pub(super) async fn registered(
+    project: &Path,
+    expected: &Path,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let trees = required(
+        project,
+        &["worktree", "list", "--porcelain", "-z"],
+        cancel,
+        "Не удалось проверить регистрацию worktree.",
+    )
+    .await?;
+    let branch_field = format!("branch refs/heads/{branch}");
+    if !trees.split("\0\0").any(|entry| {
+        let fields = entry.split('\0');
+        fields.clone().any(|field| field == branch_field)
+            && fields
+                .filter_map(|field| field.strip_prefix("worktree "))
+                .any(|path| fs::canonicalize(path).ok().as_deref() == Some(expected))
+    }) {
+        return Err("Каталог задачи не зарегистрирован как worktree проекта.".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn common(cwd: &Path, cancel: &CancellationToken) -> Result<PathBuf, String> {
     let common = required(
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

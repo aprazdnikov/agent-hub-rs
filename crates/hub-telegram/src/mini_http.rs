@@ -33,11 +33,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     hub::HubMessage,
-    mini_data::{Error, Operation},
+    mini_data::{Error, Operation, ReviewRequest},
 };
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_JSON: usize = 100 * 1024;
+// A single revision may edit all 64 findings, each up to 16 KiB. JSON escaping doubles
+// quotes, newlines and backslashes; leave room for indices and framing.
+const MAX_REVIEW_JSON: usize = 2 * 64 * 16 * 1024 + 16 * 1024;
 const CSP: &str = "default-src 'none'; script-src 'self' https://telegram.org/js/telegram-web-app.js; style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src data:; img-src 'self' data:; frame-ancestors 'self' https://*.telegram.org; base-uri 'none'; form-action 'none'";
 const JSON: &str = "application/json";
 type Reply = Response<Full<Bytes>>;
@@ -143,6 +146,8 @@ impl Gateway {
             .try_send(HubMessage::MiniApp {
                 owner,
                 chat,
+                // The gateway validated the signed launch destination. Bind the actor request to
+                // the same operator and root; every operation checks its own access to the data.
                 start_param: self.links.start_param(owner),
                 op,
                 reply,
@@ -160,6 +165,32 @@ impl Gateway {
 
 async fn operation(request: Request<Incoming>) -> Result<Operation, StatusCode> {
     let path = request.uri().path();
+    if path == "/api/reviews" && request.method() == Method::GET {
+        return Ok(Operation::Review(ReviewRequest::List));
+    }
+    if let Some(tail) = path.strip_prefix("/api/reviews/") {
+        let mut parts = tail.split('/');
+        let id = parts.next().filter(|id| !id.is_empty()).ok_or(StatusCode::NOT_FOUND)?.to_owned();
+        let action = parts.next();
+        if parts.next().is_some() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let review = match (request.method(), action) {
+            (&Method::GET, None) => ReviewRequest::Detail(id),
+            (&Method::POST, Some("actions")) => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input {
+                    revision: String,
+                    action: crate::review_control::Action,
+                }
+                let Input { revision, action } = json(request, MAX_REVIEW_JSON).await?;
+                ReviewRequest::Decide(crate::review_control::Decision { id, revision, action })
+            }
+            _ => return Err(StatusCode::NOT_FOUND),
+        };
+        return Ok(Operation::Review(review));
+    }
     if path == "/api/tasks" && request.method() == Method::GET {
         return Ok(Operation::List);
     }
@@ -171,13 +202,18 @@ async fn operation(request: Request<Incoming>) -> Result<Operation, StatusCode> 
     }
     match (request.method(), action) {
         (&Method::GET, None) => Ok(Operation::Detail(id)),
-        (&Method::POST, Some("messages")) => Ok(Operation::Message(id, json(request).await?)),
-        (&Method::POST, Some("agent")) => Ok(Operation::Agent(id, json(request).await?)),
+        (&Method::POST, Some("messages")) => {
+            Ok(Operation::Message(id, json(request, MAX_JSON).await?))
+        }
+        (&Method::POST, Some("agent")) => Ok(Operation::Agent(id, json(request, MAX_JSON).await?)),
         _ => Err(StatusCode::NOT_FOUND),
     }
 }
 
-async fn json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T, StatusCode> {
+async fn json<T: DeserializeOwned>(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<T, StatusCode> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -186,7 +222,7 @@ async fn json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T, Stat
     if !content_type.is_some_and(|s| s.trim().eq_ignore_ascii_case(JSON)) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let bytes = Limited::new(request.into_body(), MAX_JSON)
+    let bytes = Limited::new(request.into_body(), limit)
         .collect()
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
@@ -197,6 +233,20 @@ async fn json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T, Stat
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     match path {
         "/" => Some(("text/html; charset=utf-8", include_bytes!("mini_assets/index.html"))),
+        "/markdown-it.min.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("mini_assets/vendor/markdown-it.min.js"),
+        )),
+        "/markdown.js" => {
+            Some(("text/javascript; charset=utf-8", include_bytes!("mini_assets/markdown.js")))
+        }
+        "/emoji.js" => {
+            Some(("text/javascript; charset=utf-8", include_bytes!("mini_assets/emoji.js")))
+        }
+        "/emoji.tsv" => Some(("text/plain; charset=utf-8", hub_core::EMOJI_CATALOG.as_bytes())),
+        "/reviews.js" => {
+            Some(("text/javascript; charset=utf-8", include_bytes!("mini_assets/reviews.js")))
+        }
         "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("mini_assets/app.js"))),
         "/kylig-icons.css" => {
             Some(("text/css; charset=utf-8", include_bytes!("mini_assets/kylig-icons.css")))

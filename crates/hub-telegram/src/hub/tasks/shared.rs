@@ -1,6 +1,6 @@
 //! Binding a transport to an already-running durable task never starts an agent.
 use super::{Agents, Hub, Request, Snapshot};
-use crate::execution::{Answer, Kind, Live};
+use crate::execution::{Answer, Kind, Live, Workspace};
 use crate::inbound::{Inbound, Press};
 use crate::messenger::Target;
 use hub_core::{
@@ -122,7 +122,7 @@ pub(super) fn current_live(
             (!task.active()).then(|| Live {
                 token: Uuid::nil(),
                 project: project.to_path_buf(),
-                workspace: crate::execution::Workspace::for_task(project, id, task.isolated),
+                workspace: Workspace::from(task),
                 id,
                 run: Some(run.id),
                 active: false,
@@ -135,13 +135,7 @@ pub(super) fn current_live(
 }
 
 impl<A: Agents> Hub<A> {
-    pub(super) fn check_workspace(
-        &self,
-        project: &Path,
-        id: u64,
-        isolated: bool,
-    ) -> Result<(), &'static str> {
-        use crate::execution::Workspace;
+    pub(super) fn check_workspace(&self, workspace: &Workspace) -> Result<(), &'static str> {
         let mut occupied: Vec<_> = self
             .running
             .keys()
@@ -153,11 +147,10 @@ impl<A: Agents> Hub<A> {
                 execution.snapshots().into_iter().filter(|l| l.active).map(|l| l.workspace),
             );
         }
-        Workspace::for_task(project, id, isolated).check_capacity(&occupied)
+        workspace.check_capacity(&occupied)
     }
 
     pub(in crate::hub) fn task_blocks_turn(&self, key: TopicKey) -> bool {
-        use crate::execution::Workspace;
         if self.git_job.is_some() {
             return true;
         }
@@ -239,8 +232,7 @@ impl<A: Agents> Hub<A> {
         if task.project != project {
             return Err("Задача относится к другому проекту".into());
         }
-        let isolated = task.selected_worktree();
-        self.check_workspace(project, id, isolated)?;
+        self.check_workspace(&Workspace::from(task))?;
         let backend =
             hub_core::domain::BackendKind::parse(&task.backend).ok_or("Неизвестный агент")?;
         let mut settings = self.settings.borrow().task_execution(
@@ -269,9 +261,8 @@ impl<A: Agents> Hub<A> {
         }
         let Some(execution) = self.execution.as_ref() else { return };
         let Some(pending) = self.tasks.pending_entries(true).into_iter().find(|pending| {
-            if !execution.capacity(&pending.project, pending.id, pending.isolated)
-                || self.check_workspace(&pending.project, pending.id, pending.isolated).is_err()
-            {
+            let workspace = Workspace::from(pending);
+            if !execution.capacity_for(&workspace) || self.check_workspace(&workspace).is_err() {
                 return false;
             }
             pending.origin.is_none_or(|origin| {

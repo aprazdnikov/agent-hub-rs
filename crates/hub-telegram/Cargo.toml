@@ -23,6 +23,7 @@ hub-opencode.workspace = true
 hub-pi.workspace = true
 hub-core.workspace = true
 hub-memory.workspace = true
+process-wrap.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true
@@ -40,6 +41,9 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
 
 [lints]
 workspace = true

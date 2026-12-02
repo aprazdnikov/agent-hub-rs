@@ -101,9 +101,10 @@ async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
         serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(detail["can_queue"], true);
     assert_eq!(detail["project_marker"], hub_core::projects::marker(&task.project));
+    let message = "    cargo fmt\n\nПроверь **документацию**.  \n";
     let body = serde_json::json!({
         "revision": detail["revision"], "rules_revision": detail["rules_revision"],
-        "text": "Проверь документацию", "request_id": uuid::Uuid::new_v4(),
+        "text": message, "request_id": uuid::Uuid::new_v4(),
     })
     .to_string();
     let submit = || {
@@ -119,7 +120,7 @@ async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
     let visible = task_op(&world, KEY, tasks::Request::Get(task.id)).await.unwrap();
     let queued = &visible.first().unwrap().messages;
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued.first().unwrap().text, "Проверь документацию");
+    assert_eq!(queued.first().unwrap().text, message);
     assert_eq!(execution.launches.load(Ordering::SeqCst), 1);
 
     world.settings.send_modify(|s| Arc::make_mut(s).mini_app_port = None);
@@ -263,3 +264,5 @@ async fn reopened_result_card(world: &World, title: &str, previous: &str) -> Mes
     .await;
     MessageId(resumed_link().unwrap().rsplit('/').next().unwrap().parse().unwrap())
 }
+
+mod review_mini;

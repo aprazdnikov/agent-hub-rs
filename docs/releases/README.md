@@ -8,6 +8,7 @@
 
 | Версия | Текст | Подготовка | Результат публикации |
 |---|---|---|---|
+| v1.5.0 | [Боты, плагины и задачи на несколько репозиториев](v1.5.0.md) | Версия workspace 1.5.0 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.0) |
 | v1.4.1 | [Модели для задач, отдельные Git worktree и история шагов](v1.4.1.md) | Версия workspace 1.4.1 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.4.1) |
 | v1.4.0 | [Дизайн Kylig и альфа Telegram Mini App](v1.4.0.md) | Версия workspace 1.4.0 | [Опубликован 1 декабря 2026 года, 24 файла](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.4.0) |
 | v1.3.2 | [Параллельные проекты и панель задач в Telegram](v1.3.2.md) | Версия workspace 1.3.2 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.3.2) |

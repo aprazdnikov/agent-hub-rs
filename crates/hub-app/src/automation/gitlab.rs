@@ -1,0 +1,110 @@
+//! GitLab REST API for merge request review and failed pipeline diagnostics.
+use super::protocol::{Capability, Description, ErrorKind, PluginError, Reply, Request};
+mod discussion;
+mod events;
+mod http;
+mod review;
+#[cfg(test)]
+pub(super) mod tests;
+
+const MR: &str = "merge_request";
+const CI: &str = "failed_pipeline";
+
+pub(super) fn commit_from_version<'a>(kind: &str, version: &'a str) -> Option<&'a str> {
+    let sha = match kind {
+        MR => version.rsplit_once(':')?.1,
+        CI => version.split_once(':')?.0,
+        _ => return None,
+    };
+    hub_core::tasks::git::valid_sha(sha).then_some(sha)
+}
+
+type Result<T> = std::result::Result<T, PluginError>;
+fn invalid(message: &str) -> PluginError {
+    PluginError::new(ErrorKind::Invalid, message)
+}
+fn unavailable(message: &str) -> PluginError {
+    PluginError::new(ErrorKind::Unavailable, message)
+}
+fn stale() -> PluginError {
+    PluginError::new(
+        ErrorKind::Stale,
+        "Состояние GitLab изменилось. Нужна актуальная версия события.",
+    )
+}
+
+#[must_use]
+pub fn description() -> Description {
+    Description {
+        id: "gitlab".into(),
+        name: "GitLab".into(),
+        event_kinds: vec![MR.into(), CI.into()],
+        publish_kinds: vec![MR.into()],
+        capabilities: vec![
+            Capability::Poll,
+            Capability::Inspect,
+            Capability::ReadContext,
+            Capability::PublishIdempotent,
+        ],
+    }
+}
+pub fn instance_url(raw: &str) -> Result<String> {
+    Ok(http::base_url(raw)?.to_string().trim_end_matches('/').to_owned())
+}
+
+pub struct GitLab {
+    api: http::Api,
+}
+impl GitLab {
+    pub fn new(instance: &str, token: &str) -> Result<Self> {
+        Ok(Self { api: http::Api::new(instance, token)? })
+    }
+    pub async fn call(&self, request: &Request) -> Result<Reply> {
+        request.validate(&description())?;
+        let reply = match request {
+            Request::Describe => Reply::Description(description()),
+            Request::ReadContext { subscription } => Reply::Material(
+                events::read_context(&self.api.project(&subscription.repository)?, subscription)
+                    .await?,
+            ),
+            Request::Poll { subscription, cursor } => Reply::Page(
+                events::poll(
+                    &self.api.project(&subscription.repository)?,
+                    subscription,
+                    cursor.as_deref(),
+                )
+                .await?,
+            ),
+            Request::Inspect { subscription, event } => {
+                let project = self.api.project(&subscription.repository)?;
+                let id = events::id(event)?;
+                let material = if subscription.event_kind == MR {
+                    review::material(&project, subscription, event, id).await?
+                } else {
+                    events::pipeline_material(&project, subscription, event, id).await?
+                };
+                Reply::Material(material)
+            }
+            Request::Publish { subscription, event, finding, signature, key, reconcile_only } => {
+                if subscription.event_kind != MR {
+                    return Err(PluginError::new(
+                        ErrorKind::Unsupported,
+                        "Публикация доступна только для merge request.",
+                    ));
+                }
+                let project = self.api.project(&subscription.repository)?;
+                let review = discussion::Publication {
+                    subscription,
+                    event,
+                    finding,
+                    signature,
+                    key,
+                    reconcile_only: *reconcile_only,
+                };
+                Reply::Published(review.send(&self.api, &project).await?)
+            }
+        };
+        request.validate_reply(&reply)?;
+        Ok(reply)
+    }
+}

@@ -14,6 +14,8 @@ struct Owner {
     files: BTreeSet<Upload>,
     deleting: bool,
     isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<PathBuf>,
 }
 
 pub(crate) struct Ownership {
@@ -78,6 +80,7 @@ impl Ownership {
                 files: BTreeSet::new(),
                 deleting: false,
                 isolated: false,
+                repository: None,
             }),
         };
         for file in files {
@@ -102,6 +105,7 @@ impl Ownership {
                 if let Some(owner) = self.owners.iter_mut().find(|owner| owner.owns(old)) {
                     owner.deleting = true;
                     owner.isolated = old.isolated;
+                    owner.repository.clone_from(&old.repository);
                     self.dirty = true;
                 }
             }
@@ -134,15 +138,15 @@ impl Ownership {
                 self.dirty = true;
                 return true;
             }
-            let purge = |root: &Path, worktree| {
-                let keep = retained.get(root);
+            let purge = |relative: &Path| {
+                let keep = retained.get(&owner.project.join(relative));
                 let files = owner.files.iter().filter(|f| !keep.is_some_and(|s| s.contains(*f)));
-                storage::purge(&owner.project, worktree, files)
+                storage::purge(&owner.project, relative, files)
             };
-            let project = purge(&owner.project, None);
+            let project = purge(Path::new(""));
             let worktree = if owner.isolated {
-                let path = owner.project.join(".agent-hub-worktrees").join(owner.id.to_string());
-                purge(&path, Some(owner.id))
+                let repo = owner.repository.as_deref().unwrap_or_else(|| Path::new(""));
+                purge(&hub_core::tasks::queue::execution_dir(repo, owner.id, true))
             } else {
                 Ok(())
             };

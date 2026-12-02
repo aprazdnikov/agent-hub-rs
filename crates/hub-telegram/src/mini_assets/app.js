@@ -16,6 +16,7 @@ const backendNames = {
 };
 const backendName = name => backendNames[name] || name;
 const projectName = path => path === "." ? "Корень рабочей области" : path;
+let section = "tasks";
 let board = [];
 let selected = null;
 let task = null;
@@ -93,6 +94,7 @@ async function api(path, body) {
 // after a successful authenticated read and contains no Telegram credentials.
 function verified() {
   if (!draftScope) draftScope = "agent-hub:alpha:" + new URLSearchParams(telegram.initData).get("start_param") + ":";
+  byId("sections").hidden = false;
   lastSeen = new Date();
   connection("Хаб на связи", "live");
 }
@@ -121,6 +123,11 @@ function saveDraft(id, value) {
 function handleDenied(error) {
   if (error.status !== 401 && error.status !== 403) return false;
   ++readVersion;
+  emojiPicker.close();
+  reviewPanel.clear();
+  section = "tasks";
+  showSection();
+  byId("sections").hidden = true;
   selected = null;
   task = null;
   board = [];
@@ -133,6 +140,8 @@ function handleDenied(error) {
   byId("filter-label").hidden = true;
   byId("groups").replaceChildren();
   byId("message").value = "";
+  messagePreview.open = false;
+  miniMarkdown.syncPreview(messagePreview);
   for (const id of ["project", "project-name", "task-title", "metadata", "prompt", "result", "messages", "agent"]) {
     byId(id).replaceChildren();
   }
@@ -141,8 +150,8 @@ function handleDenied(error) {
   nativeBack()?.hide();
   connection("Нет доступа", "lost");
   notice(error.status === 401
-    ? "Откройте панель заново через /task в Telegram, чтобы обновить сеанс."
-    : "Откройте свою панель из сообщения /task в настроенной группе Telegram.", "error");
+    ? "Откройте панель заново через /task или /reviews в Telegram, чтобы обновить сеанс."
+    : "Откройте свою панель из /task или /reviews в настроенной группе Telegram.", "error");
   return true;
 }
 
@@ -208,8 +217,13 @@ function fillComposer() {
   if (!task || !draftScope) return;
   const stored = draft(task.id);
   const input = byId("message");
-  if (input.value !== stored.text) input.value = stored.text;
+  if (input.value !== stored.text) {
+    input.value = stored.text;
+    input.setCustomValidity("");
+    miniMarkdown.syncPreview(messagePreview);
+  }
   input.readOnly = !!stored.pending || mutating;
+  messageEmoji.disabled = input.readOnly;
   byId("message-form").hidden = !task.can_queue && !stored.text && !stored.pending;
   byId("send").replaceChildren(
     icon(stored.pending ? "checks" : "list-plus"), stored.pending ? "Подтвердить отправку" : "Поставить в очередь"
@@ -256,11 +270,22 @@ function renderTask(data) {
   byId("topic").hidden = !link;
   if (link) byId("topic").href = link;
   else byId("topic").removeAttribute("href");
-  for (const field of ["prompt", "result"]) {
-    byId(field + "-section").hidden = !data[field];
-    byId(field).textContent = data[field] || "";
+  byId("prompt-section").hidden = !data.prompt;
+  miniMarkdown.render(byId("prompt"), data.prompt || "");
+  const result = byId("result");
+  byId("result-section").hidden = !data.result;
+  if (data.result_is_diagnostic) {
+    result.className = "prose";
+    result.textContent = data.result;
+  } else {
+    result.className = "markdown";
+    miniMarkdown.render(result, data.result || "");
   }
-  byId("messages").replaceChildren(...data.messages.map(message => element("li", message)));
+  byId("messages").replaceChildren(...data.messages.map(message => {
+    const item = element("li", "", "markdown");
+    miniMarkdown.render(item, message);
+    return item;
+  }));
   byId("queue-section").hidden = !data.messages.length;
   byId("queue-count").textContent = data.messages.length;
   byId("agent-form").hidden = !data.agents.length;
@@ -276,6 +301,7 @@ function nativeBack() {
 
 async function refresh(focus = false) {
   if (mutating) return;
+  if (section === "reviews") return reviewPanel.refresh(focus);
   const current = ++readVersion;
   const id = selected;
   byId("refresh").disabled = true;
@@ -311,6 +337,7 @@ async function refresh(focus = false) {
 
 async function navigate(id) {
   if (mutating) return;
+  emojiPicker.close();
   selected = id;
   const previous = task?.id;
   task = null;
@@ -320,6 +347,7 @@ async function navigate(id) {
   byId("detail").hidden = true;
   byId("back").hidden = id === null;
   byId("prompt-section").open = false;
+  messagePreview.open = false;
   if (id === null) {
     nativeBack()?.hide();
     if (boardLoaded) renderBoard();
@@ -336,6 +364,7 @@ async function navigate(id) {
 function lock(value) {
   mutating = value;
   byId("back").disabled = byId("refresh").disabled = value;
+  byId("tasks-tab").disabled = byId("reviews-tab").disabled = value;
   if (task) { fillComposer(); agentControl(); }
 }
 
@@ -378,7 +407,42 @@ async function mutate(endpoint, body) {
   } finally { lock(false); }
 }
 
-byId("back").addEventListener("click", () => navigate(null));
+function showSection() {
+  const reviews = section === "reviews";
+  byId("reviews").hidden = !reviews;
+  byId("tasks-tab").setAttribute("aria-pressed", String(!reviews));
+  byId("reviews-tab").setAttribute("aria-pressed", String(reviews));
+  const title = reviews ? "Поручения ботов" : "Задачи";
+  byId("board-title").textContent = title;
+  document.title = title + " · Agent Hub";
+  byId("back").replaceChildren(icon("caret-left"), reviews ? "Все поручения" : "Все задачи");
+}
+
+async function switchSection(next, reviewId = null) {
+  if (mutating || next === section) return;
+  ++readVersion;
+  emojiPicker.close();
+  section = next;
+  showSection();
+  byId("overview").hidden = byId("detail").hidden = true;
+  if (section === "reviews") return reviewPanel.open(reviewId);
+  return navigate(null);
+}
+
+function backToList() {
+  if (emojiPicker.close()) return;
+  if (section === "reviews") return reviewPanel.back();
+  if (selected !== null) return navigate(null);
+}
+byId("tasks-tab").addEventListener("click", () => switchSection("tasks"));
+byId("reviews-tab").addEventListener("click", () => switchSection("reviews"));
+const messageEmoji = emojiPicker.button(byId("message"), "Вставить эмодзи в сообщение");
+byId("message-heading").append(messageEmoji);
+const messagePreview = miniMarkdown.preview(byId("message"));
+messagePreview.id = "message-preview";
+byId("message").after(messagePreview);
+reviewPanel.initialize();
+byId("back").addEventListener("click", backToList);
 byId("refresh").addEventListener("click", () => refresh());
 byId("project").addEventListener("change", renderBoard);
 byId("agent").addEventListener("change", agentControl);
@@ -397,7 +461,7 @@ byId("message-form").addEventListener("submit", event => {
   event.preventDefault();
   if (!task || byId("send").disabled) return;
   const stored = draft(task.id);
-  const text = stored.text.trim();
+  const text = stored.pending?.text ?? stored.text;
   if (new TextEncoder().encode(text).length > 16384) {
     byId("message").setCustomValidity("Сократите сообщение до 16 КБ.");
     byId("message").reportValidity();
@@ -431,19 +495,27 @@ telegram?.onEvent?.("themeChanged", theme);
 telegram?.ready();
 if (telegram?.initData) {
   telegram.expand();
-  nativeBack()?.onClick(() => { if (selected !== null) navigate(null); });
+  nativeBack()?.onClick(backToList);
   byId("refresh").hidden = false;
-  refresh();
+  const route = new URLSearchParams(telegram.initData).get("start_param") || "";
+  const review = /^r1_(inbox|[0-9a-f]{32})_[0-9a-f]{64}$/i.exec(route);
+  if (review) {
+    const id = review[1].toLowerCase().replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+    switchSection("reviews", id === "inbox" ? null : id);
+  } else {
+    refresh();
+  }
   window.addEventListener("offline", () => {
     if (!draftScope) return;
     notice(unavailable(), "error");
-    if (task) { fillComposer(); agentControl(); }
+    if (section === "reviews") reviewPanel.offline();
+    else if (task) { fillComposer(); agentControl(); }
   });
-  window.addEventListener("online", () => { if (draftScope) refresh(); });
+  window.addEventListener("online", () => { if (draftScope && (section !== "reviews" || reviewPanel.canRefresh())) refresh(); });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && draftScope && !mutating) refresh();
+    if (!document.hidden && draftScope && !mutating && (section !== "reviews" || reviewPanel.canRefresh())) refresh();
   });
 } else {
   connection("Нужен Telegram", "lost");
-  notice("В Telegram откройте /task в группе и нажмите «Открыть мини-приложение · α».", "error");
+  notice("Откройте Mini App кнопкой из /task или /reviews в настроенной группе Telegram.", "error");
 }

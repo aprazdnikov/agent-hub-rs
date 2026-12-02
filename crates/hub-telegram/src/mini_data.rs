@@ -29,7 +29,15 @@ pub struct AgentInput {
 }
 
 #[derive(Debug)]
+pub enum ReviewRequest {
+    List,
+    Detail(String),
+    Decide(crate::review_control::Decision),
+}
+
+#[derive(Debug)]
 pub enum Operation {
+    Review(ReviewRequest),
     List,
     Detail(u64),
     Message(u64, MessageInput),
@@ -75,6 +83,8 @@ pub struct Detail {
     task: Summary,
     prompt: String,
     result: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    result_is_diagnostic: bool,
     messages: Vec<String>,
     topic_url: Option<String>,
     agents: Vec<BackendKind>,
@@ -85,6 +95,8 @@ pub struct Detail {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum DataReply {
+    Reviews { reviews: Vec<crate::review_control::Summary> },
+    ReviewCard(Box<crate::review_control::Card>),
     Board { tasks: Vec<Summary> },
     Detail(Box<Detail>),
 }
@@ -141,13 +153,18 @@ impl DataReply {
         topic_url: Option<String>,
         rules_revision: u64,
     ) -> Self {
-        let result = task.runs.last().map_or_else(String::new, |run| {
-            if run.result.is_empty() { run.diagnostic.clone() } else { run.result.clone() }
-        });
+        let (result, result_is_diagnostic) = match task.runs.last() {
+            Some(run) if run.result.is_empty() && !run.diagnostic.is_empty() => {
+                (run.diagnostic.clone(), true)
+            }
+            Some(run) => (run.result.clone(), false),
+            None => (String::new(), false),
+        };
         Self::Detail(Box::new(Detail {
             task: Summary::new(task, root, live),
             prompt: task.prompt.clone(),
             result,
+            result_is_diagnostic,
             messages: task.messages.iter().map(|message| message.text.clone()).collect(),
             topic_url,
             agents: if task.queue.is_some() { vec![] } else { BackendKind::ALL.to_vec() },
@@ -210,6 +227,29 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hub_core::settings::AgentRoles;
+
+    #[test]
+    fn mini_app_marks_diagnostic_output_for_plain_text_display() {
+        let project = std::env::temp_dir();
+        let mut book = TaskBook::default();
+        let id = book.create(project.clone(), "codex", "Проверка", "Поручение").unwrap();
+        let root = AbsolutePath::new(project).unwrap();
+        let detail = |book: &TaskBook| {
+            serde_json::to_value(DataReply::detail(book.get(id).unwrap(), &root, &[], None, 0))
+                .unwrap()
+        };
+        let run =
+            book.begin(id, 1, None, jiff::Timestamp::UNIX_EPOCH, &AgentRoles::default()).unwrap();
+        book.unavailable(id, run, "# Заголовок в логе").unwrap();
+        let diagnostic = detail(&book);
+        assert_eq!(diagnostic["result_is_diagnostic"], true);
+        assert_eq!(diagnostic["result"], "# Заголовок в логе");
+        book.record(id, run, "# Заголовок ответа").unwrap();
+        let answer = detail(&book);
+        assert!(answer.get("result_is_diagnostic").is_none());
+        assert_eq!(answer["result"], "# Заголовок ответа");
+    }
 
     #[test]
     fn panel_cannot_invalidate_a_launch_that_is_already_queued() {

@@ -52,6 +52,8 @@ pub const HELP: &str = concat!(
     "/task restore ID РЕВИЗИЯ\n",
     "/task delete ID РЕВИЗИЯ confirm — удалить задачу и историю\n",
     "/task queue ID РЕВИЗИЯ [следующий шаг] — очередь\n",
+    "/task repository ID РЕВИЗИЯ ПУТЬ — выбрать репозиторий для worktree (точка сбрасывает выбор)\n",
+    "/task repositories ID РЕВИЗИЯ — агент выбирает репозитории и подключает нужные worktree\n",
     "/task worktree ID РЕВИЗИЯ [следующий шаг] — очередь в отдельной копии репозитория\n",
     "/task unqueue ID РЕВИЗИЯ — снять с очереди\n",
     "/task run ID РЕВИЗИЯ\n",
@@ -178,7 +180,18 @@ pub enum Request {
         title: String,
         prompt: String,
         isolated: Option<bool>,
+        repository: Option<std::path::PathBuf>,
+        agent_worktrees: bool,
         options: hub_core::options::OptionsDraft,
+    },
+    SetRepository {
+        id: u64,
+        revision: u64,
+        repository: Option<std::path::PathBuf>,
+    },
+    SetAgentWorktrees {
+        id: u64,
+        revision: u64,
     },
     SetWorkspace {
         id: u64,
@@ -274,11 +287,15 @@ fn parse_queue(command: &str, tail: &str) -> Result<Request, String> {
     let (revision, next) = word(rest).ok_or(HELP)?;
     let id = id.parse().map_err(|_| HELP)?;
     let revision = revision.parse().map_err(|_| HELP)?;
-    if command == "unqueue" {
+    if matches!(command, "unqueue" | "repositories") {
         if !next.trim().is_empty() {
             return Err(HELP.into());
         }
-        Ok(Request::Unqueue { id, revision })
+        if command == "repositories" {
+            Ok(Request::SetAgentWorktrees { id, revision })
+        } else {
+            Ok(Request::Unqueue { id, revision })
+        }
     } else {
         Ok(Request::Queue {
             id,
@@ -288,6 +305,19 @@ fn parse_queue(command: &str, tail: &str) -> Result<Request, String> {
             origin: None,
         })
     }
+}
+fn parse_repository(tail: &str) -> Result<Request, String> {
+    let (id, rest) = word(tail).ok_or(HELP)?;
+    let (revision, path) = word(rest).ok_or(HELP)?;
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(HELP.into());
+    }
+    Ok(Request::SetRepository {
+        id: id.parse().map_err(|_| HELP)?,
+        revision: revision.parse().map_err(|_| HELP)?,
+        repository: (path != ".").then(|| path.into()),
+    })
 }
 fn parse_search(tail: &str) -> Result<Request, String> {
     let (filter, query) = word(tail).ok_or(HELP)?;
@@ -328,6 +358,7 @@ pub fn parse(raw: &str) -> Result<Request, String> {
         "git" | "prepare" | "git-stop" => parse_git(command, tail),
         "rules" if tail.trim().is_empty() => Ok(Request::Rules),
         "memory" => parse_memory(tail),
+        "repository" => parse_repository(tail),
         "rules-set" => parse_rules(tail),
         "list" if tail.trim().is_empty() => Ok(Request::List),
         "list" => parse_search(tail),
@@ -388,7 +419,7 @@ pub fn parse(raw: &str) -> Result<Request, String> {
             }
             Ok(Request::Get(id.parse().map_err(|_| HELP)?))
         }
-        "queue" | "worktree" | "unqueue" => parse_queue(command, tail),
+        "queue" | "worktree" | "unqueue" | "repositories" => parse_queue(command, tail),
         "retry" | "rework" => parse_step_action(command, tail),
         "run" | "resume" => {
             let (id, tail) = word(tail).ok_or(HELP)?;
@@ -442,13 +473,21 @@ pub fn describe(task: &Task) -> String {
             )
         })
     });
-    let workspace = if task.selected_worktree() {
-        let dir = hub_core::tasks::queue::execution_dir(&task.project, task.id, true);
+    let workspace = if task.agent_worktrees {
+        format!(
+            "\nРепозитории выбирает агент · ветки hub/task-{}\n{}",
+            task.id,
+            task.execution_dir().display()
+        )
+    } else if task.selected_worktree() {
+        let dir = task.execution_dir_for(true);
         let branch = task
             .git
             .as_ref()
             .map_or_else(|| format!("hub/task-{}", task.id), |git| git.branch.clone());
         format!("\nWorktree: {} · {}", branch, dir.display())
+    } else if let Some(repository) = &task.repository {
+        format!("\nРепозиторий для worktree: {}", repository.display())
     } else {
         String::new()
     };
@@ -804,7 +843,7 @@ impl<A: Agents> Hub<A> {
         if task.project != project || task.backend != session.backend.name() {
             return Err("Выберите тему с тем же каталогом и агентом, что указаны в задаче".into());
         }
-        self.check_workspace(project, id, false)?;
+        self.check_workspace(&crate::execution::Workspace::for_task(project, id, false))?;
         if self.running.contains_key(&key)
             || self.handoff_busy(key)
             || self.snapshotting.contains(&key)

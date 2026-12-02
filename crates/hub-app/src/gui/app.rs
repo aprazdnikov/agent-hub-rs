@@ -92,6 +92,7 @@ pub struct HubApp {
     memory: super::memory::MemoryView,
     log: LogView,
     form: SettingsForm,
+    automation: super::automation::Panel,
 }
 
 impl HubApp {
@@ -270,7 +271,7 @@ impl HubApp {
                     .inner_margin(egui::Margin::symmetric(side, header_y))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let title_bar = self.navigation(ui, super::tasks::attention_count(snapshot));
+                        let title_bar = self.navigation(ui, super::tasks::attention_count(snapshot) + self.automation.attention_count());
                         frame.set_traffic_lights_position(ui.ctx(), title_bar, 12.0);
                         if self.saving() {
                             let message = if snapshot.save_status == SaveStatus::Delayed {
@@ -337,12 +338,19 @@ impl HubApp {
             memory: super::memory::MemoryView::default(),
             log: LogView::default(),
             form,
+            automation: super::automation::Panel::default(),
         }
     }
 
     #[must_use]
     pub fn with_chat_drafts(mut self, path: PathBuf) -> Self {
         self.tasks.load_drafts(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_automation(mut self, handle: crate::automation::Handle) -> Self {
+        self.automation.attach(handle);
         self
     }
 
@@ -518,6 +526,8 @@ impl HubApp {
             send,
             |ui, page, send| {
                 match page {
+                    SystemPage::Plugins => self.automation.plugins(ui),
+                    SystemPage::Bots => self.automation.bots(ui, snapshot.saved.as_ref()),
                     SystemPage::Diagnostics { unsaved } => {
                         Segmented::new(
                             &mut self.diagnostic_page,
@@ -709,6 +719,9 @@ impl eframe::App for HubApp {
                 }
                 match self.tab {
                     Tab::Attention => {
+                        if self.automation.inbox(ui, super::tasks::attention_count(&snapshot)) {
+                            return;
+                        }
                         if self.tasks.show_attention(ui, &snapshot, &mut send) {
                             self.tab = Tab::Tasks;
                         }

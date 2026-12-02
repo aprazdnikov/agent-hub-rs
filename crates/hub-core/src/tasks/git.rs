@@ -1,5 +1,5 @@
 //! Durable intent and evidence for explicit Git preparation; no process execution here.
-use super::{TaskBook, TaskStatus};
+use super::{Task, TaskBook, TaskStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +100,21 @@ impl Preparation {
 pub fn valid_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
+impl Task {
+    /// In agent-selected workspaces each checkout applies the policy when attached.
+    pub(super) fn require_git_preparation(&self, policy: Option<&GitPolicy>) -> Result<(), String> {
+        if !self.agent_worktrees
+            && policy.is_some_and(|policy| {
+                !self.git.as_ref().is_some_and(|git| {
+                    git.state == PreparationState::Ready && git.policy == *policy
+                })
+            })
+        {
+            return Err("Сначала подготовьте Git по текущим правилам проекта.".into());
+        }
+        Ok(())
+    }
+}
 impl TaskBook {
     pub fn note_git(&mut self, id: u64, revision: u64, message: &str) -> Result<(), String> {
         if message.len() > 512 {
@@ -112,6 +127,11 @@ impl TaskBook {
         Ok(())
     }
     pub fn prepare_git(&mut self, id: u64, revision: u64, branch: &str) -> Result<(), String> {
+        if self.get(id)?.agent_worktrees {
+            return Err(
+                "В этой задаче ветка подготавливается при подключении каждого репозитория.".into(),
+            );
+        }
         self.check_capacity(id, &self.get(id)?.execution_dir())?;
         let policy = self
             .rules(&self.get(id)?.project)

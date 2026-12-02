@@ -140,8 +140,10 @@ fn recovery_only_purges_after_the_task_commit() {
 }
 
 #[cfg(unix)]
-#[test]
-fn cleanup_does_not_follow_a_replaced_worktree_and_retries_when_restored() {
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+fn cleanup_does_not_follow_a_replaced_worktree_and_retries_when_restored(#[case] child: bool) {
     use std::os::unix::fs::symlink;
     let data = tempdir().unwrap();
     let topics = data.path().join("topics.json");
@@ -152,9 +154,15 @@ fn cleanup_does_not_follow_a_replaced_worktree_and_retries_when_restored() {
     let file = copy(project.path(), &source);
     let mut book = TaskBook::default();
     let id = book.create(project.path().into(), "qwen", "Копия", &message(&file)).unwrap();
-    book.enqueue(id, 1, None, true, None).unwrap();
-    book.claim_queue(id, 2).unwrap();
-    book.unqueue(id, 2).unwrap();
+    if child {
+        fs::create_dir_all(project.path().join("services/api/.git")).unwrap();
+        book.set_repository(id, book.get(id).unwrap().revision, Some("services/api".into()))
+            .unwrap();
+    }
+    book.enqueue(id, book.get(id).unwrap().revision, None, true, None).unwrap();
+    let revision = book.get(id).unwrap().revision;
+    book.claim_queue(id, revision).unwrap();
+    book.unqueue(id, revision).unwrap();
     let cwd = book.get(id).unwrap().execution_dir();
     fs::create_dir_all(&cwd).unwrap();
     storage::prepare(project.path(), &cwd, std::slice::from_ref(&file)).unwrap();
@@ -164,7 +172,7 @@ fn cleanup_does_not_follow_a_replaced_worktree_and_retries_when_restored() {
     symlink(outside.path(), &cwd).unwrap();
     let mut store = FileTopics::new(topics);
     store.save_tasks(&book).unwrap();
-    book.delete(id, 3).unwrap();
+    book.delete(id, book.get(id).unwrap().revision).unwrap();
     store.save_tasks(&book).unwrap();
     assert!(outside.path().join(file.relative_path()).is_file());
     assert!(moved.join(file.relative_path()).is_file());

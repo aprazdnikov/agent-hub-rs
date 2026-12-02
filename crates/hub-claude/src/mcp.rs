@@ -19,6 +19,7 @@ const INVALID_PARAMS: i64 = -32602;
 pub enum McpStep {
     Reply(Value),
     SendFile { id: Value, file: OutgoingFile },
+    Repository { id: Value, arguments: Value },
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +30,11 @@ enum ToolOutcome {
 
 #[must_use]
 pub fn handle(server: &str, message: &Value) -> McpStep {
+    handle_scoped(server, message, false)
+}
+
+#[must_use]
+pub fn handle_scoped(server: &str, message: &Value, repositories: bool) -> McpStep {
     let id = message.get("id").cloned();
     if server != MCP_SERVER {
         let unknown = format!("Server '{server}' not found");
@@ -53,14 +59,25 @@ pub fn handle(server: &str, message: &Value) -> McpStep {
                 }),
             ))
         }
-        Some("tools/list") => McpStep::Reply(result(
-            id,
-            json!({"tools": [{
-                "name": SEND_FILE,
-                "description": SEND_FILE_DESCRIPTION,
-                "inputSchema": send_file_schema(),
-            }]}),
-        )),
+        Some("tools/list") => {
+            let mut tools = vec![
+                json!({"name": SEND_FILE, "description": SEND_FILE_DESCRIPTION, "inputSchema": send_file_schema()}),
+            ];
+            if repositories {
+                tools.push(hub_agent::repositories::definition());
+            }
+            McpStep::Reply(result(id, json!({"tools": tools})))
+        }
+        Some("tools/call")
+            if repositories
+                && message.pointer("/params/name").and_then(Value::as_str)
+                    == Some(hub_agent::repositories::NAME) =>
+        {
+            McpStep::Repository {
+                id,
+                arguments: message.pointer("/params/arguments").cloned().unwrap_or(Value::Null),
+            }
+        }
         Some("tools/call")
             if message.pointer("/params/name").and_then(Value::as_str) == Some(SEND_FILE) =>
         {
@@ -78,7 +95,12 @@ pub fn handle(server: &str, message: &Value) -> McpStep {
 /// A failed delivery is a tool error the agent can react to (compress, split, retry).
 #[must_use]
 pub fn send_file_reply(id: Value, path: &str, delivery: FileDelivery) -> Value {
-    let body = match delivery_result(path, delivery) {
+    tool_reply(id, delivery_result(path, delivery))
+}
+
+#[must_use]
+pub fn tool_reply(id: Value, outcome: ToolResult) -> Value {
+    let body = match outcome {
         ToolResult::Success(text) => tool_text(&text, ToolOutcome::Success),
         ToolResult::Error(text) => tool_text(&text, ToolOutcome::Error),
     };
@@ -116,7 +138,7 @@ mod tests {
     fn reply(step: McpStep) -> Value {
         match step {
             McpStep::Reply(reply) => reply,
-            McpStep::SendFile { .. } => panic!("expected a reply"),
+            McpStep::Repository { .. } | McpStep::SendFile { .. } => panic!("expected a reply"),
         }
     }
 
@@ -143,6 +165,22 @@ mod tests {
         let answer = reply(handle(MCP_SERVER, &message));
         assert_eq!(answer.pointer("/result/tools/0/name"), Some(&json!("send_file")));
         assert_eq!(answer.pointer("/result/tools/0/inputSchema/required"), Some(&json!(["path"])));
+    }
+
+    #[test]
+    fn only_a_managed_session_advertises_and_dispatches_repository_calls() {
+        let list = json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"});
+        let call = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":hub_agent::repositories::NAME,"arguments":{"action":"list"}}});
+        for enabled in [false, true] {
+            let tools = reply(handle_scoped(MCP_SERVER, &list, enabled));
+            let names = tools.pointer("/result/tools").unwrap().as_array().unwrap();
+            assert_eq!(names.iter().any(|t| t["name"] == hub_agent::repositories::NAME), enabled);
+            assert_eq!(
+                matches!(handle_scoped(MCP_SERVER, &call, enabled), McpStep::Repository { .. }),
+                enabled
+            );
+        }
     }
 
     #[test]

@@ -150,6 +150,8 @@ impl TaskService {
 pub struct Pending {
     pub id: u64,
     pub project: std::path::PathBuf,
+    pub workspace_project: PathBuf,
+    pub agent_worktrees: bool,
     pub revision: u64,
     pub isolated: bool,
     pub origin: Option<super::queue::Origin>,
@@ -171,6 +173,8 @@ impl TaskService {
                     Pending {
                         id: task.id,
                         project: task.project.clone(),
+                        workspace_project: task.workspace_project_for(queue.isolated),
+                        agent_worktrees: task.agent_worktrees,
                         revision: queue.revision,
                         isolated: queue.isolated,
                         origin: queue.origin,

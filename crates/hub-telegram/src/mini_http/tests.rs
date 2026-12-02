@@ -109,6 +109,16 @@ async fn loopback_routes_require_fresh_panel_identity_and_current_configuration(
     let shell = client.get(format!("http://{address}/")).send().await.unwrap();
     assert_eq!(shell.status(), StatusCode::OK);
     assert!(shell.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    let shell = shell.text().await.unwrap();
+    for path in ["/markdown-it.min.js", "/markdown.js", "/emoji.js"] {
+        assert!(shell.contains(&format!("src=\"{path}\"")));
+        let script = client.get(format!("http://{address}{path}")).send().await.unwrap();
+        assert_eq!(script.status(), StatusCode::OK);
+        assert_eq!(script.headers()[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+    }
+    let catalog = client.get(format!("http://{address}/emoji.tsv")).send().await.unwrap();
+    assert_eq!(catalog.status(), StatusCode::OK);
+    assert_eq!(catalog.text().await.unwrap(), hub_core::EMOJI_CATALOG);
     assert_eq!(client.get(&api).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
     let forwarded = format!("tma {}", init_data(TEST_TOKEN, 43, &route, now));
     assert_eq!(
@@ -168,4 +178,31 @@ async fn loopback_routes_require_fresh_panel_identity_and_current_configuration(
     );
     stop.cancel();
     server.await.unwrap().unwrap();
+}
+
+#[test]
+fn signed_review_links_bind_destination_operator_and_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path());
+    let links = links(&settings);
+    let date = 2_000_000_000;
+    let owner = UserId(42);
+    let id = uuid::Uuid::new_v4().to_string();
+    for target in [None, Some(id.as_str())] {
+        let url = links.review_link("bot", owner, target).unwrap();
+        let route = url.split_once("?startapp=").unwrap().1;
+        assert!(route.starts_with("r1_"));
+        assert_eq!(links.authenticate(&init_data(TEST_TOKEN, 42, route, date), date), Ok(owner));
+        assert_eq!(
+            links.authenticate(&init_data(TEST_TOKEN, 43, route, date), date),
+            Err(auth::AuthError::Denied)
+        );
+        let (_, mac) = route.rsplit_once('_').unwrap();
+        let changed = format!("r1_{}_{}", uuid::Uuid::new_v4().simple(), mac);
+        assert_eq!(
+            links.authenticate(&init_data(TEST_TOKEN, 42, &changed, date), date),
+            Err(auth::AuthError::Denied)
+        );
+    }
+    assert!(links.review_link("bot", owner, Some("bad-id")).is_none());
 }

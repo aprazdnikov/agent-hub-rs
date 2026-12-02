@@ -150,7 +150,7 @@ pub(crate) fn thumbnail(project: &Path, file: &Upload) -> Result<egui::ColorImag
 }
 
 pub(super) fn discard_import(project: &Path, files: &[Upload]) {
-    if let Err(error) = purge(project, None, files.iter()) {
+    if let Err(error) = purge(project, Path::new(""), files.iter()) {
         tracing::warn!(%error, project = %project.display(), "Не удалось удалить временные вложения");
     }
 }
@@ -233,7 +233,7 @@ fn uploads(path: &Path, create: bool) -> Result<Dir> {
 /// directory can be removed even if an earlier attempt already removed its file.
 pub(super) fn purge<'a>(
     project: &Path,
-    worktree: Option<u64>,
+    relative: &Path,
     files: impl Iterator<Item = &'a Upload>,
 ) -> io::Result<()> {
     let mut files = files.peekable();
@@ -241,13 +241,9 @@ pub(super) fn purge<'a>(
         return Ok(());
     }
     let project = Dir::root(project)?;
-    let uploads = match worktree {
-        Some(id) => project
-            .child(".agent-hub-worktrees")
-            .and_then(|dir| dir.child(&id.to_string()))
-            .and_then(|dir| dir.uploads(false)),
-        None => project.uploads(false),
-    };
+    let uploads = project
+        .descendant(relative)
+        .and_then(|target| target.as_ref().unwrap_or(&project).uploads(false));
     let root = match uploads {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         other => other?,
@@ -287,12 +283,18 @@ impl Dir {
         else {
             return Ok(Some(Self::root(cwd)?));
         };
+        Ok(self.descendant(relative)?)
+    }
+
+    fn descendant(&self, relative: &Path) -> io::Result<Option<Self>> {
         let mut nested: Option<Self> = None;
         for component in relative.components() {
             let Component::Normal(name) = component else {
-                anyhow::bail!("Некорректный путь worktree");
+                return Err(io::Error::other("Некорректный путь worktree"));
             };
-            let name = name.to_str().context("Путь worktree не представлен в UTF-8")?;
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::other("Путь worktree не представлен в UTF-8"))?;
             nested = Some(nested.as_ref().unwrap_or(self).child(name)?);
         }
         Ok(nested)

@@ -79,3 +79,12 @@ impl Secrets for MemorySecrets {
         Ok(())
     }
 }
+
+/// Bind the GitLab credential to its canonical instance URL, including any base path.
+pub(crate) fn gitlab_entry(instance: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, &format!("gitlab:{instance}")).map_err(|error| error.to_string())
+}
+
+pub(crate) fn binding_entry(id: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, &format!("bot-connection:{id}")).map_err(|e| e.to_string())
+}

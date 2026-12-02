@@ -24,3 +24,6 @@ pub mod outbox;
 pub mod results;
 
 pub mod tasks;
+
+/// Shared desktop and Mini App palette, one glyph and its accessible Russian name per line.
+pub const EMOJI_CATALOG: &str = include_str!("emoji.tsv");

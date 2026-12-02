@@ -11,6 +11,74 @@ mod tests {
         jiff::Timestamp::from_second(1_700_000_000).unwrap()
     }
     #[test]
+    fn parent_project_queues_agent_selected_worktrees_and_honors_manual_binding() {
+        use hub_telegram::hub::tasks::parse;
+        use std::{fs, path::Path};
+
+        let project = tempfile::tempdir().unwrap();
+        let canonical = hub_telegram::paths::workspace_root(project.path()).unwrap();
+        let root = canonical.as_path();
+        for repo in ["api", "web client"] {
+            fs::create_dir_all(root.join(repo).join(".git")).unwrap();
+        }
+        let service = TaskService::new(Box::new(FileTopics::new(root.join("topics.json"))));
+        let command = |text| request(&service, root, BackendKind::Qwen, parse(text)?, None, root);
+        let created = command("create Login | Почини вход").unwrap().tasks.remove(0);
+        assert!(created.repository.is_none());
+        assert!(service.pending(true).is_none());
+        assert!(command("repository 1 1 ../other").is_err());
+        let selected = command("repository 1 1 web client").unwrap().tasks.remove(0);
+        assert_eq!(selected.repository.as_deref(), Some(Path::new("web client")));
+        assert!(command("worktree 1 1").is_err());
+        let queued = command("worktree 1 2").unwrap().tasks.remove(0);
+        assert_eq!(service.pending(true).unwrap().workspace_project, root.join("web client"));
+        assert_eq!(queued.workspace_project(), root.join("web client"));
+        assert_eq!(queued.project, root);
+
+        let named = command("create Bug | Исправь api/src/lib.rs").unwrap().tasks.remove(0);
+        assert!(named.repository.is_none());
+        let queued = command("worktree 2 1").unwrap().tasks.remove(0);
+        assert!(queued.agent_worktrees);
+        assert!(queued.repository.is_none());
+        assert_eq!(queued.execution_dir(), root.join(".agent-hub-worktrees/2"));
+        assert!(
+            service
+                .pending_entries(true)
+                .iter()
+                .any(|entry| entry.id == 2 && entry.agent_worktrees)
+        );
+        assert!(command("repository 2 3 .").is_err());
+
+        let mut rules = service.read().unwrap().rules(root);
+        rules.isolate_new_tasks = true;
+        request(
+            &service,
+            root,
+            BackendKind::Qwen,
+            Request::SaveProjectRules { revision: 0, rules },
+            None,
+            root,
+        )
+        .unwrap();
+        let isolated = command("create Bug | Почини web client").unwrap().tasks.remove(0);
+        assert!(isolated.agent_worktrees);
+        assert!(isolated.repository.is_none());
+        assert!(isolated.selected_worktree());
+        let reset = command("repository 3 2 .").unwrap().tasks.remove(0);
+        assert!(reset.repository.is_none());
+        assert!(!reset.agent_worktrees);
+        let agent = command("repositories 3 3").unwrap().tasks.remove(0);
+        assert!(agent.agent_worktrees);
+        assert!(command("repositories 3 3").is_err());
+        let pinned = command("repository 3 4 api").unwrap().tasks.remove(0);
+        assert!(!pinned.agent_worktrees);
+        assert_eq!(pinned.repository.as_deref(), Some(Path::new("api")));
+        fs::remove_dir_all(root.join("web client")).unwrap();
+        let single = command("create Last | Один проект").unwrap().tasks.remove(0);
+        assert!(!single.agent_worktrees);
+        assert_eq!(single.repository.as_deref(), Some(Path::new("api")));
+    }
+    #[test]
     fn local_management_is_persistent_revisioned_and_project_scoped() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");

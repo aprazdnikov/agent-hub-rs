@@ -4,7 +4,9 @@ use rust_decimal::Decimal;
 
 use crate::quota::QuotaUpdate;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ChatId(pub i64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -51,6 +53,18 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Qwen => "Qwen Code",
+            Self::Hermes => "Hermes",
+            Self::Opencode => "OpenCode",
+            Self::Pi => "Pi",
+        }
+    }
+
     pub const ALL: [Self; 6] =
         [Self::Claude, Self::Codex, Self::Qwen, Self::Hermes, Self::Opencode, Self::Pi];
 

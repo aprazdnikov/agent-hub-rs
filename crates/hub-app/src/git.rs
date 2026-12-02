@@ -17,26 +17,15 @@ impl GitRunner for LocalGitRunner {
         Box::pin(run(request, cancel))
     }
 }
-async fn command(
-    cwd: &Path,
-    args: &[&str],
-    cancel: &CancellationToken,
-) -> Result<(bool, String), String> {
-    let mut command = Command::new("git");
-    command
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "submodule.recurse=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "Never")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+/// Run Git against the selected project, including when it is a linked worktree.
+pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
     // Ambient Git overrides must not redirect a project operation to another repository.
     for name in [
         "GIT_DIR",
@@ -48,6 +37,28 @@ async fn command(
     ] {
         command.env_remove(name);
     }
+    command
+}
+
+async fn command(
+    cwd: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<(bool, String), String> {
+    let mut command = Command::from(repository_command(cwd));
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "Never")
+        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
     let result = run_program(command, cancel.clone()).await;
     match result.status {
         ProcessStatus::Completed(code) => {
@@ -150,7 +161,7 @@ async fn root(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
         cwd,
         &["rev-parse", "--show-toplevel"],
         cancel,
-        "Выбранный каталог не является рабочим репозиторием Git.",
+        "Выбранный каталог не является рабочим репозиторием Git. Откройте папку самого репозитория.",
     )
     .await?;
     if std::fs::canonicalize(root).ok() != std::fs::canonicalize(cwd).ok() {
@@ -201,10 +212,13 @@ async fn verify_start(
     .await?;
     Ok(git.sha.clone())
 }
-async fn validate_names(request: &Request, cancel: &CancellationToken) -> Result<(), String> {
-    let cwd = &request.project;
-    let git = &request.preparation;
-    for branch in [&git.policy.base, &git.branch] {
+async fn validate_names(
+    cwd: &Path,
+    policy: &hub_core::tasks::git::GitPolicy,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    for branch in [policy.base.as_str(), branch] {
         required(
             cwd,
             &["check-ref-format", "--branch", branch],
@@ -215,20 +229,22 @@ async fn validate_names(request: &Request, cancel: &CancellationToken) -> Result
     }
     required(
         cwd,
-        &["remote", "get-url", "--", &git.policy.remote],
+        &["remote", "get-url", "--", &policy.remote],
         cancel,
         "Такой remote не найден. Укажите его имя из git remote.",
     )
     .await?;
     Ok(())
 }
-async fn fetch_base(request: &Request, cancel: &CancellationToken) -> Result<String, String> {
-    let cwd = &request.project;
-    let git = &request.preparation;
-    let base = format!("refs/heads/{}", git.policy.base);
-    let tracking = format!("refs/remotes/{}/{}", git.policy.remote, git.policy.base);
+async fn fetch_base(
+    cwd: &Path,
+    policy: &hub_core::tasks::git::GitPolicy,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let base = format!("refs/heads/{}", policy.base);
+    let tracking = format!("refs/remotes/{}/{}", policy.remote, policy.base);
     let refspec = format!("+{base}:{tracking}");
-    required(cwd, &["fetch", "--no-tags", "--no-prune", "--refmap=", "--no-recurse-submodules", "--", &git.policy.remote, &refspec], cancel, "Не удалось получить базовую ветку. Проверьте сеть, доступ к remote и точное имя ветки; подготовка остановлена.").await?;
+    required(cwd, &["fetch", "--no-tags", "--no-prune", "--refmap=", "--no-recurse-submodules", "--", &policy.remote, &refspec], cancel, "Не удалось получить базовую ветку. Проверьте сеть, доступ к remote и точное имя ветки; подготовка остановлена.").await?;
     let sha = required(
         cwd,
         &["rev-parse", "--verify", &tracking],
@@ -250,8 +266,8 @@ async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String
             None
         } else {
             root(cwd, cancel).await?;
-            validate_names(request, cancel).await?;
-            Some(fetch_base(request, cancel).await?)
+            validate_names(cwd, &git.policy, &git.branch, cancel).await?;
+            Some(fetch_base(cwd, &git.policy, cancel).await?)
         };
         let dir = isolated::resolve(cwd, id, &git.branch, base.as_deref(), cancel).await?;
         if let Some(sha) = base {
@@ -265,11 +281,11 @@ async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String
         return verify_start(cwd, request, &head, cancel).await;
     }
     clean(cwd, cancel).await?;
-    validate_names(request, cancel).await?;
+    validate_names(cwd, &git.policy, &git.branch, cancel).await?;
     branch_available(request, cancel).await?;
     let base = format!("refs/heads/{}", git.policy.base);
     let old = command(cwd, &["rev-parse", "--verify", &base], cancel).await?;
-    let sha = fetch_base(request, cancel).await?;
+    let sha = fetch_base(cwd, &git.policy, cancel).await?;
     if old.0 {
         required(cwd, &["merge-base", "--is-ancestor", &old.1, &sha], cancel, "Локальная база содержит коммиты, отсутствующие на remote. Разберите расхождение вручную; reset и rebase не выполнялись.").await?;
     }
@@ -348,5 +364,6 @@ pub async fn run(request: Request, cancel: CancellationToken) -> Result<String, 
     }
 }
 
+pub mod collection;
 mod isolated;
 pub(crate) use isolated::worktree;

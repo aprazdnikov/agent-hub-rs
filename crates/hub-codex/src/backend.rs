@@ -125,7 +125,7 @@ async fn serve_with_memory(
     let opened = tokio::select! {
         biased;
         () = conversation.cancel.cancelled() => return inbox,
-        opened = open(client, settings, session, memory) => opened,
+        opened = open(client, settings, session, memory, conversation.channel.repository_tool().is_some()) => opened,
     };
     let thread = match opened {
         Ok(thread) => thread,
@@ -192,12 +192,23 @@ async fn open(
     settings: &CodexSettings,
     session: &TopicSession,
     memory: Option<&MemoryMcp>,
+    repositories: bool,
 ) -> Result<SessionId, OpenError> {
     let auth = probe(client, settings).await?;
     if auth == CodexAuth::Missing {
         return Err(OpenError::NotLoggedIn);
     }
-    let (call, params) = open_thread_with_memory(session, settings, memory);
+    let (call, mut params) = open_thread_with_memory(session, settings, memory);
+    if repositories
+        && let Some(tools) =
+            params.get_mut("dynamicTools").and_then(serde_json::Value::as_array_mut)
+    {
+        let mut tool = hub_agent::repositories::definition();
+        if let Some(fields) = tool.as_object_mut() {
+            fields.insert("type".into(), "function".into());
+            tools.push(tool);
+        }
+    }
     match client.request(call.method(), params).await {
         Ok(result) => Ok(parse_thread_id(&result)?),
         Err(RpcError::Remote { message, .. }) => Err(match &session.session {
