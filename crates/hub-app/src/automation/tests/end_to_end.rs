@@ -38,6 +38,19 @@ if "--version" in sys.argv:
     sys.exit(0)
 material = sys.stdin.read()
 assert "fixture-model" in sys.argv
+if "WAIT_FOR_CANCEL" in material:
+    import os, pathlib, time
+    pathlib.Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
+    time.sleep(120)
+if "LOCAL_CHUNKS" in material:
+    assert "private-working-copy" not in material
+    if "context-from-commit" not in material:
+        print(json.dumps({"read": "reference.txt"}))
+    elif "Исправь отчёт" not in material:
+        print(json.dumps({"summary": None, "findings": []}))
+    else:
+        print(json.dumps({"summary": "chunk reviewed", "findings": [{"body": f"Finding {i}"} for i in range(80)]}))
+    sys.exit(0)
 if "CHECK_MULTI_SOURCE" in material:
     assert "Открытый MR для сводки" in material and "Инструкция для ревью" in material
     assert "secret-branch-marker" not in material and "Скрытый контекст" not in material
@@ -521,3 +534,113 @@ async fn restarted_manual_check_finishes_its_remaining_pages_without_starting_ot
 
 #[cfg(target_os = "linux")]
 mod keyring;
+
+#[tokio::test]
+async fn local_mr_over_128_kib_reads_pinned_context_for_each_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("reference.txt"), "context-from-commit").unwrap();
+    git(&["add", "reference.txt"]);
+    git(&["commit", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(repo.join("changed.txt"), "changed line from MR\n".repeat(9000)).unwrap();
+    git(&["add", "changed.txt"]);
+    git(&["commit", "-qm", "head"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(repo.join("reference.txt"), "private-working-copy").unwrap();
+    let mut rule = super::rule();
+    rule.agent = BackendKind::Pi;
+    rule.options.model = "fixture-model".into();
+    rule.instruction = "LOCAL_CHUNKS".into();
+    let (mut book, rule) = super::enabled_book(rule);
+    book.page(
+        &rule,
+        &rule.subscription("group/project"),
+        super::page(&format!("{base}:{base}:{head}"), "dev"),
+    );
+    let report = crate::automation::local_review::run(&book.jobs[0], &agent(repo), repo, repo, "")
+        .await
+        .unwrap();
+    assert!(report.summary.matches("chunk reviewed").count() >= 3);
+    assert_eq!(report.findings.len(), 80);
+    book.jobs[0].reviewed(report.summary, report.findings);
+    let saved = repo.join("review.json");
+    book.save(&saved).unwrap();
+    let reopened = super::Book::load(&saved).unwrap();
+    assert_eq!(reopened.jobs[0].findings, book.jobs[0].findings);
+    assert_eq!(reopened.jobs[0].findings[79].body, "Finding 79");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelling_running_review_stops_agent_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let draft = agent(dir.path());
+    let (_saved, snap) = watch::channel(Snapshot { saved: Some(draft), ..Snapshot::default() });
+    let slots = Arc::new(Semaphore::new(1));
+    let handle = spawn(
+        &tokio::runtime::Handle::current(),
+        dir.path().join("store.json"),
+        dir.path().into(),
+        snap,
+        slots.clone(),
+        Arc::new(|| {}),
+    );
+    handle.send(Command::Install(sample_zip())).unwrap();
+    wait(&handle, |v| v.plugins.len() == 2).await;
+    handle.send(Command::Enable { plugin: "review-inbox".into(), enabled: true }).unwrap();
+    let mut tool = binding("review-inbox", "review_request", "demo");
+    tool.instruction = "WAIT_FOR_CANCEL".into();
+    let id = tool.id.clone();
+    persist(&handle, specialist("Cancel", vec![tool])).await.unwrap();
+    handle.send(Command::PollBinding(id)).unwrap();
+    let view = wait(&handle, |v| !v.jobs.is_empty()).await;
+    let id = view.jobs[0].id.clone();
+    handle.send(Command::Start(id.clone())).unwrap();
+    let marker = dir.path().join("test-pi.pid");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pid = fs::read_to_string(marker).unwrap();
+    let view = handle.snapshot();
+    let progress = view.progress.as_ref().unwrap();
+    assert_eq!(progress.0, id);
+    assert!(progress.1.borrow().events.back().unwrap().1.contains("Ожидание ответа"));
+    handle
+        .send(Command::Checked {
+            revision: view.jobs[0].revision(),
+            command: Box::new(Command::Skip(id)),
+        })
+        .unwrap();
+    wait(&handle, |v| v.jobs[0].status == Status::Skipped && v.progress.is_none()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Path::new("/proc").join(&pid).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(slots.available_permits(), 1);
+}

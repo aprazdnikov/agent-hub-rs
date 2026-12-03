@@ -73,6 +73,7 @@ pub(super) struct DraftBinding {
     clear_token: bool,
     hook_reply: Option<oneshot::Receiver<Result<String, String>>>,
     copied: bool,
+    local_paths: BTreeMap<(String, String), Result<Option<std::path::PathBuf>, String>>,
 }
 
 impl DraftBinding {
@@ -85,6 +86,7 @@ impl DraftBinding {
             clear_token: false,
             hook_reply: None,
             copied: false,
+            local_paths: BTreeMap::new(),
             binding,
         }
     }
@@ -162,6 +164,37 @@ impl DraftBinding {
         }
     }
 
+    fn local_projects(&mut self, ui: &mut egui::Ui, error: &mut Option<String>) {
+        egui::CollapsingHeader::new("Локальные проекты для ревью").show(ui, |ui| {
+                    ui.weak("Привязки сохраняются сразу и действуют для всех ботов этого проекта на этом компьютере.");
+                    let home = crate::gui::home_or_root();
+                    let instance = self.binding.gitlab_url.trim();
+                    for project in entries(&self.repositories) {
+                        let current = self.local_paths.entry((instance.to_owned(),project.clone())).or_insert_with(||
+                            crate::automation::local_review::binding(&home,instance,&project).map_err(|e|e.message));
+                        ui.push_id(&project, |ui| {
+                            ui.label(&project);
+                            match current.as_ref() {
+                                Ok(Some(path)) => { ui.small(path.display().to_string()); }
+                                Ok(None) => { ui.small("Только diff из GitLab"); }
+                                Err(e) => { ui.small(e); }
+                            }
+                            let change = if ui.button("Выбрать каталог…").clicked() {
+                                rfd::FileDialog::new().pick_folder().map(Some)
+                            } else if !matches!(current, Ok(None)) && ui.button("Снять привязку").clicked() {
+                                Some(None)
+                            } else { None };
+                            if let Some(repo) = change {
+                                match crate::automation::local_review::set_binding(&home,instance,&project,repo.clone()) {
+                                    Ok(()) => *current=Ok(repo),
+                                    Err(e) => *error=Some(e),
+                                }
+                            }
+                        });
+                    }
+                });
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -215,6 +248,7 @@ impl DraftBinding {
                     }),
             );
             if gitlab {
+                self.local_projects(ui, error);
                 self.filters(ui);
             } else {
                 egui::CollapsingHeader::new("Дополнительные фильтры источника")

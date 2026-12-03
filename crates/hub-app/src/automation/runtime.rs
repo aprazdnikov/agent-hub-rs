@@ -84,6 +84,7 @@ pub(super) fn prepare_on_port(
         polling: false,
         acting: false,
         verified: None,
+        progress: None,
         review_cancel: None,
         notice: None,
     }
@@ -129,12 +130,14 @@ struct Engine {
     polling: bool,
     acting: bool,
     verified: Option<(String, usize)>,
+    progress: Option<(String, watch::Receiver<super::progress::Progress>)>,
     review_cancel: Option<(String, tokio_util::sync::CancellationToken)>,
     notice: Option<String>,
 }
 impl Engine {
     fn display(&self) {
         let mut view = self.book.view(self.load_error.clone().or_else(|| self.notice.clone()));
+        view.progress.clone_from(&self.progress);
         view.hook_port = self.hook_port;
         view.hooks_error.clone_from(&self.hook_error);
         view.poll_errors = self.poll_errors.values().cloned().collect();
@@ -356,12 +359,14 @@ impl Engine {
                 Ok(())
             })?;
             let cancel = tokio_util::sync::CancellationToken::new();
+            let (updates, progress) = super::progress::channel();
+            self.progress = Some((job.id.clone(), progress));
             self.review_cancel = Some((job.id.clone(), cancel.clone()));
             self.workers.spawn(async move {
                 let _permit = permit;
                 let result = tokio::select!{
                     () = cancel.cancelled() => Err(PluginError::new(ErrorKind::Unavailable, "Ревью остановлено после изменения правила или события")),
-                    result = analyze(input, &job, &draft, home) => result,
+                    result = super::progress::track(updates,analyze(input, &job, &draft, home)) => result,
                 };
                 Outcome::Review(job.id, result)
             });
@@ -375,7 +380,7 @@ impl Engine {
             if !reconcile_only && self.verified.take() != Some((job.id.clone(), index)) {
                 self.acting = true;
                 self.workers.spawn(async move {
-                    let result = source.inspect(&job).await.map(|_| ());
+                    let result = source.verify_for_publication(&job).await;
                     Outcome::Inspected(
                         job.id,
                         index,
@@ -476,6 +481,7 @@ impl Engine {
             }
             Outcome::Review(id, result) => {
                 self.acting = false;
+                self.progress = None;
                 self.review_cancel = None;
                 self.change(|b| {
                     let job = b.job(&id)?;
@@ -588,7 +594,23 @@ async fn analyze(
     draft: &Draft,
     home: PathBuf,
 ) -> Result<Report, PluginError> {
+    if let super::brief::Input::Event(source) = &input
+        && source.plugin.manifest.is_none()
+        && job.rule.plugin == "gitlab"
+        && job.rule.kind == "merge_request"
+        && let Some(repo) = super::local_review::binding(&home, &source.instance, &job.repository)?
+    {
+        let gitlab = source.gitlab().await?;
+        let description = gitlab.verify_mr(job).await?;
+        let report = super::local_review::run(job, draft, &home, &repo, &description)
+            .await
+            .map_err(|e| PluginError::new(ErrorKind::Unavailable, e))?;
+        super::progress::stage("Проверка актуальности версии MR");
+        gitlab.verify_mr(job).await?;
+        return Ok(report);
+    }
     let material = input.material(job).await?;
+    super::progress::stage(format!("Ожидание ответа {}", job.agent.title()));
     review::run(job, &material, draft, &home)
         .await
         .map_err(|e| PluginError::new(ErrorKind::Invalid, e))

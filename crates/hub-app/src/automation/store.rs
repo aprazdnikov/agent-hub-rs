@@ -369,6 +369,7 @@ impl Book {
     }
     pub fn view(&self, notice: Option<String>) -> View {
         View {
+            progress: None,
             registrations: self
                 .plugins
                 .iter()
@@ -682,7 +683,11 @@ impl Book {
                 let job = self.job(&id)?;
                 match job.status {
                     Status::Review => job.status = Status::Done,
-                    Status::Pending | Status::Queued | Status::Failed => {
+                    Status::Running | Status::Queued => {
+                        job.summary = "Работа отменена пользователем.".into();
+                        job.status = Status::Skipped;
+                    }
+                    Status::Pending | Status::Failed => {
                         job.status = Status::Skipped;
                     }
                     _ => return Err("Эту операцию уже нельзя пропустить".into()),

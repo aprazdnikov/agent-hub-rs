@@ -32,16 +32,22 @@ impl Source {
             parameters: rule.profile.parameters.clone(),
         })
     }
-    pub(super) async fn call(&self, request: &Request) -> Result<Reply, PluginError> {
-        request.validate(&self.plugin.description)?;
-        let token = if let Some(credential) = self.credential.clone() {
+    async fn token(&self) -> Result<String, PluginError> {
+        if let Some(credential) = self.credential.clone() {
             tokio::task::spawn_blocking(move || credential.read())
                 .await
                 .map_err(|e| PluginError::new(ErrorKind::Unavailable, e.to_string()))?
-                .map_err(|e| PluginError::new(ErrorKind::Unavailable, e))?
+                .map_err(|e| PluginError::new(ErrorKind::Unavailable, e))
         } else {
-            String::new()
-        };
+            Ok(String::new())
+        }
+    }
+    pub(super) async fn gitlab(&self) -> Result<gitlab::GitLab, PluginError> {
+        gitlab::GitLab::new(&self.instance, &self.token().await?)
+    }
+    pub(super) async fn call(&self, request: &Request) -> Result<Reply, PluginError> {
+        request.validate(&self.plugin.description)?;
+        let token = self.token().await?;
         let result = if let Some(manifest) = &self.plugin.manifest {
             let plugin = ExternalPlugin::load(manifest).await?;
             if plugin.description() != &self.plugin.description {
@@ -66,6 +72,17 @@ impl Source {
         };
         request.validate_reply(&result)?;
         Ok(result)
+    }
+    pub(super) async fn verify_for_publication(&self, job: &Job) -> Result<(), PluginError> {
+        if self.plugin.manifest.is_none()
+            && job.rule.plugin == "gitlab"
+            && job.rule.kind == "merge_request"
+        {
+            // Inline positions are validated against the snapshot by Publication::send.
+            self.gitlab().await?.verify_mr(job).await?;
+            return Ok(());
+        }
+        self.inspect(job).await.map(|_| ())
     }
     pub(super) async fn inspect(&self, job: &Job) -> Result<Material, PluginError> {
         let request = Request::Inspect {

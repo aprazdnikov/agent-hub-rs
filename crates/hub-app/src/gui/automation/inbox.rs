@@ -38,6 +38,100 @@ enum Feed {
 pub(super) struct Reviews {
     feed: Feed,
     editing: Option<FindingEditor>,
+    chat: ReviewChat,
+}
+
+#[derive(Default)]
+struct ReviewChat {
+    job: String,
+    input: String,
+    reply: String,
+}
+
+fn elapsed(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+impl ReviewChat {
+    fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        handle: &Handle,
+        job: &Job,
+        error: &mut Option<String>,
+    ) {
+        let view = handle.snapshot();
+        let progress = view
+            .progress
+            .as_ref()
+            .filter(|(id, _)| id == &job.id)
+            .map(|(_, receiver)| receiver.borrow().clone());
+        let mut status = "Ожидание запуска агента".to_owned();
+        if let Some(p) = &progress
+            && let Some((at, event)) = p.events.back()
+        {
+            status = format!(
+                "{event} · на этапе {} · всего {}",
+                elapsed(at.elapsed().as_secs()),
+                elapsed(p.started.elapsed().as_secs())
+            );
+            ui.label(&status);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        let mut cancel = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Открыть чат с ботом").clicked() {
+                *self = Self { job: job.id.clone(), ..Self::default() };
+            }
+            cancel = ui.button("Отменить работу").clicked();
+        });
+        if self.job == job.id {
+            ui.group(|ui| {
+                ui.strong("Чат управления ревью");
+                egui::ScrollArea::vertical()
+                    .id_salt("review-events")
+                    .max_height(140.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if let Some(p) = &progress {
+                            for (time, event) in &p.events {
+                                ui.label(format!(
+                                    "{}  {event}",
+                                    elapsed(time.duration_since(p.started).as_secs())
+                                ));
+                            }
+                        }
+                    });
+                if !self.reply.is_empty() {
+                    ui.label(&self.reply);
+                }
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.input)
+                        .hint_text("Команда: статус или стоп"),
+                );
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if enter || ui.button("Отправить").clicked() {
+                        self.reply = match self.input.trim().to_lowercase().as_str() {
+                            "статус" | "/status" => status,
+                            "стоп" | "/stop" | "отмена" => {
+                                cancel = true;
+                                "Запрошена остановка".into()
+                            }
+                            _ => "Доступны команды «статус» и «стоп».".into(),
+                        };
+                        self.input.clear();
+                    }
+                    if ui.button("Закрыть чат").clicked() {
+                        self.job.clear();
+                    }
+                });
+            });
+        }
+        if cancel {
+            decide(handle, error, job, Command::Skip(job.id.clone()));
+        }
+    }
 }
 
 struct FindingEditor {
@@ -203,7 +297,7 @@ impl Reviews {
                 }
             }
             Status::Done | Status::Skipped | Status::Publishing => findings(ui, &job.findings),
-            Status::Running | Status::Queued => {}
+            Status::Running | Status::Queued => self.chat.controls(ui, handle, job, error),
         }
     }
 

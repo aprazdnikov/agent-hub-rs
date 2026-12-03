@@ -2,6 +2,8 @@
 mod bots;
 mod brief;
 pub mod external;
+pub(crate) mod local_review;
+mod progress;
 mod source;
 pub use bots::{Binding, Bot, EventAction, Profile, SecretEdits, Trigger};
 pub mod gitlab;
@@ -115,6 +117,7 @@ pub struct PluginView {
 }
 #[derive(Clone, Default)]
 pub struct View {
+    pub(crate) progress: Option<(String, watch::Receiver<progress::Progress>)>,
     pub(crate) registrations: std::collections::BTreeMap<String, String>,
     pub bots: Vec<Bot>,
     pub hook_port: u16,

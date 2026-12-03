@@ -59,6 +59,12 @@ impl GitLab {
     pub fn new(instance: &str, token: &str) -> Result<Self> {
         Ok(Self { api: http::Api::new(instance, token)? })
     }
+    pub(super) async fn verify_mr(&self, job: &super::Job) -> Result<String> {
+        let api = self.api.project(&job.repository)?;
+        let mr = events::MergeRequest::get(&api, events::id(&job.event)?).await?;
+        mr.ensure(&job.rule.subscription(&job.repository), &job.event)?;
+        Ok(mr.description.unwrap_or_default())
+    }
     pub async fn call(&self, request: &Request) -> Result<Reply> {
         request.validate(&description())?;
         let reply = match request {

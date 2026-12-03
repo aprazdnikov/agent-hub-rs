@@ -111,7 +111,13 @@ impl Panel {
             return false;
         }
         let pending = view.jobs.iter().filter(|j| actionable(j)).count() + view.poll_errors.len();
-        let mut jobs = self.state.show_jobs.unwrap_or(tasks == 0 && pending > 0);
+        let mut jobs = self.state.show_jobs.unwrap_or_else(|| {
+            tasks == 0
+                && (pending > 0
+                    || view.jobs.iter().any(|j| {
+                        matches!(j.status, Status::Queued | Status::Running | Status::Publishing)
+                    }))
+        });
         ui.horizontal_wrapped(|ui| {
             let tasks_clicked =
                 ui.selectable_value(&mut jobs, false, format!("Задачи · {tasks}")).clicked();

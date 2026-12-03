@@ -511,3 +511,16 @@ fn clearing_an_existing_signature_is_an_explicit_saved_change() {
     click_on("Сохранить бота", &mut render);
     assert!(matches!(commands.try_recv(),Ok(Command::SaveBot{bot,..}) if bot.signature.is_empty()));
 }
+
+#[test]
+fn running_review_can_be_opened_and_cancelled_from_its_card() {
+    let (handle, mut commands) =
+        test_handle(View { jobs: vec![job(Status::Running, false)], ..View::default() });
+    let mut panel = Panel::default();
+    panel.attach(handle);
+    let ctx = egui::Context::default();
+    click(&ctx, &mut panel, "Открыть чат с ботом");
+    assert!(position(&draw(&ctx, &mut panel, vec![]), "Чат управления ревью").is_some());
+    click(&ctx, &mut panel, "Отменить работу");
+    assert!(matches!(checked(&mut commands).1,Command::Skip(id) if id=="event-1"));
+}
