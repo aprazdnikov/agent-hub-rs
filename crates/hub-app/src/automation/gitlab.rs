@@ -1,5 +1,6 @@
 //! GitLab REST API for merge request review and failed pipeline diagnostics.
 use super::protocol::{Capability, Description, ErrorKind, PluginError, Reply, Request};
+mod comments;
 mod discussion;
 mod events;
 mod http;
@@ -64,6 +65,13 @@ impl GitLab {
         let mr = events::MergeRequest::get(&api, events::id(&job.event)?).await?;
         mr.ensure(&job.rule.subscription(&job.repository), &job.event)?;
         Ok(mr.description.unwrap_or_default())
+    }
+    pub(super) async fn review_context(&self, job: &super::Job) -> Result<String> {
+        let mut description = self.verify_mr(job).await?;
+        description.truncate(description.floor_char_boundary(description.len().min(8192)));
+        let api = self.api.project(&job.repository)?;
+        description.push_str(&comments::context(&api, events::id(&job.event)?, 16 * 1024).await);
+        Ok(description)
     }
     pub async fn call(&self, request: &Request) -> Result<Reply> {
         request.validate(&description())?;

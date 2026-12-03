@@ -246,6 +246,9 @@ async fn exact_snapshot_and_stale_or_truncated_versions() {
             if path.contains("/versions?") {
                 return Response::json(&json!([version()]));
             }
+            if path.contains("/discussions?") {
+                return Response::json(&json!([{"notes":[{"body":"Предыдущая проблема","resolved":true,"author":{"username":"reviewer"},"position":{"new_path":"new.rs","new_line":7}},{"body":"Исправлено в MR"},{"body":"скрытое сообщение","internal":true},{"body":"системное событие","system":true}]}]));
+            }
             assert!(path.ends_with("/versions/9"));
             let mut snap = version();
             if partial {
@@ -265,6 +268,15 @@ async fn exact_snapshot_and_stale_or_truncated_versions() {
         } else {
             let Reply::Material(data) = reply.unwrap() else { panic!("material") };
             assert!(data.available && data.text.contains("@@ -3,2 +6,2 @@"));
+            assert!(
+                data.text.contains("закрыто")
+                    && data.text.contains("@reviewer: Предыдущая проблема")
+            );
+            assert!(data.text.contains("L7") && data.text.contains("Исправлено в MR"));
+            assert!(
+                !data.text.contains("скрытое сообщение")
+                    && !data.text.contains("системное событие")
+            );
         }
     }
 }

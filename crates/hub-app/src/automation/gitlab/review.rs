@@ -163,6 +163,8 @@ pub(super) async fn material(
             ));
         }
     }
+    let available = (128usize * 1024).saturating_sub(text.len());
+    text.push_str(&super::comments::context(api, id, available).await);
     MergeRequest::get(api, id).await?.ensure(sub, event)?;
     Ok(Material { available: true, version: event.version.clone(), text })
 }

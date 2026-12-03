@@ -601,7 +601,7 @@ async fn analyze(
         && let Some(repo) = super::local_review::binding(&home, &source.instance, &job.repository)?
     {
         let gitlab = source.gitlab().await?;
-        let description = gitlab.verify_mr(job).await?;
+        let description = gitlab.review_context(job).await?;
         let report = super::local_review::run(job, draft, &home, &repo, &description)
             .await
             .map_err(|e| PluginError::new(ErrorKind::Unavailable, e))?;
