@@ -172,7 +172,7 @@ impl From<Status> for mobile::Status {
             Status::Review => Self::Review,
             Status::Publishing => Self::Publishing,
             Status::Done => Self::Done,
-            Status::Skipped => Self::Skipped,
+            Status::Skipped | Status::Cancelled => Self::Skipped,
             Status::Stale => Self::Stale,
             Status::Failed => Self::Failed,
         }
@@ -203,6 +203,7 @@ fn actions(job: &Job, grants: Grants) -> Vec<ActionKind> {
             actions.push(ActionKind::Start);
             actions.push(ActionKind::Skip);
         }
+        Status::Cancelled => actions.push(ActionKind::Retry),
         Status::Queued => actions.push(ActionKind::Skip),
         Status::Review => {
             if grants.publish && !job.local_only && job.findings.iter().any(|f| !f.sent) {

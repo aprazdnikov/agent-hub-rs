@@ -24,6 +24,7 @@ fn job(status: Status, local: bool) -> Job {
         profile: crate::automation::Profile::default(),
     };
     let finding = DraftFinding {
+        severity: None,
         body: "Проверь обработку пустого ответа.".into(),
         path: Some("src/net.rs".into()),
         line: Some(12),
@@ -171,6 +172,63 @@ fn disabled_plugin_settings_are_displayed_without_starting_or_polling() {
     assert!(position(&output, "Справка для авторов плагинов").is_some());
     assert!(commands.try_recv().is_err());
     assert_eq!(panel.attention_count(), 0);
+}
+
+#[test]
+fn copying_a_local_review_includes_excluded_findings_without_publishing() {
+    let mut record = job(Status::Review, true);
+    let mut excluded = record.findings[0].clone();
+    excluded.selected = false;
+    excluded.body = "Первая строка\nВторая строка".into();
+    excluded.severity = Some(crate::automation::Severity::P3);
+    record.findings.push(excluded);
+    let (handle, mut commands) = test_handle(View { jobs: vec![record], ..View::default() });
+    let mut panel = Panel::default();
+    panel.attach(handle);
+    let ctx = egui::Context::default();
+    let mut copied = Vec::new();
+    click_on("Скопировать отчёт", |events| {
+        let output = draw(&ctx, &mut panel, events);
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                copied.push(text.clone());
+            }
+        }
+        output
+    });
+    let [report] = copied.as_slice() else { panic!("expected one clipboard update") };
+    for part in [
+        "Обновление клиента",
+        "rev1",
+        "Есть замечание.",
+        "Замечания (2)",
+        "src/net.rs:12",
+        "Проверь обработку пустого ответа.",
+        "P3 · Низкая",
+        "Первая строка\nВторая строка",
+    ] {
+        assert!(report.contains(part), "{part}");
+    }
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn critical_selection_uses_structured_priority_and_legacy_headings() {
+    let mut record = job(Status::Review, false);
+    let mut legacy = record.findings[0].clone();
+    legacy.body = "**[P0 · Критическая]** Сбой".into();
+    record.findings[0].severity = Some(crate::automation::Severity::P2);
+    record.findings[0].body = "[P0] Устаревший заголовок".into();
+    record.findings.push(legacy);
+    let (handle, mut commands) = test_handle(View { jobs: vec![record], ..View::default() });
+    let mut panel = Panel::default();
+    panel.attach(handle);
+    let ctx = egui::Context::default();
+    click(&ctx, &mut panel, "Изменить замечания");
+    click(&ctx, &mut panel, "Только P0");
+    click(&ctx, &mut panel, "Сохранить замечания");
+    let Command::Edit { findings, .. } = checked(&mut commands).1 else { panic!("expected edit") };
+    assert!(!findings[0].selected && findings[1].selected);
 }
 
 #[test]
@@ -523,4 +581,17 @@ fn running_review_can_be_opened_and_cancelled_from_its_card() {
     assert!(position(&draw(&ctx, &mut panel, vec![]), "Чат управления ревью").is_some());
     click(&ctx, &mut panel, "Отменить работу");
     assert!(matches!(checked(&mut commands).1,Command::Skip(id) if id=="event-1"));
+}
+
+#[test]
+fn history_offers_restart_for_cancelled_review() {
+    let (handle, mut commands) =
+        test_handle(View { jobs: vec![job(Status::Cancelled, false)], ..View::default() });
+    let mut panel = Panel::default();
+    panel.attach(handle);
+    let ctx = egui::Context::default();
+    click(&ctx, &mut panel, "Автоматизация · 0");
+    click(&ctx, &mut panel, "История");
+    click(&ctx, &mut panel, "Запустить снова");
+    assert!(matches!(checked(&mut commands).1,Command::Retry(id) if id=="event-1"));
 }

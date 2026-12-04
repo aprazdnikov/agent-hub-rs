@@ -67,6 +67,8 @@ pub struct Material {
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<super::Severity>,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<Position>,

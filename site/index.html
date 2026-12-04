@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Agent Hub — задачи нескольких проектов в одном окне</title>
-  <meta name="description" content="Agent Hub 1.5.2 позволяет поручить агенту изменения в нескольких Git-репозиториях, настроить ботов для ревью GitLab и согласовывать замечания из Telegram.">
+  <meta name="description" content="Agent Hub 1.5.3 позволяет поручить агенту изменения в нескольких Git-репозиториях, настроить ботов для ревью GitLab и согласовывать замечания из Telegram.">
   <link rel="canonical" href="https://aprazdnikov.github.io/agent-hub-rs/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ru_RU">
   <meta property="og:title" content="Agent Hub — задачи нескольких проектов в одном окне">
   <meta property="og:description" content="Одна задача может менять несколько Git-репозиториев. Настройте ботов для ревью GitLab, подключайте плагины из ZIP и выбирайте замечания к публикации с компьютера или телефона.">
   <meta property="og:url" content="https://aprazdnikov.github.io/agent-hub-rs/">
-  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/active-projects.png?v=1.5.2">
+  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/active-projects.png?v=1.5.3">
   <meta property="og:image:width" content="1240">
   <meta property="og:image:height" content="980">
   <meta property="og:image:alt" content="Рабочее окно Agent Hub в оформлении Kylig. Слева список задач по проектам, справа чат выбранной задачи">
@@ -456,7 +456,7 @@
   <header class="wrap masthead">
     <div class="identity">
       <a class="brand" href="#main"><span class="brand-mark" aria-hidden="true"></span>Agent Hub</a>
-      <a class="version" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.2" aria-label="Что нового в версии 1.5.2">v1.5.2</a>
+      <a class="version" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.3" aria-label="Что нового в версии 1.5.3">v1.5.3</a>
     </div>
     <nav aria-label="Основная навигация">
       <ul>
@@ -464,7 +464,7 @@
         <li><a href="#release">Что нового</a></li>
         <li><a href="#telegram">С телефона</a></li>
         <li><a href="#start">Начать</a></li>
-        <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/README.md">Документация</a></li>
+        <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/README.md">Документация</a></li>
       </ul>
     </nav>
   </header>
@@ -523,7 +523,7 @@
         <div class="screen-note design">
           <h2>Классический или Kylig</h2>
           <p>В «Настройки → Запуск и обновления → Оформление» выберите «Kylig · новый». Можно сменить дизайн прямо во время переписки. Открытая задача и черновик сохранятся.</p>
-          <p>Классический дизайн включён по умолчанию. В обоих вариантах доступны светлая и тёмная темы с привычным зелёным акцентом. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/settings.md#дизайн-приложения">Настройки оформления</a></p>
+          <p>Классический дизайн включён по умолчанию. В обоих вариантах доступны светлая и тёмная темы с привычным зелёным акцентом. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/settings.md#дизайн-приложения">Настройки оформления</a></p>
         </div>
         <figure class="shot design">
           <a class="preview" href="screenshots/appearance.png">
@@ -621,7 +621,7 @@
         <p>Откройте Telegram Mini App из сообщения <code>/task</code>. Вверху собраны задачи, которым нужно ваше внимание. Фильтр оставит на экране один проект.</p>
         <p>В карточке задачи можно прочитать результат с таблицами и фрагментами кода. Откройте вкладку «Бот» из сообщения <code>/reviews</code>, чтобы проверить его отчёт и выбрать замечания для публикации в GitLab.</p>
         <p>Альфа-версия панели включается отдельно в настройках Telegram. Для доступа с телефона нужны работающий хаб, HTTPS-адрес и настройка собственного бота в BotFather.</p>
-        <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/telegram-mini-app.md">Подключить Mini App</a>
+        <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/telegram-mini-app.md">Подключить Mini App</a>
       </div>
       <fieldset class="mobile-preview">
         <legend class="visually-hidden">Экраны Telegram Mini App</legend>
@@ -650,19 +650,19 @@
       <div class="guide-list">
         <article>
           <h3>Отдельные ветки для одной задачи</h3>
-          <p>Агент может изучить несколько репозиториев и перед редактированием подключить рабочую копию каждого нужного проекта. В карточке видны подключённые ветки и изменения за выбранный запуск. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/tasks.md#agent-worktrees">Выбор репозиториев</a></p>
+          <p>Агент может изучить несколько репозиториев и перед редактированием подключить рабочую копию каждого нужного проекта. В карточке видны подключённые ветки и изменения за выбранный запуск. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/tasks.md#agent-worktrees">Выбор репозиториев</a></p>
         </article>
         <article>
           <h3>Бот для ревью GitLab</h3>
-          <p>Укажите проекты и целевые ветки MR. Бот может получать события по интервалу, по команде или через webhook. Привяжите локальный клон для проверки больших изменений. Бот учитывает комментарии и ответы участников MR. <a href="screenshots/review-v1.5.1.png">Посмотреть результат ревью</a>. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/automation.md">Создать бота</a></p>
+          <p>Укажите проекты и целевые ветки MR. Бот может получать события по интервалу, по команде или через webhook. Привяжите локальный клон для проверки больших изменений. Бот учитывает комментарии и ответы участников MR. <a href="screenshots/review-v1.5.1.png">Посмотреть результат ревью</a>. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/automation.md">Создать бота</a></p>
         </article>
         <article>
           <h3>Плагины из ZIP</h3>
-          <p>Установите инструмент один раз и назначьте его нужным ботам. У каждого бота будут собственные параметры подключения. В разделе «Плагины» доступна справка для авторов. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/plugin-protocol.md">Протокол и пример плагина</a></p>
+          <p>Установите инструмент один раз и назначьте его нужным ботам. У каждого бота будут собственные параметры подключения. В разделе «Плагины» доступна справка для авторов. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/plugin-protocol.md">Протокол и пример плагина</a></p>
         </article>
         <article>
           <h3>Проверка замечаний с телефона</h3>
-          <p>В Telegram откройте <code>/reviews</code> или вкладку «Бот» в Mini App. Прочитайте отчёт, отметьте нужные замечания и подтвердите публикацию. Карточка задачи и замечания бота поддерживают Markdown. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/telegram-mini-app.md#бот">Мобильная панель</a></p>
+          <p>В Telegram откройте <code>/reviews</code> или вкладку «Бот» в Mini App. Прочитайте отчёт, отметьте нужные замечания и подтвердите публикацию. Карточка задачи и замечания бота поддерживают Markdown. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/telegram-mini-app.md#бот">Мобильная панель</a></p>
         </article>
       </div>
     </section>
@@ -673,11 +673,11 @@
         <ol class="steps">
           <li>
             <h3>Настройте одного агента</h3>
-            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/agents.md">Настройка агентов</a></p>
+            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/agents.md">Настройка агентов</a></p>
           </li>
           <li>
             <h3>Установите Agent Hub</h3>
-            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/getting-started.md">Инструкция по установке</a></p>
+            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/getting-started.md">Инструкция по установке</a></p>
           </li>
           <li>
             <h3>Откройте папку и поставьте задачу</h3>
@@ -691,7 +691,7 @@
         <p>В настройках Agent Hub укажите корень рабочих каталогов. В разделе «Telegram и доступ» заполните токен, ID группы и ID пользователей, которым разрешён доступ. Сохраните настройки.</p>
         <p>Оставьте компьютер и хаб включёнными. Команда <code>/task</code> покажет активные задачи всех проектов в одном сообщении. Нажмите название и при первом подключении выберите или создайте тему. После перезапуска бот восстановит связь.</p>
         <p>В теме можно ответить на вопрос агента. Чтобы отправить результат на доработку, ответьте замечанием на его карточку. Кнопка «Все задачи» вернёт на панель.</p>
-        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/docs/guide/telegram.md#задачи-всех-проектов">Как пользоваться панелью задач</a>
+        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/docs/guide/telegram.md#задачи-всех-проектов">Как пользоваться панелью задач</a>
       </aside>
     </section>
   </main>
@@ -700,7 +700,7 @@
     <span class="name">Agent Hub</span>
     <ul class="footer-links">
       <li><a href="https://github.com/aprazdnikov/agent-hub-rs">Исходный код</a></li>
-      <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.2/LICENSE">Лицензия MIT</a></li>
+      <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/v1.5.3/LICENSE">Лицензия MIT</a></li>
     </ul>
   </footer>
 </body>

@@ -163,7 +163,7 @@ async fn uninstall_keeps_the_latest_legacy_database_and_its_receipts() {
     let publish = |reconcile_only| Request::Publish {
         subscription: subscription.clone(),
         event: page.events[0].clone(),
-        finding: Finding { body: "Комментарий".into(), position: None },
+        finding: Finding { severity: None, body: "Комментарий".into(), position: None },
         signature: "🔎 Codex".into(),
         key: "after-migration".into(),
         reconcile_only,

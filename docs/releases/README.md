@@ -8,6 +8,7 @@
 
 | Версия | Текст | Подготовка | Результат публикации |
 |---|---|---|---|
+| v1.5.3 | [Отчёты ревью и продолжение задач в worktree](v1.5.3.md) | Версия workspace 1.5.3 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.3) |
 | v1.5.2 | [Обсуждения GitLab в ревью](v1.5.2.md) | Версия workspace 1.5.2 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.2) |
 | v1.5.1 | [Локальное ревью больших MR](v1.5.1.md) | Версия workspace 1.5.1 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.1) |
 | v1.5.0 | [Боты, плагины и задачи на несколько репозиториев](v1.5.0.md) | Версия workspace 1.5.0 | [Страница выпуска](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.5.0) |

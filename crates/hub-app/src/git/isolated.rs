@@ -1,5 +1,5 @@
 //! Explicit opt-in worktrees live below the selected project and survive subsequent attempts.
-use super::{clean, command, required, root, root_head};
+use super::{clean, command, required, root};
 use hub_core::tasks::Task;
 use std::{
     fs,
@@ -66,17 +66,12 @@ pub(super) async fn resolve(
     }
     verify_home(home, project)?;
     let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(id.to_string());
-    if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected
-        || root_head(&dir, cancel).await? != format!("refs/heads/{branch}")
-    {
-        return Err("Рабочий каталог или ветка задачи изменились.".into());
+    if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected {
+        return Err("Рабочий каталог задачи изменился.".into());
     }
-    if common(project, cancel).await? != common(&dir, cancel).await? {
-        return Err("Worktree относится к другому репозиторию".into());
-    }
+    registered(project, &expected, cancel).await?;
     if let Some(sha) = base {
-        // Only a clean, registered checkout on exactly this base can complete first preparation.
-        registered(project, &expected, branch, cancel).await?;
+        super::verify_worktree_branch(&dir, branch, cancel).await?;
         let actual = required(
             &dir,
             &["rev-parse", "--verify", "HEAD"],
@@ -153,9 +148,29 @@ fn verify_home(home: &Path, project: &Path) -> Result<(), String> {
 pub(super) async fn registered(
     project: &Path,
     expected: &Path,
-    branch: &str,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    root(expected, cancel).await?;
+    if common(project, cancel).await? != common(expected, cancel).await? {
+        return Err("Worktree относится к другому репозиторию.".into());
+    }
+    // A copied .git pointer can resolve into a sibling worktree's index.
+    // Verify the reverse link before accepting the registered path.
+    let admin = required(
+        expected,
+        &["rev-parse", "--absolute-git-dir"],
+        cancel,
+        "Не удалось определить служебный каталог worktree.",
+    )
+    .await?;
+    let admin = Path::new(&admin);
+    let backlink = fs::read_to_string(admin.join("gitdir"))
+        .map_err(|_| "Нет регистрации связанной рабочей копии.")?;
+    if fs::canonicalize(admin.join(backlink.trim_end_matches(['\r', '\n']))).ok()
+        != Some(expected.join(".git"))
+    {
+        return Err("Регистрация Git указывает на другую рабочую копию.".into());
+    }
     let trees = required(
         project,
         &["worktree", "list", "--porcelain", "-z"],
@@ -163,13 +178,11 @@ pub(super) async fn registered(
         "Не удалось проверить регистрацию worktree.",
     )
     .await?;
-    let branch_field = format!("branch refs/heads/{branch}");
     if !trees.split("\0\0").any(|entry| {
-        let fields = entry.split('\0');
-        fields.clone().any(|field| field == branch_field)
-            && fields
-                .filter_map(|field| field.strip_prefix("worktree "))
-                .any(|path| fs::canonicalize(path).ok().as_deref() == Some(expected))
+        entry
+            .split('\0')
+            .filter_map(|field| field.strip_prefix("worktree "))
+            .any(|path| fs::canonicalize(path).ok().as_deref() == Some(expected))
     }) {
         return Err("Каталог задачи не зарегистрирован как worktree проекта.".into());
     }

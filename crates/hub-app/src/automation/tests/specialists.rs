@@ -55,6 +55,7 @@ fn v1_rules_keep_telegram_credentials_cursor_and_prepared_publication_after_two_
     job.reviewed(
         "Summary".into(),
         vec![crate::automation::protocol::Finding {
+            severity: None,
             body: "Сверить пример".into(),
             position: None,
         }],
@@ -120,7 +121,9 @@ fn v2_bot_signatures_use_an_unambiguous_setting_and_preserve_prepared_payloads()
     old.reviewed(
         "Summary".into(),
         vec![crate::automation::protocol::Finding {
-            body: "Комментарий".into(), position: None
+            severity: None,
+            body: "Комментарий".into(),
+            position: None,
         }],
     );
     old.status = Status::Publishing;

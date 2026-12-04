@@ -31,6 +31,22 @@ use uuid::Uuid;
 
 const PREPARING: &str = "Подготовка запуска…";
 
+fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result<Prompt, String> {
+    if !task.isolated {
+        return Ok(prompt);
+    }
+    let prompt = if task.agent_worktrees {
+        prompt.with_prefix(&format!("{}\n\n", crate::worktree_tool::instructions(cwd)?))
+    } else {
+        prompt
+    };
+    Ok(prompt.with_prefix(
+        "Work inside the task's registered worktree. Check its current Git status and branch \
+         before editing. Preserve existing work on follow-ups. If HEAD is detached, create \
+         or select a suitable branch before committing.\n\n",
+    ))
+}
+
 pub trait Executor: Send + Sync + 'static {
     fn memory_base(&self) -> Option<PathBuf> {
         None
@@ -565,14 +581,7 @@ impl Worker {
         }
         let prompt =
             self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
-        let prompt = if task.agent_worktrees {
-            prompt.with_prefix(&format!(
-                "{}\n\n",
-                crate::worktree_tool::instructions(session.cwd.as_path())?
-            ))
-        } else {
-            prompt
-        };
+        let prompt = worktree_prompt(task, session.cwd.as_path(), prompt)?;
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 

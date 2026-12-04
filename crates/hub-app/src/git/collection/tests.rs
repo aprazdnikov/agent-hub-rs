@@ -139,3 +139,42 @@ async fn changed_project_policy_only_applies_to_new_attachments_on_the_next_run(
     assert_eq!(git(&old, &["rev-parse", "HEAD"]), original_base);
     assert_eq!(fs::read_to_string(old.join("ongoing.txt")).unwrap(), "in progress");
 }
+
+#[tokio::test]
+async fn switched_or_rebased_worktree_reopens_in_place_and_retains_edits() {
+    let (_temp, task) = fixture();
+    let cancel = CancellationToken::new();
+    let cwd = open(&task, None, &cancel).await.unwrap();
+    let repo = attach(&cwd, Path::new("client"), &cancel).await.unwrap();
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    // Independent root commit with the same tree, as after a history rewrite.
+    let other = git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "different history",
+        ],
+    );
+    git(&repo, &["switch", "-c", "ticket-42", &other]);
+    fs::write(repo.join("progress.txt"), "unfinished work").unwrap();
+
+    for branch in ["ticket-42", "hub/task-1"] {
+        if branch == "hub/task-1" {
+            git(&repo, &["switch", branch]);
+            git(&repo, &["reset", "--keep", &other]);
+        }
+        validate_result(&cwd, &cancel).await.unwrap();
+        open(&task, None, &cancel).await.unwrap();
+        assert_eq!(attach(&cwd, Path::new("client"), &cancel).await.unwrap(), repo);
+        assert_eq!(git(&repo, &["branch", "--show-current"]), branch);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), other);
+        assert_eq!(bases(&cwd).unwrap()[Path::new("client")], base);
+        assert_eq!(fs::read_to_string(repo.join("progress.txt")).unwrap(), "unfinished work");
+    }
+}

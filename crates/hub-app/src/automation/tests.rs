@@ -108,7 +108,11 @@ fn separate_gates_selected_drafts_receipts_and_restart_recovery() {
     let mut book = Book::load(&path).unwrap();
     assert_eq!(book.jobs[0].status, Status::Failed);
     book.command(Command::Retry(id.clone())).unwrap();
-    let findings = ["first", "second", "third"].map(|s| Finding { body: s.into(), position: None });
+    let findings = ["first", "second", "third"].map(|s| Finding {
+        severity: None,
+        body: s.into(),
+        position: None,
+    });
     book.job(&id).unwrap().reviewed("OK".into(), findings.into());
     let mut draft = book.jobs[0].findings.clone();
     draft[0].body = "edited".into();
@@ -165,7 +169,10 @@ fn local_reports_and_automatic_publication_obey_declared_capabilities() {
     rule.kind = "merge_request".into();
     rule.publication = Publication::Automatic;
     book.page(&rule, &rule.subscription("group/project"), page("1", "master"));
-    book.jobs[1].reviewed("review".into(), vec![Finding { body: "issue".into(), position: None }]);
+    book.jobs[1].reviewed(
+        "review".into(),
+        vec![Finding { severity: None, body: "issue".into(), position: None }],
+    );
     assert_eq!(book.jobs[1].status, Status::Publishing);
 }
 
@@ -184,7 +191,7 @@ fn tightening_rules_revokes_pending_writes_and_allows_only_receipt_recovery() {
     let id = book.jobs[0].id.clone();
     book.jobs[0].reviewed(
         "one and two".into(),
-        ["one", "two"].map(|s| Finding { body: s.into(), position: None }).into(),
+        ["one", "two"].map(|s| Finding { severity: None, body: s.into(), position: None }).into(),
     );
     book.jobs[0].in_flight = Some(0);
     rule.publication = Publication::Local;
@@ -204,7 +211,10 @@ fn tightening_rules_revokes_pending_writes_and_allows_only_receipt_recovery() {
     book.page(&rule, &sub, page("2", "master"));
     let job = &mut book.jobs[1];
     let id = job.id.clone();
-    job.reviewed("two".into(), vec![Finding { body: "issue".into(), position: None }]);
+    job.reviewed(
+        "two".into(),
+        vec![Finding { severity: None, body: "issue".into(), position: None }],
+    );
     job.in_flight = Some(0);
     book.page(&rule, &sub, page("3", "master"));
     assert!(book.jobs[1].needs_reconciliation());
@@ -281,4 +291,22 @@ fn existing_reviews_keep_their_publication_signature_and_start_with_local_access
     assert_eq!(restored.jobs[0].signature(), "🔎 Codex · Agent Hub");
     assert_eq!(restored.jobs[0].revision(), "0000000000000000");
     assert_eq!(restored.rules[0].telegram, None);
+}
+
+#[test]
+fn legacy_cancelled_job_can_restart_after_reopening_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation.json");
+    let (mut book, rule) = enabled_book(rule());
+    book.page(&rule, &rule.subscription("group/project"), page("v1", "dev"));
+    let job = &mut book.jobs[0];
+    job.status = Status::Skipped;
+    job.summary = "Работа отменена пользователем.".into();
+    let id = job.id.clone();
+    book.save(&path).unwrap();
+    let mut reopened = Book::load(&path).unwrap();
+    assert_eq!(reopened.jobs[0].status, Status::Cancelled);
+    reopened.command(Command::Retry(id)).unwrap();
+    assert_eq!(reopened.jobs[0].status, Status::Queued);
+    assert!(reopened.jobs[0].summary.is_empty());
 }

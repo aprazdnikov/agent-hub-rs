@@ -328,6 +328,7 @@ impl Executor for EditTwoRepositories {
         Box::pin(async move {
             let cwd = session.cwd.as_path();
             assert!(prompt.text().contains("task_repositories"));
+            assert!(prompt.text().contains("registered worktree"));
             let tool = conversation.channel.repository_tool().unwrap();
             let list = tool.execute(Action::List).await.unwrap();
             assert!(list.contains("unused"));

@@ -629,6 +629,7 @@ async fn publish(
         subscription: job.rule.subscription(&job.repository),
         event: job.event.clone(),
         finding: Finding {
+            severity: None,
             body: finding.body.clone(),
             position: job.positions.get(index).cloned().flatten(),
         },

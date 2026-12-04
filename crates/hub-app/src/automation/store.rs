@@ -148,7 +148,11 @@ impl Job {
         self.rule.profile.on_event == super::EventAction::Brief
             && matches!(
                 self.status,
-                Status::Queued | Status::Pending | Status::Failed | Status::Running
+                Status::Queued
+                    | Status::Pending
+                    | Status::Failed
+                    | Status::Running
+                    | Status::Cancelled
             )
     }
     pub(super) fn stale(&mut self, message: &str) {
@@ -170,6 +174,7 @@ impl Job {
             let line = finding.position.as_ref().and_then(|pos| pos.new_line.or(pos.old_line));
             self.positions.push(finding.position);
             self.findings.push(DraftFinding {
+                severity: finding.severity.or_else(|| super::Severity::from_heading(&finding.body)),
                 body: finding.body,
                 path,
                 line,
@@ -350,6 +355,15 @@ impl Book {
         }
         book.rebuild_rules();
         for job in &mut book.jobs {
+            if job.status == Status::Skipped
+                && job.summary == "Работа отменена пользователем."
+                && !job.publish_approved
+                && job.in_flight.is_none()
+                && job.findings.is_empty()
+            {
+                job.status = Status::Cancelled;
+                job.summary.clear();
+            }
             if job.status == Status::Running {
                 job.fail("Ревью прервано перезапуском. Его можно повторить.".into());
                 job.revision = job.revision.checked_add(1).ok_or("Исчерпаны ревизии карточки")?;
@@ -665,6 +679,30 @@ impl Book {
         Ok(())
     }
 
+    fn restart_cancelled(&mut self, id: &str) -> Result<(), String> {
+        let job = self.jobs.iter().find(|job| job.id == id).ok_or("Событие не найдено")?;
+        if job.rule.plugin != super::bots::SCHEDULE {
+            let rule = self
+                .rules
+                .iter()
+                .find(|r| {
+                    r.same_stream(&job.rule, &job.repository)
+                        && r.profile.on_event == job.rule.profile.on_event
+                })
+                .ok_or("Подключение для этого события изменилось")?
+                .clone();
+            let plugin = self.plugin(&rule.plugin)?;
+            if plugin.manifest.is_some() && plugin.registration != job.origin {
+                return Err("Исходный плагин изменился".into());
+            }
+            self.job(id)?.restrict_to(&rule);
+        }
+        let job = self.job(id)?;
+        job.error = None;
+        job.status = Status::Queued;
+        Ok(())
+    }
+
     fn decide(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Edit { id, findings } => self.job(&id)?.edit(&findings)?,
@@ -684,8 +722,7 @@ impl Book {
                 match job.status {
                     Status::Review => job.status = Status::Done,
                     Status::Running | Status::Queued => {
-                        job.summary = "Работа отменена пользователем.".into();
-                        job.status = Status::Skipped;
+                        job.status = Status::Cancelled;
                     }
                     Status::Pending | Status::Failed => {
                         job.status = Status::Skipped;
@@ -713,6 +750,9 @@ impl Book {
             }
             Command::Start(id) if self.job(&id)?.status == Status::Pending => {
                 self.job(&id)?.status = Status::Queued;
+            }
+            Command::Retry(id) if self.job(&id)?.status == Status::Cancelled => {
+                self.restart_cancelled(&id)?;
             }
             Command::Retry(id) if self.job(&id)?.status == Status::Failed => {
                 let job = self.job(&id)?;

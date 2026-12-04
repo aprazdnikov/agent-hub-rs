@@ -113,6 +113,12 @@ mod tests {
         first.continuation = true;
         hub_app::git::run(first.clone(), CancellationToken::new()).await.unwrap();
         git(&one, &["switch", "-c", "different"]);
+        hub_app::git::run(first.clone(), CancellationToken::new()).await.unwrap();
+        assert_eq!(git(&one, &["branch", "--show-current"]), "different");
+        assert_eq!(std::fs::read_to_string(one.join("README")).unwrap(), "task one");
+
+        // A registered path alone is insufficient if its .git points at a sibling index.
+        std::fs::copy(two.join(".git"), one.join(".git")).unwrap();
         assert!(hub_app::git::run(first, CancellationToken::new()).await.is_err());
     }
 

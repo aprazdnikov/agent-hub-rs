@@ -40,16 +40,24 @@ material = sys.stdin.read()
 assert "fixture-model" in sys.argv
 if "WAIT_FOR_CANCEL" in material:
     import os, pathlib, time
-    pathlib.Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
+    marker = pathlib.Path(__file__).with_suffix(".pid")
+    if marker.exists():
+        print(json.dumps({"summary":"Повторный запуск завершён","findings":[]}))
+        sys.exit(0)
+    marker.write_text(str(os.getpid()))
     time.sleep(120)
 if "LOCAL_CHUNKS" in material:
+    if "+small marker A" in material or "+small marker B" in material:
+        assert "+small marker A" in material and "+small marker B" in material
+        print(json.dumps({"summary":"two small files in one request","findings":[]}))
+        sys.exit(0)
     assert "private-working-copy" not in material
     if "context-from-commit" not in material:
         print(json.dumps({"read": "reference.txt"}))
     elif "Исправь отчёт" not in material:
         print(json.dumps({"summary": None, "findings": []}))
     else:
-        print(json.dumps({"summary": "chunk reviewed", "findings": [{"body": f"Finding {i}"} for i in range(80)]}))
+        print(json.dumps({"summary": "chunk reviewed", "findings": [{"body": f"Finding {i}", "severity": "P0" if i == 0 else "P2"} for i in range(80)]}))
     sys.exit(0)
 if "CHECK_MULTI_SOURCE" in material:
     assert "Открытый MR для сводки" in material and "Инструкция для ревью" in material
@@ -62,7 +70,7 @@ if "CHECK_MULTI_SOURCE" in material:
     sys.exit(0)
 assert "Инструкция для ревью" in material or "new.rs" in material
 position = {"old_path":"old.rs","new_path":"new.rs","old_line":None,"new_line":7} if "new.rs" in material else None
-print(json.dumps({"summary": "Проверено", "findings": [{"body":"first", "position":position}, {"body":"second"}]}))
+print(json.dumps({"summary": "Проверено", "findings": [{"body":"first", "position":position, "severity":"P1"}, {"body":"second", "severity":"P3"}]}))
 
 "#,
     )
@@ -562,7 +570,9 @@ async fn local_mr_over_128_kib_reads_pinned_context_for_each_chunk() {
     git(&["commit", "-qm", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
     fs::write(repo.join("changed.txt"), "changed line from MR\n".repeat(9000)).unwrap();
-    git(&["add", "changed.txt"]);
+    fs::write(repo.join("a.txt"), "small marker A\n").unwrap();
+    fs::write(repo.join("b.txt"), "small marker B\n").unwrap();
+    git(&["add", "changed.txt", "a.txt", "b.txt"]);
     git(&["commit", "-qm", "head"]);
     let head = git(&["rev-parse", "HEAD"]);
     fs::write(repo.join("reference.txt"), "private-working-copy").unwrap();
@@ -579,6 +589,7 @@ async fn local_mr_over_128_kib_reads_pinned_context_for_each_chunk() {
     let report = crate::automation::local_review::run(&book.jobs[0], &agent(repo), repo, repo, "")
         .await
         .unwrap();
+    assert_eq!(report.summary.matches("two small files in one request").count(), 1);
     assert!(report.summary.matches("chunk reviewed").count() >= 3);
     assert_eq!(report.findings.len(), 80);
     book.jobs[0].reviewed(report.summary, report.findings);
@@ -586,6 +597,7 @@ async fn local_mr_over_128_kib_reads_pinned_context_for_each_chunk() {
     book.save(&saved).unwrap();
     let reopened = super::Book::load(&saved).unwrap();
     assert_eq!(reopened.jobs[0].findings, book.jobs[0].findings);
+    assert_eq!(reopened.jobs[0].findings[0].severity, Some(crate::automation::Severity::P0));
     assert_eq!(reopened.jobs[0].findings[79].body, "Finding 79");
 }
 
@@ -631,10 +643,10 @@ async fn cancelling_running_review_stops_agent_process() {
     handle
         .send(Command::Checked {
             revision: view.jobs[0].revision(),
-            command: Box::new(Command::Skip(id)),
+            command: Box::new(Command::Skip(id.clone())),
         })
         .unwrap();
-    wait(&handle, |v| v.jobs[0].status == Status::Skipped && v.progress.is_none()).await;
+    wait(&handle, |v| v.jobs[0].status == Status::Cancelled && v.progress.is_none()).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while Path::new("/proc").join(&pid).exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -643,4 +655,7 @@ async fn cancelling_running_review_stops_agent_process() {
     .await
     .unwrap();
     assert_eq!(slots.available_permits(), 1);
+    handle.send(Command::Retry(id)).unwrap();
+    let result = wait(&handle, |v| v.jobs[0].status == Status::Review).await;
+    assert_eq!(result.jobs[0].summary, "Повторный запуск завершён");
 }

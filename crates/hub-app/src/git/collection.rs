@@ -1,6 +1,6 @@
 //! A task may inspect a collection without creating any branches. Each attached
 //! repository is a registered linked checkout at its relative path in the workspace.
-use super::{command, fetch_base, isolated, required, root, root_head, validate_names};
+use super::{command, fetch_base, isolated, required, root, validate_names};
 use hub_core::tasks::{
     Task,
     git::{GitPolicy, valid_sha},
@@ -65,7 +65,7 @@ pub(crate) async fn open(
     for (relative, repo) in &state.attached {
         if repo.ready {
             let origin = checked_child(&layout.project, relative)?;
-            verify(&layout, relative, &origin, &repo.base, cancel).await?;
+            verify(&layout, relative, &origin, cancel).await?;
         }
     }
     if state.policy != policy {
@@ -87,9 +87,9 @@ pub(crate) async fn validate_result(
     let layout = Layout::from_workspace(workspace, false)?;
     let state = layout.state()?;
     for relative in &state.eligible {
-        if let Some(repo) = state.attached.get(relative).filter(|repo| repo.ready) {
+        if state.attached.get(relative).is_some_and(|repo| repo.ready) {
             let origin = checked_child(&layout.project, relative)?;
-            verify(&layout, relative, &origin, &repo.base, cancel).await?;
+            verify(&layout, relative, &origin, cancel).await?;
         } else {
             match fs::symlink_metadata(layout.workspace.join(relative)) {
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
@@ -159,29 +159,11 @@ async fn verify(
     layout: &Layout,
     relative: &Path,
     origin: &Path,
-    base: &str,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let dst = layout.workspace.join(relative);
     directory(&dst, false)?;
-    let branch = format!("hub/task-{}", layout.id);
-    if root_head(&dst, cancel).await? != format!("refs/heads/{branch}")
-        || isolated::common(origin, cancel).await? != isolated::common(&dst, cancel).await?
-    {
-        return Err(format!(
-            "Рабочая копия {} больше не соответствует ветке {branch}.",
-            relative.display()
-        ));
-    }
-    isolated::registered(origin, &dst, &branch, cancel).await?;
-    required(
-        &dst,
-        &["merge-base", "--is-ancestor", base, "HEAD"],
-        cancel,
-        "Рабочая ветка больше не содержит сохранённый исходный коммит.",
-    )
-    .await?;
-    Ok(())
+    isolated::registered(origin, &dst, cancel).await
 }
 
 async fn base(
@@ -282,8 +264,22 @@ async fn materialize(
         )
         .await?;
     }
-    verify(&layout, repo, &origin, &entry.base, cancel).await?;
+    verify(&layout, repo, &origin, cancel).await?;
     if !entry.ready {
+        super::verify_worktree_branch(&dst, &branch, cancel).await?;
+        let head = required(
+            &dst,
+            &["rev-parse", "--verify", "HEAD"],
+            cancel,
+            "Не удалось проверить HEAD worktree.",
+        )
+        .await?;
+        if head != entry.base {
+            return Err(format!(
+                "Рабочая копия {} указывает на другой исходный коммит.",
+                repo.display()
+            ));
+        }
         entry.ready = true;
         layout.save(&state)?;
     }

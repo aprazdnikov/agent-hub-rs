@@ -180,6 +180,28 @@ async fn root_head(cwd: &Path, cancel: &CancellationToken) -> Result<String, Str
     .await?;
     Ok(head)
 }
+async fn verify_worktree_branch(
+    cwd: &Path,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    root(cwd, cancel).await?;
+    let actual = required(
+        cwd,
+        &["branch", "--show-current"],
+        cancel,
+        "Не удалось прочитать ветку рабочей копии.",
+    )
+    .await?;
+    if actual != branch {
+        let actual = if actual.is_empty() { "detached HEAD" } else { actual.as_str() };
+        return Err(format!(
+            "Текущая ветка: {actual}. Ветка задачи: {branch}. Каталог: {}. Сохраните правки и перенесите нужные коммиты в {branch}, затем переключитесь на неё и повторите запуск.",
+            cwd.display()
+        ));
+    }
+    Ok(())
+}
 async fn verify_start(
     cwd: &Path,
     request: &Request,
@@ -272,6 +294,9 @@ async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String
         let dir = isolated::resolve(cwd, id, &git.branch, base.as_deref(), cancel).await?;
         if let Some(sha) = base {
             return Ok(sha);
+        }
+        if request.continuation {
+            return Ok(git.sha.clone());
         }
         let head = root_head(&dir, cancel).await?;
         return verify_start(&dir, request, &head, cancel).await;

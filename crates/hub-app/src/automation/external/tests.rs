@@ -73,7 +73,7 @@ async fn independent_example_pages_inspects_and_confirms_a_single_signed_comment
     let publish = |reconcile_only| Request::Publish {
         subscription: subscription.clone(),
         event: event.clone(),
-        finding: Finding { body: "Комментарий".into(), position: None },
+        finding: Finding { severity: None, body: "Комментарий".into(), position: None },
         signature: "🔎 Codex".into(),
         key: "stable-key".into(),
         reconcile_only,
@@ -154,7 +154,7 @@ async fn an_oversized_or_invalid_publish_reply_has_an_uncertain_outcome() {
             target_branch: None,
             source_branch: None,
         },
-        finding: Finding { body: "Review".into(), position: None },
+        finding: Finding { severity: None, body: "Review".into(), position: None },
         signature: "🔎 Codex".into(),
         key: "stable".into(),
         reconcile_only: false,

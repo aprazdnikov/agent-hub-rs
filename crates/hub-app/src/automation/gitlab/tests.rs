@@ -324,7 +324,7 @@ async fn publish_inline_and_general_once_and_reconcile_without_writing() {
     let request = |key: &str, reconcile_only, position| Request::Publish {
         subscription: sub(MR),
         event: event(),
-        finding: Finding { body: "fix\n/label".into(), position },
+        finding: Finding { severity: None, body: "fix\n/label".into(), position },
         signature: "signed".into(),
         key: key.into(),
         reconcile_only,
@@ -430,7 +430,7 @@ async fn reconciles_a_delivered_post_after_gitlab_reports_a_server_error() {
     let request = |reconcile_only| Request::Publish {
         subscription: sub(MR),
         event: event(),
-        finding: Finding { body: "Review".into(), position: None },
+        finding: Finding { severity: None, body: "Review".into(), position: None },
         signature: String::new(),
         key: "stable".into(),
         reconcile_only,

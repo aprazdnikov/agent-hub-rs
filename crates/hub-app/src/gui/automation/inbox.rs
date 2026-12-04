@@ -1,8 +1,9 @@
 //! Decisions, editable review comments, and the publication history.
 use super::{actionable, bot_title, send};
-use crate::automation::{Command, DraftFinding, Handle, Job, Status, View};
+use crate::automation::{Command, DraftFinding, Handle, Job, Severity, Status, View};
 use crate::gui::theme;
 use eframe::egui;
+use std::fmt::Write as _;
 
 fn status_label(status: Status) -> &'static str {
     match status {
@@ -13,6 +14,7 @@ fn status_label(status: Status) -> &'static str {
         Status::Publishing => "Публикуется",
         Status::Done => "Завершено",
         Status::Skipped => "Пропущено",
+        Status::Cancelled => "Отменено",
         Status::Stale => "Устарело",
         Status::Failed => "Ошибка",
     }
@@ -146,8 +148,32 @@ fn location(finding: &DraftFinding) -> Option<String> {
     Some(finding.line.map_or_else(|| path.to_owned(), |line| format!("{path}:{line}")))
 }
 
+fn report_text(job: &Job) -> String {
+    let mut text = format!("# {}\n\n{}", job.event.title, job.repository);
+    if !job.display_revision().is_empty() {
+        let _ = write!(text, " · {}", job.display_revision());
+    }
+    if http_link(&job.event.url) {
+        let _ = write!(text, "\n{}", job.event.url);
+    }
+    let _ = write!(text, "\n\n{}\n\n## Замечания ({})", job.summary, job.findings.len());
+    for (index, finding) in job.findings.iter().enumerate() {
+        let priority = finding.priority().map_or("Критичность не указана", Severity::label);
+        let _ = write!(text, "\n\n### {}. {priority}", index + 1);
+        if let Some(position) = location(finding) {
+            let _ = write!(text, " · {position}");
+        }
+        let _ = write!(text, "\n\n{}", finding.body);
+        if let Some(url) = finding.url.as_deref().filter(|url| http_link(url)) {
+            let _ = write!(text, "\n\n{url}");
+        }
+    }
+    text
+}
+
 fn findings(ui: &mut egui::Ui, values: &[DraftFinding]) {
     for finding in values {
+        ui.small(finding.priority().map_or("Критичность не указана", Severity::label));
         if let Some(position) = location(finding) {
             ui.monospace(position);
         }
@@ -160,6 +186,51 @@ fn findings(ui: &mut egui::Ui, values: &[DraftFinding]) {
             ui.small("Исключено из публикации");
         }
         ui.add_space(4.0);
+    }
+}
+
+fn job_header(ui: &mut egui::Ui, job: &Job) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(&job.event.title);
+        if http_link(&job.event.url) {
+            ui.hyperlink_to("Открыть в источнике", &job.event.url);
+        }
+        if !matches!(
+            job.status,
+            Status::Pending | Status::Queued | Status::Running | Status::Cancelled
+        ) && (!job.summary.is_empty() || !job.findings.is_empty())
+            && ui
+                .button("Скопировать отчёт")
+                .on_hover_text("Скопировать итог и все сохранённые замечания")
+                .clicked()
+        {
+            ui.ctx().copy_text(report_text(job));
+        }
+    });
+    ui.label(format!(
+        "{} · {}",
+        bot_title(job.rule(), &job.rule_name),
+        crate::gui::look::agent_title(job.agent)
+    ));
+    ui.label(format!("{} · {}", job.repository, status_label(job.status)));
+    let branches = match (&job.event.source_branch, &job.event.target_branch) {
+        (Some(source), Some(target)) => format!("{source} → {target}"),
+        (src, dst) => src.as_ref().or(dst.as_ref()).cloned().unwrap_or_default(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        if !branches.is_empty() {
+            ui.small(branches);
+        }
+        if !job.event.version.is_empty() {
+            let short: String = job.display_revision().chars().take(12).collect();
+            ui.monospace(short).on_hover_text(&job.event.version);
+        }
+    });
+    if !job.summary.is_empty() {
+        ui.label(&job.summary);
+    }
+    if let Some(message) = &job.error {
+        ui.colored_label(ui.visuals().error_fg_color, message);
     }
 }
 
@@ -214,37 +285,7 @@ impl Reviews {
     }
 
     fn job(&mut self, ui: &mut egui::Ui, handle: &Handle, job: &Job, error: &mut Option<String>) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&job.event.title);
-            if http_link(&job.event.url) {
-                ui.hyperlink_to("Открыть в источнике", &job.event.url);
-            }
-        });
-        ui.label(format!(
-            "{} · {}",
-            bot_title(job.rule(), &job.rule_name),
-            crate::gui::look::agent_title(job.agent)
-        ));
-        ui.label(format!("{} · {}", job.repository, status_label(job.status)));
-        let branches = match (&job.event.source_branch, &job.event.target_branch) {
-            (Some(source), Some(target)) => format!("{source} → {target}"),
-            (src, dst) => src.as_ref().or(dst.as_ref()).cloned().unwrap_or_default(),
-        };
-        ui.horizontal_wrapped(|ui| {
-            if !branches.is_empty() {
-                ui.small(branches);
-            }
-            if !job.event.version.is_empty() {
-                let short: String = job.display_revision().chars().take(12).collect();
-                ui.monospace(short).on_hover_text(&job.event.version);
-            }
-        });
-        if !job.summary.is_empty() {
-            ui.label(&job.summary);
-        }
-        if let Some(message) = &job.error {
-            ui.colored_label(ui.visuals().error_fg_color, message);
-        }
+        job_header(ui, job);
         match job.status {
             Status::Pending => {
                 ui.horizontal_wrapped(|ui| {
@@ -288,6 +329,12 @@ impl Reviews {
                             decide(handle, error, job, Command::Skip(job.id.clone()));
                         }
                     });
+                }
+            }
+            Status::Cancelled => {
+                if ui.button("Запустить снова").clicked() {
+                    decide(handle, error, job, Command::Retry(job.id.clone()));
+                    self.feed = Feed::Current;
                 }
             }
             Status::Skipped if job.can_lookup_receipt() => {
@@ -356,6 +403,21 @@ impl FindingEditor {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, handle: &Handle, error: &mut Option<String>) -> bool {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Выбрать для публикации");
+            for (label, levels) in [
+                ("Только P0", &[Severity::P0][..]),
+                ("P0 и P1", &[Severity::P0, Severity::P1][..]),
+                ("Все", &[][..]),
+            ] {
+                if ui.button(label).clicked() {
+                    for finding in self.draft.iter_mut().filter(|f| !f.sent) {
+                        finding.selected = levels.is_empty()
+                            || finding.priority().is_some_and(|p| levels.contains(&p));
+                    }
+                }
+            }
+        });
         for (i, finding) in self.draft.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 if finding.sent {
@@ -365,7 +427,9 @@ impl FindingEditor {
                 if let Some(position) = location(finding) {
                     ui.monospace(position);
                 }
+                let label = finding.priority().map_or("Критичность не указана", Severity::label);
                 ui.checkbox(&mut finding.selected, "Включить в публикацию");
+                ui.small(label);
                 super::prose(ui, "Текст замечания", &mut finding.body, "", 2);
             });
         }

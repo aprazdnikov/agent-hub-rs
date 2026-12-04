@@ -62,18 +62,61 @@ pub enum Status {
     Publishing,
     Done,
     Skipped,
+    Cancelled,
     Stale,
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum Severity {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+impl Severity {
+    fn from_heading(body: &str) -> Option<Self> {
+        let heading = body.trim_start().trim_start_matches(['*', '[', ' ', '#']);
+        let (prefix, rest) = heading.split_at_checked(2)?;
+        if !rest.starts_with([']', ' ', ':', '·', '—', '*']) {
+            return None;
+        }
+        match prefix {
+            "P0" => Some(Self::P0),
+            "P1" => Some(Self::P1),
+            "P2" => Some(Self::P2),
+            "P3" => Some(Self::P3),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::P0 => "P0 · Критическая",
+            Self::P1 => "P1 · Высокая",
+            Self::P2 => "P2 · Средняя",
+            Self::P3 => "P3 · Низкая",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftFinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
     pub body: String,
     pub path: Option<String>,
     pub line: Option<u32>,
     pub selected: bool,
     pub url: Option<String>,
     pub sent: bool,
+}
+
+impl DraftFinding {
+    pub(crate) fn priority(&self) -> Option<Severity> {
+        self.severity.or_else(|| Severity::from_heading(&self.body))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -240,7 +240,9 @@ mod tests {
         let request = Request::Publish {
             subscription: subscription(),
             event: event(),
-            finding: Finding { body: "Комментарий".into(), position: None },
+            finding: Finding {
+                severity: None, body: "Комментарий".into(), position: None
+            },
             signature: "🔎 Codex".into(),
             key: "key".into(),
             reconcile_only: false,
