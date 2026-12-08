@@ -1,8 +1,8 @@
 //! Chat, result review and execution parameters for the selected durable task.
 use super::drafts::Source;
 use super::{
-    Availability, BackendKind, Command, Effect, Page, QueueBlock, Request, Scope, Snapshot, Task,
-    TaskStatus, TasksView, attachments, quote, result,
+    Availability, BackendKind, Command, Effect, LaunchMode, Page, QueueBlock, Request, Scope,
+    Snapshot, Task, TaskStatus, TasksView, attachments, quote, result,
 };
 use crate::chat_files::{self, Upload};
 use crate::gui::{
@@ -14,6 +14,57 @@ use egui::{Align, Layout, RichText};
 use hub_core::tasks::RunState;
 
 const CHAT_COLUMN_WIDTH: f32 = 976.0;
+
+fn team_launch_button(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    isolated: bool,
+    start: bool,
+    blocked: Option<&str>,
+) -> bool {
+    let reason = if !snapshot.saved.as_ref().is_some_and(|draft| draft.team_alpha) {
+        Some("Включите «Команда агентов (альфа)» в настройках агентов.")
+    } else if !isolated {
+        Some("Выберите отдельный Git worktree.")
+    } else {
+        blocked
+    };
+    ui.add_enabled(start && reason.is_none(), egui::Button::new("Запустить командой"))
+        .on_disabled_hover_text(
+            reason.unwrap_or("Введите поручение и дождитесь готовности проекта."),
+        )
+        .clicked()
+}
+
+fn team_plan(ui: &mut egui::Ui, task: &Task) {
+    if let Some(team) = &task.team {
+        ui.collapsing("План команды", |ui| {
+            if let Some(plan) = &team.plan {
+                for (index, step) in plan.steps.iter().enumerate() {
+                    ui.label(format!("{}. {}", index + 1, step.title))
+                        .on_hover_text(format!("{}\n{}", step.instruction, step.expected_result));
+                    if let Some(report) = team.reports.get(index) {
+                        ui.collapsing(format!("Результат шага {}", index + 1), |ui| {
+                            ui.label(&report.summary);
+                            ui.monospace(&report.diff);
+                        });
+                    }
+                }
+            } else {
+                ui.weak("План ещё не получен");
+            }
+            if let Some(lineup) = &team.lineup {
+                for (role, p) in [
+                    ("Планировщик", &lineup.planner),
+                    ("Исполнитель", &lineup.implementer),
+                    ("Ревьюер", &lineup.reviewer),
+                ] {
+                    ui.small(format!("{role} · {} · {}", p.backend.name(), p.options.summary()));
+                }
+            }
+        });
+    }
+}
 
 fn project_name(project: &std::path::Path) -> std::borrow::Cow<'_, str> {
     project.file_name().unwrap_or(project.as_os_str()).to_string_lossy()
@@ -369,13 +420,27 @@ impl TasksView {
                     .on_disabled_hover_text(blocked.unwrap_or_default())
                     .clicked()
                     || (start && submit);
+                let team = scope.as_ref().is_some_and(|s| s.0.is_none())
+                    && team_launch_button(
+                        ui,
+                        snapshot,
+                        self.new_isolated.unwrap_or(self.rules.saved.isolate_new_tasks),
+                        start,
+                        blocked,
+                    );
                 let save_draft = ui
                     .add_enabled(save, kylig_ui::Button::new("Сохранить черновик").ghost())
                     .clicked();
                 if scope.is_some() && ui.link("Правила проекта").clicked() {
                     self.open_rules();
                 }
-                (launch || save_draft).then_some(launch)
+                if team {
+                    Some(Some(LaunchMode::Team))
+                } else if launch {
+                    Some(Some(LaunchMode::Single))
+                } else {
+                    save_draft.then_some(None)
+                }
             })
             .inner;
         if let (Some(start), Some(scope)) = (choice, scope) {
@@ -391,7 +456,7 @@ impl TasksView {
         scope: Scope,
         title: String,
         choice: super::git::RepositoryChoice,
-        start: bool,
+        start: Option<LaunchMode>,
         send: &mut impl FnMut(Command),
     ) {
         // The creation request now owns these paths, even if the view closes
@@ -422,7 +487,7 @@ impl TasksView {
             scope,
             request,
             Effect::Create {
-                start_with_rules: start.then_some(self.rules.saved.revision),
+                start_with_rules: start.map(|mode| (mode, self.rules.saved.revision)),
                 open: true,
             },
             send,
@@ -678,7 +743,7 @@ impl TasksView {
                         if self.drafts.source(task).is_none()
                             && let Some(run) = task.runs.last()
                         {
-                            self.recovery_actions(ui, task, run, next, available);
+                            self.recovery_actions(ui, task, run, next, available, send);
                         }
                     }
                     self.composer(ui, task, available, next, inline_result, send);
@@ -1155,7 +1220,12 @@ impl TasksView {
             && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
         let prepared = self.drafts.source(task);
         let enqueue = prepared.is_none() && self.queue_composer(task, available, backend);
-        let button = if first || prepared.is_some() {
+        let button = if first
+            && self.local_context()
+            && self.team_starts.contains(&(task.project.clone(), task.id))
+        {
+            "Запустить командой"
+        } else if first || prepared.is_some() {
             "Запустить"
         } else if enqueue {
             "В очередь"
@@ -1362,6 +1432,7 @@ impl TasksView {
         crate::gui::theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Параметры задачи");
+            team_plan(ui, task);
             ui.weak(format!(
                 "Назначен {}",
                 BackendKind::parse(&task.backend)
@@ -1392,6 +1463,64 @@ impl TasksView {
         crate::gui::theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Управление задачей");
+            if self.scope.as_ref().is_some_and(|scope| scope.0.is_none())
+                && snapshot.saved.as_ref().is_some_and(|draft| draft.team_alpha)
+                && task.runs.is_empty()
+            {
+                let ready = available.launch
+                    && task.isolated
+                    && next == task.prompt
+                    && !task.archived
+                    && task.queue.is_none()
+                    && !self.mutation_pending();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Запустить командой"))
+                    .on_hover_text("Для команды сохраните поручение и выберите отдельный worktree.")
+                    .clicked()
+                {
+                    self.request(
+                        Request::StartTeam {
+                            resume: None,
+                            id: task.id,
+                            revision: task.revision,
+                            rules_revision: self.rules.saved.revision,
+                        },
+                        send,
+                    );
+                }
+            }
+            if self.local_context()
+                && available.launch
+                && snapshot.saved.as_ref().is_some_and(|s| s.team_alpha)
+                && let Some(team) = task.resumable_team()
+            {
+                ui.menu_button("Продолжить командой", |ui| {
+                    ui.label(
+                        "Текущие файлы worktree будут сохранены. Выберите, откуда продолжить.",
+                    );
+                    for index in 0..=team.reports.len() {
+                        let label = match &team.plan {
+                            None => "Составить план заново".into(),
+                            Some(plan) => plan.steps.get(index).map_or_else(
+                                || "Перейти к проверке".into(),
+                                |step| format!("С шага {} · {}", index + 1, step.title),
+                            ),
+                        };
+                        if ui.button(label).clicked() {
+                            self.request(
+                                Request::StartTeam {
+                                    resume: Some(index),
+                                    id: task.id,
+                                    revision: task.revision,
+                                    rules_revision: self.rules.saved.revision,
+                                },
+                                send,
+                            );
+                            ui.close();
+                        }
+                    }
+                });
+            }
             self.show_queue_controls(ui, task, next, snapshot, send);
             self.workflow_controls(ui, task, !available.edit || task.queue.is_some(), send);
         });
@@ -1564,6 +1693,7 @@ impl TasksView {
         run: &hub_core::tasks::Run,
         next: &mut String,
         available: &Availability,
+        send: &mut impl FnMut(Command),
     ) {
         if !matches!(run.state, RunState::Failed | RunState::Interrupted)
             || task.archived
@@ -1574,7 +1704,31 @@ impl TasksView {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if primary_button(ui, available.edit, "Повторить шаг").clicked() {
+            if let Some(team) = task.resumable_team().filter(|team| team.attempt <= run.id) {
+                let latest = task.runs.last().is_some_and(|last| last.id == run.id);
+                if primary_button(
+                    ui,
+                    self.local_context() && latest && available.launch,
+                    "Повторить командой",
+                )
+                .on_hover_text(if team.plan.is_none() {
+                    "Планировщик начнёт заново с текущими настройками команды."
+                } else {
+                    "Продолжить с первого незавершённого шага сохранённым составом."
+                })
+                .clicked()
+                {
+                    self.request(
+                        Request::StartTeam {
+                            id: task.id,
+                            revision: task.revision,
+                            rules_revision: self.rules.saved.revision,
+                            resume: Some(team.reports.len()),
+                        },
+                        send,
+                    );
+                }
+            } else if primary_button(ui, available.edit, "Повторить шаг").clicked() {
                 self.prepare_step(task, Source::Retry(run.id), next);
             }
             if ui.add_enabled(available.edit, kylig_ui::Button::new("Новый шаг")).clicked()
@@ -1594,7 +1748,7 @@ impl TasksView {
     ) {
         let source = self.result_view.selected_run(task);
         if let Some(run) = source {
-            self.recovery_actions(ui, task, run, next, available);
+            self.recovery_actions(ui, task, run, next, available, send);
         }
         if task.status == TaskStatus::NeedsReview && !task.archived && task.queue.is_none() {
             egui::Panel::bottom(ui.scope_id().with("review_actions"))

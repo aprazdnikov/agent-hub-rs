@@ -63,6 +63,7 @@ pub fn help() -> String {
         "\n",
         "Запуск:\n",
         "  agent-hub              окно на компьютере\n",
+        "  agent-hub --version    версия приложения\n",
         "  agent-hub --cli        тот же разговор в терминале, без окна и Telegram (--tui так же)\n",
         "  agent-hub --autostart  старт при входе в систему (его включает окно)\n",
         "\n",

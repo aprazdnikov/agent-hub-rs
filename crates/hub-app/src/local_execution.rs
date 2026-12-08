@@ -3,6 +3,7 @@ mod activity;
 mod channel;
 mod files;
 mod shared;
+mod team;
 mod workflow;
 pub use activity::Activity;
 use channel::Channel;
@@ -99,6 +100,7 @@ pub struct StartError {
 }
 
 struct Job {
+    team_launch: bool,
     token: Uuid,
     activity: watch::Receiver<Activity>,
     cancel: CancellationToken,
@@ -216,6 +218,14 @@ impl Runtime {
                     Action::Start(StepAction::Next(book.get(id)?.queued_step().map(str::to_owned))),
                 )
             }
+            Request::StartTeam { id, revision, rules_revision, resume } => {
+                let next = if resume.is_some() {
+                    Some(self.service.read()?.get(id)?.prompt.clone())
+                } else {
+                    None
+                };
+                (id, revision, rules_revision, Action::Start(StepAction::Next(next)))
+            }
             Request::StartChecked { id, revision, next, rules_revision } => {
                 (id, revision, rules_revision, Action::Start(StepAction::Next(next)))
             }
@@ -253,10 +263,14 @@ impl Runtime {
                     .into(),
             );
         }
+        let resume = if let Request::StartTeam { resume, .. } = &request { *resume } else { None };
+        let team_launch = matches!(request, Request::StartTeam { .. });
         let queued = matches!(request, Request::RunQueued { .. });
         let (id, revision, rules_revision, action) = self.resolve_request(request)?;
         let book = self.service.read()?;
         let task = book.get(id)?;
+        let team_lineup =
+            if team_launch { Some(team::prepare(task, &settings, resume)?) } else { None };
         if task.project != project {
             return Err("Задача относится к другому проекту".into());
         }
@@ -293,19 +307,12 @@ impl Runtime {
             }
             Ok(book.get(id)?.clone())
         })?;
-        let frozen = Arc::make_mut(&mut settings);
-        let mut parameters = hub_core::options::Effective::global(backend, frozen);
-        parameters.apply_task_options(&task.options)?;
-        parameters.apply_execution(frozen);
-        frozen.memory.enabled = task.memory.unwrap_or(frozen.memory.enabled);
-        frozen.memory_project = Some(session.cwd.clone());
+        freeze_task_settings(Arc::make_mut(&mut settings), &task, &session, team_launch)?;
         let token = Uuid::new_v4();
         let cancel = CancellationToken::new();
         let channel = Arc::new(Channel::new(settings.timeouts.approval, cancel.clone()));
         self.retain_completed();
-        let mut activity = Activity::default();
-        activity.stage(PREPARING);
-        let (activity_tx, activity_rx) = watch::channel(activity);
+        let (activity_tx, activity_rx) = watch::channel(Activity::preparing(team_lineup));
         self.view.send_replace(Some(Live {
             token,
             workspace,
@@ -317,6 +324,8 @@ impl Runtime {
             interaction: None,
         }));
         let worker = Worker {
+            resume,
+            team_launch,
             start_errors: self.start_errors.clone(),
             activity: activity_tx,
             service: self.service.clone(),
@@ -341,15 +350,33 @@ impl Runtime {
                 worker.execute(&mut task, session, action, settings, rules_revision, lease).await;
             worker.finish(&task, outcome, queued.then_some(revision), starting);
         });
-        self.job = Some(Job { token, activity: activity_rx, cancel, channel, task: job });
+        self.job =
+            Some(Job { team_launch, token, activity: activity_rx, cancel, channel, task: job });
         Ok(())
     }
+}
+fn freeze_task_settings(
+    frozen: &mut ExecutionSettings,
+    task: &Task,
+    session: &TopicSession,
+    team_launch: bool,
+) -> Result<(), String> {
+    if !team_launch {
+        let mut parameters = hub_core::options::Effective::global(session.backend, frozen);
+        parameters.apply_task_options(&task.options)?;
+        parameters.apply_execution(frozen);
+    }
+    frozen.memory.enabled = task.memory.unwrap_or(frozen.memory.enabled);
+    frozen.memory_project = Some(session.cwd.clone());
+    Ok(())
 }
 enum Action {
     Prepare(String),
     Start(StepAction),
 }
 struct Worker {
+    resume: Option<usize>,
+    team_launch: bool,
     start_errors: watch::Sender<Vec<StartError>>,
     activity: watch::Sender<Activity>,
     service: Arc<TaskService>,
@@ -386,7 +413,8 @@ impl Drop for GitIntent {
     }
 }
 #[derive(Clone, Copy)]
-enum Output {
+enum Output<'a> {
+    Capture(&'a std::sync::Mutex<Option<String>>),
     Implementation,
     Review,
 }
@@ -544,11 +572,14 @@ impl Worker {
             book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
-            let workflow = book
-                .rules(&task.project)
-                .effective_workflow(&settings.roles)
-                .filter(|preset| preset.implementer == session.backend)
-                .map(std::borrow::Cow::into_owned);
+            let workflow = if self.team_launch {
+                team::begin(book, task, run, &settings, self.resume)?
+            } else {
+                book.rules(&task.project)
+                    .effective_workflow(&settings.roles)
+                    .filter(|preset| preset.implementer == session.backend)
+                    .map(std::borrow::Cow::into_owned)
+            };
             let step = book.get(task.id)?.runs.last().ok_or("Запуск не найден")?.step.clone();
             Ok((run, step, text, workflow))
         })?;
@@ -675,25 +706,39 @@ impl Worker {
         } else {
             None
         };
-        let baseline = crate::task_diff::baseline_for_task(
+        let mut baseline = crate::task_diff::baseline_for_task(
             cwd,
             self.channel.worktree_workspace.get().is_some(),
         )
         .await;
-        let mut state = self
-            .run(session, prompt.clone(), settings.clone(), &attempt, Output::Implementation)
-            .await?;
-        if state == RunState::Completed
-            && let Some(preset) = workflow
-        {
-            state = self
-                .verify(
-                    workflow::Workflow { preset, original: &prompt, session, baseline: &baseline },
-                    settings,
-                    &attempt,
-                )
+        let state = if self.team_launch {
+            self.team_baseline(&attempt, &mut baseline)?;
+            self.run_team(session, &prompt, settings, &attempt, workflow, &baseline)
+                .await
+                .or_else(|error| self.team_failure(&attempt, &error))?
+        } else {
+            let mut state = self
+                .run(session, prompt.clone(), settings.clone(), &attempt, Output::Implementation)
                 .await?;
-        }
+            if state == RunState::Completed
+                && let Some(preset) = workflow
+            {
+                state = self
+                    .verify(
+                        workflow::Workflow {
+                            reviewer_settings: None,
+                            preset,
+                            original: &prompt,
+                            session,
+                            baseline: &baseline,
+                        },
+                        settings,
+                        &attempt,
+                    )
+                    .await?;
+            }
+            state
+        };
         self.status("Сохранение результата…");
         let diff = crate::task_diff::capture_for_task(cwd, &baseline).await;
         if let Err(error) = self.service.access(Access::Internal, |book, _| {
@@ -740,7 +785,7 @@ impl Worker {
         prompt: Prompt,
         settings: Arc<ExecutionSettings>,
         attempt: &Attempt,
-        output: Output,
+        output: Output<'_>,
     ) -> Result<RunState, String> {
         let (events, mut received) = mpsc::channel(64);
         let conversation = Conversation {
@@ -805,12 +850,16 @@ impl Worker {
         event: AgentEvent,
         attempt: &Attempt,
         state: &mut RunState,
-        output: Output,
+        output: Output<'_>,
     ) -> Result<(), String> {
         match event {
             AgentEvent::AssistantText(text) => {
                 self.note(&text);
                 let valid = !text.trim().is_empty() && text.len() <= 65536;
+                if let Output::Capture(slot) = output {
+                    *slot.lock().map_err(|_| "Ответ команды недоступен")? = valid.then_some(text);
+                    return Ok(());
+                }
                 if matches!(output, Output::Review) {
                     return self.set_review(attempt, if valid { &text } else { "" });
                 }

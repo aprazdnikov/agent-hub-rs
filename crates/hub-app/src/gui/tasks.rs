@@ -93,6 +93,7 @@ fn mutation_feedback(request: &Request) -> Option<MutationFeedback> {
         }
         Request::Start { .. }
         | Request::StartChecked { .. }
+        | Request::StartTeam { .. }
         | Request::StartRelated { .. }
         | Request::RunQueued { .. } => {
             // The acknowledgement precedes Git preparation and the actual agent run.
@@ -132,6 +133,12 @@ fn error_message(ui: &mut egui::Ui, message: &str) {
             );
         });
 }
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    Single,
+    Team,
+}
+
 enum Effect {
     List { complete: bool },
     Edit,
@@ -139,7 +146,7 @@ enum Effect {
     MessageAdded(u64, String),
     MessageEdited(u64),
     Delete(u64),
-    Create { start_with_rules: Option<u64>, open: bool },
+    Create { start_with_rules: Option<(LaunchMode, u64)>, open: bool },
     StartAfterPrompt { id: u64, rules_revision: u64 },
     Review { id: u64, follow: bool },
 }
@@ -196,6 +203,7 @@ pub struct TasksView {
     new_files: Vec<crate::chat_files::Imported>,
     drafts: drafts::Drafts,
     message_editor: Option<message_queue::Editor>,
+    team_starts: std::collections::BTreeSet<(PathBuf, u64)>,
     prompt_drafts: BTreeMap<(PathBuf, u64), PromptDraft>,
     assignees: BTreeMap<u64, (u64, BackendKind)>,
     error: Option<String>,
@@ -303,6 +311,18 @@ impl TasksView {
         // target and remain serialized even when the user chooses another project.
         let (reply, receiver) = oneshot::channel();
         let (key, project, backend) = scope.clone();
+        let request = match request {
+            Request::StartTeam { id, resume: None, .. } if key.is_none() => {
+                self.team_starts.insert((project.clone(), id));
+                request
+            }
+            Request::StartChecked { id, revision, rules_revision, next: None }
+                if key.is_none() && self.team_starts.contains(&(project.clone(), id)) =>
+            {
+                Request::StartTeam { id, revision, rules_revision, resume: None }
+            }
+            other => other,
+        };
         let feedback = mutation_feedback(&request);
         if let Some(key) = key {
             send(Command::Tasks { key, project, backend, request, reply });
@@ -379,13 +399,16 @@ impl TasksView {
                         self.navigate(&pending.scope.1, Some(id), result::Tab::Chat);
                     }
                 }
-                if let Some(rules_revision) = start_with_rules {
-                    self.dispatch(
-                        pending.scope,
-                        Request::StartChecked { id, revision, next: None, rules_revision },
-                        Effect::Edit,
-                        send,
-                    );
+                if let Some((mode, rules_revision)) = start_with_rules {
+                    let request = match mode {
+                        LaunchMode::Single => {
+                            Request::StartChecked { id, revision, next: None, rules_revision }
+                        }
+                        LaunchMode::Team => {
+                            Request::StartTeam { id, revision, resume: None, rules_revision }
+                        }
+                    };
+                    self.dispatch(pending.scope, request, Effect::Edit, send);
                 }
             }
             Effect::StartAfterPrompt { id, rules_revision } => {
@@ -2531,6 +2554,57 @@ mod tests {
             assert!(Instant::now() < deadline, "Missing {expected}: {visible:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn new_local_task_starts_team_after_creation() {
+        let project = container_project(&["billing"]);
+        let (_, mut snapshot, mut view) = local_running_project(project.path());
+        snapshot.saved = Some(hub_core::settings::Draft {
+            team_alpha: true,
+            default_backend: BackendKind::Qwen,
+            workspace_root: test_project().display().to_string(),
+            ..Default::default()
+        });
+        view.page = Page::New;
+        view.prompt = "Проверь отчёт".into();
+        view.new_isolated = Some(true);
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        wait_for_form_text(
+            &ctx,
+            &mut view,
+            &snapshot,
+            &mut commands,
+            "Новая ветка от текущего коммита в .agent-hub-worktrees/ID.",
+        );
+        click_text(&ctx, &mut view, &snapshot, "Запустить командой", &mut commands);
+        let Some(Command::LocalTasks {
+            request:
+                Request::CreateConfigured {
+                    title,
+                    prompt,
+                    isolated: Some(true),
+                    repository: Some(child),
+                    ..
+                },
+            backend,
+            reply,
+            ..
+        }) = commands.pop()
+        else {
+            panic!("team creation");
+        };
+        assert_eq!(child, std::path::Path::new("billing"));
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().into(), backend.name(), &title, &prompt).unwrap();
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        view.update(&mut |c| commands.push(c));
+        assert!(
+            matches!(commands.last(), Some(Command::LocalTasks {request:Request::StartTeam {id: started, revision:1, rules_revision:0, resume:None}, ..}) if *started == id)
+        );
     }
 
     #[test]
@@ -5236,6 +5310,43 @@ mod tests {
             panic!("unqueue")
         };
         assert_eq!(unqueued, id);
+    }
+
+    #[test]
+    fn failed_team_with_legacy_solo_retry_resumes_from_chat() {
+        use hub_core::tasks::team::{Lineup, Stage, Team};
+        let project = test_project();
+        let (_, mut snapshot, mut view) = local_running_project(&project);
+        snapshot.local = None;
+        snapshot.saved = Some(hub_core::settings::Draft {
+            team_alpha: true,
+            default_backend: BackendKind::Qwen,
+            ..Default::default()
+        });
+        let task = &mut view.tasks[0];
+        task.runs[0].state = RunState::Failed;
+        let mut retry = task.runs[0].clone();
+        retry.id = 2;
+        retry.retry_of = Some(1);
+        retry.state = RunState::Interrupted;
+        task.runs.push(retry);
+        task.team = Some(Team {
+            acceptance: task.prompt.clone(),
+            plan: None,
+            reports: Vec::new(),
+            base_commit: None,
+            stage: Stage::Planning,
+            attempt: 1,
+            workflow: None,
+            lineup: Some(Lineup::default()),
+        });
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        click_text(&ctx, &mut view, &snapshot, "Повторить командой", &mut commands);
+        assert!(matches!(
+            commands.last(),
+            Some(Command::LocalTasks { request: Request::StartTeam { resume: Some(0), .. }, .. })
+        ));
     }
 
     #[test]

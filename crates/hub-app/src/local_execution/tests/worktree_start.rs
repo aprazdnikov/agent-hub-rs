@@ -456,3 +456,175 @@ async fn successful_agent_report_with_unattached_repository_edits_fails_and_keep
     assert!(!repo.join("edits.txt").exists());
     assert!(git(&repo, &["branch", "--list", "hub/task-*"]).is_empty());
 }
+
+struct TeamExecutor {
+    pause_second: bool,
+}
+impl Executor for TeamExecutor {
+    fn run<'a>(
+        &'a self,
+        session: &'a TopicSession,
+        prompt: Prompt,
+        conversation: Conversation,
+        settings: Arc<ExecutionSettings>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            use hub_core::settings::ReasoningEffort;
+            assert_eq!(session.backend, BackendKind::Codex);
+            let result = match settings.codex.model.as_deref() {
+                Some("planner-test") => {
+                    assert_eq!(settings.codex.effort, Some(ReasoningEffort::High));
+                    r#"{"steps":[{"title":"First","instruction":"write first","expected_result":"one"},{"title":"Second","instruction":"write second","expected_result":"two"}]}"#
+                }
+                Some("worker-test") => {
+                    assert_eq!(settings.codex.effort, Some(ReasoningEffort::Medium));
+                    if prompt.text().contains("write second") {
+                        assert!(prompt.text().contains("first report"));
+                        if self.pause_second {
+                            let _ = conversation
+                                .channel
+                                .request(hub_core::domain::ToolRequest {
+                                    tool: "pause".into(),
+                                    summary: "second step".into(),
+                                })
+                                .await;
+                            return;
+                        }
+                        std::fs::write(session.cwd.as_path().join("two.txt"), "two").unwrap();
+                        "second report"
+                    } else {
+                        assert!(
+                            !session.cwd.as_path().join("one.txt").exists(),
+                            "first step replayed"
+                        );
+                        std::fs::write(session.cwd.as_path().join("one.txt"), "one").unwrap();
+                        "first report"
+                    }
+                }
+                Some("review-test") => {
+                    assert_eq!(settings.codex.effort, Some(ReasoningEffort::Low));
+                    for part in ["first report", "second report", "one.txt", "two.txt"] {
+                        assert!(prompt.text().contains(part), "{part}");
+                    }
+                    "reviewed"
+                }
+                other => panic!("unexpected team model {other:?}"),
+            };
+            conversation.events.send(AgentEvent::AssistantText(result.into())).await.unwrap();
+            conversation
+                .events
+                .send(AgentEvent::Finished(Finished {
+                    session: SessionId::parse("team").unwrap(),
+                    usage: Usage::Qwen { tokens: None },
+                    background: 0,
+                }))
+                .await
+                .unwrap();
+        })
+    }
+}
+
+#[rstest::rstest]
+#[case(false, false)]
+#[case(true, false)]
+#[case(false, true)]
+#[case(true, true)]
+#[tokio::test]
+async fn team_launch_uses_each_positions_model_and_effort(
+    #[case] resume: bool,
+    #[case] check: bool,
+) {
+    use hub_core::tasks::{ProjectRules, team::Stage, workflow::WorkflowChoice};
+    let project = tempfile::tempdir().unwrap();
+    dirty_git_project(project.path());
+    let service = Arc::new(TaskService::new(Box::new(Store(TaskBook::default()))));
+    let task = create(&service, project.path());
+    if check {
+        service
+            .access(Access::Edit, |book, _| {
+                book.configure_rules(
+                    project.path().into(),
+                    0,
+                    ProjectRules {
+                        workflow: Some(WorkflowChoice::Inherit {
+                            command: "git status --short".into(),
+                        }),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+    }
+    let runtime = SharedRuntime::new(Runtime::new(
+        service.clone(),
+        Arc::new(TeamExecutor { pause_second: resume }),
+        Arc::new(crate::git::LocalGitRunner),
+    ));
+    let mut settings = hub_core::settings::Draft::default().execution(project.path()).unwrap();
+    let start = Request::StartTeam {
+        resume: None,
+        id: task.id,
+        revision: task.revision,
+        rules_revision: u64::from(check),
+    };
+    assert!(runtime.dispatch(project.path(), start.clone(), Arc::new(settings.clone())).is_err());
+    settings.team_alpha = true;
+    for (position, model, effort) in [
+        (&mut settings.team_lineup.planner, "planner-test", "high"),
+        (&mut settings.team_lineup.implementer, "worker-test", "medium"),
+        (&mut settings.team_lineup.reviewer, "review-test", "low"),
+    ] {
+        position.backend = BackendKind::Codex;
+        position.options.model = model.into();
+        position.options.effort = effort.into();
+    }
+    runtime.dispatch(project.path(), start, Arc::new(settings.clone())).unwrap();
+    let (runtime, service) = if resume {
+        wait_for_input(&runtime, &task).await;
+        let bytes = service.read().unwrap().encode().unwrap();
+        runtime.stop_teams().unwrap();
+        wait_for_finish(&runtime).await;
+        assert_eq!(
+            service.read().unwrap().get(task.id).unwrap().runs[0].state,
+            RunState::Interrupted
+        );
+        let mut recovered = TaskBook::decode(&bytes).unwrap();
+        assert!(recovered.recover());
+        let interrupted = recovered.get(task.id).unwrap();
+        assert_eq!(interrupted.runs[0].state, RunState::Interrupted);
+        let team = interrupted.team.as_ref().unwrap();
+        assert_eq!(team.reports.len(), 1);
+        assert!(team.reports[0].diff.contains("one.txt"));
+        let request = Request::StartTeam {
+            id: task.id,
+            revision: interrupted.revision,
+            rules_revision: u64::from(check),
+            resume: Some(1),
+        };
+        let service = Arc::new(TaskService::new(Box::new(Store(recovered))));
+        let runtime = SharedRuntime::new(Runtime::new(
+            service.clone(),
+            Arc::new(TeamExecutor { pause_second: false }),
+            Arc::new(crate::git::LocalGitRunner),
+        ));
+        settings.team_lineup = hub_core::tasks::team::Lineup::default();
+        runtime.dispatch(project.path(), request, Arc::new(settings)).unwrap();
+        (runtime, service)
+    } else {
+        (runtime, service)
+    };
+    wait_for_finish(&runtime).await;
+    let book = service.read().unwrap();
+    let task = book.get(task.id).unwrap();
+    assert!(!task.runs.is_empty(), "{:?}", runtime.start_errors());
+    let run = task.runs.last().unwrap();
+    assert_eq!(run.state, RunState::Completed, "{run:?}");
+    assert_eq!(run.workflow_report.checks.len(), usize::from(check));
+    assert_eq!(run.workflow_report.review, "reviewed");
+    assert_eq!(task.team.as_ref().unwrap().stage, Stage::AwaitingAcceptance);
+    assert_eq!(run.options.as_ref().unwrap().model, "worker-test");
+    let reports = &task.team.as_ref().unwrap().reports;
+    assert_eq!(reports.len(), 2);
+    assert!(reports[1].diff.contains("two.txt"));
+    assert!(!reports[1].diff.contains("one.txt"));
+}

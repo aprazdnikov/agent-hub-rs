@@ -7,6 +7,7 @@ pub mod git;
 pub mod messages;
 pub mod queue;
 pub mod repository;
+pub mod team;
 pub mod workflow;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -250,6 +251,7 @@ fn explicit_backend<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "StoredTask")]
 pub struct Task {
+    pub team: Option<team::Team>,
     pub id: u64,
     pub revision: u64,
     pub project: PathBuf,
@@ -282,7 +284,8 @@ impl Serialize for Task {
         let explicit_status = self.status != default_status;
         let mut fields = serializer.serialize_struct(
             "Task",
-            7 + usize::from(!self.options.is_empty())
+            7 + usize::from(self.team.is_some())
+                + usize::from(!self.options.is_empty())
                 + usize::from(self.repository.is_some())
                 + usize::from(self.agent_worktrees)
                 + usize::from(self.next_backend.is_some())
@@ -295,6 +298,9 @@ impl Serialize for Task {
                 + usize::from(self.isolated)
                 + usize::from(self.memory.is_some()),
         )?;
+        if let Some(team) = &self.team {
+            fields.serialize_field("team", team)?;
+        }
         fields.serialize_field("id", &self.id)?;
         fields.serialize_field("revision", &self.revision)?;
         fields.serialize_field("project", &self.project)?;
@@ -345,6 +351,7 @@ impl Serialize for Task {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredTask {
+    team: Option<team::Team>,
     id: u64,
     revision: u64,
     project: PathBuf,
@@ -390,6 +397,7 @@ impl From<StoredTask> for Task {
             TaskStatus::NeedsReview
         });
         Self {
+            team: raw.team,
             id: raw.id,
             revision: raw.revision,
             project: raw.project,
@@ -450,6 +458,37 @@ impl TaskFilter {
     }
 }
 impl Task {
+    /// Older desktop versions retried a failed team through ordinary single-agent retries.
+    pub fn resumable_team(&self) -> Option<&team::Team> {
+        let team = self.team.as_ref()?;
+        let start = self.runs.iter().position(|run| run.id == team.attempt)?;
+        let attempts = &self.runs[start..];
+        if attempts.iter().all(|run| matches!(run.state, RunState::Failed | RunState::Interrupted))
+            && attempts
+                .iter()
+                .skip(1)
+                .all(|run| run.retry_of.is_some_and(|id| id >= team.attempt && id < run.id))
+        {
+            Some(team)
+        } else {
+            None
+        }
+    }
+
+    fn valid_run_backend(&self, run: &Run) -> bool {
+        let Some(backend) = &run.backend else {
+            return true;
+        };
+        let assigned = self
+            .team
+            .as_ref()
+            .filter(|team| team.attempt == run.id)
+            .and_then(|team| team.lineup.as_ref())
+            .map_or(self.backend.as_str(), |lineup| lineup.implementer.backend.name());
+        BackendKind::parse(backend).is_some()
+            && (run.state != RunState::Running || backend == assigned)
+    }
+
     fn bind_run_authors(&mut self) {
         // Preserve the author of legacy attempts before changing the fallback owner.
         for run in &mut self.runs {
@@ -689,6 +728,9 @@ impl TaskBook {
         }
         for task in &self.tasks {
             task.validate_repository()?;
+            if let Some(team) = &task.team {
+                team.validate()?;
+            }
             let backend = BackendKind::parse(&task.backend).ok_or("Неизвестный агент задачи")?;
             let next = task.next_backend.as_deref().and_then(BackendKind::parse).unwrap_or(backend);
             Options::parse(next, &task.options)?;
@@ -747,10 +789,7 @@ impl TaskBook {
                     || run.diff.len() > MAX_RESULT
                     || run.attempt_diff.as_ref().is_some_and(|patch| patch.len() > MAX_RESULT)
                     || run.diagnostic.len() > 512
-                    || run.backend.as_deref().is_some_and(|backend| {
-                        BackendKind::parse(backend).is_none()
-                            || (run.state == RunState::Running && backend != task.backend)
-                    })
+                    || !task.valid_run_backend(run)
                     || (run.state == RunState::Running && index + 1 != task.runs.len())
                 {
                     return Err("Некорректная история запусков".into());
@@ -797,6 +836,7 @@ impl TaskBook {
         let id = self.next_id;
         let isolated = self.rules(&project).isolate_new_tasks;
         self.tasks.push(Task {
+            team: None,
             id,
             revision: 1,
             project,
@@ -1055,6 +1095,23 @@ impl TaskBook {
             return Err("Событие относится к завершённому или другому запуску".into());
         }
         Ok(task)
+    }
+    pub fn record_team(&mut self, id: u64, run: u32, team: team::Team) -> Result<(), String> {
+        team.validate()?;
+        if team.attempt != run {
+            return Err("Неверная попытка команды.".into());
+        }
+        let task = self.active(id, run)?;
+        if task.team.as_ref().is_none_or(|saved| saved.attempt != run)
+            && let Some(lineup) = &team.lineup
+            && let Some(attempt) = task.runs.last_mut()
+        {
+            attempt.backend = Some(lineup.implementer.backend.name().into());
+            attempt.options = Some(lineup.implementer.options.clone());
+            attempt.workflow = team.workflow.clone();
+        }
+        task.team = Some(team);
+        Ok(())
     }
     pub fn record_file(&mut self, id: u64, run: u32, file: ResultFile) -> Result<(), String> {
         let attempt = self.active(id, run)?.runs.last_mut().ok_or("Запуск не найден")?;

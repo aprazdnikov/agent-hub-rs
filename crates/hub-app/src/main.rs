@@ -29,6 +29,10 @@ const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("agent-hub {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if command.as_deref().is_some_and(|arg| arg == "--memory-mcp" || arg == "--memory-project") {
         let result = if command.as_deref().is_some_and(|arg| arg == "--memory-project") {
             hub_memory::run_project_cli(args.collect()).map(|output| println!("{output}"))

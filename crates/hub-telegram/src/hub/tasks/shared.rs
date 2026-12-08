@@ -225,6 +225,7 @@ impl<A: Agents> Hub<A> {
             }
             request @ (Request::RunQueued { id, .. }
             | Request::StartChecked { id, .. }
+            | Request::StartTeam { id, .. }
             | Request::PrepareGitChecked { id, .. }) => (id, request),
             _ => return Err("Операция не поддерживается общим исполнителем".into()),
         };
@@ -235,12 +236,16 @@ impl<A: Agents> Hub<A> {
         self.check_workspace(&Workspace::from(task))?;
         let backend =
             hub_core::domain::BackendKind::parse(&task.backend).ok_or("Неизвестный агент")?;
-        let mut settings = self.settings.borrow().task_execution(
-            task,
-            &book.rules(project),
-            &self.home,
-            session.map(|s| &s.preferences),
-        )?;
+        let mut settings = if matches!(request, Request::StartTeam { .. }) {
+            hub_core::settings::ExecutionSettings::from(self.settings.borrow().as_ref())
+        } else {
+            self.settings.borrow().task_execution(
+                task,
+                &book.rules(project),
+                &self.home,
+                session.map(|s| &s.preferences),
+            )?
+        };
         if let Some(session) = session {
             if session.backend != backend {
                 return Err("Выберите тему с назначенным агентом задачи".into());

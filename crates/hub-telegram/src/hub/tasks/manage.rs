@@ -254,6 +254,7 @@ fn apply(
         Request::Start { .. }
         | Request::StartRelated { .. }
         | Request::StartChecked { .. }
+        | Request::StartTeam { .. }
         | Request::PrepareGit { .. }
         | Request::PrepareGitChecked { .. }
         | Request::CancelGit => {

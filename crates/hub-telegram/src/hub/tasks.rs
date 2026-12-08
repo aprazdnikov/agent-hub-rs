@@ -134,6 +134,12 @@ pub enum Request {
         rules_revision: Option<u64>,
         action: StepAction,
     },
+    StartTeam {
+        resume: Option<usize>,
+        id: u64,
+        revision: u64,
+        rules_revision: u64,
+    },
     StartChecked {
         id: u64,
         revision: u64,

@@ -4,12 +4,22 @@ use std::{collections::VecDeque, sync::Arc, time::Instant};
 /// Recent public events for a single desktop run, shared by successive GUI snapshots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
+    pub(crate) team: Option<Arc<hub_core::tasks::team::Lineup>>,
+    pub(crate) position: Option<hub_core::tasks::team::Role>,
     live: Arc<VecDeque<String>>,
     history: Arc<History>,
     stage_started: Option<Instant>,
+    pub(crate) launched_at: Option<Instant>,
 }
 
 impl Activity {
+    pub(super) fn preparing(team: Option<hub_core::tasks::team::Lineup>) -> Self {
+        let mut activity =
+            Self { team: team.map(Arc::new), launched_at: Some(Instant::now()), ..Self::default() };
+        activity.stage(super::PREPARING);
+        activity
+    }
+
     const LIMIT: usize = History::LIMIT;
 
     pub(crate) fn record(&mut self, text: &str) {

@@ -735,6 +735,7 @@ impl<C: Connector> Supervisor<C> {
             Request::RunQueued { id, .. }
             | Request::StartRelated { id, .. }
             | Request::StartChecked { id, .. }
+            | Request::StartTeam { id, .. }
             | Request::PrepareGitChecked { id, .. } => Some(*id),
             _ => None,
         };
@@ -757,11 +758,14 @@ impl<C: Connector> Supervisor<C> {
             )?;
             let task = snapshot.tasks.first().ok_or("Задача не найдена")?;
             let project = task.project.clone();
-            let settings = self.state.saved.as_ref().unwrap_or(&Draft::default()).task_execution(
-                task,
-                &snapshot.rules,
-                &self.home,
-            )?;
+            let draft = self.state.saved.clone().unwrap_or_default();
+            let settings = if matches!(request, Request::StartTeam { .. }) {
+                draft.execution(&self.home).map_err(|errors| {
+                    errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ")
+                })?
+            } else {
+                draft.task_execution(task, &snapshot.rules, &self.home)?
+            };
             if self.local.is_err() {
                 self.local = make_execution(&self.connector, service.clone(), self.slots.clone());
             }
@@ -1079,7 +1083,8 @@ impl<C: Connector> Supervisor<C> {
         }
         if matches!(
             request,
-            hub_telegram::hub::tasks::Request::StartChecked { .. }
+            hub_telegram::hub::tasks::Request::StartTeam { .. }
+                | hub_telegram::hub::tasks::Request::StartChecked { .. }
                 | hub_telegram::hub::tasks::Request::StartRelated { .. }
                 | hub_telegram::hub::tasks::Request::PrepareGitChecked { .. }
         ) && let Some(mailbox) = self.mailbox()
@@ -1185,6 +1190,13 @@ impl<C: Connector> Supervisor<C> {
         tracing::info!("settings saved");
         self.settings_load_error = None;
         self.retry = None;
+        if !draft.team_alpha
+            && self.state.saved.as_ref().is_some_and(|s| s.team_alpha)
+            && let Ok(local) = &self.local
+            && let Err(error) = local.stop_teams()
+        {
+            tracing::warn!(%error, "Не удалось остановить команду при отключении альфы");
+        }
         self.state.saved = Some(draft);
         self.state.local_only = !settings.telegram.configured();
         self.state.notice = None;

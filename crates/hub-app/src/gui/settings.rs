@@ -763,6 +763,39 @@ impl SettingsForm {
                 "Исполнитель и ревьюер совпадают: проверка станет самопроверкой.",
             );
         }
+        ui.separator();
+        ui.checkbox(&mut self.draft.team_alpha, "Команда агентов (альфа)");
+        if self.draft.team_alpha {
+            let lineup = &mut self.draft.team_lineup;
+            for (label, position) in [
+                ("Планировщик", &mut lineup.planner),
+                ("Исполнитель", &mut lineup.implementer),
+                ("Ревьюер", &mut lineup.reviewer),
+            ] {
+                ui.push_id(label, |ui| {
+                    ui.collapsing(label, |ui| {
+                        let previous = position.backend;
+                        agent_choice(ui, "Агент", &mut position.backend);
+                        if previous != position.backend {
+                            position.options = OptionsDraft::default();
+                        }
+                        model_catalog::picker(
+                            ui,
+                            position.backend,
+                            self.synced.as_ref(),
+                            &mut position.options.model,
+                        );
+                        text_field(
+                            ui,
+                            "ID модели",
+                            input(&mut position.options.model).placeholder("Из настроек агента"),
+                        );
+                        runtime_options(ui, position.backend, &mut position.options);
+                    });
+                });
+            }
+        }
+        messages(ui, errors, Field::Role("team"));
     }
 
     fn claude(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
@@ -1424,6 +1457,28 @@ mod tests {
         click_label(&ctx, &mut form, "Сохранить", &mut commands);
         assert!(
             matches!(commands.as_slice(), [Command::Save(saved)] if saved.chat == "-100" && saved.codex.model == "custom-model")
+        );
+    }
+
+    #[test]
+    fn team_roles_editor_saves_a_separate_planner() {
+        let ctx = egui::Context::default();
+        super::super::theme::configure(&ctx);
+        let mut form = SettingsForm::default();
+        form.sync(Some(&Draft {
+            workspace_root: home_or_root().display().to_string(),
+            ..Draft::default()
+        }));
+        let mut commands = Vec::new();
+        click_label(&ctx, &mut form, "Агенты", &mut commands);
+        click_label(&ctx, &mut form, "Команда агентов (альфа)", &mut commands);
+        click_label(&ctx, &mut form, "Планировщик", &mut commands);
+        click_option(&ctx, &mut form, "Агент", "OpenCode", &mut commands);
+        assert_eq!(form.draft.team_lineup.planner.backend, BackendKind::Opencode);
+        assert_eq!(form.draft.team_lineup.implementer.backend, BackendKind::Codex);
+        click_label(&ctx, &mut form, "Сохранить", &mut commands);
+        assert!(
+            matches!(commands.as_slice(), [Command::Save(saved)] if saved.team_alpha && saved.team_lineup.planner.backend == BackendKind::Opencode)
         );
     }
 

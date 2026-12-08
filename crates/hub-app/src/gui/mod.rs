@@ -1,3 +1,4 @@
+mod agents;
 pub mod app;
 mod automation;
 mod autostart;

@@ -12,6 +12,20 @@ pub struct SharedRuntime {
     slots: Arc<tokio::sync::Semaphore>,
 }
 impl SharedRuntime {
+    pub(crate) fn stop_teams(&self) -> Result<(), String> {
+        self.access(|lanes| {
+            for lane in lanes {
+                if let Some(job) = &lane.job
+                    && job.team_launch
+                    && !job.task.is_finished()
+                {
+                    job.channel.close();
+                    job.cancel.cancel();
+                }
+            }
+        })
+    }
+
     pub(crate) fn activities(&self) -> std::collections::HashMap<Uuid, super::Activity> {
         self.access(|lanes| {
             lanes
@@ -98,6 +112,13 @@ impl Control for SharedRuntime {
     ) -> Result<(), String> {
         self.access(|lanes| {
             let occupied = occupied(lanes);
+            if matches!(request, Request::StartTeam { .. })
+                && lanes
+                    .iter()
+                    .any(|lane| lane.busy() && lane.job.as_ref().is_some_and(|job| job.team_launch))
+            {
+                return Err("Другая команда уже работает.".into());
+            }
             let permit = self
                 .slots
                 .clone()

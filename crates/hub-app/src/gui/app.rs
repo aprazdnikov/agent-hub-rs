@@ -83,6 +83,7 @@ pub struct HubApp {
     tab: Tab,
     diagnostic_page: DiagnosticPage,
     exit: ExitChoice,
+    agents_open: bool,
     restart: Confirm,
     tray_quit: bool,
     pending_exit: Option<Exit>,
@@ -329,6 +330,7 @@ impl HubApp {
             tab: Tab::Attention,
             diagnostic_page: DiagnosticPage::default(),
             exit,
+            agents_open: false,
             restart: Confirm::Hidden,
             tray_quit: false,
             pending_exit: None,
@@ -719,6 +721,11 @@ impl eframe::App for HubApp {
                 }
                 match self.tab {
                     Tab::Attention => {
+                        if snapshot.saved.as_ref().is_some_and(|s| s.team_alpha)
+                            && ui.button("Агенты").clicked()
+                        {
+                            self.agents_open = true;
+                        }
                         if self.automation.inbox(ui, super::tasks::attention_count(&snapshot)) {
                             return;
                         }
@@ -758,6 +765,14 @@ impl eframe::App for HubApp {
             });
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         super::window_resize::show(ui);
+        if self.agents_open {
+            let target = super::agents::window(ui.ctx(), &mut self.agents_open, &snapshot);
+            if let Some(target) = target {
+                self.tasks.open_notification(target, &snapshot);
+                self.tab = Tab::Tasks;
+                self.agents_open = false;
+            }
+        }
         if save_sent {
             self.save_requested = Some(snapshot.save_revision);
         }

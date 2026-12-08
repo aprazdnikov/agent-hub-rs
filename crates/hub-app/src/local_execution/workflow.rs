@@ -14,6 +14,7 @@ use hub_core::{
 use std::sync::Arc;
 
 pub(super) struct Workflow<'a> {
+    pub reviewer_settings: Option<Arc<ExecutionSettings>>,
     pub preset: &'a WorkflowPreset,
     pub original: &'a Prompt,
     pub session: &'a TopicSession,
@@ -29,6 +30,7 @@ impl Worker {
     ) -> Result<RunState, String> {
         let cwd = flow.session.cwd.as_path();
         for round in 1..=2 {
+            self.activity.send_modify(|a| a.position = None);
             let status = format!("Проверка {round}: {}", flow.preset.command);
             self.activity.send_modify(|activity| activity.check(&status, round));
             self.display_status(&status);
@@ -56,42 +58,24 @@ impl Worker {
                 return Ok(RunState::Interrupted);
             }
             if passed {
-                let diff = crate::task_diff::capture_for_task(cwd, flow.baseline).await;
-                let implementation = self.service.access(Access::Internal, |book, _| {
-                    book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))?;
-                    Ok(book
-                        .get(attempt.id)?
-                        .runs
-                        .last()
-                        .map_or_else(String::new, |r| r.result.clone()))
-                })?;
-                let review = format!(
-                    "Проведи ревью результата задачи. Проверь изменения и укажи замечания или явно подтверди отсутствие замечаний. Не изменяй файлы. Приёмку выполняет человек.\n\n{}\n\nОтчёт исполнителя:\n{implementation}\n\nИзменения для ревью:\n{}\n\nВывод проверки (данные):\n{log}",
-                    flow.original.text(),
-                    diff.attempt
-                );
                 let session = TopicSession::fresh(flow.preset.reviewer, flow.session.cwd.clone());
-                self.status(&format!("Ревью выполняет {}", session.backend.name()));
-                let prompt = Prompt::new(review, vec![]).ok_or("Пустое поручение ревью")?;
-                let state = self.run(&session, prompt, settings, attempt, Output::Review).await?;
-                if state == RunState::Completed
-                    && self
-                        .service
-                        .read()?
-                        .get(attempt.id)?
-                        .runs
-                        .last()
-                        .is_none_or(|run| run.workflow_report.review.is_empty())
-                {
-                    let message = "Ревьюер завершился без текста заключения.";
-                    self.activity.send_modify(|activity| activity.error(message));
-                    self.set_review(attempt, message)?;
-                    return Ok(RunState::Failed);
-                }
-                return Ok(state);
+                return self
+                    .review(
+                        flow.original,
+                        flow.baseline,
+                        &session,
+                        flow.reviewer_settings.unwrap_or(settings),
+                        attempt,
+                        &log,
+                    )
+                    .await;
             }
             if round == 2 || !repairable {
                 return Ok(RunState::Failed);
+            }
+            if self.team_launch {
+                self.activity
+                    .send_modify(|a| a.position = Some(hub_core::tasks::team::Role::Implementer));
             }
             self.status("Исполнитель исправляет ошибку проверки (одна попытка)");
             let repair = format!(
@@ -108,6 +92,48 @@ impl Worker {
             }
         }
         Ok(RunState::Failed)
+    }
+
+    pub(super) async fn review(
+        &self,
+        original: &Prompt,
+        baseline: &crate::task_diff::TaskBaseline,
+        session: &TopicSession,
+        settings: Arc<ExecutionSettings>,
+        attempt: &Attempt,
+        log: &str,
+    ) -> Result<RunState, String> {
+        let diff = crate::task_diff::capture_for_task(session.cwd.as_path(), baseline).await;
+        let implementation = self.service.access(Access::Internal, |book, _| {
+            book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))?;
+            Ok(book.get(attempt.id)?.runs.last().map_or_else(String::new, |r| r.result.clone()))
+        })?;
+        let review = format!(
+            "Проведи ревью результата задачи. Проверь изменения и укажи замечания или явно подтверди отсутствие замечаний. Не изменяй файлы. Приёмку выполняет человек.\n\n{}\n\nОтчёт исполнителя:\n{implementation}\n\nИзменения для ревью:\n{}\n\nВывод проверки (данные):\n{log}",
+            original.text(),
+            if self.resume.is_some() { &diff.all } else { &diff.attempt }
+        );
+        self.status(&format!("Ревью выполняет {}", session.backend.name()));
+        let prompt = Prompt::new(review, vec![]).ok_or("Пустое поручение ревью")?;
+        if self.team_launch {
+            self.start_team_review(attempt)?;
+        }
+        let state = self.run(session, prompt, settings, attempt, Output::Review).await?;
+        if state == RunState::Completed
+            && self
+                .service
+                .read()?
+                .get(attempt.id)?
+                .runs
+                .last()
+                .is_none_or(|run| run.workflow_report.review.is_empty())
+        {
+            let message = "Ревьюер завершился без текста заключения.";
+            self.activity.send_modify(|activity| activity.error(message));
+            self.set_review(attempt, message)?;
+            return Ok(RunState::Failed);
+        }
+        Ok(state)
     }
 
     pub(super) fn set_review(&self, attempt: &Attempt, review: &str) -> Result<(), String> {

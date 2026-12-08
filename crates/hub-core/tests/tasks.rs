@@ -710,3 +710,23 @@ fn retry_keeps_the_chosen_older_diagnostic_outside_the_recent_history_window() {
     assert!(preview.contains("Edited"));
     assert!(preview.len() < 16 * 1024);
 }
+
+#[test]
+fn team_plan_round_trip_and_cursor_validation() {
+    let mut book = TaskBook::default();
+    let id = book.create(std::env::temp_dir(), "codex", "Task", "Improve tests").unwrap();
+    let mut raw: serde_json::Value = serde_json::from_slice(&book.encode().unwrap()).unwrap();
+    assert!(raw["tasks"][0].get("team").is_none());
+    assert!(TaskBook::decode(&book.encode().unwrap()).unwrap().get(id).unwrap().team.is_none());
+    raw["tasks"][0]["team"] = serde_json::json!({
+        "acceptance":"Tests pass", "attempt":1,
+        "workflow":{"implementer":"codex","command":"cargo test","reviewer":"claude"},
+        "stage":{"executing":{"index":0}},
+        "plan":{"steps":[{"title":"Tests","instruction":"Add coverage","expected_result":"New tests"}]}
+    });
+    let decoded = TaskBook::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&decoded.encode().unwrap()).unwrap();
+    assert_eq!(saved, raw);
+    raw["tasks"][0]["team"]["stage"]["executing"]["index"] = 1.into();
+    assert!(TaskBook::decode(&serde_json::to_vec(&raw).unwrap()).is_err());
+}

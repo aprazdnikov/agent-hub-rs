@@ -13,6 +13,18 @@ pub(crate) enum TaskBaseline {
     Collection(Result<Snapshots, String>),
 }
 
+impl TaskBaseline {
+    pub(crate) fn original_commit(&mut self, saved: Option<&str>) -> Option<String> {
+        if let Self::Single(Some(base)) = self {
+            if let Some(saved) = saved {
+                saved.clone_into(&mut base.head);
+            }
+            return Some(base.head.clone());
+        }
+        None
+    }
+}
+
 pub(crate) async fn baseline_for_task(cwd: &Path, managed: bool) -> TaskBaseline {
     if !managed {
         return TaskBaseline::Single(baseline(cwd).await);
