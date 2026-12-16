@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent Hub — задачи нескольких проектов в одном окне</title>
+  <title>Agent Hub — задачи, команды ИИ-агентов и ревью кода</title>
   <meta name="description" content="В Agent Hub 1.6.0 до трёх команд агентов могут выполнять независимые шаги одной задачи. Параллельно можно запустить пять одиночных задач и пять фоновых ревью.">
   <link rel="canonical" href="https://aprazdnikov.github.io/agent-hub-rs/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ru_RU">
-  <meta property="og:title" content="Agent Hub — задачи нескольких проектов в одном окне">
+  <meta property="og:title" content="Agent Hub — задачи, команды ИИ-агентов и ревью кода">
   <meta property="og:description" content="Распределите шаги задачи между командами агентов, следите за работой в офисе и проверяйте результаты с компьютера или телефона.">
   <meta property="og:url" content="https://aprazdnikov.github.io/agent-hub-rs/">
-  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/active-projects.png?v=1.6.0">
-  <meta property="og:image:width" content="1240">
-  <meta property="og:image:height" content="980">
-  <meta property="og:image:alt" content="Рабочее окно Agent Hub в оформлении Kylig. Слева список задач по проектам, справа чат выбранной задачи">
+  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/office.png?v=1.6.0">
+  <meta property="og:image:width" content="1160">
+  <meta property="og:image:height" content="800">
+  <meta property="og:image:alt" content="Офис Agent Hub. Две команды выполняют независимые шаги одной задачи">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAhUlEQVR42u2X2Q0AIAhDncglXNRNdQQpFKmJJP6pfXhwtPaS9TmWZZSIpsBExUMQLHEXBFscgjhtcrIQREQYAUkXd0Eg4oy5JgD0fpF1sPfoi4dOgem96xTY3lv3+AAf4B2Akm94NRCVh2LZZHQ1HZcXJBIlmURRKlGWSzQmEq2ZRHOabRu3HzmKKHXLhQAAAABJRU5ErkJggg==">
@@ -99,7 +99,7 @@
       border-bottom: 1px solid var(--line);
     }
 
-    .identity, .brand, nav ul, .footer-links, .download-group {
+    .identity, .brand, nav ul, .footer-links {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
@@ -150,20 +150,109 @@
 
     .hero {
       display: grid;
-      grid-template-columns: 1.2fr 1fr;
+      grid-template-columns: minmax(0, .84fr) minmax(0, 1.16fr);
       align-items: center;
-      gap: 2rem clamp(2rem, 6vw, 7rem);
-      padding-block: clamp(2.4rem, 5.7vw, 5.4rem) clamp(2rem, 4.2vw, 3.8rem);
+      gap: 2rem clamp(2rem, 4vw, 4rem);
+      padding-block: clamp(2rem, 4.5vw, 4.25rem);
     }
 
     h1 {
-      max-width: 12em;
-      font: 500 clamp(2.8rem, 4.9vw, 4.5rem)/1.13 var(--display);
-      letter-spacing: -.045em;
+      font: 600 clamp(2.4rem, 4.3vw, 3.8rem)/1.1 var(--display);
+      letter-spacing: -.05em;
     }
 
-    .lead { max-width: 36em; font-size: clamp(1.05rem, 1.5vw, 1.29rem); line-height: 1.53; }
-    .download-group { gap: .55rem 1.05rem; margin-top: 1.2rem; }
+    .lead { max-width: 37em; margin-top: 1.1rem; line-height: 1.55; color: var(--muted); }
+    .office a, .office picture, .office img { display: block; }
+    .office img {
+      width: 100%;
+      height: auto;
+      border-radius: var(--ky-card-radius);
+      box-shadow: 0 1.1rem 2.8rem -.6rem var(--ky-shadow);
+    }
+    .office figcaption {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: .45rem;
+      margin-top: 1rem;
+      color: var(--muted);
+      font-size: .9rem;
+    }
+
+    .install { min-inline-size: 0; border: 0; padding: 0; margin-top: 1.6rem; }
+    .os-choices {
+      display: flex;
+      gap: 1.5rem;
+      border-bottom: 1px solid var(--line);
+    }
+    .os-choices label {
+      display: grid;
+      place-items: center;
+      min-height: 44px;
+      padding-inline: .2rem;
+      margin-bottom: -1px;
+      border-bottom: 3px solid transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-weight: 500;
+    }
+    .os-choices label:hover { color: var(--accent-hover); }
+    #macos:checked ~ .os-choices [for="macos"],
+    #windows:checked ~ .os-choices [for="windows"],
+    #linux:checked ~ .os-choices [for="linux"] { border-color: var(--accent); color: var(--accent); }
+    #macos:focus-visible ~ .os-choices [for="macos"],
+    #windows:focus-visible ~ .os-choices [for="windows"],
+    #linux:focus-visible ~ .os-choices [for="linux"],
+    .copy:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+
+    .installer { display: none; margin-top: 1rem; }
+    #macos:checked ~ .macos, #windows:checked ~ .windows, #linux:checked ~ .linux { display: block; }
+    .installer p { margin-top: .75rem; color: var(--muted); font-size: .94rem; }
+    .command {
+      display: flex;
+      align-items: center;
+      gap: .6rem;
+      padding: .8rem .75rem .8rem 1rem;
+      background: var(--stage);
+      color: var(--on-stage);
+      border-radius: var(--ky-control-radius);
+    }
+    .command code {
+      flex: 1;
+      min-width: 0;
+      white-space: pre-wrap;
+      word-break: break-all;
+      font-size: .86rem;
+      line-height: 1.5;
+      user-select: all;
+    }
+    .copy {
+      flex: none;
+      width: 44px;
+      height: 44px;
+      display: grid;
+      place-items: center;
+      font-size: 1.25rem;
+      border: 1px solid var(--stage-line);
+      border-radius: var(--ky-control-radius);
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+    }
+    .copy[hidden] { display: none; }
+    .copy:hover { background: var(--on-stage); color: var(--stage); }
+    .copy:focus-visible { outline-color: var(--on-stage-focus); }
+    .copy-status { color: var(--accent); font-size: .93rem; }
+    .install-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .45rem 1.2rem;
+      margin-top: 1.1rem;
+      font-size: .95rem;
+      font-weight: 500;
+    }
+
     .download {
       display: inline-flex;
       min-height: 46px;
@@ -178,7 +267,7 @@
     }
 
     .download:hover { background: var(--accent-hover); color: var(--on-accent); }
-    .platforms { color: var(--muted); font-size: .93rem; }
+    .linux .command { margin-top: .5rem; }
 
     /* A single native radio group keeps the previews usable with a keyboard and without scripts. */
     .gallery {
@@ -396,7 +485,9 @@
     .footer .name { font: 500 .93rem var(--display); letter-spacing: -.045em; }
 
     @media (max-width: 58rem) {
-      .hero { grid-template-columns: 1fr 1fr; }
+      .hero { grid-template-columns: minmax(0, 1fr); }
+      .hero > div, .office { width: min(100%, 42rem); margin-inline: auto; }
+      h1 { font-size: clamp(2.4rem, 6vw, 3.35rem); }
       .gallery {
         grid-template-columns: minmax(0, .9fr) minmax(0, 1fr);
         grid-template-areas: "choices note" "shot shot";
@@ -412,7 +503,10 @@
 
     @media (max-width: 43rem) {
       .masthead { gap: .15rem 1.2rem; padding-block: .65rem; }
-      nav ul { gap: 0 1rem; }
+      .masthead nav { flex-basis: 100%; }
+      .masthead nav ul { gap: 0 .9rem; }
+      nav a { font-size: .88rem; }
+      nav .extra { display: none; }
       .hero, .project-guide, .getting-started, .mini-app { grid-template-columns: minmax(0, 1fr); }
       .hero { gap: 1rem; }
       h1 { font-size: clamp(2.4rem, 8.5vw, 3.45rem); }
@@ -428,9 +522,12 @@
 
     @media (max-width: 26rem) {
       .gallery { padding: 1rem; border-radius: .85rem; }
-      .download-group { align-items: flex-start; flex-direction: column; }
-      .masthead nav { flex-basis: 100%; }
-      .masthead nav ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; }
+      .os-choices { justify-content: space-between; gap: .3rem; }
+      .download { font-size: .94rem; padding-inline: .75rem; text-align: center; }
+      .command { padding: .7rem; }
+      .command code { font-size: .79rem; }
+      .masthead nav ul { justify-content: space-between; gap: 0 .25rem; }
+      nav a { font-size: clamp(.76rem, 3.65vw, .88rem); }
     }
 
     @media (forced-colors: active) {
@@ -447,7 +544,10 @@
       #mobile-list:checked ~ .mobile-choices [for="mobile-list"],
       #mobile-bots:checked ~ .mobile-choices [for="mobile-bots"],
       #mobile-task:checked ~ .mobile-choices [for="mobile-task"] { outline: 2px solid Highlight; }
-      .download { border: 1px solid ButtonText; }
+      .download, .copy, .command { border: 1px solid ButtonText; }
+      #macos:checked ~ .os-choices [for="macos"],
+      #windows:checked ~ .os-choices [for="windows"],
+      #linux:checked ~ .os-choices [for="linux"] { outline: 2px solid Highlight; }
     }
   </style>
 </head>
@@ -461,9 +561,9 @@
     <nav aria-label="Основная навигация">
       <ul>
         <li><a href="#interface">Интерфейс</a></li>
-        <li><a href="#release">Что нового</a></li>
+        <li class="extra"><a href="#release">Что нового</a></li>
         <li><a href="#telegram">С телефона</a></li>
-        <li><a href="#start">Начать</a></li>
+        <li class="extra"><a href="#install">Установка</a></li>
         <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/README.md">Документация</a></li>
       </ul>
     </nav>
@@ -471,14 +571,58 @@
 
   <main id="main" class="wrap">
     <section class="hero" aria-labelledby="title">
-      <h1 id="title">Задачи разных проектов в&nbsp;одном окне</h1>
       <div>
-        <p class="lead">Поручите агенту изменить API и клиент в одной задаче. Для регулярной работы настройте бота, который проверит новые запросы на слияние в GitLab. Ветками, результатами и замечаниями можно управлять из общего окна.</p>
-        <div class="download-group">
-          <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest">Скачать Agent Hub</a>
-          <span class="platforms">Windows, macOS и Linux</span>
+        <h1 id="title">Команда агентов для&nbsp;проекта</h1>
+        <p class="lead">Начните с одного агента или распределите задачу между командами. Agent Hub запускает Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi на вашем компьютере.</p>
+        <fieldset class="install" id="install">
+          <legend class="visually-hidden">Установка Agent Hub для вашей системы</legend>
+          <input type="radio" class="visually-hidden" name="os" id="macos" checked>
+          <input type="radio" class="visually-hidden" name="os" id="windows">
+          <input type="radio" class="visually-hidden" name="os" id="linux">
+          <div class="os-choices">
+            <label for="macos">macOS</label>
+            <label for="windows">Windows</label>
+            <label for="linux">Linux</label>
+          </div>
+          <div class="installer macos">
+            <div class="command">
+              <code>curl -fsSL https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/main/scripts/install-macos.sh | bash</code>
+              <button type="button" class="copy" aria-label="Скопировать команду для macOS" title="Скопировать команду" hidden><span class="ki ki-copy" aria-hidden="true"></span></button>
+            </div>
+            <p>Вставьте команду в Терминал. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/scripts/install-macos.sh">Скрипт</a> выберет сборку для Apple Silicon или Intel и проверит SHA-256. Откройте <code>agent-hub.app</code> в <code>~/Applications</code>.</p>
+          </div>
+          <div class="installer windows">
+            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe">Скачать установщик для Windows</a>
+            <p>Для Windows 10 и 11, x64. Запустите скачанный файл <code>.exe</code> и откройте Agent Hub из меню «Пуск».</p>
+          </div>
+          <div class="installer linux">
+            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.deb">Скачать .deb для Ubuntu и Debian</a>
+            <p>Для Linux x64. Откройте терминал в папке загрузки.</p>
+            <div class="command">
+              <code>sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb</code>
+              <button type="button" class="copy" aria-label="Скопировать команду для Linux" title="Скопировать команду" hidden><span class="ki ki-copy" aria-hidden="true"></span></button>
+            </div>
+          </div>
+          <div class="copy-status" role="status"></div>
+        </fieldset>
+        <div class="install-links">
+          <a href="#start">Первая задача</a>
+          <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest">Все сборки и SHA-256</a>
         </div>
       </div>
+      <figure class="office">
+        <a href="screenshots/office.png" aria-label="Открыть снимок офиса в полном размере">
+          <picture>
+            <source media="(max-width: 36rem)" srcset="screenshots/office-mobile.png" width="570" height="980">
+            <img src="screenshots/office.png" width="1160" height="800" fetchpriority="high"
+                 alt="Команды «Бэкенд» и «Клиент» выполняют второй и третий шаги одной задачи. Четвёртый шаг ждёт обе команды.">
+          </picture>
+        </a>
+        <figcaption>
+          <span>Офис агентов · Альфа</span>
+          <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/office.md">Как запустить команду</a>
+        </figcaption>
+      </figure>
     </section>
 
     <section id="interface" aria-label="Интерфейс приложения">
@@ -646,60 +790,46 @@
     </section>
 
     <section id="release" class="project-guide" aria-labelledby="release-title">
-      <h2 id="release-title">Возможности Agent Hub 1.6.0</h2>
+      <h2 id="release-title">Что нового в&nbsp;Agent&nbsp;Hub 1.6.0</h2>
       <div class="guide-list">
         <article>
-          <h3>Офис агентов в альфа-режиме</h3>
-          <p>Поручите задачу одной команде или включите делегирование по специализации. Планировщик определит зависимости, и до трёх команд смогут выполнять независимые шаги одновременно. В офисе видно, кто занят и кому нужен ответ. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/tasks.md#делегирование-в-офисе-агентов">Как запустить команду</a></p>
+          <h3>Три команды в одном офисе</h3>
+          <p>Включите «Офис агентов (альфа)» в настройках команд. Назначьте каждому этажу специализацию, а каждой роли — агента, модель и уровень рассуждений. Сохраните задачу как черновик и запустите её из офиса.</p>
+        </article>
+        <article>
+          <h3>Параллельные шаги одной задачи</h3>
+          <p>Например, одна команда меняет API, вторая обновляет клиент. Планировщик распределяет работу по специализациям, а проверка ждёт обе команды. Вы можете <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/office.md#как-распределить-работу">передать шаги вручную</a>.</p>
         </article>
         <article>
           <h3>Пять задач и пять фоновых ревью</h3>
-          <p>У одиночных задач и фоновых заданий ботов отдельные очереди. Когда одно место освобождается, хаб запускает следующее задание. Команды офиса работают независимо от обеих очередей.</p>
-        </article>
-        <article>
-          <h3>Отдельные ветки для одной задачи</h3>
-          <p>Агент может изучить несколько репозиториев и перед редактированием подключить рабочую копию каждого нужного проекта. В карточке видны подключённые ветки и изменения за выбранный запуск. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/tasks.md#agent-worktrees">Выбор репозиториев</a></p>
-        </article>
-        <article>
-          <h3>Бот для ревью GitLab</h3>
-          <p>Укажите проекты и целевые ветки MR. Бот может получать события по интервалу, по команде или через webhook. Привяжите локальный клон для проверки больших изменений. Бот учитывает обсуждения MR. После ревью можно скопировать весь отчёт или выбрать для GitLab только замечания P0 и P1. <a href="screenshots/review-v1.5.1.png">Посмотреть результат ревью</a>. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/automation.md">Создать бота</a></p>
-        </article>
-        <article>
-          <h3>Плагины из ZIP</h3>
-          <p>Установите инструмент один раз и назначьте его нужным ботам. У каждого бота будут собственные параметры подключения. В разделе «Плагины» доступна справка для авторов. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/plugin-protocol.md">Протокол и пример плагина</a></p>
-        </article>
-        <article>
-          <h3>Проверка замечаний с телефона</h3>
-          <p>В Telegram откройте <code>/reviews</code> или вкладку «Бот» в Mini App. Прочитайте отчёт, отметьте нужные замечания и подтвердите публикацию. Карточка задачи и замечания бота поддерживают Markdown. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/telegram-mini-app.md#бот">Мобильная панель</a></p>
+          <p>У одиночных задач и заданий ботов отдельные очереди. Когда место освобождается, хаб запускает следующее задание. Команды офиса работают независимо от обеих очередей. <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/latest">Подробнее о выпуске</a></p>
         </article>
       </div>
     </section>
 
     <section id="start" class="getting-started" aria-labelledby="start-title">
       <div>
-        <h2 id="start-title">Первый запуск без Telegram</h2>
+        <h2 id="start-title">Первая задача</h2>
         <ol class="steps">
           <li>
             <h3>Настройте одного агента</h3>
-            <p>Установите консольную версию выбранного агента, настройте доступ к модели и проверьте запуск в терминале. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/agents.md">Настройка агентов</a></p>
+            <p>Установите <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/getting-started.md#требования">CLI выбранного агента</a>, войдите в аккаунт и проверьте, что агент отвечает в терминале.</p>
           </li>
           <li>
-            <h3>Установите Agent Hub</h3>
-            <p>Скачайте сборку для своей системы, сверьте SHA-256 и откройте приложение. <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/getting-started.md">Инструкция по установке</a></p>
+            <h3>Укажите папку проектов</h3>
+            <p>Откройте Agent Hub и выберите «Настроить приложение» → «На компьютере». Укажите папку с проектами, выберите агента и сохраните настройки.</p>
           </li>
           <li>
-            <h3>Откройте папку и поставьте задачу</h3>
-            <p>В дереве проектов нажмите «Открыть папку…», затем «Новая задача». Выберите «Локально» и агента, введите поручение и нажмите «Начать задачу».</p>
+            <h3>Дайте первое поручение</h3>
+            <p>В разделе «Задачи» нажмите «Открыть папку…», выберите проект и нажмите «+». Напишите «Объясни, как запустить проект, ничего не меняя» и нажмите «Начать задачу».</p>
           </li>
         </ol>
       </div>
       <aside class="telegram">
-        <h2>Как подключить Telegram</h2>
-        <p>Создайте бота через <a href="https://t.me/BotFather">@BotFather</a>. Добавьте его в группу с включёнными темами и назначьте администратором с правом «Управление темами».</p>
-        <p>В настройках Agent Hub укажите корень рабочих каталогов. В разделе «Telegram и доступ» заполните токен, ID группы и ID пользователей, которым разрешён доступ. Сохраните настройки.</p>
-        <p>Оставьте компьютер и хаб включёнными. Команда <code>/task</code> покажет активные задачи всех проектов в одном сообщении. Нажмите название и при первом подключении выберите или создайте тему. После перезапуска бот восстановит связь.</p>
-        <p>В теме можно ответить на вопрос агента. Чтобы отправить результат на доработку, ответьте замечанием на его карточку. Кнопка «Все задачи» вернёт на панель.</p>
-        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/telegram.md#задачи-всех-проектов">Как пользоваться панелью задач</a>
+        <h2>Продолжить в Telegram</h2>
+        <p>Телефон можно подключить в любой момент. Создайте бота через <a href="https://t.me/BotFather">@BotFather</a>, добавьте его в группу с темами и укажите в настройках Agent Hub, кому разрешён доступ.</p>
+        <p>Оставьте компьютер и хаб включёнными. Отправьте <code>/task</code> в группу, выберите задачу и привяжите её к теме. В ней можно ответить агенту или отправить работу на доработку.</p>
+        <a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/telegram.md#подключение-бота">Как подключить бота</a>
       </aside>
     </section>
   </main>
@@ -707,9 +837,36 @@
   <footer class="wrap footer">
     <span class="name">Agent Hub</span>
     <ul class="footer-links">
+      <li><a href="#install">Установка</a></li>
       <li><a href="https://github.com/aprazdnikov/agent-hub-rs">Исходный код</a></li>
       <li><a href="https://github.com/aprazdnikov/agent-hub-rs/blob/main/LICENSE">Лицензия MIT</a></li>
     </ul>
   </footer>
+  <script>
+    const install = document.getElementById('install');
+    const copyStatus = install.querySelector('.copy-status');
+    const agent = navigator.userAgent;
+    if (/Windows/.test(agent)) document.getElementById('windows').checked = true;
+    if (/Linux/.test(agent) && !/Android/.test(agent)) document.getElementById('linux').checked = true;
+
+    install.addEventListener('change', () => { copyStatus.textContent = ''; });
+    for (const button of install.querySelectorAll('.copy')) {
+      const code = button.parentElement.querySelector('code');
+      button.hidden = false;
+      button.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(code.textContent);
+          copyStatus.textContent = 'Команда скопирована';
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(code);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          copyStatus.textContent = 'Команда выделена. Скопируйте её вручную.';
+        }
+      });
+    }
+  </script>
 </body>
 </html>

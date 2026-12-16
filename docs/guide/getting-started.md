@@ -2,21 +2,11 @@
 
 [Документация](../README.md) · [О проекте](../../README.md)
 
-Для первой задачи нужны agent-hub, один настроенный агент и папка проекта.
-Задачу можно поставить, проверить и продолжить прямо на компьютере. Telegram
-подключается отдельно, если вы хотите работать с телефона.
-
-- [Требования к агентам](#требования)
-- [Установка на Windows](#install-windows) · [macOS](#install-macos) · [Linux](#install-linux)
-- [Первая задача без бота](#first-task)
-- [Подключение Telegram](#telegram)
-- [Обновление установленной копии](#update)
+[macOS](#install-macos) · [Windows](#install-windows) · [Linux](#install-linux) · [Первая задача](#first-task) · [Telegram](#telegram) · [Обновление](#update)
 
 ## Требования
 
-Установите один из поддерживаемых CLI на том компьютере, где будет работать хаб.
-Настройте доступ к модели и проверьте, что выбранный CLI отвечает в терминале.
-Для локальной задачи достаточно любого одного агента из таблицы.
+Установите один CLI на том же компьютере, настройте доступ к модели и проверьте, что агент отвечает в терминале.
 
 | Агент | Минимальная версия и проверка | Вход и настройка |
 |---|---|---|
@@ -25,7 +15,7 @@
 | [Qwen Code](https://github.com/QwenLM/qwen-code) | 0.25.0, `qwen --version` | Настройте провайдера в `qwen` через `/auth` либо укажите OpenAI-совместимый адрес и ключ в хабе |
 | [Hermes](https://github.com/NousResearch/hermes-agent) | 0.21.5, `hermes acp --version` и `hermes acp --check` | Настройте провайдера через `hermes setup` |
 | [OpenCode](https://opencode.ai) | 1.19.5, `opencode acp --version` | Настройте провайдера через `opencode auth login` |
-| [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) | 1.6.0, `pi --version` | Подписку Codex входит `pi auth login openai-codex`; ключ Token Plan — в `~/.pi/agent/auth.json`. Хаб эти файлы не читает |
+| [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) | 1.6.0, `pi --version` | Для подписки Codex выполните `pi auth login openai-codex`. Для Token Plan укажите ключ в `~/.pi/agent/auth.json` |
 
 Хаб ищет CLI в `PATH`. Если в терминале команда работает, а хаб не находит
 её, укажите абсолютный путь в **Настройки → Агенты → нужный агент**.
@@ -35,110 +25,69 @@
 
 ## Установка
 
-Скачайте сборку для своей системы и соседний файл с таким же именем и окончанием
-`.sha256`. Команды проверки ниже выполняются в папке загрузки. При несовпадении суммы
-скачайте оба файла заново. [Сборки на GitHub Releases](https://github.com/aprazdnikov/agent-hub-rs/releases/latest)
+<a id="install-macos"></a>
+
+### macOS, Apple Silicon и Intel
+
+Выполните в Терминале. [Скрипт](../../scripts/install-macos.sh) определит архитектуру, проверит SHA-256 и установит приложение в `~/Applications` без прав администратора.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/main/scripts/install-macos.sh | bash
+open "$HOME/Applications/agent-hub.app"
+```
+
+У сборки нет подписи Developer ID и нотарификации. Если хотите прочитать скрипт перед запуском или выбрать версию, скачайте его отдельно и передайте тег.
+
+```bash
+curl -fsSLo install-macos.sh https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/main/scripts/install-macos.sh
+less install-macos.sh
+bash install-macos.sh v1.6.0
+```
+
+Переменная `APPS_DIR` меняет каталог установки. Для ручной установки выберите в [релизах](https://github.com/aprazdnikov/agent-hub-rs/releases/latest) архив `.app.zip` для `aarch64` (серия M) или `x86_64` (Intel) и файл `.sha256`. Проверьте сумму через `shasum -a 256 -c ИМЯ_АРХИВА.sha256`. Распакуйте и перенесите `agent-hub.app` целиком в `~/Applications`.
 
 <a id="install-windows"></a>
 
 ### Windows 10 и 11, x64
 
-1. Скачайте **`agent-hub-x86_64-pc-windows-msvc-setup.exe`** и его `.sha256`.
-   Сравните хеши в PowerShell. Совпадение даёт `True`.
+1. Скачайте [установщик](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe) и [контрольную сумму](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe.sha256). В папке загрузки выполните в PowerShell.
 
    ```powershell
    $file = 'agent-hub-x86_64-pc-windows-msvc-setup.exe'
    (Get-FileHash $file -Algorithm SHA256).Hash -eq ((Get-Content "$file.sha256" -Raw) -split '\s+')[0]
    ```
 
-2. Запустите установщик. Он ставит приложение для текущего пользователя в
-   `%LOCALAPPDATA%\Programs\agent-hub` без прав администратора. Если SmartScreen
-   запрашивает подтверждение для проверенной загрузки, откройте **Подробнее → Выполнить в любом случае**.
-3. Откройте **agent-hub** из меню «Пуск».
+2. Если получили `True`, запустите установщик. Он ставит приложение в `%LOCALAPPDATA%\Programs\agent-hub` без прав администратора.
+3. Откройте **Agent Hub** из меню «Пуск».
 
-Для переносной копии скачайте `agent-hub-x86_64-pc-windows-msvc.zip`, сверьте
-его собственную сумму, распакуйте в папку пользователя и запустите `agent-hub.exe`.
-
-<a id="install-macos"></a>
-
-### macOS, Apple Silicon и Intel
-
-Скрипт проекта сам выберет сборку для архитектуры компьютера, проверит SHA-256
-и установит приложение в `~/Applications`. Выполните в терминале:
-
-```bash
-curl -fsSLo install-macos.sh https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/main/scripts/install-macos.sh
-bash install-macos.sh
-open "$HOME/Applications/agent-hub.app"
-```
-
-Для конкретной версии передайте тег, например `bash install-macos.sh v1.1.0`.
-Переменная `APPS_DIR` задаёт другую папку установки, в которую у вас есть право записи.
-[Исходный текст скрипта](../../scripts/install-macos.sh)
-
-При установке через Finder выберите архив по процессору:
-
-| Процессор | Архив |
-|---|---|
-| Apple Silicon (серия M) | `agent-hub-aarch64-apple-darwin.app.zip` |
-| Intel | `agent-hub-x86_64-apple-darwin.app.zip` |
-
-Для проверки выполните `shasum -a 256 -c agent-hub-aarch64-apple-darwin.app.zip.sha256`
-или подставьте имя файла для Intel. Распакуйте ZIP в пустую папку и перенесите
-`agent-hub.app` целиком в `~/Applications` либо `/Applications`.
-
-У сборки нет подписи Developer ID и нотарификации. Если Gatekeeper помечает
-проверенный архив из браузера как «повреждённый», можно воспользоваться скриптом
-выше. Для уже установленной в личной папке копии команда ниже снимает пометку
-карантина только с этого приложения.
-
-```bash
-xattr -dr com.apple.quarantine "$HOME/Applications/agent-hub.app"
-```
-
-Архивы `.tar.gz` и отдельные бинарники для обеих архитектур также подходят для
-запуска из терминала.
+Для переносной копии скачайте из [релизов](https://github.com/aprazdnikov/agent-hub-rs/releases/latest) архив `agent-hub-x86_64-pc-windows-msvc.zip`, сверьте его сумму, распакуйте в папку пользователя и запустите `agent-hub.exe`.
 
 <a id="install-linux"></a>
 
 ### Linux x64
 
-Для Debian и Ubuntu скачайте **`agent-hub-x86_64-unknown-linux-gnu.deb`** и
-его `.sha256`. Установите локальный пакет вместе с зависимостями:
+Для Ubuntu и Debian скачайте [пакет .deb](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.deb) и [контрольную сумму](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.deb.sha256). В терминале из папки загрузки выполните проверку и установку.
 
 ```bash
-sha256sum -c agent-hub-x86_64-unknown-linux-gnu.deb.sha256
-sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb
+sha256sum -c agent-hub-x86_64-unknown-linux-gnu.deb.sha256 &&
+  sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb
 ```
 
-Откройте **Agent Hub** из меню приложений или выполните `agent-hub` в терминале.
-Пакет устанавливает программу в `/usr/bin/agent-hub`.
+Откройте **Agent Hub** из меню приложений или выполните `agent-hub`. В GNOME для значка в [трее](settings.md#окно-и-трей) может понадобиться расширение AppIndicator.
 
-Для переносной установки скачайте `agent-hub-x86_64-unknown-linux-gnu.tar.gz` и
-его `.sha256`. Сборка рассчитана на Linux GNU x86-64 с графическим рабочим столом
-и собирается на Ubuntu 22.04. Распакуйте в отдельную папку пользователя:
+Для переносной копии на GNU/Linux x64 скачайте [архив](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.tar.gz) и [контрольную сумму](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.tar.gz.sha256). После проверки распакуйте в отдельную папку.
 
 ```bash
-sha256sum -c agent-hub-x86_64-unknown-linux-gnu.tar.gz.sha256
-mkdir -p "$HOME/.local/opt/agent-hub"
-tar -xzf agent-hub-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/opt/agent-hub"
-"$HOME/.local/opt/agent-hub/agent-hub"
+sha256sum -c agent-hub-x86_64-unknown-linux-gnu.tar.gz.sha256 &&
+  mkdir -p "$HOME/.local/opt/agent-hub" &&
+  tar -xzf agent-hub-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/opt/agent-hub"
 ```
-
-Значок в трее использует StatusNotifierItem. В GNOME для него может понадобиться
-расширение AppIndicator. [Поведение окна и трея](settings.md#окно-и-трей)
 
 <a id="console"></a>
 
 ## Запуск без окна
 
-Тот же хаб работает в терминале: `agent-hub --cli` открывает разговор без окна,
-значка в трее и бота Telegram — для сервера, SSH или Raspberry Pi. Настройки
-нужны те же, что и для окна, их заполняют один раз. Команда зависит от того, как
-установлен хаб: в Linux из `.deb` это `agent-hub --cli`, в macOS — бинарник
-внутри `agent-hub.app`, в Windows — WSL. Ключи `--backend` и `--dir`, команды
-разговора и сборку для Raspberry Pi описывает
-[консольный режим](console.md).
+Для работы в терминале используйте `agent-hub --cli`. [Команды для вашей системы, SSH и Raspberry Pi](console.md)
 
 <a id="first-task"></a>
 
@@ -157,39 +106,13 @@ tar -xzf agent-hub-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/opt/agent-hu
    ответ и при необходимости откройте вкладки изменений и проверок. **Принять результат**
    отмечает задачу принятой. **На доработку** открывает чат для следующего поручения.
 
-Чтобы подготовить поручение на будущее, нажмите **Сохранить черновик**.
-Позже откройте задачу в дереве проектов и нажмите **Запустить**.
-[Чат, история работы и проверка результата](tasks.md#task-chat)
+Для запуска позже нажмите **Сохранить черновик**. Черновик можно открыть в дереве проектов или [поручить команде в офисе](office.md). [Чат и проверка результата](tasks.md#task-chat)
 
 <a id="telegram"></a>
 
 ## Подключение Telegram по желанию
 
-1. Создайте бота командой `/newbot` в [@BotFather](https://t.me/BotFather).
-   Сохраните выданный токен. Меню команд хаб зарегистрирует сам при подключении.
-2. Создайте группу Telegram, включите в настройках группы **Темы** и добавьте
-   бота администратором с правом **Управление темами**. Для удаления тем из
-   приложения дополнительно понадобится право **Удаление сообщений**.
-3. В **Настройки → Рабочие каталоги → Корень** выберите папку проектов.
-   В **Агенты → Общие → Агент по умолчанию** выберите установленный CLI.
-   В **Telegram и доступ** заполните **Токен бота**, **chat_id группы** и
-   **Разрешённые user_id** (через запятую). Нажмите **Сохранить**.
-4. Когда бот подключится, создайте в группе тему. Бот ответит «🆕 Новая сессия»
-   и покажет каталог. Команда `/cwd имя-папки` в теме выберет проект внутри
-   корня. Напишите обычное сообщение, чтобы начать разговор с агентом.
-
-Если ID группы и пользователя неизвестны, введите временно `0` в оба поля
-и сохраните настройки с настоящим токеном. Напишите сообщение в группе и
-найдите `rejected update` в **Настройки → Диагностика → Журнал**. Нажмите
-**Использовать chat_id**, вернитесь в журнал и нажмите **Добавить user_id**
-у своего сообщения. Удалите временный `0` из списка пользователей и сохраните
-настройки. Кнопка **Проверить настройки** на странице **Диагностика → Состояние**
-проверяет последние сохранённые значения, в том числе доступ к группе и права бота.
-
-Оставьте компьютер и хаб включёнными. В группе бота выберите команду `/task` и нажмите название задачи. При первом подключении выберите свободную тему проекта или нажмите «Создать тему задачи». После этого название на панели ведёт в тему с текущим вопросом или результатом.
-[Продолжение задачи в Telegram](tasks.md#начать-на-компьютере-продолжить-в-telegram)
-
-Если хотите выбирать проект и поручать следующий шаг с телефона, подключите альфу Telegram Mini App. Она открывается из вашего сообщения `/task` и работает через HTTPS-адрес этого компьютера. [Настройка мини-приложения](telegram-mini-app.md#подключить-свой-телефон)
+Если хотите продолжить с телефона, [подключите бота](telegram.md#подключение-бота) и отправьте `/task` в группу. Для локальных задач Telegram не нужен.
 
 <a id="update"></a>
 
@@ -211,6 +134,9 @@ tar -xzf agent-hub-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/opt/agent-hu
 Для резервной копии перед обновлением закройте хаб и сохраните каталоги с нужными данными.
 [Пути к файлам](settings.md#настройки-и-файлы)
 
+<details>
+<summary>Переход с версий 1.4.x и возврат</summary>
+
 <a id="upgrade-150"></a>
 
 ### Обновление с 1.4.1
@@ -228,3 +154,5 @@ tar -xzf agent-hub-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/opt/agent-hu
 Чтобы оставить возможность возврата, перед первым запуском 1.4.1 полностью закройте хаб и скопируйте каталоги настроек и данных. В копию входят `settings.toml`, `topics.json`, `topics.tasks.json` и сохранённые вложения. Рабочие файлы и Git worktree находятся в самих проектах. [Пути для вашей системы](settings.md#настройки-и-файлы)
 
 При новых запусках хаб записывает в файл задач параметры исполнителя, а при повторе или доработке — связи между запусками. Версия 1.4.0 отклоняет файл с незнакомыми полями. Для возврата завершите работу в 1.4.1, сохраните отдельно актуальные данные и восстановите копию, сделанную до обновления. В истории 1.4.0 будут видны задачи и результаты на момент этой копии.
+
+</details>

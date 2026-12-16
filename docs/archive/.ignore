@@ -1,0 +1,3 @@
+# Historical material stays available locally. Use rg --no-ignore docs/archive to search it.
+*
+!README.md
