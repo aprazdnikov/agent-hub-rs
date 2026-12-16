@@ -6,9 +6,11 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duratio
 use tokio::sync::{Semaphore, oneshot, watch};
 use uuid::Uuid;
 
+const REVIEW_WAIT: Duration = Duration::from_secs(30);
+
 async fn wait(handle: &Handle, ready: impl Fn(&View) -> bool) -> Arc<View> {
     let mut changes = handle.view.clone();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(REVIEW_WAIT, async {
         loop {
             let view = changes.borrow_and_update().clone();
             assert!(view.notice.is_none(), "automation error: {:?}", view.notice);
@@ -29,13 +31,22 @@ async fn wait(handle: &Handle, ready: impl Fn(&View) -> bool) -> Arc<View> {
 
 fn agent(directory: &Path) -> Draft {
     let exe = directory.join("test-pi");
+    // A cold Python startup on macOS can outlast the real CLI version probe
+    // when several reviews start together. Keep the fixture's probe trivial.
     fs::write(
         &exe,
-        r#"#!/usr/bin/python3
-import json, sys
-if "--version" in sys.argv:
-    print("1.6.0")
-    sys.exit(0)
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo 1.6.0
+    exit 0
+fi
+exec /usr/bin/python3 -I -S "$0.py" "$@"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        exe.with_extension("py"),
+        r#"import json, sys
 material = sys.stdin.read()
 assert "fixture-model" in sys.argv
 if "WAIT_CAPACITY" in material:
@@ -656,13 +667,17 @@ impl ReviewLoad {
         );
         assert_eq!(slots.available_permits(), 1);
         let started = |index| dir.path().join(format!("WAIT_CAPACITY_{index}")).is_file();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(REVIEW_WAIT, async {
             while !(0..5).all(started) {
+                let view = handle.snapshot();
+                if let Some(job) = view.jobs.iter().find(|job| job.status == Status::Failed) {
+                    panic!("review failed before reaching the gate: {:?}", job.error);
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("five concurrent reviews did not reach the gate");
         assert!(!started(5));
         Self { dir, handle, slots }
     }

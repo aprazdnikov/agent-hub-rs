@@ -1622,13 +1622,16 @@ mod tests {
     }
 
     fn home() -> PathBuf {
-        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let dir = HOME.get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::create_dir(dir.path().join("projects")).unwrap();
-            dir
-        });
-        dir.path().to_path_buf()
+        // A supervisor owns its project bindings and memory registry. Concurrent
+        // tests must not publish or purge records in the same simulated home.
+        thread_local! {
+            static HOME: tempfile::TempDir = {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir(dir.path().join("projects")).unwrap();
+                dir
+            };
+        }
+        HOME.with(|dir| dir.path().to_path_buf())
     }
 
     fn settings(chat: &str, model: &str) -> Settings {
