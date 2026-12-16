@@ -26,6 +26,27 @@ const SCHEMA_VERSION: u32 = 2;
 const DATA_FILE: &str = "memory.json";
 const LOCK_FILE: &str = ".lock";
 
+struct MemoryLock(File);
+
+impl Drop for MemoryLock {
+    fn drop(&mut self) {
+        // Close alone can leave a Unix lock held by a concurrently forked
+        // process until exec. End the critical section in the owning process.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(directory: &filesystem::Directory) -> Result<MemoryLock, Error> {
+    let file = directory
+        .open(LOCK_FILE, filesystem::OpenMode::Create)?
+        .ok_or(Error::Corrupt("lock file was not created"))?;
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => Error::Busy,
+        TryLockError::Error(error) => Error::Io(error),
+    })?;
+    Ok(MemoryLock(file))
+}
+
 /// A project-scoped store. Clones and independent processes read the same durable state.
 #[derive(Clone)]
 pub struct Store {
@@ -250,16 +271,8 @@ impl Store {
         self.directory.persist(&bytes)
     }
 
-    fn acquire_lock(&self) -> Result<File, Error> {
-        let file = self
-            .directory
-            .open(LOCK_FILE, filesystem::OpenMode::Create)?
-            .ok_or(Error::Corrupt("lock file was not created"))?;
-        file.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => Error::Busy,
-            TryLockError::Error(error) => Error::Io(error),
-        })?;
-        Ok(file)
+    fn acquire_lock(&self) -> Result<MemoryLock, Error> {
+        lock(&self.directory)
     }
 
     fn load(&self) -> Result<Snapshot, Error> {
@@ -586,4 +599,19 @@ impl MemoryReader {
 
 fn initial_incarnation(project: &Path) -> String {
     portable::digest(project.as_os_str().as_encoded_bytes())
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_after_a_write_does_not_wait_for_an_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("memory");
+    let store = Store::open(&base, dir.path(), "test").unwrap();
+    let guard = store.acquire_lock().unwrap();
+    // A concurrent fork duplicates the open file description until exec.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(matches!(bindings::purge(&base, dir.path(), &[]), Err(Error::Busy)));
+    drop(guard);
+    bindings::purge(&base, dir.path(), &[]).unwrap();
+    drop(inherited);
 }

@@ -1,11 +1,10 @@
 //! Explicit, user-local project bindings. Repository files never grant access.
-use super::{DATA_FILE, LOCK_FILE, Store, filesystem, portable, unique_map};
+use super::{DATA_FILE, MemoryLock, Store, filesystem, lock, portable, unique_map};
 use crate::{Error, SnapshotToken};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    fs::File,
     io::Read,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -377,7 +376,7 @@ fn is_living(living: &std::collections::BTreeSet<PathBuf>, path: &Path) -> bool 
 /// persists), so waiting briefly for it beats turning the whole cascade into a user retry.
 /// The data-directory lock is never waited on: a live MCP store holds it for the duration
 /// of the session.
-fn registry_lock(directory: &filesystem::Directory) -> Result<File, Error> {
+fn registry_lock(directory: &filesystem::Directory) -> Result<MemoryLock, Error> {
     let deadline = std::time::Instant::now() + REGISTRY_WAIT;
     loop {
         match lock(directory) {
@@ -389,16 +388,6 @@ fn registry_lock(directory: &filesystem::Directory) -> Result<File, Error> {
     }
 }
 
-fn lock(directory: &filesystem::Directory) -> Result<File, Error> {
-    let file = directory
-        .open(LOCK_FILE, filesystem::OpenMode::Create)?
-        .ok_or(Error::Corrupt("project lock missing"))?;
-    file.try_lock().map_err(|error| match error {
-        fs::TryLockError::WouldBlock => Error::Busy,
-        fs::TryLockError::Error(error) => Error::Io(error),
-    })?;
-    Ok(file)
-}
 fn source_path(path: &Path, mode: BindingMode) -> Result<PathBuf, Error> {
     validate_path(path)?;
     match fs::canonicalize(path) {
