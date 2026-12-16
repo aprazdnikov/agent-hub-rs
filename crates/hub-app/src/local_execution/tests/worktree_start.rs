@@ -35,7 +35,7 @@ fn create(service: &TaskService, project: &Path) -> Task {
 #[test]
 fn office_isolates_a_saved_draft_in_its_child_repository_after_revision_check() {
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().canonicalize().unwrap();
+    let project = hub_telegram::paths::workspace_root(dir.path()).unwrap().as_path().to_owned();
     let child = project.join("api");
     std::fs::create_dir(&child).unwrap();
     dirty_git_project(&child);
@@ -570,15 +570,17 @@ async fn team_launch_uses_each_positions_model_and_effort(
     #[case] check: bool,
 ) {
     use hub_core::tasks::{ProjectRules, team::Stage, workflow::WorkflowChoice};
-    let project = tempfile::tempdir().unwrap();
-    dirty_git_project(project.path());
+    let dir = tempfile::tempdir().unwrap();
+    let root = hub_telegram::paths::workspace_root(dir.path()).unwrap();
+    let project = root.as_path();
+    dirty_git_project(project);
     let service = Arc::new(TaskService::new(Box::new(Store(TaskBook::default()))));
-    let task = create(&service, project.path());
+    let task = create(&service, project);
     if check {
         service
             .access(Access::Edit, |book, _| {
                 book.configure_rules(
-                    project.path().into(),
+                    project.into(),
                     0,
                     ProjectRules {
                         workflow: Some(WorkflowChoice::Inherit {
@@ -595,7 +597,7 @@ async fn team_launch_uses_each_positions_model_and_effort(
         Arc::new(TeamExecutor { pause_second: resume }),
         Arc::new(crate::git::LocalGitRunner),
     ));
-    let mut settings = hub_core::settings::Draft::default().execution(project.path()).unwrap();
+    let mut settings = hub_core::settings::Draft::default().execution(project).unwrap();
     let start = Request::StartTeam {
         dispatch: hub_core::tasks::team::Dispatch::Manual,
         handoff: None,
@@ -605,7 +607,7 @@ async fn team_launch_uses_each_positions_model_and_effort(
         revision: task.revision,
         rules_revision: u64::from(check),
     };
-    assert!(runtime.dispatch(project.path(), start.clone(), Arc::new(settings.clone())).is_err());
+    assert!(runtime.dispatch(project, start.clone(), Arc::new(settings.clone())).is_err());
     settings.team_alpha = true;
     for (position, model, effort) in [
         (&mut settings.teams.north.lineup.planner, "planner-test", "high"),
@@ -616,7 +618,7 @@ async fn team_launch_uses_each_positions_model_and_effort(
         position.options.model = model.into();
         position.options.effort = effort.into();
     }
-    runtime.dispatch(project.path(), start, Arc::new(settings.clone())).unwrap();
+    runtime.dispatch(project, start, Arc::new(settings.clone())).unwrap();
     let (runtime, service) = if resume {
         wait_for_input(&runtime, &task).await;
         let bytes = service.read().unwrap().encode().unwrap();
@@ -649,7 +651,7 @@ async fn team_launch_uses_each_positions_model_and_effort(
             Arc::new(crate::git::LocalGitRunner),
         ));
         settings.teams.north.lineup = hub_core::tasks::team::Lineup::default();
-        runtime.dispatch(project.path(), request, Arc::new(settings)).unwrap();
+        runtime.dispatch(project, request, Arc::new(settings)).unwrap();
         (runtime, service)
     } else {
         (runtime, service)
@@ -676,23 +678,25 @@ async fn five_solo_tasks_and_three_teams_can_work_together_while_the_sixth_task_
         queue::TASK_LIMIT,
         team::{Dispatch, Group},
     };
-    let project = tempfile::tempdir().unwrap();
-    dirty_git_project(project.path());
+    let dir = tempfile::tempdir().unwrap();
+    let root = hub_telegram::paths::workspace_root(dir.path()).unwrap();
+    let project = root.as_path();
+    dirty_git_project(project);
     let service = Arc::new(TaskService::new(Box::new(Store(TaskBook::default()))));
-    let tasks: Vec<_> = (0..6).map(|_| create(&service, project.path())).collect();
-    let office: Vec<_> = (0..3).map(|_| create(&service, project.path())).collect();
+    let tasks: Vec<_> = (0..6).map(|_| create(&service, project)).collect();
+    let office: Vec<_> = (0..3).map(|_| create(&service, project)).collect();
     let runtime = SharedRuntime::new(Runtime::new(
         service.clone(),
         Arc::new(Fake),
         Arc::new(crate::git::LocalGitRunner),
     ));
-    let mut settings = hub_core::settings::Draft::default().execution(project.path()).unwrap();
+    let mut settings = hub_core::settings::Draft::default().execution(project).unwrap();
     settings.team_alpha = true;
     let settings = Arc::new(settings);
     let launch = |task: &Task, group| {
         runtime
             .dispatch(
-                project.path(),
+                project,
                 Request::StartTeam {
                     dispatch: Dispatch::Manual,
                     handoff: None,
@@ -710,29 +714,26 @@ async fn five_solo_tasks_and_three_teams_can_work_together_while_the_sixth_task_
     wait_for_input(&runtime, &office[0]).await;
     let mut solo = Vec::new();
     for task in &tasks[..5] {
-        assert!(runtime.capacity(project.path(), task.id, true));
+        assert!(runtime.capacity(project, task.id, true));
         start(&runtime, task);
         solo.push(wait_for_input(&runtime, task).await);
     }
     let sixth = &tasks[5];
-    assert!(!runtime.capacity(project.path(), sixth.id, true));
+    assert!(!runtime.capacity(project, sixth.id, true));
     let request = Request::StartChecked {
         id: sixth.id,
         revision: sixth.revision,
         next: None,
         rules_revision: 0,
     };
-    assert_eq!(
-        runtime.dispatch(project.path(), request, settings.clone()).unwrap_err(),
-        TASK_LIMIT
-    );
+    assert_eq!(runtime.dispatch(project, request, settings.clone()).unwrap_err(), TASK_LIMIT);
     service
         .access(Access::Edit, |book, _| book.enqueue(sixth.id, sixth.revision, None, true, None))
         .unwrap();
     let queued = service.pending(false).unwrap();
     let request = Request::RunQueued { id: sixth.id, revision: queued.revision };
     assert_eq!(
-        runtime.dispatch(project.path(), request.clone(), settings.clone()).unwrap_err(),
+        runtime.dispatch(project, request.clone(), settings.clone()).unwrap_err(),
         TASK_LIMIT
     );
     assert_eq!(service.pending(false).unwrap().id, sixth.id);
@@ -743,13 +744,13 @@ async fn five_solo_tasks_and_three_teams_can_work_together_while_the_sixth_task_
     assert_eq!(runtime.snapshots().iter().filter(|live| live.active).count(), 8);
     runtime.stop(solo[0].token).unwrap();
     tokio::time::timeout(GIT_STAGE_TIMEOUT, async {
-        while !runtime.capacity(project.path(), sixth.id, true) {
+        while !runtime.capacity(project, sixth.id, true) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
-    runtime.dispatch(project.path(), request, settings).unwrap();
+    runtime.dispatch(project, request, settings).unwrap();
     wait_for_input(&runtime, sixth).await;
     assert!(service.pending(false).is_none());
     assert_eq!(runtime.snapshots().iter().filter(|live| live.active).count(), 8);
@@ -759,24 +760,26 @@ async fn five_solo_tasks_and_three_teams_can_work_together_while_the_sixth_task_
 #[tokio::test]
 async fn three_teams_and_an_ordinary_task_share_a_project_and_stop_independently() {
     use hub_core::tasks::team::Group;
-    let project = tempfile::tempdir().unwrap();
-    dirty_git_project(project.path());
+    let dir = tempfile::tempdir().unwrap();
+    let root = hub_telegram::paths::workspace_root(dir.path()).unwrap();
+    let project = root.as_path();
+    dirty_git_project(project);
     let service = Arc::new(TaskService::new(Box::new(Store(TaskBook::default()))));
-    let first = create(&service, project.path());
-    let second = create(&service, project.path());
-    let third = create(&service, project.path());
-    let solo = create(&service, project.path());
+    let first = create(&service, project);
+    let second = create(&service, project);
+    let third = create(&service, project);
+    let solo = create(&service, project);
     let runtime = SharedRuntime::new(Runtime::new(
         service.clone(),
         Arc::new(Fake),
         Arc::new(crate::git::LocalGitRunner),
     ));
-    let mut settings = hub_core::settings::Draft::default().execution(project.path()).unwrap();
+    let mut settings = hub_core::settings::Draft::default().execution(project).unwrap();
     settings.team_alpha = true;
     settings.teams.south.lineup.planner.options.model = "south-plan".into();
     let launch = |task: &Task, group| {
         runtime.dispatch(
-            project.path(),
+            project,
             Request::StartTeam {
                 dispatch: hub_core::tasks::team::Dispatch::Manual,
                 handoff: None,
@@ -811,14 +814,14 @@ async fn three_teams_and_an_ordinary_task_share_a_project_and_stop_independently
     assert_eq!(team.lineup.as_ref().unwrap().planner.options.model, "south-plan");
     runtime.stop(a.token).unwrap();
     tokio::time::timeout(GIT_STAGE_TIMEOUT, async {
-        while runtime.snapshot_for(project.path(), first.id).is_some_and(|job| job.active) {
+        while runtime.snapshot_for(project, first.id).is_some_and(|job| job.active) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
-    assert!(runtime.snapshot_for(project.path(), second.id).unwrap().active);
-    assert!(runtime.snapshot_for(project.path(), third.id).unwrap().active);
+    assert!(runtime.snapshot_for(project, second.id).unwrap().active);
+    assert!(runtime.snapshot_for(project, third.id).unwrap().active);
     runtime.stop_teams().unwrap();
     runtime.respond(single.token, single.interaction.unwrap().id, Answer::Allow).unwrap();
     wait_for_finish(&runtime).await;
@@ -834,11 +837,11 @@ async fn three_teams_and_an_ordinary_task_share_a_project_and_stop_independently
         rules_revision: 0,
         resume: Some(0),
     };
-    assert!(runtime.dispatch(project.path(), retry.clone(), Arc::new(settings.clone())).is_err());
+    assert!(runtime.dispatch(project, retry.clone(), Arc::new(settings.clone())).is_err());
     if let Request::StartTeam { group, .. } = &mut retry {
         *group = Group::South;
     }
-    runtime.dispatch(project.path(), retry, Arc::new(settings)).unwrap();
+    runtime.dispatch(project, retry, Arc::new(settings)).unwrap();
     wait_for_input(&runtime, &second).await;
     runtime.stop_teams().unwrap();
     wait_for_finish(&runtime).await;

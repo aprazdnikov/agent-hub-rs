@@ -89,7 +89,7 @@ impl Office {
         service
             .access(Access::Edit, |book, _| {
                 book.configure_rules(
-                    project.path().to_owned(),
+                    task.project.clone(),
                     0,
                     ProjectRules {
                         workflow: Some(WorkflowChoice::Inherit {
@@ -105,7 +105,7 @@ impl Office {
             executor,
             Arc::new(crate::git::LocalGitRunner),
         ));
-        let mut settings = Draft::default().execution(project.path()).unwrap();
+        let mut settings = Draft::default().execution(&task.project).unwrap();
         settings.team_alpha = true;
         for (group, backend, name) in [
             (Group::North, BackendKind::Codex, "north"),

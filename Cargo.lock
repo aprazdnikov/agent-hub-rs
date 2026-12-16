@@ -1915,6 +1915,7 @@ version = "1.6.0"
 dependencies = [
  "anyhow",
  "directories",
+ "dunce",
  "eframe",
  "egui",
  "egui_commonmark",

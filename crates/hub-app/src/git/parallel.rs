@@ -21,7 +21,8 @@ pub(crate) struct Batch {
 }
 
 fn path(p: &Path) -> Result<&str, String> {
-    p.to_str()
+    dunce::simplified(p)
+        .to_str()
         .filter(|s| !s.contains(['\n', '\r']))
         .ok_or_else(|| "Недопустимый путь для Git.".into())
 }
@@ -49,9 +50,14 @@ async fn snapshot(
     from: &str,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
+    // Git for Windows cannot parse verbatim paths in its environment or arguments.
+    // Keep the original canonical paths for worktree registration checks.
+    let home = dunce::simplified(home);
     let index = home.join(uuid::Uuid::new_v4().simple().to_string());
     let mut tree = String::new();
-    for args in [&["read-tree", from][..], &["add", "-A", "--", "."], &["write-tree"]] {
+    for (operation, args) in
+        [("read-tree", &[from][..]), ("add", &["-A", "--", "."]), ("write-tree", &[])]
+    {
         let mut cmd = Command::from(repository_command(cwd));
         cmd.env("GIT_INDEX_FILE", &index)
             .env("GIT_OBJECT_DIRECTORY", home.join(".git/objects"))
@@ -66,10 +72,13 @@ async fn snapshot(
                 "-c",
                 "submodule.recurse=false",
             ])
+            .arg(operation)
             .args(args);
         let result = run_program(cmd, cancel.clone()).await;
         if !matches!(result.status, ProcessStatus::Completed(Some(0))) {
-            return Err("Не удалось собрать снимок файлов для параллельной работы.".into());
+            return Err(format!(
+                "Не удалось собрать снимок файлов для параллельной работы (git {operation})."
+            ));
         }
         result.stdout.trim().clone_into(&mut tree);
     }
