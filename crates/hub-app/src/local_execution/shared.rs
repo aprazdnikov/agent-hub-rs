@@ -1,22 +1,75 @@
 use super::{Answer, Control, ExecutionSettings, Live, Request, Runtime};
+use hub_core::tasks::queue::{MAX_CONCURRENT_TASKS, TASK_LIMIT};
+use hub_core::tasks::team::{Boundary, Group, Handoff};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
-/// Shared admission and routing for the two local execution slots.
+pub(super) type Lanes = Mutex<Option<Vec<Runtime>>>;
+
+/// Automatic dispatch uses exactly the lock used by starts and manual handoffs.
+/// Workers must not keep the runtimes that own them alive.
+pub(super) struct TeamAccess {
+    pub lanes: std::sync::Weak<Lanes>,
+    pub token: Uuid,
+}
+
+impl TeamAccess {
+    pub(super) fn with_availability(&self, apply: impl FnOnce(&dyn Fn(Group) -> bool)) {
+        let Some(lanes) = self.lanes.upgrade() else {
+            // A standalone Runtime can have just one job.
+            return apply(&|_| true);
+        };
+        let Ok(guard) = lanes.lock() else { return apply(&|_| false) };
+        apply(&|group| {
+            guard.as_ref().is_some_and(|lanes| !claimed(lanes, group, Some(self.token)))
+        });
+    }
+}
+
+/// Reuse idle workers and grow on demand. Admission is serialized so the
+/// workspace and team checks cover every launch, including Git preparation.
 pub struct SharedRuntime {
     start_errors: tokio::sync::watch::Receiver<Vec<super::StartError>>,
-    lanes: Mutex<Option<Vec<Runtime>>>,
-    slots: Arc<tokio::sync::Semaphore>,
+    lanes: Arc<Lanes>,
 }
 impl SharedRuntime {
+    pub(crate) fn handoff(
+        &self,
+        token: Uuid,
+        from: Group,
+        boundary: Boundary,
+        transfer: Option<Handoff>,
+        settings: &ExecutionSettings,
+    ) -> Result<(), String> {
+        self.access(|lanes| {
+            let job = lanes
+                .iter()
+                .filter_map(|lane| lane.job.as_ref())
+                .find(|job| {
+                    job.token == token && !job.task.is_finished() && !job.cancel.is_cancelled()
+                })
+                .ok_or("Запуск уже завершён.")?;
+            if let Some(request) = &transfer
+                && claimed(lanes, request.target, Some(token))
+            {
+                return Err("Эта команда уже занята другой задачей.".into());
+            }
+            let mut result = Ok(());
+            job.activity.send_modify(|activity| {
+                result = activity.schedule(from, boundary, transfer, settings);
+            });
+            result
+        })?
+    }
+
     pub(crate) fn stop_teams(&self) -> Result<(), String> {
         self.access(|lanes| {
             for lane in lanes {
                 if let Some(job) = &lane.job
-                    && job.team_launch
+                    && job.activity.borrow().team.is_some()
                     && !job.task.is_finished()
                 {
                     job.channel.close();
@@ -32,7 +85,9 @@ impl SharedRuntime {
                 .iter()
                 .filter_map(|lane| {
                     let job = lane.job.as_ref()?;
-                    Some((job.token, job.activity.borrow().clone()))
+                    let mut activity = job.activity.borrow().clone();
+                    activity.asking = job.channel.asking();
+                    Some((job.token, activity))
                 })
                 .collect()
         })
@@ -41,22 +96,15 @@ impl SharedRuntime {
 
     #[must_use]
     pub fn new(runtime: Runtime) -> Self {
-        Self::with_slots(runtime, Arc::new(tokio::sync::Semaphore::new(2)))
-    }
-    pub(crate) fn with_slots(runtime: Runtime, slots: Arc<tokio::sync::Semaphore>) -> Self {
-        let mut second =
-            Runtime::new(runtime.service.clone(), runtime.executor.clone(), runtime.git.clone());
-        second.start_errors = runtime.start_errors.clone();
         Self {
             start_errors: runtime.start_errors.subscribe(),
-            lanes: Mutex::new(Some(vec![runtime, second])),
-            slots,
+            lanes: Arc::new(Mutex::new(Some(vec![runtime]))),
         }
     }
     pub(crate) fn start_errors(&self) -> Vec<super::StartError> {
         self.start_errors.borrow().clone()
     }
-    fn access<T>(&self, operation: impl FnOnce(&mut [Runtime]) -> T) -> Result<T, String> {
+    fn access<T>(&self, operation: impl FnOnce(&mut Vec<Runtime>) -> T) -> Result<T, String> {
         let mut guard =
             self.lanes.lock().map_err(|_| "Исполнитель недоступен; перезапустите приложение")?;
         Ok(operation(guard.as_mut().ok_or("Приложение завершает работу")?))
@@ -71,6 +119,31 @@ impl SharedRuntime {
         }
     }
 }
+fn claimed(lanes: &[Runtime], group: Group, except: Option<Uuid>) -> bool {
+    lanes
+        .iter()
+        .filter(|lane| lane.busy())
+        .filter_map(|lane| lane.job.as_ref())
+        .any(|job| Some(job.token) != except && job.activity.borrow().holds(group))
+}
+
+fn require_free(lanes: &[Runtime], group: Group) -> Result<(), String> {
+    if claimed(lanes, group, None) {
+        return Err("Эта команда уже работает или ждёт передачи. Выберите свободный этаж.".into());
+    }
+    Ok(())
+}
+// Include launches still in Git preflight, before a durable run exists.
+fn task_slot_available(lanes: &[Runtime]) -> bool {
+    lanes
+        .iter()
+        .filter(|lane| lane.busy())
+        .filter_map(|lane| lane.job.as_ref())
+        .filter(|job| job.activity.borrow().uses_task_slot())
+        .count()
+        < MAX_CONCURRENT_TASKS
+}
+
 fn occupied(lanes: &[Runtime]) -> Vec<hub_telegram::execution::Workspace> {
     lanes
         .iter()
@@ -83,13 +156,8 @@ impl Control for SharedRuntime {
         self.access(|r| r.iter().any(Runtime::busy)).unwrap_or(true)
     }
     fn capacity_for(&self, workspace: &hub_telegram::execution::Workspace) -> bool {
-        self.access(|lanes| {
-            let occupied = occupied(lanes);
-            self.slots.available_permits() > 0
-                && occupied.len() < lanes.len()
-                && workspace.can_start(&occupied)
-        })
-        .unwrap_or(false)
+        self.access(|lanes| task_slot_available(lanes) && workspace.can_start(&occupied(lanes)))
+            .unwrap_or(false)
     }
     fn snapshots(&self) -> Vec<Live> {
         self.access(|r| r.iter().filter_map(Runtime::snapshot).collect()).unwrap_or_default()
@@ -112,23 +180,38 @@ impl Control for SharedRuntime {
     ) -> Result<(), String> {
         self.access(|lanes| {
             let occupied = occupied(lanes);
-            if matches!(request, Request::StartTeam { .. })
-                && lanes
-                    .iter()
-                    .any(|lane| lane.busy() && lane.job.as_ref().is_some_and(|job| job.team_launch))
+            if let Request::StartTeam { group, handoff, .. } = &request {
+                require_free(lanes, *group)?;
+                if let Some(request) = handoff {
+                    require_free(lanes, request.target)?;
+                }
+            } else if !matches!(request, Request::PrepareGitChecked { .. })
+                && !task_slot_available(lanes)
             {
-                return Err("Другая команда уже работает.".into());
+                return Err(TASK_LIMIT.into());
             }
-            let permit = self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| hub_core::tasks::queue::CAPACITY_FULL)?;
-            lanes
-                .iter_mut()
-                .find(|r| !r.busy())
-                .ok_or(hub_core::tasks::queue::CAPACITY_FULL)?
-                .dispatch_with_occupied(project, request, settings, &occupied, Some(permit))
+            if let Some(lane) = lanes.iter_mut().find(|r| !r.busy()) {
+                return lane.dispatch_with_occupied(
+                    project,
+                    request,
+                    settings,
+                    &occupied,
+                    Arc::downgrade(&self.lanes),
+                );
+            }
+            let source = lanes.first().ok_or("Исполнитель недоступен")?;
+            let mut lane =
+                Runtime::new(source.service.clone(), source.executor.clone(), source.git.clone());
+            lane.start_errors = source.start_errors.clone();
+            lane.dispatch_with_occupied(
+                project,
+                request,
+                settings,
+                &occupied,
+                Arc::downgrade(&self.lanes),
+            )?;
+            lanes.push(lane);
+            Ok(())
         })?
     }
     fn stop(&self, token: Uuid) -> Result<(), String> {

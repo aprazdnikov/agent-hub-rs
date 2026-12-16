@@ -1,5 +1,7 @@
 //! Opt in with `AGENT_HUB_LIVE_CODEX=1 cargo test -p hub-app --lib live_codex -- --ignored`.
 use super::*;
+#[cfg(unix)]
+mod parallel;
 use hub_core::{
     settings::{Approval, Draft, Sandbox},
     tasks::{

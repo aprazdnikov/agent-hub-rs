@@ -825,7 +825,7 @@ async fn inherit_roles_do_not_override_a_custom_preset_filter() {
 }
 
 #[tokio::test]
-async fn queue_runs_two_isolated_jobs_and_routes_approvals_to_the_correct_attempt() {
+async fn queue_runs_four_isolated_jobs_and_routes_approvals_to_the_correct_attempt() {
     use std::process::Command;
     let project = tempfile::tempdir().unwrap();
     let cwd = project.path();
@@ -848,8 +848,12 @@ async fn queue_runs_two_isolated_jobs_and_routes_approvals_to_the_correct_attemp
     let mut book = TaskBook::default();
     let first = book.create(cwd.into(), "qwen", "one", "Inspect").unwrap();
     let second = book.create(cwd.into(), "qwen", "two", "Inspect").unwrap();
-    book.enqueue(first, 1, None, true, None).unwrap();
-    book.enqueue(second, 1, None, true, None).unwrap();
+    let third = book.create(cwd.into(), "qwen", "three", "Inspect").unwrap();
+    let fourth = book.create(cwd.into(), "qwen", "four", "Inspect").unwrap();
+    let ids = [first, second, third, fourth];
+    for id in ids {
+        book.enqueue(id, 1, None, true, None).unwrap();
+    }
     let service = Arc::new(TaskService::new(Box::new(Store(book))));
     let runtime = SharedRuntime::new(Runtime::new(
         service.clone(),
@@ -857,7 +861,7 @@ async fn queue_runs_two_isolated_jobs_and_routes_approvals_to_the_correct_attemp
         Arc::new(crate::git::LocalGitRunner),
     ));
     let settings = Arc::new(hub_core::settings::Draft::default().execution(cwd).unwrap());
-    for id in [first, second] {
+    for id in ids {
         let next = service.pending(false).unwrap();
         assert_eq!(next.id, id);
         runtime
@@ -890,7 +894,13 @@ async fn queue_runs_two_isolated_jobs_and_routes_approvals_to_the_correct_attemp
     }
     assert_eq!(git(&["branch", "--show-current"]).trim(), "main");
     assert!(git(&["status", "--porcelain"]).is_empty());
-    assert!(!runtime.capacity(cwd, first + second, true));
+    assert_eq!(runtime.snapshots().iter().filter(|job| job.active).count(), 4);
+    assert!(runtime.capacity(cwd, fourth + 1, true));
+    assert!(!runtime.capacity(cwd, fourth, true));
+    for id in [fourth, third] {
+        let job = runtime.snapshot_for(cwd, id).unwrap();
+        runtime.respond(job.token, job.interaction.unwrap().id, Answer::Allow).unwrap();
+    }
     let one = runtime.snapshot_for(cwd, first).unwrap();
     let two = runtime.snapshot_for(cwd, second).unwrap();
     assert!(
@@ -908,6 +918,8 @@ async fn queue_runs_two_isolated_jobs_and_routes_approvals_to_the_correct_attemp
     let saved = service.read().unwrap();
     assert_eq!(saved.get(first).unwrap().runs[0].state, RunState::Completed);
     assert_eq!(saved.get(second).unwrap().runs[0].state, RunState::Failed);
+    assert_eq!(saved.get(third).unwrap().runs[0].state, RunState::Completed);
+    assert_eq!(saved.get(fourth).unwrap().runs[0].state, RunState::Completed);
     assert_ne!(
         saved.get(first).unwrap().execution_dir(),
         saved.get(second).unwrap().execution_dir()

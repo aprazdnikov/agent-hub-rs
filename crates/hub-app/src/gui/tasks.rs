@@ -133,10 +133,24 @@ fn error_message(ui: &mut egui::Ui, message: &str) {
             );
         });
 }
-#[derive(Clone, Copy)]
-enum LaunchMode {
-    Single,
-    Team,
+enum AfterCreate {
+    Draft,
+    Start { rules_revision: u64 },
+    Queue,
+}
+
+impl AfterCreate {
+    fn request(self, id: u64, revision: u64, isolated: bool) -> Option<Request> {
+        match self {
+            Self::Draft => None,
+            Self::Start { rules_revision } => {
+                Some(Request::StartChecked { id, revision, next: None, rules_revision })
+            }
+            Self::Queue => {
+                Some(Request::Queue { id, revision, next: None, isolated, origin: None })
+            }
+        }
+    }
 }
 
 enum Effect {
@@ -146,7 +160,7 @@ enum Effect {
     MessageAdded(u64, String),
     MessageEdited(u64),
     Delete(u64),
-    Create { start_with_rules: Option<(LaunchMode, u64)>, open: bool },
+    Create { after: AfterCreate, open: bool },
     StartAfterPrompt { id: u64, rules_revision: u64 },
     Review { id: u64, follow: bool },
 }
@@ -203,7 +217,8 @@ pub struct TasksView {
     new_files: Vec<crate::chat_files::Imported>,
     drafts: drafts::Drafts,
     message_editor: Option<message_queue::Editor>,
-    team_starts: std::collections::BTreeSet<(PathBuf, u64)>,
+    draft_group: Option<hub_core::tasks::team::Group>,
+    office_target: Option<(hub_core::tasks::team::Group, u64)>,
     prompt_drafts: BTreeMap<(PathBuf, u64), PromptDraft>,
     assignees: BTreeMap<u64, (u64, BackendKind)>,
     error: Option<String>,
@@ -289,7 +304,7 @@ impl TasksView {
             Request::SaveRules { .. } | Request::SaveProjectRules { .. } => Effect::SaveRules,
             Request::Delete { id, .. } => Effect::Delete(id),
             Request::Create { .. } | Request::CreateConfigured { .. } => {
-                Effect::Create { start_with_rules: None, open: true }
+                Effect::Create { after: AfterCreate::Draft, open: true }
             }
             _ => Effect::Edit,
         };
@@ -311,18 +326,6 @@ impl TasksView {
         // target and remain serialized even when the user chooses another project.
         let (reply, receiver) = oneshot::channel();
         let (key, project, backend) = scope.clone();
-        let request = match request {
-            Request::StartTeam { id, resume: None, .. } if key.is_none() => {
-                self.team_starts.insert((project.clone(), id));
-                request
-            }
-            Request::StartChecked { id, revision, rules_revision, next: None }
-                if key.is_none() && self.team_starts.contains(&(project.clone(), id)) =>
-            {
-                Request::StartTeam { id, revision, rules_revision, resume: None }
-            }
-            other => other,
-        };
         let feedback = mutation_feedback(&request);
         if let Some(key) = key {
             send(Command::Tasks { key, project, backend, request, reply });
@@ -376,7 +379,7 @@ impl TasksView {
                         _ => false,
                     }
             })
-            .map(|task| (task.id, task.revision));
+            .map(|task| (task.id, task.revision, task.isolated));
         if current {
             self.read_error = None;
             self.apply_snapshot(snapshot, &pending.effect);
@@ -388,31 +391,26 @@ impl TasksView {
             Effect::MessageEdited(id) if current && self.focused == Some(id) => {
                 self.message_editor = None;
             }
-            Effect::Create { start_with_rules, open } => {
-                let Some((id, revision)) = saved_task else {
+            Effect::Create { after, open } => {
+                let Some((id, revision, isolated)) = saved_task else {
                     self.error = Some("Сервис не вернул созданную задачу. Обновите проект.".into());
                     return;
                 };
                 if current {
                     self.reset_new_task();
                     if open {
+                        if matches!(after, AfterCreate::Draft) && pending.scope.0.is_none() {
+                            self.office_target = self.draft_group.take().map(|group| (group, id));
+                        }
                         self.navigate(&pending.scope.1, Some(id), result::Tab::Chat);
                     }
                 }
-                if let Some((mode, rules_revision)) = start_with_rules {
-                    let request = match mode {
-                        LaunchMode::Single => {
-                            Request::StartChecked { id, revision, next: None, rules_revision }
-                        }
-                        LaunchMode::Team => {
-                            Request::StartTeam { id, revision, resume: None, rules_revision }
-                        }
-                    };
+                if let Some(request) = after.request(id, revision, isolated) {
                     self.dispatch(pending.scope, request, Effect::Edit, send);
                 }
             }
             Effect::StartAfterPrompt { id, rules_revision } => {
-                let Some((_, revision)) = saved_task else {
+                let Some((_, revision, _)) = saved_task else {
                     self.error =
                         Some("Сервис не подтвердил изменение поручения. Обновите проект.".into());
                     return;
@@ -484,6 +482,7 @@ impl TasksView {
         std::mem::take(&mut self.inbox_return)
     }
     pub(in crate::gui) fn leave_review(&mut self) {
+        self.draft_group = None;
         self.notification_target = None;
         self.review_from_inbox = false;
         self.inbox_return = false;
@@ -494,6 +493,23 @@ impl TasksView {
             _ => {}
         }
     }
+    pub(super) fn take_office_target(&mut self) -> Option<(hub_core::tasks::team::Group, u64)> {
+        self.office_target.take()
+    }
+
+    pub(super) fn office_decision(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        job: &crate::local_execution::Live,
+        send: &mut impl FnMut(Command),
+    ) {
+        self.local_panel.sync(ui, snapshot);
+        if let Some(request) = &job.interaction {
+            self.local_panel.decision(ui, job, request, send);
+        }
+    }
+
     fn reset_new_task(&mut self) {
         self.title.clear();
         self.prompt.clear();
@@ -576,7 +592,11 @@ impl TasksView {
         self.local_block = self
             .workspace_cache
             .as_ref()
-            .and_then(|(_, workspace)| workspace.check_capacity(occupied).err());
+            .and_then(|(_, workspace)| workspace.check_capacity(occupied).err())
+            .or_else(|| {
+                (attention::running_tasks(snapshot) >= hub_core::tasks::queue::MAX_CONCURRENT_TASKS)
+                    .then_some(hub_core::tasks::queue::TASK_LIMIT)
+            });
     }
     pub fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, send: &mut impl FnMut(Command)) {
         self.workspace_opener.poll(ui.ctx());
@@ -939,9 +959,8 @@ impl TasksView {
     }
     fn show_blocking_tasks(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         let Some((_, workspace)) = &self.workspace_cache else { return };
-        let full = self.local_block == Some(hub_core::tasks::queue::CAPACITY_FULL);
         let target = attention::jobs(snapshot)
-            .filter(|job| job.active && (full || !workspace.can_start([&job.workspace])))
+            .filter(|job| job.active && !workspace.can_start([&job.workspace]))
             .find(|job| ui.link(format!("Открыть задачу #{}", job.id)).clicked());
         if let Some(job) = target {
             self.navigate(&job.project, Some(job.id), result::Tab::Chat);
@@ -962,6 +981,8 @@ impl TasksView {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             } else if self.git_busy {
                 ui.weak("Ожидает завершения подготовки или проверки Git в проекте.");
+            } else if self.local_block == Some(hub_core::tasks::queue::TASK_LIMIT) {
+                ui.weak("Задача запустится, когда освободится место.");
             } else if let Some(reason) = self.local_block {
                 ui.weak(reason);
                 self.show_blocking_tasks(ui, snapshot);
@@ -970,7 +991,7 @@ impl TasksView {
             } else if q.isolated {
                 ui.weak("Запуск в отдельной рабочей копии.");
             } else {
-                ui.weak("Ожидает свободного исполнителя.");
+                ui.weak("Ожидает запуска в основном каталоге.");
             }
             if ui.add(kylig_ui::Button::new("Снять с очереди")).clicked() {
                 self.request(Request::Unqueue { id: task.id, revision: task.revision }, send);
@@ -2557,9 +2578,76 @@ mod tests {
     }
 
     #[test]
-    fn new_local_task_starts_team_after_creation() {
+    fn new_task_offers_queue_at_five_solo_runs_and_ignores_office_work() {
+        use hub_core::tasks::team::{Group, Role};
         let project = container_project(&["billing"]);
         let (_, mut snapshot, mut view) = local_running_project(project.path());
+        let current = snapshot.local.clone().unwrap();
+        snapshot.local_jobs.push(current.clone());
+        for id in 2..=6 {
+            snapshot.local_jobs.push(crate::local_execution::Live {
+                id,
+                token: uuid::Uuid::new_v4(),
+                workspace: hub_telegram::execution::Workspace::for_task(project.path(), id, true),
+                ..current.clone()
+            });
+        }
+        let team_token = snapshot.local_jobs[5].token;
+        snapshot.task_activity.insert(
+            team_token,
+            crate::local_execution::Activity::working(Group::South, Role::Planner),
+        );
+        assert_eq!(attention::running_tasks(&snapshot), 5);
+        snapshot.local_jobs[4].active = false;
+        assert_eq!(attention::running_tasks(&snapshot), 4);
+        snapshot.local_jobs[4].active = true;
+        view.page = Page::New;
+        view.prompt = "Проверь отчёт".into();
+        view.new_isolated = Some(true);
+        let ctx = egui::Context::default();
+        let mut commands = Vec::new();
+        wait_for_form_text(&ctx, &mut view, &snapshot, &mut commands, "Поставить в очередь");
+        click_text(&ctx, &mut view, &snapshot, "Поставить в очередь", &mut commands);
+        let Some(Command::LocalTasks {
+            request: Request::CreateConfigured { title, prompt, isolated: Some(true), .. },
+            backend,
+            reply,
+            ..
+        }) = commands.pop()
+        else {
+            panic!("expected creation of a draft")
+        };
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project.path().into(), backend.name(), &title, &prompt).unwrap();
+        book.set_workspace(id, 1, true).unwrap();
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        view.update(&mut |c| commands.push(c));
+        assert!(
+            matches!(commands.last(), Some(Command::LocalTasks {request:Request::Queue {id: queued, isolated: true, revision:2, next:None, origin:None}, ..}) if *queued == id)
+        );
+    }
+
+    #[test]
+    fn office_enabled_keeps_normal_local_start_with_three_other_jobs() {
+        let project = container_project(&["billing"]);
+        let (_, mut snapshot, mut view) = local_running_project(project.path());
+        let current = snapshot.local.clone().unwrap();
+        snapshot.local_jobs.push(current.clone());
+        for id in 2..=3 {
+            snapshot.local_jobs.push(crate::local_execution::Live {
+                id,
+                token: uuid::Uuid::new_v4(),
+                workspace: hub_telegram::execution::Workspace::for_repository(
+                    project.path(),
+                    &project.path().join("billing"),
+                    id,
+                    true,
+                ),
+                ..current.clone()
+            });
+        }
         snapshot.saved = Some(hub_core::settings::Draft {
             team_alpha: true,
             default_backend: BackendKind::Qwen,
@@ -2578,7 +2666,9 @@ mod tests {
             &mut commands,
             "Новая ветка от текущего коммита в .agent-hub-worktrees/ID.",
         );
-        click_text(&ctx, &mut view, &snapshot, "Запустить командой", &mut commands);
+        let out = input_frame(&ctx, &mut view, &snapshot, vec![], &mut commands);
+        assert!(!labels(&out).contains(&"Запустить командой"));
+        click_text(&ctx, &mut view, &snapshot, "Начать задачу", &mut commands);
         let Some(Command::LocalTasks {
             request:
                 Request::CreateConfigured {
@@ -2593,7 +2683,7 @@ mod tests {
             ..
         }) = commands.pop()
         else {
-            panic!("team creation");
+            panic!("local creation");
         };
         assert_eq!(child, std::path::Path::new("billing"));
         let mut book = hub_core::tasks::TaskBook::default();
@@ -2603,7 +2693,7 @@ mod tests {
             .unwrap();
         view.update(&mut |c| commands.push(c));
         assert!(
-            matches!(commands.last(), Some(Command::LocalTasks {request:Request::StartTeam {id: started, revision:1, rules_revision:0, resume:None}, ..}) if *started == id)
+            matches!(commands.last(), Some(Command::LocalTasks {request:Request::StartChecked {id: started, revision:1, rules_revision:0, next:None}, ..}) if *started == id)
         );
     }
 
@@ -2848,6 +2938,7 @@ mod tests {
         view.result_view.select(result::Tab::Chat, Some(id));
         let detail = "Ветка hub/task-1 уже существует.";
         snapshot.start_errors.push(crate::local_execution::StartError {
+            group: None,
             project,
             id,
             revision: book.get(id).unwrap().revision,
@@ -2856,6 +2947,64 @@ mod tests {
         let output =
             input_frame(&egui::Context::default(), &mut view, &snapshot, vec![], &mut vec![]);
         assert!(labels(&output).iter().any(|text| text.contains(detail)));
+    }
+
+    #[test]
+    fn preflight_failure_before_the_first_run_can_reopen_its_team_without_starting_solo() {
+        let (book, id, mut snapshot, mut view) = saved_prompt_fixture();
+        let group = hub_core::tasks::team::Group::South;
+        snapshot.start_errors.push(crate::local_execution::StartError {
+            group: Some(group),
+            project: test_project(),
+            id,
+            revision: book.get(id).unwrap().revision,
+            message: "Подготовка не удалась".into(),
+        });
+        let mut commands = Vec::new();
+        click_text(
+            &egui::Context::default(),
+            &mut view,
+            &snapshot,
+            "Повторить в офисе",
+            &mut commands,
+        );
+        assert_eq!(view.take_office_target(), Some((group, id)));
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn saving_an_office_draft_returns_to_the_selected_floor_without_launching() {
+        let project = test_project();
+        let (_, mut snapshot, mut view) = local_running_project(&project);
+        snapshot.saved = Some(hub_core::settings::Draft { team_alpha: true, ..Default::default() });
+        let group = hub_core::tasks::team::Group::South;
+        view.new_office_draft(Some(group));
+        view.prompt = "Проверить API".into();
+        let mut commands = Vec::new();
+        click_text(
+            &egui::Context::default(),
+            &mut view,
+            &snapshot,
+            "Сохранить черновик",
+            &mut commands,
+        );
+        let Some(Command::LocalTasks { project, backend, reply, .. }) = commands.pop() else {
+            panic!("no draft")
+        };
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(project, backend.name(), "API", "Проверить API").unwrap();
+        reply
+            .send(Ok(TaskSnapshot { tasks: book.tasks().to_vec(), ..Default::default() }))
+            .unwrap();
+        view.update(&mut |c| commands.push(c));
+        assert_eq!(view.take_office_target(), Some((group, id)));
+        assert!(!commands.iter().any(|c| matches!(
+            c,
+            Command::LocalTasks {
+                request: Request::StartTeam { .. } | Request::StartChecked { .. },
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -5313,7 +5462,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_team_with_legacy_solo_retry_resumes_from_chat() {
+    fn failed_team_with_legacy_solo_retry_opens_its_office() {
         use hub_core::tasks::team::{Lineup, Stage, Team};
         let project = test_project();
         let (_, mut snapshot, mut view) = local_running_project(&project);
@@ -5331,6 +5480,9 @@ mod tests {
         retry.state = RunState::Interrupted;
         task.runs.push(retry);
         task.team = Some(Team {
+            auto_delegate: false,
+            parallel: false,
+            group: hub_core::tasks::team::Group::South,
             acceptance: task.prompt.clone(),
             plan: None,
             reports: Vec::new(),
@@ -5342,11 +5494,9 @@ mod tests {
         });
         let ctx = egui::Context::default();
         let mut commands = Vec::new();
-        click_text(&ctx, &mut view, &snapshot, "Повторить командой", &mut commands);
-        assert!(matches!(
-            commands.last(),
-            Some(Command::LocalTasks { request: Request::StartTeam { resume: Some(0), .. }, .. })
-        ));
+        click_text(&ctx, &mut view, &snapshot, "Продолжить в офисе", &mut commands);
+        assert_eq!(view.take_office_target(), Some((hub_core::tasks::team::Group::South, 1)));
+        assert!(commands.is_empty());
     }
 
     #[test]

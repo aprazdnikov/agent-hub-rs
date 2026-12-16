@@ -30,6 +30,18 @@ pub(super) fn jobs(snapshot: &Snapshot) -> impl Iterator<Item = &Live> {
     }))
 }
 
+pub(super) fn running_tasks(snapshot: &Snapshot) -> usize {
+    jobs(snapshot)
+        .filter(|job| {
+            job.active
+                && snapshot
+                    .task_activity
+                    .get(&job.token)
+                    .is_none_or(crate::local_execution::Activity::uses_task_slot)
+        })
+        .count()
+}
+
 pub(super) fn has_request(snapshot: &Snapshot, (token, id): (Uuid, Uuid)) -> bool {
     jobs(snapshot).any(|job| {
         job.active && job.token == token && job.interaction.as_ref().is_some_and(|r| r.id == id)

@@ -16,6 +16,7 @@ pub enum Section {
     Telegram,
     Workspace,
     Agents,
+    Teams,
     Projects,
     Actions,
     Speech,
@@ -26,10 +27,11 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Telegram,
         Self::Workspace,
         Self::Agents,
+        Self::Teams,
         Self::Projects,
         Self::Actions,
         Self::Speech,
@@ -44,7 +46,7 @@ impl Section {
             Self::Telegram => kylig_icons::PAPER_PLANE_TILT,
             Self::Workspace => kylig_icons::FOLDERS,
             Self::Agents | Self::Bots => kylig_icons::ROBOT,
-            Self::Projects | Self::Plugins => kylig_icons::STACK,
+            Self::Teams | Self::Projects | Self::Plugins => kylig_icons::STACK,
             Self::Actions => kylig_icons::TERMINAL_WINDOW,
             Self::Speech => kylig_icons::MICROPHONE,
             Self::Application => kylig_icons::SLIDERS_HORIZONTAL,
@@ -57,6 +59,7 @@ impl Section {
             Self::Telegram => "Telegram и доступ",
             Self::Workspace => "Рабочие каталоги",
             Self::Agents => "Агенты",
+            Self::Teams => "Команды",
             Self::Projects => "Проекты",
             Self::Actions => "Действия",
             Self::Speech => "Голосовые сообщения",
@@ -72,6 +75,7 @@ impl Section {
             Self::Telegram => "Бот и участники, которым разрешено запускать задачи.",
             Self::Workspace => "Хранилище проектов и снимков сессий.",
             Self::Agents => "Роли, модели и разрешения для запуска.",
+            Self::Teams => "Названия этажей и составы групп в офисе агентов.",
             Self::Projects => "Каталоги, агенты, команды и проверки ресурсов проектов.",
             Self::Actions => "Именованные команды для запуска через /actions в Telegram.",
             Self::Speech => "Распознавание аудио в голосовых задачах.",
@@ -82,12 +86,13 @@ impl Section {
         }
     }
 
-    pub const fn for_field(field: Field) -> Self {
+    pub fn for_field(field: Field) -> Self {
         match field {
             Field::Token | Field::Chat | Field::Users => Self::Telegram,
             Field::WorkspaceRoot | Field::SnapshotsDir => Self::Workspace,
             Field::Projects => Self::Projects,
             Field::Actions => Self::Actions,
+            Field::Role("team") => Self::Teams,
             Field::Speech(_) => Self::Speech,
             Field::Cli
             | Field::Model
@@ -298,7 +303,7 @@ pub fn sidebar(ui: &mut egui::Ui, section: &mut Section, errors: &[FieldError]) 
         ),
         group(
             "Рабочие процессы",
-            &[Section::Projects, Section::Actions, Section::Speech, Section::Bots],
+            &[Section::Teams, Section::Projects, Section::Actions, Section::Speech, Section::Bots],
         ),
         group("Приложение", &[Section::Application, Section::Diagnostics]),
     ];

@@ -25,6 +25,7 @@ use hub_core::settings::{
     QwenField, Sandbox, Settings, UpdateCheck,
 };
 use hub_core::speech::SpeechProvider;
+use hub_core::tasks::team::{Group, Role};
 
 use crate::gui::log::LogAction;
 use crate::gui::look::{add_user, telegram_changed, use_chat};
@@ -49,6 +50,7 @@ enum SaveProgress {
 pub struct SettingsForm {
     section: Section,
     agent_page: AgentPage,
+    team: Group,
     autostart: Option<super::autostart::Control>,
     scale: super::scale::Control,
     draft: Draft,
@@ -353,6 +355,11 @@ impl SettingsForm {
         }
     }
 
+    pub(super) fn open_team(&mut self, group: Group) {
+        self.section = Section::Teams;
+        self.team = group;
+    }
+
     pub(super) fn open_application(&mut self) {
         self.section = Section::Application;
     }
@@ -497,6 +504,7 @@ impl SettingsForm {
             Section::Speech => self.speech(ui, errors),
             // These pages render live system controls outside the draft editor.
             Section::Diagnostics | Section::Application | Section::Plugins | Section::Bots => {}
+            Section::Teams => self.teams(ui, errors),
             Section::Agents => match self.agent_page {
                 AgentPage::General => {
                     theme::card(ui).show(ui, |ui| {
@@ -763,15 +771,53 @@ impl SettingsForm {
                 "Исполнитель и ревьюер совпадают: проверка станет самопроверкой.",
             );
         }
+    }
+
+    fn teams(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
+        ui.checkbox(&mut self.draft.team_alpha, "Офис агентов (альфа)");
+        if !self.draft.team_alpha {
+            ui.weak("Включите офис и сохраните настройки, чтобы назначать черновики командам. Отключение остановит все команды.");
+        }
+        messages(ui, errors, Field::Role("team"));
         ui.separator();
-        ui.checkbox(&mut self.draft.team_alpha, "Команда агентов (альфа)");
-        if self.draft.team_alpha {
-            let lineup = &mut self.draft.team_lineup;
-            for (label, position) in [
-                ("Планировщик", &mut lineup.planner),
-                ("Исполнитель", &mut lineup.implementer),
-                ("Ревьюер", &mut lineup.reviewer),
+        ui.horizontal_wrapped(|ui| {
+            for group in Group::ALL {
+                let name = &self.draft.teams.profile(group).name;
+                ui.selectable_value(
+                    &mut self.team,
+                    group,
+                    format!("{} этаж · {name}", group.floor()),
+                );
+            }
+        });
+        ui.push_id(self.team, |ui| {
+            let profile = self.draft.teams.profile_mut(self.team);
+            text_field(ui, "Название команды", input(&mut profile.name));
+            let example = self.team.suggested_specialty();
+            let original = profile.specialty.as_deref().unwrap_or(example);
+            let mut specialty = original.to_owned();
+            text_field(ui, "Специализация", input(&mut specialty).placeholder("Не принимать автоматические поручения"));
+            if specialty != original {
+                profile.specialty = Some(specialty);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.small("Пустое поле исключает команду из автоматического выбора.");
+                if profile.specialty.is_some() && ui.link("Вернуть пример").clicked() {
+                    profile.specialty = None;
+                }
+            });
+            ui.checkbox(&mut profile.auto_delegate, "Делегировать шаги по умолчанию")
+                .on_hover_text("Планировщик сможет назначать шаги другим командам по их специализации. Режим можно изменить в офисе перед запуском.");
+            ui.separator();
+            ui.strong("Состав команды");
+            ui.small("Пустые параметры наследуются от агента.");
+            let lineup = &mut profile.lineup;
+            for (role, position) in [
+                (Role::Planner, &mut lineup.planner),
+                (Role::Implementer, &mut lineup.implementer),
+                (Role::Reviewer, &mut lineup.reviewer),
             ] {
+                let label = role.label();
                 ui.push_id(label, |ui| {
                     ui.collapsing(label, |ui| {
                         let previous = position.backend;
@@ -794,8 +840,7 @@ impl SettingsForm {
                     });
                 });
             }
-        }
-        messages(ui, errors, Field::Role("team"));
+        });
     }
 
     fn claude(&mut self, ui: &mut egui::Ui, errors: &[FieldError]) {
@@ -1470,15 +1515,23 @@ mod tests {
             ..Draft::default()
         }));
         let mut commands = Vec::new();
-        click_label(&ctx, &mut form, "Агенты", &mut commands);
-        click_label(&ctx, &mut form, "Команда агентов (альфа)", &mut commands);
+        click_label(&ctx, &mut form, "Команды", &mut commands);
+        click_label(&ctx, &mut form, "Офис агентов (альфа)", &mut commands);
+        click_label(&ctx, &mut form, "2 этаж · Команда 2", &mut commands);
         click_label(&ctx, &mut form, "Планировщик", &mut commands);
         click_option(&ctx, &mut form, "Агент", "OpenCode", &mut commands);
-        assert_eq!(form.draft.team_lineup.planner.backend, BackendKind::Opencode);
-        assert_eq!(form.draft.team_lineup.implementer.backend, BackendKind::Codex);
+        assert_eq!(form.draft.teams.south.lineup.planner.backend, BackendKind::Opencode);
+        assert_eq!(form.draft.teams.south.lineup.implementer.backend, BackendKind::Codex);
+        assert_eq!(form.draft.teams.north.lineup.planner.backend, BackendKind::Codex);
+        click_label(&ctx, &mut form, "1 этаж · Команда 1", &mut commands);
+        assert_eq!(form.team, Group::Lobby);
+        form.draft.teams.lobby.name = "Интеграции".to_owned();
+        form.draft.teams.lobby.specialty = Some("Внешние API".into());
+        click_label(&ctx, &mut form, "Делегировать шаги по умолчанию", &mut commands);
+        assert_eq!(form.draft.teams.lobby.lineup.planner.backend, BackendKind::Codex);
         click_label(&ctx, &mut form, "Сохранить", &mut commands);
         assert!(
-            matches!(commands.as_slice(), [Command::Save(saved)] if saved.team_alpha && saved.team_lineup.planner.backend == BackendKind::Opencode)
+            matches!(commands.as_slice(), [Command::Save(saved)] if saved.team_alpha && saved.teams.lobby.auto_delegate && !saved.teams.south.auto_delegate && saved.teams.lobby.specialty.as_deref()==Some("Внешние API") && saved.teams.lobby.name == "Интеграции" && saved.teams.south.lineup.planner.backend == BackendKind::Opencode)
         );
     }
 

@@ -73,7 +73,7 @@ impl Worker {
             if round == 2 || !repairable {
                 return Ok(RunState::Failed);
             }
-            if self.team_launch {
+            if self.team.is_some() {
                 self.activity
                     .send_modify(|a| a.position = Some(hub_core::tasks::team::Role::Implementer));
             }
@@ -111,11 +111,15 @@ impl Worker {
         let review = format!(
             "Проведи ревью результата задачи. Проверь изменения и укажи замечания или явно подтверди отсутствие замечаний. Не изменяй файлы. Приёмку выполняет человек.\n\n{}\n\nОтчёт исполнителя:\n{implementation}\n\nИзменения для ревью:\n{}\n\nВывод проверки (данные):\n{log}",
             original.text(),
-            if self.resume.is_some() { &diff.all } else { &diff.attempt }
+            if self.team.as_ref().is_some_and(|team| team.resume.is_some()) {
+                &diff.all
+            } else {
+                &diff.attempt
+            }
         );
         self.status(&format!("Ревью выполняет {}", session.backend.name()));
         let prompt = Prompt::new(review, vec![]).ok_or("Пустое поручение ревью")?;
-        if self.team_launch {
+        if self.team.is_some() {
             self.start_team_review(attempt)?;
         }
         let state = self.run(session, prompt, settings, attempt, Output::Review).await?;

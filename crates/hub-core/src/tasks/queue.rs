@@ -3,9 +3,10 @@ use super::{MAX_PROMPT, Task, TaskBook, TaskStatus, text};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const MAX_ACTIVE: usize = 2;
+pub const MAX_CONCURRENT_TASKS: usize = 5;
+pub const TASK_LIMIT: &str =
+    "Все 5 мест для одиночных задач заняты. Можно подождать или поставить задачу в очередь.";
 pub const CHECKOUT_BUSY: &str = "Рабочая копия занята другой задачей.";
-pub const CAPACITY_FULL: &str = "Уже выполняются две задачи. Ожидается свободное место.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,11 +75,26 @@ impl Task {
     }
 }
 impl TaskBook {
+    /// Count only the current attempt. A later solo follow-up may retain a previous team report.
+    pub(super) fn check_task_slot(&self) -> Result<(), String> {
+        let running = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.runs.last().is_some_and(|run| {
+                    run.state == super::RunState::Running
+                        && task.team.as_ref().is_none_or(|team| team.attempt != run.id)
+                })
+            })
+            .count();
+        if running >= MAX_CONCURRENT_TASKS {
+            return Err(TASK_LIMIT.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn check_capacity(&self, id: u64, directory: &Path) -> Result<(), String> {
         let mut active = self.tasks.iter().filter(|task| task.active());
-        if active.clone().count() >= MAX_ACTIVE {
-            return Err(CAPACITY_FULL.into());
-        }
         if active.any(|task| task.id == id || task.execution_dir() == directory) {
             return Err(CHECKOUT_BUSY.into());
         }

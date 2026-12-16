@@ -177,7 +177,7 @@ fn local_reports_and_automatic_publication_obey_declared_capabilities() {
 }
 
 #[cfg(unix)]
-mod end_to_end;
+pub(super) mod end_to_end;
 
 #[test]
 fn tightening_rules_revokes_pending_writes_and_allows_only_receipt_recovery() {

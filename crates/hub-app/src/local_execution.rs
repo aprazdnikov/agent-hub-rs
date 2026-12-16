@@ -2,10 +2,12 @@
 mod activity;
 mod channel;
 mod files;
+mod handoff;
 mod shared;
 mod team;
 mod workflow;
 pub use activity::Activity;
+pub(crate) use activity::Turn;
 use channel::Channel;
 pub use channel::{Answer, Interaction, Kind};
 use futures::future::BoxFuture;
@@ -31,6 +33,21 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PREPARING: &str = "Подготовка запуска…";
+
+fn begin_step(
+    book: &mut hub_core::tasks::TaskBook,
+    task: &Task,
+    action: &StepAction,
+    now: Timestamp,
+    roles: hub_core::settings::AgentRoles,
+    team: Option<&team::Assignment>,
+) -> Result<u32, String> {
+    if team.is_some() {
+        book.begin_team_step(task.id, task.revision, action, now, &roles)
+    } else {
+        book.begin_step(task.id, task.revision, action, now, &roles)
+    }
+}
 
 fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result<Prompt, String> {
     if !task.isolated {
@@ -93,6 +110,7 @@ pub use hub_telegram::execution::{Control, Live};
 /// A start request can fail before a durable run exists. Keep its reason on the draft.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartError {
+    pub group: Option<hub_core::tasks::team::Group>,
     pub id: u64,
     pub project: PathBuf,
     pub revision: u64,
@@ -100,9 +118,8 @@ pub struct StartError {
 }
 
 struct Job {
-    team_launch: bool,
     token: Uuid,
-    activity: watch::Receiver<Activity>,
+    activity: watch::Sender<Activity>,
     cancel: CancellationToken,
     channel: Arc<Channel>,
     task: tokio::task::JoinHandle<()>,
@@ -218,7 +235,7 @@ impl Runtime {
                     Action::Start(StepAction::Next(book.get(id)?.queued_step().map(str::to_owned))),
                 )
             }
-            Request::StartTeam { id, revision, rules_revision, resume } => {
+            Request::StartTeam { id, revision, rules_revision, resume, .. } => {
                 let next = if resume.is_some() {
                     Some(self.service.read()?.get(id)?.prompt.clone())
                 } else {
@@ -247,7 +264,7 @@ impl Runtime {
         request: Request,
         settings: Arc<ExecutionSettings>,
     ) -> Result<(), String> {
-        self.dispatch_with_occupied(project, request, settings, &[], None)
+        self.dispatch_with_occupied(project, request, settings, &[], std::sync::Weak::new())
     }
     fn dispatch_with_occupied(
         &mut self,
@@ -255,7 +272,7 @@ impl Runtime {
         request: Request,
         mut settings: Arc<ExecutionSettings>,
         occupied: &[hub_telegram::execution::Workspace],
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        lanes: std::sync::Weak<shared::Lanes>,
     ) -> Result<(), String> {
         if self.busy() {
             return Err(
@@ -263,14 +280,14 @@ impl Runtime {
                     .into(),
             );
         }
-        let resume = if let Request::StartTeam { resume, .. } = &request { *resume } else { None };
-        let team_launch = matches!(request, Request::StartTeam { .. });
+        let assignment = handoff::Launch::from_request(&request);
         let queued = matches!(request, Request::RunQueued { .. });
         let (id, revision, rules_revision, action) = self.resolve_request(request)?;
         let book = self.service.read()?;
         let task = book.get(id)?;
-        let team_lineup =
-            if team_launch { Some(team::prepare(task, &settings, resume)?) } else { None };
+        let mut activity = Activity::prepare_team(assignment, task, &settings)?;
+        activity.git_only = matches!(action, Action::Prepare(_));
+        let team = activity.team.clone();
         if task.project != project {
             return Err("Задача относится к другому проекту".into());
         }
@@ -302,17 +319,24 @@ impl Runtime {
                     book.prepare_git(id, revision, branch)?;
                 }
                 Action::Start(next) => {
-                    book.clone().begin_step(id, revision, next, Timestamp::now(), &roles)?;
+                    begin_step(
+                        &mut book.clone(),
+                        task,
+                        next,
+                        Timestamp::now(),
+                        roles,
+                        team.as_deref(),
+                    )?;
                 }
             }
             Ok(book.get(id)?.clone())
         })?;
-        freeze_task_settings(Arc::make_mut(&mut settings), &task, &session, team_launch)?;
+        freeze_task_settings(Arc::make_mut(&mut settings), &task, &session, team.is_some())?;
         let token = Uuid::new_v4();
         let cancel = CancellationToken::new();
         let channel = Arc::new(Channel::new(settings.timeouts.approval, cancel.clone()));
         self.retain_completed();
-        let (activity_tx, activity_rx) = watch::channel(Activity::preparing(team_lineup));
+        let (activity_tx, _) = watch::channel(activity);
         self.view.send_replace(Some(Live {
             token,
             workspace,
@@ -324,10 +348,10 @@ impl Runtime {
             interaction: None,
         }));
         let worker = Worker {
-            resume,
-            team_launch,
+            office: shared::TeamAccess { lanes, token },
+            team,
             start_errors: self.start_errors.clone(),
-            activity: activity_tx,
+            activity: activity_tx.clone(),
             service: self.service.clone(),
             executor: self.executor.clone(),
             git: self.git.clone(),
@@ -344,14 +368,12 @@ impl Runtime {
         self.start_errors.send_modify(|errors| errors.retain(|e| e.id != id));
         let job = tokio::spawn(async move {
             let _cleanup = cleanup;
-            let _permit = permit;
             let mut task = task;
             let outcome =
                 worker.execute(&mut task, session, action, settings, rules_revision, lease).await;
             worker.finish(&task, outcome, queued.then_some(revision), starting);
         });
-        self.job =
-            Some(Job { team_launch, token, activity: activity_rx, cancel, channel, task: job });
+        self.job = Some(Job { token, activity: activity_tx, cancel, channel, task: job });
         Ok(())
     }
 }
@@ -375,8 +397,8 @@ enum Action {
     Start(StepAction),
 }
 struct Worker {
-    resume: Option<usize>,
-    team_launch: bool,
+    office: shared::TeamAccess,
+    team: Option<Arc<team::Assignment>>,
     start_errors: watch::Sender<Vec<StartError>>,
     activity: watch::Sender<Activity>,
     service: Arc<TaskService>,
@@ -475,6 +497,7 @@ impl Worker {
                         errors.remove(0);
                     }
                     errors.push(StartError {
+                        group: self.team.as_ref().map(|team| team.group),
                         id: task.id,
                         project: task.project.clone(),
                         revision: task.revision,
@@ -563,7 +586,7 @@ impl Worker {
             let text = book.get(task.id)?.preview_related(&next, &book.rules(&task.project))?;
             let roles = settings.roles;
             let now = Timestamp::now();
-            let run = book.begin_step(task.id, task.revision, &next, now, &roles)?;
+            let run = begin_step(book, task, &next, now, roles, self.team.as_deref())?;
             book.record_options(
                 task.id,
                 run,
@@ -572,8 +595,8 @@ impl Worker {
             book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
-            let workflow = if self.team_launch {
-                team::begin(book, task, run, &settings, self.resume)?
+            let workflow = if let Some(team) = &self.team {
+                team.begin(book, task, run)?
             } else {
                 book.rules(&task.project)
                     .effective_workflow(&settings.roles)
@@ -711,11 +734,18 @@ impl Worker {
             self.channel.worktree_workspace.get().is_some(),
         )
         .await;
-        let state = if self.team_launch {
+        let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
-            self.run_team(session, &prompt, settings, &attempt, workflow, &baseline)
-                .await
-                .or_else(|error| self.team_failure(&attempt, &error))?
+            let outcome =
+                self.run_team(session, &prompt, settings, &attempt, workflow, &baseline).await;
+            self.activity.send_modify(|activity| {
+                activity.parallel.clear();
+                activity.boundary = None;
+                activity.transfer = None;
+                activity.specialist = None;
+                activity.busy_specialist = None;
+            });
+            outcome.or_else(|error| self.team_failure(&attempt, &error))?
         } else {
             let mut state = self
                 .run(session, prompt.clone(), settings.clone(), &attempt, Output::Implementation)
@@ -787,9 +817,21 @@ impl Worker {
         attempt: &Attempt,
         output: Output<'_>,
     ) -> Result<RunState, String> {
+        self.run_on_channel(session, prompt, settings, attempt, output, self.channel.clone()).await
+    }
+
+    async fn run_on_channel(
+        &self,
+        session: &TopicSession,
+        prompt: Prompt,
+        settings: Arc<ExecutionSettings>,
+        attempt: &Attempt,
+        output: Output<'_>,
+        channel: Arc<Channel>,
+    ) -> Result<RunState, String> {
         let (events, mut received) = mpsc::channel(64);
         let conversation = Conversation {
-            channel: self.channel.clone(),
+            channel,
             events,
             cancel: self.cancel.clone(),
             limits: Limits::new(settings.timeouts.background),

@@ -193,6 +193,11 @@ impl TaskService {
     }
 
     pub fn pause_pending(&self, pending: &Pending, error: &str) -> Result<(), String> {
+        // A concurrent client may take the last place after the queue checked availability.
+        // Admission refused before the claim, so leave this entry eligible on the next tick.
+        if error == super::queue::TASK_LIMIT {
+            return Ok(());
+        }
         self.access(Access::Internal, |book, _| {
             book.pause_queue(pending.id, pending.revision, error)
         })

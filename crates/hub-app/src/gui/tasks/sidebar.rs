@@ -776,6 +776,13 @@ impl State {
                 .id_salt("active-tasks")
                 .default_open(true)
                 .show_unindented(ui, |ui| {
+                    let running = attention::running_tasks(snapshot);
+                    if running > 0 {
+                        ui.weak(format!(
+                            "Одиночные задачи · {running}/{}",
+                            hub_core::tasks::queue::MAX_CONCURRENT_TASKS
+                        ));
+                    }
                     let available = theme::remaining_height(ui);
                     // Leave room for the filters and at least one project row in short windows.
                     let height = (available * 0.32).min(available - 145.0).clamp(34.0, 192.0);
@@ -927,6 +934,14 @@ impl TasksView {
         self.sidebar.drawer = false;
         self.sidebar.branches.entry(project.to_owned()).or_default().filter = None;
         self.select_project_task(project, id, tab);
+    }
+
+    pub(in crate::gui) fn new_office_draft(&mut self, group: Option<hub_core::tasks::team::Group>) {
+        self.leave_review();
+        self.draft_group = group;
+        self.local_mode = Some(true);
+        self.sidebar.drawer = false;
+        self.page = Page::New;
     }
 
     pub(in crate::gui) fn open_notification(

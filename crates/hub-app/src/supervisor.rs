@@ -32,6 +32,13 @@ const OUTBOX_REFRESH: Duration = Duration::from_secs(5);
 pub enum Command {
     RefreshTaskIndex,
     LocalStop(uuid::Uuid),
+    TeamHandoff {
+        token: uuid::Uuid,
+        from: hub_core::tasks::team::Group,
+        boundary: hub_core::tasks::team::Boundary,
+        transfer: Option<hub_core::tasks::team::Handoff>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     LocalAnswer {
         token: uuid::Uuid,
         id: uuid::Uuid,
@@ -164,14 +171,19 @@ impl Default for Snapshot {
 impl Snapshot {
     #[must_use]
     pub fn start_error(&self, task: &hub_core::tasks::Task) -> Option<&str> {
+        self.start_failure(&task.project, task.id, task.revision)
+            .map(|error| error.message.as_str())
+    }
+
+    pub(crate) fn start_failure(
+        &self,
+        project: &std::path::Path,
+        id: u64,
+        revision: u64,
+    ) -> Option<&crate::local_execution::StartError> {
         self.start_errors
             .iter()
-            .find(|error| {
-                error.id == task.id
-                    && error.project == task.project
-                    && error.revision == task.revision
-            })
-            .map(|error| error.message.as_str())
+            .find(|error| error.project == project && error.id == id && error.revision == revision)
     }
 }
 
@@ -272,7 +284,6 @@ pub trait Connector: Send + 'static {
 
 pub struct SupervisorSetup<C> {
     pub connector: C,
-    pub slots: Arc<tokio::sync::Semaphore>,
     pub store: Box<dyn SettingsStore>,
     pub save_guard: Option<Arc<crate::instance::InstanceLock>>,
     pub home: PathBuf,
@@ -310,7 +321,6 @@ pub struct Supervisor<C: Connector> {
     outbox_next: Instant,
     task_index_next: Instant,
     local: Result<Arc<crate::local_execution::SharedRuntime>, String>,
-    slots: Arc<tokio::sync::Semaphore>,
     state: Snapshot,
     snapshot: watch::Sender<Snapshot>,
     repaint: Repaint,
@@ -319,16 +329,13 @@ pub struct Supervisor<C: Connector> {
 fn make_execution<C: Connector>(
     connector: &C,
     service: Arc<hub_core::tasks::service::TaskService>,
-    slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<Arc<crate::local_execution::SharedRuntime>, String> {
-    let runtime = Arc::new(crate::local_execution::SharedRuntime::with_slots(
-        crate::local_execution::Runtime::new(
+    let runtime =
+        Arc::new(crate::local_execution::SharedRuntime::new(crate::local_execution::Runtime::new(
             service,
             connector.local_executor()?,
             Arc::new(crate::git::LocalGitRunner),
-        ),
-        slots,
-    ));
+        )));
     connector.attach_execution(runtime.clone())?;
     Ok(runtime)
 }
@@ -435,16 +442,8 @@ enum Event<E> {
 impl<C: Connector> Supervisor<C> {
     #[must_use]
     pub fn new(setup: SupervisorSetup<C>) -> Self {
-        let SupervisorSetup {
-            connector,
-            slots,
-            store,
-            save_guard,
-            home,
-            loaded,
-            snapshot,
-            repaint,
-        } = setup;
+        let SupervisorSetup { connector, store, save_guard, home, loaded, snapshot, repaint } =
+            setup;
         let settings_load_error = loaded.as_ref().err().map(ToString::to_string);
         let mut state = Snapshot::default();
         let settings = match loaded {
@@ -473,11 +472,10 @@ impl<C: Connector> Supervisor<C> {
         let local = connector
             .task_service()
             .ok_or_else(|| "Локальный сервис задач недоступен".to_owned())
-            .and_then(|service| make_execution(&connector, service, slots.clone()));
+            .and_then(|service| make_execution(&connector, service));
         Self {
             connector,
             local,
-            slots,
             store: Some(store),
             save_guard,
             saving: None,
@@ -767,7 +765,7 @@ impl<C: Connector> Supervisor<C> {
                 draft.task_execution(task, &snapshot.rules, &self.home)?
             };
             if self.local.is_err() {
-                self.local = make_execution(&self.connector, service.clone(), self.slots.clone());
+                self.local = make_execution(&self.connector, service.clone());
             }
             let queued = matches!(request, Request::RunQueued { .. });
             self.local.as_mut().map_err(|error| error.clone())?.dispatch(
@@ -793,9 +791,27 @@ impl<C: Connector> Supervisor<C> {
         crate::desktop_tasks::request(&service, project, backend, request, root, &self.home)
     }
 
+    fn handoff(
+        &self,
+        token: uuid::Uuid,
+        from: hub_core::tasks::team::Group,
+        boundary: hub_core::tasks::team::Boundary,
+        transfer: Option<hub_core::tasks::team::Handoff>,
+    ) -> Result<(), String> {
+        let local = self.local.as_ref().map_err(Clone::clone)?;
+        let draft = self.state.saved.as_ref().ok_or("Сначала сохраните настройки команд.")?;
+        let settings = draft.execution(&self.home).map_err(|errors| {
+            errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ")
+        })?;
+        local.handoff(token, from, boundary, transfer, &settings)
+    }
+
     async fn handle(&mut self, command: Command) {
         match command {
             Command::RefreshTaskIndex => self.refresh_task_index(),
+            Command::TeamHandoff { token, from, boundary, transfer, reply } => {
+                let _ = reply.send(self.handoff(token, from, boundary, transfer));
+            }
             Command::LocalStop(token) => {
                 let result =
                     self.local.as_ref().map_err(Clone::clone).and_then(|local| local.stop(token));
@@ -804,12 +820,8 @@ impl<C: Connector> Supervisor<C> {
                 }
             }
             Command::LocalAnswer { token, id, answer, reply } => {
-                let result = self
-                    .local
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(|local| local.respond(token, id, answer));
-                let _ = reply.send(result);
+                let local = self.local.as_ref().map_err(Clone::clone);
+                let _ = reply.send(local.and_then(|worker| worker.respond(token, id, answer)));
             }
             Command::LocalTasks { project, backend, request, reply } => {
                 self.handle_local_tasks(project, backend, request, reply);
@@ -1771,6 +1783,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_scheduler_waits_at_five_and_automatically_replaces_a_stopped_task() {
+        use hub_core::tasks::{
+            queue::TASK_LIMIT,
+            service::{Access, TaskService},
+        };
+        use hub_telegram::hub::tasks::Request;
+        let mut harness = harness(Ok(Loaded::Missing), &[], false);
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(TaskService::new(Box::new(crate::topics::FileTopics::new(
+            root.path().join("topics.json"),
+        ))));
+        let projects: Vec<_> = (0..6).map(|_| tempfile::tempdir().unwrap()).collect();
+        let ids: Vec<_> =
+            projects.iter().map(|dir| create_local_task(&service, dir.path())).collect();
+        *harness.probe.tasks.lock().unwrap() = Some(service.clone());
+        let (reply, result) = oneshot::channel();
+        harness
+            .send(Command::LocalTasks {
+                project: projects[0].path().to_owned(),
+                backend: BackendKind::Qwen,
+                request: Request::StartChecked {
+                    id: ids[0],
+                    revision: 1,
+                    next: None,
+                    rules_revision: 0,
+                },
+                reply,
+            })
+            .await;
+        result.await.unwrap().unwrap();
+        service
+            .access(Access::Internal, |book, _| {
+                for id in &ids[1..] {
+                    book.enqueue(*id, 1, None, false, None)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let running = |snapshot: &Snapshot| {
+            snapshot.local_jobs.iter().filter(|live| live.active && live.run.is_some()).count()
+        };
+        harness.until("first five jobs", |snapshot| running(snapshot) == 5).await;
+        let waiting = service.pending(false).unwrap();
+        assert_eq!(waiting.id, ids[5]);
+        service.pause_pending(&waiting, TASK_LIMIT).unwrap();
+        let token =
+            harness.snapshot.borrow().local_jobs.iter().find(|job| job.id == ids[1]).unwrap().token;
+        harness.send(Command::LocalStop(token)).await;
+        harness
+            .until("sixth job replaces stopped task", |snapshot| {
+                running(snapshot) == 5
+                    && snapshot.local_jobs.iter().any(|job| job.id == ids[5] && job.active)
+            })
+            .await;
+        assert!(service.pending(false).is_none());
+        let (done, quit) = oneshot::channel();
+        harness.send(Command::Quit(done)).await;
+        quit.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn local_execution_without_credentials_stops_on_quit_and_keeps_history() {
         use hub_core::tasks::{RunState, service::TaskService};
         use hub_telegram::hub::tasks::Request;
@@ -1956,7 +2029,6 @@ mod tests {
         let (snapshot, watched) = watch::channel(Snapshot::default());
         let (commands, inbox) = mpsc::channel(8);
         let supervisor = Supervisor::new(SupervisorSetup {
-            slots: Arc::new(tokio::sync::Semaphore::new(2)),
             connector: FakeConnector {
                 probe: Arc::clone(&probe),
                 outcomes: StdMutex::new(outcomes.iter().copied().collect()),
@@ -2005,7 +2077,6 @@ mod tests {
     ) {
         let (snapshot, watched) = watch::channel(Snapshot::default());
         let _supervisor = Supervisor::new(SupervisorSetup {
-            slots: Arc::new(tokio::sync::Semaphore::new(2)),
             connector: FakeConnector {
                 probe: Arc::new(Probe::default()),
                 outcomes: StdMutex::new(VecDeque::new()),

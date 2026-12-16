@@ -459,10 +459,11 @@ impl TaskFilter {
 }
 impl Task {
     /// Older desktop versions retried a failed team through ordinary single-agent retries.
+    #[must_use]
     pub fn resumable_team(&self) -> Option<&team::Team> {
         let team = self.team.as_ref()?;
         let start = self.runs.iter().position(|run| run.id == team.attempt)?;
-        let attempts = &self.runs[start..];
+        let attempts = self.runs.get(start..)?;
         if attempts.iter().all(|run| matches!(run.state, RunState::Failed | RunState::Interrupted))
             && attempts
                 .iter()
@@ -797,7 +798,7 @@ impl TaskBook {
                 running += usize::from(run.state == RunState::Running);
             }
         }
-        if running > queue::MAX_ACTIVE || running != directories.len() {
+        if running != directories.len() {
             return Err("Некорректное число активных операций в файле задач".into());
         }
         Ok(())
@@ -1021,6 +1022,33 @@ impl TaskBook {
         now: Timestamp,
         roles: &AgentRoles,
     ) -> Result<u32, String> {
+        self.check_task_slot()?;
+        self.start_step(id, revision, action, now, *roles)
+    }
+
+    /// The office reserves its own group before admission and records the team in this transaction.
+    pub fn begin_team_step(
+        &mut self,
+        id: u64,
+        revision: u64,
+        action: &StepAction,
+        now: Timestamp,
+        roles: &AgentRoles,
+    ) -> Result<u32, String> {
+        if !self.get(id)?.isolated {
+            return Err("Для команды нужен отдельный worktree.".into());
+        }
+        self.start_step(id, revision, action, now, *roles)
+    }
+
+    fn start_step(
+        &mut self,
+        id: u64,
+        revision: u64,
+        action: &StepAction,
+        now: Timestamp,
+        roles: AgentRoles,
+    ) -> Result<u32, String> {
         let project_rules = self.rules(&self.get(id)?.project);
         self.get(id)?.require_git_preparation(project_rules.git.as_ref())?;
         self.check_capacity(id, &self.get(id)?.execution_dir())?;
@@ -1064,7 +1092,7 @@ impl TaskBook {
             task.messages.remove(0);
         }
         task.queue = None;
-        let workflow = project_rules.effective_workflow(roles).map(std::borrow::Cow::into_owned);
+        let workflow = project_rules.effective_workflow(&roles).map(std::borrow::Cow::into_owned);
         task.runs.push(Run {
             id,
             step,
@@ -1102,13 +1130,13 @@ impl TaskBook {
             return Err("Неверная попытка команды.".into());
         }
         let task = self.active(id, run)?;
-        if task.team.as_ref().is_none_or(|saved| saved.attempt != run)
+        if task.team.as_ref().is_none_or(|saved| saved.attempt != run || saved.group != team.group)
             && let Some(lineup) = &team.lineup
             && let Some(attempt) = task.runs.last_mut()
         {
             attempt.backend = Some(lineup.implementer.backend.name().into());
             attempt.options = Some(lineup.implementer.options.clone());
-            attempt.workflow = team.workflow.clone();
+            attempt.workflow.clone_from(&team.workflow);
         }
         task.team = Some(team);
         Ok(())

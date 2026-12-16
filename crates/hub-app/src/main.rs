@@ -136,12 +136,12 @@ fn run() -> anyhow::Result<()> {
             let repaint = window_repaint(&core, creation.egui_ctx.clone(), &ui_settings, &logs);
             let (notifications, notification_clicks) =
                 hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
-            let slots = Arc::new(tokio::sync::Semaphore::new(2));
             let (automation, engine) = hub_app::automation::prepare(
                 dirs.automation(),
                 home.clone(),
                 watched.clone(),
-                slots.clone(),
+                // Only background integrations share this limit. User tasks run independently.
+                Arc::new(tokio::sync::Semaphore::new(hub_app::automation::MAX_CONCURRENT_REVIEWS)),
                 Arc::clone(&repaint),
             );
             let connector = TelegramConnector::with_notifications(
@@ -157,7 +157,6 @@ fn run() -> anyhow::Result<()> {
             }));
             let supervisor = Supervisor::new(SupervisorSetup {
                 connector,
-                slots,
                 store: Box::new(store),
                 save_guard: Some(save_guard),
                 home: home.clone(),

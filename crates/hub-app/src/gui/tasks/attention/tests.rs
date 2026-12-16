@@ -171,6 +171,7 @@ fn switching_project_and_request_restores_multiselect_and_free_text() {
             reason: None,
             files: 0,
             checks: None,
+            office: None,
         })
         .collect();
     let mut screen = Screen::new(Snapshot {
@@ -539,6 +540,7 @@ fn review_card_shows_check_and_file_chips() {
         summary: "Готово".into(),
         files: 2,
         checks: Some((2, 3)),
+        office: None,
     };
     let mut screen = Screen::new(Snapshot { task_index: Ok(vec![row]), ..Default::default() });
     assert!(screen.contains("Проверки · 2/3"));

@@ -22,6 +22,9 @@ use tokio::sync::{mpsc, watch};
 
 pub use runtime::{prepare, spawn};
 
+/// Background analyses have their own budget, independent of tasks and the office.
+pub const MAX_CONCURRENT_REVIEWS: usize = 5;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Publication {
     #[default]
@@ -160,7 +163,7 @@ pub struct PluginView {
 }
 #[derive(Clone, Default)]
 pub struct View {
-    pub(crate) progress: Option<(String, watch::Receiver<progress::Progress>)>,
+    pub(crate) progress: std::collections::BTreeMap<String, watch::Receiver<progress::Progress>>,
     pub(crate) registrations: std::collections::BTreeMap<String, String>,
     pub bots: Vec<Bot>,
     pub hook_port: u16,
@@ -241,3 +244,5 @@ pub(crate) fn test_handle(view: View) -> (Handle, mpsc::Receiver<Command>) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::end_to_end::ReviewLoad;

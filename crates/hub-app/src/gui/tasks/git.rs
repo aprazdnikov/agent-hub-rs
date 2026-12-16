@@ -332,7 +332,7 @@ impl TasksView {
                     || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
                     || self.git_busy
                     || self.mutation_pending()
-                    || self.local_block.is_some()
+                    || self.local_block == Some(hub_core::tasks::queue::CHECKOUT_BUSY)
                     || self.draft_worktree_block.is_some());
                 let branch = self.git_branches.entry(task.id).or_insert_with(|| {
                     task.git

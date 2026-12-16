@@ -6,6 +6,239 @@ use crate::{
     settings::ExecutionSettings,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+mod planning;
+pub use planning::Delegation;
+
+/// A floor is a stable team identity. Changing a display name never reassigns a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Group {
+    #[default]
+    North,
+    South,
+    Lobby,
+}
+
+/// The user selects the maximum concurrency. The plan can only narrow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    Manual,
+    Sequential,
+    Parallel,
+}
+
+impl Dispatch {
+    #[must_use]
+    pub const fn new(automatic: bool, parallel: bool) -> Self {
+        if !automatic {
+            Self::Manual
+        } else if parallel {
+            Self::Parallel
+        } else {
+            Self::Sequential
+        }
+    }
+
+    #[must_use]
+    pub fn automatic(self) -> bool {
+        self != Self::Manual
+    }
+}
+
+/// A user's explicit choice in the office. A planner cannot set dispatch policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub target: Group,
+    pub scope: Scope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Remaining,
+    /// Zero-based indices in the saved plan. Review stays with the owner.
+    Steps(BTreeSet<usize>),
+}
+
+/// The first available step advances as soon as the worker claims a turn.
+/// During planning only the first step is guaranteed to exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boundary {
+    pub next: usize,
+    pub total: Option<usize>,
+}
+
+impl Handoff {
+    pub fn validate(
+        &self,
+        owner: Group,
+        boundary: Boundary,
+        automatic: bool,
+    ) -> Result<(), String> {
+        if self.target == owner && (!automatic || self.scope == Scope::Remaining) {
+            return Err("Выберите другую команду.".into());
+        }
+        let total = boundary.total.unwrap_or(1);
+        if boundary.next > total
+            || matches!(&self.scope, Scope::Steps(steps) if steps.is_empty()
+                || steps.iter().any(|i| !(boundary.next..total).contains(i)))
+        {
+            return Err("Выберите хотя бы один шаг, который ещё не начался.".into());
+        }
+        Ok(())
+    }
+}
+
+impl Group {
+    /// Top to bottom. North and South are stable IDs from the two-team release.
+    pub const ALL: [Self; 3] = [Self::North, Self::South, Self::Lobby];
+
+    #[must_use]
+    pub const fn floor(self) -> u8 {
+        match self {
+            Self::North => 3,
+            Self::South => 2,
+            Self::Lobby => 1,
+        }
+    }
+
+    fn default_profile(self) -> Profile {
+        Profile {
+            name: format!("Команда {}", self.floor()),
+            specialty: None,
+            auto_delegate: false,
+            lineup: Lineup::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn suggested_specialty(self) -> &'static str {
+        match self {
+            Self::North => "Архитектура и интеграция",
+            Self::South => "Сервер, API и базы данных",
+            Self::Lobby => "Интерфейс и доступность",
+        }
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if takes a reference"
+    )]
+    fn is_north(&self) -> bool {
+        *self == Self::North
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    /// None uses the editable starter text. An explicitly empty value opts out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialty: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_delegate: bool,
+    pub lineup: Lineup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedTeams")]
+pub struct Teams {
+    pub north: Profile,
+    pub south: Profile,
+    pub lobby: Profile,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedTeams {
+    north: Profile,
+    south: Profile,
+    lobby: Option<Profile>,
+}
+
+impl From<SavedTeams> for Teams {
+    fn from(saved: SavedTeams) -> Self {
+        // A two-team configuration may already have a team named “Команда 1”.
+        let lobby = saved.lobby.unwrap_or_else(|| {
+            let mut profile = Group::Lobby.default_profile();
+            let used = [&saved.north, &saved.south].map(|p| p.name.trim().to_lowercase());
+            let mut number = 1;
+            while used.contains(&profile.name.to_lowercase()) {
+                number += 1;
+                profile.name = format!("Команда {number}");
+            }
+            profile
+        });
+        Self { north: saved.north, south: saved.south, lobby }
+    }
+}
+
+impl Default for Teams {
+    fn default() -> Self {
+        Self {
+            north: Group::North.default_profile(),
+            south: Group::South.default_profile(),
+            lobby: Group::Lobby.default_profile(),
+        }
+    }
+}
+
+impl Teams {
+    #[must_use]
+    pub fn specialty(&self, group: Group) -> &str {
+        self.profile(group).specialty.as_deref().unwrap_or(group.suggested_specialty()).trim()
+    }
+
+    pub fn specialists(&self, owner: Group) -> impl Iterator<Item = Group> + '_ {
+        Group::ALL.into_iter().filter(move |g| *g != owner && !self.specialty(*g).is_empty())
+    }
+
+    #[must_use]
+    pub fn profile(&self, group: Group) -> &Profile {
+        match group {
+            Group::North => &self.north,
+            Group::South => &self.south,
+            Group::Lobby => &self.lobby,
+        }
+    }
+
+    pub fn profile_mut(&mut self, group: Group) -> &mut Profile {
+        match group {
+            Group::North => &mut self.north,
+            Group::South => &mut self.south,
+            Group::Lobby => &mut self.lobby,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let mut names = std::collections::BTreeSet::new();
+        for group in Group::ALL {
+            let profile = self.profile(group);
+            let name = &profile.name;
+            if name.trim().is_empty()
+                || name.chars().count() > 24
+                || name.chars().any(char::is_control)
+            {
+                return Err("Введите название команды длиной от 1 до 24 символов.".into());
+            }
+            if !names.insert(name.trim().to_lowercase()) {
+                return Err("Названия команд должны различаться.".into());
+            }
+            if profile
+                .specialty
+                .as_ref()
+                .is_some_and(|s| s.chars().count() > 200 || s.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "«{name}» · укажите специализацию одной строкой до 200 символов."
+                ));
+            }
+            profile.lineup.validate().map_err(|error| format!("{name} · {error}"))?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +266,7 @@ pub struct Lineup {
     pub reviewer: Position,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Planner,
     Implementer,
@@ -62,6 +295,15 @@ impl Default for Lineup {
 }
 
 impl Lineup {
+    #[must_use]
+    pub fn positions(&self) -> [(Role, &Position); 3] {
+        [
+            (Role::Planner, &self.planner),
+            (Role::Implementer, &self.implementer),
+            (Role::Reviewer, &self.reviewer),
+        ]
+    }
+
     pub fn resolved(&self, settings: &ExecutionSettings) -> Result<Self, String> {
         let mut lineup = self.clone();
         for position in [&mut lineup.planner, &mut lineup.implementer, &mut lineup.reviewer] {
@@ -91,6 +333,11 @@ pub struct Step {
     pub title: String,
     pub instruction: String,
     pub expected_result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<Delegation>,
+    /// One-based references to earlier steps. Legacy plans wait for all predecessors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,10 +362,20 @@ impl Plan {
         if !(1..=8).contains(&self.steps.len()) {
             return Err("План должен содержать от одного до восьми шагов.".into());
         }
-        for step in &self.steps {
+        for (index, step) in self.steps.iter().enumerate() {
+            if let Some(deps) = &step.depends_on
+                && (deps.iter().any(|d| !(1..=index).contains(d))
+                    || deps.iter().collect::<BTreeSet<_>>().len() != deps.len())
+            {
+                return Err(format!(
+                    "Шаг {} может зависеть только от разных предыдущих шагов (нумерация с 1).",
+                    index + 1
+                ));
+            }
             if !text(&step.title, 256)
                 || !text(&step.instruction, 4096)
                 || !text(&step.expected_result, 2048)
+                || step.delegate.as_ref().is_some_and(|d| d.reason.len() > 1024)
             {
                 return Err("Проверьте название, поручение и ожидаемый результат шага.".into());
             }
@@ -140,13 +397,32 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepReport {
+    /// A parallel batch can finish steps 1 and 3 before step 2.
+    /// Old reports implicitly use their position in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<StepAuthor>,
     pub summary: String,
     pub diff: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StepAuthor {
+    pub group: Group,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Team {
+    #[serde(default, skip_serializing_if = "Group::is_north")]
+    pub group: Group,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_delegate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel: bool,
     /// The task prompt holds the goal.
     pub acceptance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +439,40 @@ pub struct Team {
 }
 
 impl Team {
+    pub fn indexed_reports(&self) -> impl Iterator<Item = (usize, &StepReport)> {
+        self.reports.iter().enumerate().map(|(i, r)| (r.index.unwrap_or(i), r))
+    }
+
+    #[must_use]
+    pub fn report(&self, index: usize) -> Option<&StepReport> {
+        self.indexed_reports().find_map(|(i, r)| (i == index).then_some(r))
+    }
+
+    #[must_use]
+    pub fn next_step(&self) -> usize {
+        self.indexed_reports().enumerate().take_while(|(i, (at, _))| i == at).count()
+    }
+
+    /// Older reports inherited the original owner. Freeze their authors before switching.
+    pub fn assign(&mut self, group: Group, lineup: &Lineup) {
+        if group != self.group
+            && let Some(previous) = &self.lineup
+        {
+            for report in &mut self.reports {
+                report.author.get_or_insert_with(|| StepAuthor {
+                    group: self.group,
+                    position: previous.implementer.clone(),
+                });
+            }
+        }
+        self.group = group;
+        self.lineup = Some(lineup.clone());
+        if let Some(check) = &mut self.workflow {
+            check.implementer = lineup.implementer.backend;
+            check.reviewer = lineup.reviewer.backend;
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if let Some(workflow) = &self.workflow {
             workflow.validate()?;
@@ -181,11 +491,24 @@ impl Team {
         if let Some(lineup) = &self.lineup {
             lineup.validate()?;
         }
+        for author in self.reports.iter().filter_map(|r| r.author.as_ref()) {
+            Options::parse(author.position.backend, &author.position.options)
+                .map_err(|error| format!("Исполнитель шага: {error}"))?;
+        }
         if self.attempt == 0 || !text(&self.acceptance, MAX_PROMPT) {
             return Err("Некорректная попытка команды или критерий готовности.".into());
         }
         if let Some(plan) = &self.plan {
             plan.validate()?;
+            let mut last = None;
+            for (index, _) in self.indexed_reports() {
+                if last.is_some_and(|prev| prev >= index)
+                    || !plan.ready(index, |dep| self.report(dep).is_some())
+                {
+                    return Err("Нарушена последовательность результатов команды.".into());
+                }
+                last = Some(index);
+            }
         }
         match (&self.stage, &self.plan) {
             (Stage::Executing { index }, Some(plan)) if *index < plan.steps.len() => Ok(()),

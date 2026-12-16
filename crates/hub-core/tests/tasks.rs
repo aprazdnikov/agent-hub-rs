@@ -86,6 +86,34 @@ fn invalid_or_future_state_is_not_treated_as_empty() {
 }
 
 #[test]
+fn task_book_enforces_five_across_projects_and_reuses_a_finished_slot() {
+    let mut book = TaskBook::default();
+    let roles = AgentRoles::default();
+    let ids: Vec<_> = (0..6)
+        .map(|i| {
+            book.create(
+                std::env::temp_dir().join(format!("project-{i}")),
+                "codex",
+                "Read",
+                "Inspect",
+            )
+            .unwrap()
+        })
+        .collect();
+    for id in &ids[..5] {
+        book.begin(*id, 1, None, ts(), &roles).unwrap();
+    }
+    assert_eq!(
+        book.begin(ids[5], 1, None, ts(), &roles).unwrap_err(),
+        hub_core::tasks::queue::TASK_LIMIT
+    );
+    assert!(book.get(ids[5]).unwrap().runs.is_empty());
+    book.finish(ids[0], 1, RunState::Completed, ts()).unwrap();
+    book.begin(ids[5], 1, None, ts(), &roles).unwrap();
+    assert_eq!(book.tasks().iter().filter(|task| task.active()).count(), 5);
+}
+
+#[test]
 fn task_and_run_limits_refuse_without_truncating_or_losing_history() {
     let mut book = TaskBook::default();
     let id = book.create(std::env::temp_dir(), "qwen", "Task", "Inspect").unwrap();
@@ -599,7 +627,7 @@ fn a_workflowless_attempt_stays_byte_compatible_and_legacy_records_fall_back() {
 }
 
 #[test]
-fn ordinary_attempts_share_the_two_slots_across_independent_projects() {
+fn independent_projects_run_concurrently_and_survive_a_round_trip() {
     let mut book = TaskBook::default();
     let parent = std::env::temp_dir();
     let a = book.create(parent.join("a"), "qwen", "A", "start").unwrap();
@@ -611,7 +639,10 @@ fn ordinary_attempts_share_the_two_slots_across_independent_projects() {
     assert!(book.begin(same, 1, None, ts(), &roles).is_err());
     book.begin(b, 1, None, ts(), &roles).unwrap();
     let mut book = TaskBook::decode(&book.encode().unwrap()).unwrap();
-    assert!(book.begin(c, 1, None, ts(), &roles).is_err());
+    book.begin(c, 1, None, ts(), &roles).unwrap();
+    let mut book = TaskBook::decode(&book.encode().unwrap()).unwrap();
+    assert_eq!(book.tasks().iter().filter(|task| task.active()).count(), 3);
+    assert!(book.begin(same, 1, None, ts(), &roles).is_err());
     book.finish(a, 1, RunState::Completed, ts()).unwrap();
     book.begin(same, 1, None, ts(), &roles).unwrap();
 }

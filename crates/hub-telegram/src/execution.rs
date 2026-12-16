@@ -110,14 +110,10 @@ impl Workspace {
         &self,
         occupied: impl IntoIterator<Item = &'a Self>,
     ) -> Result<(), &'static str> {
-        let mut conflict = false;
-        for (index, other) in occupied.into_iter().enumerate() {
-            if index + 1 >= hub_core::tasks::queue::MAX_ACTIVE {
-                return Err(hub_core::tasks::queue::CAPACITY_FULL);
-            }
-            conflict |= self.conflicts(other);
+        if occupied.into_iter().any(|other| self.conflicts(other)) {
+            return Err(hub_core::tasks::queue::CHECKOUT_BUSY);
         }
-        if conflict { Err(hub_core::tasks::queue::CHECKOUT_BUSY) } else { Ok(()) }
+        Ok(())
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +184,8 @@ mod tests {
         assert!(!ancestor.can_start([&isolated]));
         assert!(!ordinary_child.can_start([&parent]));
         assert!(!isolated.can_start([&isolated]));
-        assert!(!isolated.can_start([&ordinary_child, &parent]));
+        assert!(isolated.can_start([&ordinary_child, &parent]));
+        assert!(!isolated.can_start([&ordinary_child, &parent, &isolated]));
 
         let managed = Workspace::for_collection(&collection, 9);
         let attached = managed.directory.join("server");

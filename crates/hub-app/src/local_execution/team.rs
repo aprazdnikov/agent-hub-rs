@@ -1,4 +1,5 @@
-//! Sequential team turns share the task workspace and one local execution permit.
+//! One durable attempt, with isolated working copies for concurrent steps.
+mod turns;
 use super::{Attempt, Output, Worker, workflow::Workflow};
 use hub_core::{
     domain::{Prompt, TopicSession},
@@ -6,88 +7,112 @@ use hub_core::{
     tasks::{
         RunState,
         service::Access,
-        team::{Plan, Stage, StepReport, Team},
+        team::{Boundary, Dispatch, Group, Lineup, Plan, Role, Stage, Team},
         workflow::WorkflowPreset,
     },
 };
-use std::{
-    fmt::Write as _,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
-pub(super) fn prepare(
-    task: &hub_core::tasks::Task,
-    settings: &ExecutionSettings,
-    resume: Option<usize>,
-) -> Result<hub_core::tasks::team::Lineup, String> {
-    if !settings.team_alpha || !task.isolated {
-        return Err("Для команды включите альфу, выберите новую изолированную задачу.".into());
-    }
-    if let Some(index) = resume {
-        let team = task.resumable_team().ok_or("Нет прерванного командного запуска")?;
-        if index > team.reports.len() {
-            return Err("Обновите задачу и выберите доступный шаг прерванной команды.".into());
-        }
-        if team.plan.is_none() {
-            return settings.team_lineup.resolved(settings);
-        }
-        return team.lineup.clone().ok_or_else(|| "Состав команды не сохранён".into());
-    }
-    if !task.runs.is_empty() {
-        return Err("Для нового командного запуска нужна новая задача.".into());
-    }
-    settings.team_lineup.resolved(settings)
+/// Resolved exactly once before Git preparation, shared by the office and the worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Assignment {
+    pub group: Group,
+    pub dispatch: Dispatch,
+    pub lineup: Lineup,
+    pub(super) resume: Option<usize>,
 }
 
-pub(super) fn begin(
-    book: &mut hub_core::tasks::TaskBook,
-    task: &hub_core::tasks::Task,
-    run: u32,
-    settings: &ExecutionSettings,
-    resume: Option<usize>,
-) -> Result<Option<WorkflowPreset>, String> {
-    let configured = book.rules(&task.project).workflow;
-    let preset_for = |lineup: &hub_core::tasks::team::Lineup| {
-        configured.as_ref().map(|check| WorkflowPreset {
-            command: check.command().into(),
-            implementer: lineup.implementer.backend,
-            reviewer: lineup.reviewer.backend,
-        })
-    };
-    if let Some(index) = resume {
-        let mut team = task.team.clone().ok_or("Нет сохранённого плана команды")?;
-        if team.plan.is_none() {
-            team.lineup = Some(settings.team_lineup.resolved(settings)?);
+impl Assignment {
+    pub(super) fn prepare(
+        task: &hub_core::tasks::Task,
+        settings: &ExecutionSettings,
+        group: Group,
+        resume: Option<usize>,
+        dispatch: Dispatch,
+    ) -> Result<Self, String> {
+        if !settings.team_alpha || !task.isolated {
+            return Err("Для команды включите альфу и выберите отдельный worktree.".into());
         }
-        team.attempt = run;
-        team.reports.truncate(index);
-        team.stage = match &team.plan {
-            None => Stage::Planning,
-            Some(plan) if index == plan.steps.len() => Stage::Checking,
-            Some(_) => Stage::Executing { index },
+        let profile = settings.teams.profile(group);
+        let lineup = if let Some(index) = resume {
+            let team = task.resumable_team().ok_or("Нет прерванного командного запуска")?;
+            if team.group != group || index > team.next_step() {
+                return Err("Обновите задачу и выберите её команду и доступный шаг.".into());
+            }
+            if team.plan.is_some() {
+                team.lineup.clone().ok_or("Состав команды не сохранён")?
+            } else {
+                profile.lineup.resolved(settings)?
+            }
+        } else {
+            if !task.runs.is_empty() {
+                return Err("Для нового командного запуска нужен черновик без запусков.".into());
+            }
+            profile.lineup.resolved(settings)?
         };
-        team.workflow = preset_for(team.lineup.as_ref().ok_or("Нет состава команды")?);
-        let preset = team.workflow.clone();
-        book.record_team(task.id, run, team)?;
-        return Ok(preset);
+        Ok(Self {
+            group,
+            dispatch: Dispatch::new(
+                dispatch.automatic() && settings.teams.specialists(group).next().is_some(),
+                dispatch == Dispatch::Parallel && !task.agent_worktrees,
+            ),
+            lineup,
+            resume,
+        })
     }
-    let lineup = settings.team_lineup.resolved(settings)?;
-    let preset = preset_for(&lineup);
-    book.record_team(
-        task.id,
-        run,
-        Team {
-            acceptance: task.prompt.clone(),
-            plan: None,
-            reports: Vec::new(),
-            base_commit: None,
-            stage: Stage::Planning,
-            attempt: run,
-            workflow: preset.clone(),
-            lineup: Some(lineup),
-        },
-    )?;
-    Ok(preset)
+
+    pub(super) fn begin(
+        &self,
+        book: &mut hub_core::tasks::TaskBook,
+        task: &hub_core::tasks::Task,
+        run: u32,
+    ) -> Result<Option<WorkflowPreset>, String> {
+        let workflow = book.rules(&task.project).workflow.map(|check| WorkflowPreset {
+            command: check.command().into(),
+            implementer: self.lineup.implementer.backend,
+            reviewer: self.lineup.reviewer.backend,
+        });
+        let mut team = if let Some(index) = self.resume {
+            let mut team = task.team.clone().ok_or("Нет сохранённого плана команды")?;
+            team.attempt = run;
+            if index < team.next_step() {
+                team.reports.truncate(index);
+            }
+            team.stage = match &team.plan {
+                None => Stage::Planning,
+                Some(plan) if index == plan.steps.len() => Stage::Checking,
+                Some(_) => Stage::Executing { index },
+            };
+            team
+        } else {
+            Team {
+                group: self.group,
+                auto_delegate: self.dispatch.automatic(),
+                parallel: self.dispatch == Dispatch::Parallel,
+                acceptance: task.prompt.clone(),
+                plan: None,
+                reports: Vec::new(),
+                base_commit: None,
+                stage: Stage::Planning,
+                attempt: run,
+                workflow: None,
+                lineup: None,
+            }
+        };
+        team.auto_delegate = self.dispatch.automatic();
+        team.parallel = self.dispatch == Dispatch::Parallel;
+        team.workflow.clone_from(&workflow);
+        team.assign(self.group, &self.lineup);
+        book.record_team(task.id, run, team)?;
+        Ok(workflow)
+    }
+}
+
+struct TeamReview<'a> {
+    session: &'a TopicSession,
+    original: &'a Prompt,
+    baseline: &'a crate::task_diff::TaskBaseline,
+    preset: Option<&'a WorkflowPreset>,
 }
 
 impl Worker {
@@ -111,7 +136,7 @@ impl Worker {
         Ok(RunState::Failed)
     }
     pub(super) fn start_team_review(&self, attempt: &Attempt) -> Result<(), String> {
-        self.activity.send_modify(|a| a.position = Some(hub_core::tasks::team::Role::Reviewer));
+        self.activity.send_modify(|a| a.position = Some(Role::Reviewer));
         self.update_team(attempt, |team| team.stage = Stage::Reviewing)
     }
 
@@ -135,10 +160,15 @@ impl Worker {
         attempt: &Attempt,
         roles: &hub_core::tasks::team::Lineup,
     ) -> Result<Result<Plan, RunState>, String> {
-        self.activity.send_modify(|a| a.position = Some(hub_core::tasks::team::Role::Planner));
+        self.activity.send_modify(|a| {
+            a.position = Some(Role::Planner);
+            a.boundary = Some(Boundary { next: 0, total: None });
+        });
         let planner = TopicSession::fresh(roles.planner.backend, session.cwd.clone());
         self.status(&format!("Планировщик · {}", planner.backend.name()));
-        let planning = original.clone().with_prefix("Разбей задачу на 1–8 последовательных шагов. Только спланируй работу. Верни JSON без Markdown вида {\"steps\":[{\"title\":\"…\",\"instruction\":\"…\",\"expected_result\":\"…\"}]}.\n\n");
+        let owner = self.team.as_ref().ok_or("Нет команды")?;
+        let instruction = base.teams.planning_prompt(owner.group, owner.dispatch.automatic());
+        let planning = original.clone().with_prefix(&instruction);
         let answer = Mutex::new(None);
         let state = self
             .run(
@@ -152,8 +182,8 @@ impl Worker {
         if state != RunState::Completed {
             return Ok(Err(state));
         }
-        let plan =
-            Plan::parse(&answer.into_inner().map_err(|_| "Ответ недоступен")?.unwrap_or_default())?;
+        let reply = answer.into_inner().map_err(|_| "Ответ недоступен")?.unwrap_or_default();
+        let plan = base.teams.parse_plan(&reply, owner.group, owner.dispatch.automatic())?;
         self.update_team(attempt, |team| {
             team.plan = Some(plan.clone());
             team.stage = Stage::Executing { index: 0 };
@@ -180,71 +210,35 @@ impl Worker {
                 Err(state) => return Ok(state),
             }
         };
-        let implementation = Arc::new(roles.implementer.execution(&base)?);
-        self.activity.send_modify(|a| a.position = Some(hub_core::tasks::team::Role::Implementer));
-        let mut summary = String::new();
-        for (report, step) in saved.reports.iter().zip(&plan.steps) {
-            writeln!(summary, "{}: {}", step.title, report.summary).map_err(|e| e.to_string())?;
-        }
-        if !summary.is_empty() {
-            self.service.access(Access::Internal, |book, _| {
-                book.record(attempt.id, attempt.run, &summary)
-            })?;
-        }
-        let mut executor = TopicSession::fresh(roles.implementer.backend, session.cwd.clone());
-        for (index, step) in plan.steps.iter().enumerate().skip(saved.reports.len()) {
-            if self.cancel.is_cancelled() {
-                return Ok(RunState::Interrupted);
-            }
-            self.update_team(attempt, |team| team.stage = Stage::Executing { index })?;
-            self.status(&format!(
-                "{} · шаг {}/{} · {}",
-                executor.backend.name(),
-                index + 1,
-                plan.steps.len(),
-                step.title
-            ));
-            let prompt = original.clone().with_prefix(&format!("Выполни текущий шаг: {}\n{}\nОжидаемый результат: {}\nПредыдущие результаты:\n{summary}\n\nОбщая задача:\n", step.title, step.instruction, step.expected_result));
-            executor = TopicSession::fresh(roles.implementer.backend, session.cwd.clone());
-            let step_base = crate::task_diff::baseline_for_task(
-                session.cwd.as_path(),
-                self.channel.worktree_workspace.get().is_some(),
-            )
-            .await;
-            let answer = Mutex::new(None);
-            let state = self
-                .run(&executor, prompt, implementation.clone(), attempt, Output::Capture(&answer))
-                .await?;
-            if state != RunState::Completed {
-                return Ok(state);
-            }
-            let answer = answer
-                .into_inner()
-                .map_err(|_| "Ответ недоступен")?
-                .ok_or("Исполнитель завершил шаг без результата.")?;
-            let report = StepReport {
-                summary: hub_core::render::truncate(&answer, 1000),
-                diff: crate::task_diff::capture_for_task(session.cwd.as_path(), &step_base)
-                    .await
-                    .attempt,
+        let owner =
+            match self.execute_plan(session, original, &base, attempt, &plan, saved.reports).await?
+            {
+                Ok(owner) => owner,
+                Err(state) => return Ok(state),
             };
-            writeln!(summary, "{}: {}", step.title, report.summary).map_err(|e| e.to_string())?;
-            self.service.access(Access::Internal, |book, _| {
-                let mut team = book.get(attempt.id)?.team.clone().ok_or("Нет команды")?;
-                team.reports.push(report);
-                team.stage = if index + 1 == plan.steps.len() {
-                    Stage::Checking
-                } else {
-                    Stage::Executing { index: index + 1 }
-                };
-                book.record_team(attempt.id, attempt.run, team)?;
-                book.record(attempt.id, attempt.run, &summary)
-            })?;
-        }
-        let reviewer = Arc::new(roles.reviewer.execution(&base)?);
-        let state = if let Some(preset) = preset {
+        let flow = TeamReview { session, original, baseline, preset };
+        self.finish_team(flow, &base, attempt, &owner.lineup).await
+    }
+
+    async fn finish_team(
+        &self,
+        flow: TeamReview<'_>,
+        base: &ExecutionSettings,
+        attempt: &Attempt,
+        roles: &Lineup,
+    ) -> Result<RunState, String> {
+        let TeamReview { session, original, baseline, preset } = flow;
+        let reviewer = Arc::new(roles.reviewer.execution(base)?);
+        let state = if let Some(check) = preset {
+            let preset = WorkflowPreset {
+                command: check.command.clone(),
+                implementer: roles.implementer.backend,
+                reviewer: roles.reviewer.backend,
+            };
+            let implementation = Arc::new(roles.implementer.execution(base)?);
+            let executor = TopicSession::fresh(roles.implementer.backend, session.cwd.clone());
             let flow = Workflow {
-                preset,
+                preset: &preset,
                 original,
                 session: &executor,
                 baseline,

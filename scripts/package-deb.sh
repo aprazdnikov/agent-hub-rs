@@ -72,7 +72,7 @@ Priority: optional
 Depends: $depends
 Homepage: https://github.com/aprazdnikov/agent-hub-rs
 Description: desktop task manager for AI coding agents
- Run two independent tasks, switch agents and review project changes.
+ Run independent tasks, delegate steps to teams and review project changes.
  Connect a Telegram forum to continue a task from your phone.
 CONTROL
 chmod 644 "$stage/DEBIAN/control"

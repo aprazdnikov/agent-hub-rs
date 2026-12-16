@@ -4,6 +4,7 @@ use hub_core::domain::{
     Decision, Denied, FileDelivery, OutgoingFile, Question, QuestionAnswer, QuestionsOutcome,
     ToolRequest,
 };
+use hub_core::tasks::team::Group;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use uuid::Uuid;
 
 pub use hub_telegram::execution::{Answer, Interaction, Kind};
 struct Pending {
+    group: Option<Group>,
     interaction: Interaction,
     deadline: tokio::time::Instant,
     reply: oneshot::Sender<Answer>,
@@ -20,7 +22,9 @@ struct Pending {
 pub struct Channel {
     pub(super) worktree_workspace: OnceLock<PathBuf>,
     pub(super) files: OnceLock<Arc<super::files::FileTarget>>,
-    pending: Mutex<Option<Pending>>,
+    step: Option<(Group, String)>,
+    queue: Arc<tokio::sync::Mutex<()>>,
+    pending: Arc<Mutex<Option<Pending>>>,
     view: watch::Sender<Option<Interaction>>,
     cancel: CancellationToken,
     timeout: Duration,
@@ -30,12 +34,45 @@ impl Channel {
         Self {
             files: OnceLock::new(),
             worktree_workspace: OnceLock::new(),
-            pending: Mutex::new(None),
+            step: None,
+            queue: Arc::new(tokio::sync::Mutex::new(())),
+            pending: Arc::new(Mutex::new(None)),
             view: watch::Sender::new(None),
             cancel,
             timeout,
         }
     }
+    /// Each executor can deliver files only from its own working directory.
+    /// The one visible interaction is shared by the task, with one active ID.
+    pub(super) fn for_step(
+        &self,
+        cwd: hub_core::domain::AbsolutePath,
+        group: Group,
+        label: String,
+    ) -> Result<Self, String> {
+        let target = self.files.get().ok_or("Нет привязки шага")?;
+        let files = OnceLock::from(Arc::new(super::files::FileTarget {
+            service: target.service.clone(),
+            task: target.task,
+            run: target.run,
+            cwd,
+        }));
+        Ok(Self {
+            files,
+            worktree_workspace: OnceLock::new(),
+            step: Some((group, label)),
+            queue: self.queue.clone(),
+            pending: self.pending.clone(),
+            view: self.view.clone(),
+            cancel: self.cancel.clone(),
+            timeout: self.timeout,
+        })
+    }
+
+    pub(super) fn asking(&self) -> Option<Group> {
+        self.pending.lock().ok()?.as_ref()?.group
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<Option<Interaction>> {
         self.view.subscribe()
     }
@@ -74,16 +111,27 @@ impl Channel {
         current.reply.send(answer).map_err(|_| "Запрос уже завершён".into())
     }
     async fn wait(&self, kind: Kind) -> Answer {
+        // A queued request gets its full timeout once the user can see it.
+        let _turn = tokio::select! {
+            biased;
+            ()=self.cancel.cancelled()=>return Answer::Deny,
+            guard=self.queue.lock()=>guard,
+        };
         let id = Uuid::new_v4();
         let (reply, answer) = oneshot::channel();
         let deadline = tokio::time::Instant::now() + self.timeout;
         {
             let Ok(mut pending) = self.pending.lock() else { return Answer::Deny };
-            if pending.is_some() || self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() {
                 return Answer::Deny;
             }
             let interaction = Interaction { id, kind };
-            *pending = Some(Pending { interaction: interaction.clone(), deadline, reply });
+            *pending = Some(Pending {
+                group: self.step.as_ref().map(|(g, _)| *g),
+                interaction: interaction.clone(),
+                deadline,
+                reply,
+            });
             self.view.send_replace(Some(interaction));
         }
         let result = tokio::select! {
@@ -122,6 +170,10 @@ impl UserChannel for Channel {
             if tool.tool.len() > 1024 || tool.summary.len() > 16384 {
                 return Decision::Denied(Denied::new("Запрос разрешения слишком большой"));
             }
+            let mut tool = tool;
+            if let Some((_, label)) = &self.step {
+                tool.summary = format!("{label} · {}", tool.summary);
+            }
             match self.wait(Kind::Permission(tool)).await {
                 Answer::Allow => Decision::Allowed,
                 Answer::Deny | Answer::Text(_) => Decision::Denied(Denied::new(
@@ -145,7 +197,20 @@ impl UserChannel for Channel {
                     "Вопросы превышают допустимый размер",
                 ));
             }
-            match self.wait(Kind::Questions(questions.clone())).await {
+            let mut displayed = questions.clone();
+            if let Some((_, label)) = &self.step {
+                for q in &mut displayed {
+                    if let Some(named) = Question::new(
+                        format!("{label} · {}", q.text()),
+                        q.header().into(),
+                        q.options().to_vec(),
+                        q.selection(),
+                    ) {
+                        *q = named;
+                    }
+                }
+            }
+            match self.wait(Kind::Questions(displayed)).await {
                 Answer::Text(texts) => QuestionsOutcome::Answered(
                     questions
                         .iter()

@@ -135,6 +135,9 @@ pub enum Request {
         action: StepAction,
     },
     StartTeam {
+        dispatch: hub_core::tasks::team::Dispatch,
+        group: hub_core::tasks::team::Group,
+        handoff: Option<hub_core::tasks::team::Handoff>,
         resume: Option<usize>,
         id: u64,
         revision: u64,

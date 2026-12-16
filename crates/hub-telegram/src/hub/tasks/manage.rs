@@ -66,7 +66,8 @@ fn infer_repository(
             return Err("Для выбора репозиториев агентом включите отдельный worktree и снимите привязку к одному репозиторию.".into());
         }
         Request::CreateConfigured { isolated: Some(true), repository: None, .. } => true,
-        Request::Queue { id, revision, isolated: true, .. } => service.inspect(|book| {
+        Request::Queue { id, revision, isolated: true, .. }
+        | Request::SetWorkspace { id, revision, isolated: true } => service.inspect(|book| {
             task(book, project, *id).is_ok_and(|task| {
                 task.revision == *revision
                     && !task.agent_worktrees
@@ -210,9 +211,11 @@ fn apply(
             let id = book.create(project.to_owned(), backend.name(), &title, &prompt)?;
             configure_draft(book, id, isolated, repository, inferred, &options)
         }
-        Request::SetWorkspace { id, revision, isolated } => {
-            update(book, project, id, |book| book.set_workspace(id, revision, isolated))
-        }
+        Request::SetWorkspace { id, revision, isolated } => update(book, project, id, |book| {
+            book.set_workspace(id, revision, isolated)?;
+            bind_repository(book, id, book.get(id)?.revision, inferred)?;
+            Ok(())
+        }),
         Request::SetRepository { id, revision, repository } => {
             update(book, project, id, |book| book.set_repository(id, revision, repository))
         }

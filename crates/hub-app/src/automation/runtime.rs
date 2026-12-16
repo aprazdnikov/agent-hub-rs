@@ -82,10 +82,9 @@ pub(super) fn prepare_on_port(
         poll_errors: BTreeMap::new(),
         workers: JoinSet::new(),
         polling: false,
-        acting: false,
+        publishing: false,
         verified: None,
-        progress: None,
-        review_cancel: None,
+        reviews: BTreeMap::new(),
         notice: None,
     }
     .run(rx, wake_rx);
@@ -105,6 +104,11 @@ enum Outcome {
     Inspected(String, usize, Subscription, Result<(), PluginError>),
     Published { id: String, index: usize, result: Result<Receipt, PluginError> },
 }
+struct ActiveReview {
+    progress: watch::Receiver<super::progress::Progress>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
 struct Engine {
     plugin_root: PathBuf,
     listen_port: u16,
@@ -128,16 +132,16 @@ struct Engine {
     poll_errors: BTreeMap<(String, String), String>,
     workers: JoinSet<Outcome>,
     polling: bool,
-    acting: bool,
+    publishing: bool,
     verified: Option<(String, usize)>,
-    progress: Option<(String, watch::Receiver<super::progress::Progress>)>,
-    review_cancel: Option<(String, tokio_util::sync::CancellationToken)>,
+    reviews: BTreeMap<String, ActiveReview>,
     notice: Option<String>,
 }
 impl Engine {
     fn display(&self) {
         let mut view = self.book.view(self.load_error.clone().or_else(|| self.notice.clone()));
-        view.progress.clone_from(&self.progress);
+        view.progress =
+            self.reviews.iter().map(|(id, review)| (id.clone(), review.progress.clone())).collect();
         view.hook_port = self.hook_port;
         view.hooks_error.clone_from(&self.hook_error);
         view.poll_errors = self.poll_errors.values().cloned().collect();
@@ -161,6 +165,13 @@ impl Engine {
             self.update_streams(&next);
         }
         self.book = next;
+        for (id, review) in &self.reviews {
+            if !self.book.jobs.iter().any(|job| {
+                job.id == *id && job.status == Status::Running && self.book.enabled(&job.rule)
+            }) {
+                review.cancel.cancel();
+            }
+        }
         Ok(())
     }
     fn remote_decision(
@@ -316,8 +327,61 @@ impl Engine {
             Outcome::Page(scan, result)
         });
     }
+    fn start_reviews(&mut self) -> Result<(), String> {
+        let mut changed = false;
+        while self.reviews.len() < super::MAX_CONCURRENT_REVIEWS {
+            let Some(job) = self
+                .book
+                .jobs
+                .iter()
+                .find(|job| {
+                    job.status == Status::Queued
+                        && self.book.enabled(&job.rule)
+                        && !self.reviews.contains_key(&job.id)
+                })
+                .cloned()
+            else {
+                break;
+            };
+            let Ok(permit) = self.slots.clone().try_acquire_owned() else { break };
+            changed = true;
+            let input = match super::brief::Input::for_job(&self.book, &job) {
+                Ok(input) => input,
+                Err(reason) => {
+                    self.change(|book| {
+                        book.job(&job.id)?.stale(&reason);
+                        Ok(())
+                    })?;
+                    continue;
+                }
+            };
+            let draft = self.settings.borrow().saved.clone().unwrap_or_default();
+            let home = self.home.clone();
+            self.change(|b| {
+                b.job(&job.id)?.status = Status::Running;
+                Ok(())
+            })?;
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let (updates, progress) = super::progress::channel();
+            self.reviews.insert(job.id.clone(), ActiveReview { progress, cancel: cancel.clone() });
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result = tokio::select!{
+                    () = cancel.cancelled() => Err(PluginError::new(ErrorKind::Unavailable, "Ревью остановлено после изменения правила или события")),
+                    result = super::progress::track(updates,analyze(input, &job, &draft, home)) => result,
+                };
+                Outcome::Review(job.id, result)
+            });
+        }
+        if changed {
+            self.display();
+        }
+        Ok(())
+    }
     fn act(&mut self) -> Result<(), String> {
-        if self.acting {
+        self.start_reviews()?;
+        // Serialize inspection and publication so a receipt always belongs to the verified finding.
+        if self.publishing {
             return Ok(());
         }
         let Some(job) = self
@@ -325,9 +389,7 @@ impl Engine {
             .jobs
             .iter()
             .find(|j| {
-                (self.book.enabled(&j.rule)
-                    && (j.status == Status::Publishing
-                        || j.status == Status::Queued && self.slots.available_permits() > 0))
+                (self.book.enabled(&j.rule) && j.status == Status::Publishing)
                     || (j.can_lookup_receipt()
                         && j.reconcile_requested
                         && self.book.plugin(&j.rule.plugin).is_ok_and(|p| {
@@ -339,67 +401,29 @@ impl Engine {
             return Ok(());
         };
 
-        if job.status == Status::Queued {
-            let Ok(permit) = self.slots.clone().try_acquire_owned() else { return Ok(()) };
-            let input = match super::brief::Input::for_job(&self.book, &job) {
-                Ok(input) => input,
-                Err(reason) => {
-                    self.change(|book| {
-                        book.job(&job.id)?.stale(&reason);
-                        Ok(())
-                    })?;
-                    self.display();
-                    return Ok(());
-                }
-            };
-            let draft = self.settings.borrow().saved.clone().unwrap_or_default();
-            let home = self.home.clone();
-            self.change(|b| {
-                b.job(&job.id)?.status = Status::Running;
-                Ok(())
-            })?;
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let (updates, progress) = super::progress::channel();
-            self.progress = Some((job.id.clone(), progress));
-            self.review_cancel = Some((job.id.clone(), cancel.clone()));
+        let source = Source::new(&self.book, &job.rule)?;
+        let index = job
+            .in_flight
+            .or_else(|| job.next_finding())
+            .ok_or("В очереди отправки нет замечаний")?;
+        let reconcile_only = job.in_flight == Some(index);
+        if !reconcile_only && self.verified.take() != Some((job.id.clone(), index)) {
+            self.publishing = true;
             self.workers.spawn(async move {
-                let _permit = permit;
-                let result = tokio::select!{
-                    () = cancel.cancelled() => Err(PluginError::new(ErrorKind::Unavailable, "Ревью остановлено после изменения правила или события")),
-                    result = super::progress::track(updates,analyze(input, &job, &draft, home)) => result,
-                };
-                Outcome::Review(job.id, result)
+                let result = source.verify_for_publication(&job).await;
+                Outcome::Inspected(job.id, index, job.rule.subscription(&job.repository), result)
             });
-        } else {
-            let source = Source::new(&self.book, &job.rule)?;
-            let index = job
-                .in_flight
-                .or_else(|| job.next_finding())
-                .ok_or("В очереди отправки нет замечаний")?;
-            let reconcile_only = job.in_flight == Some(index);
-            if !reconcile_only && self.verified.take() != Some((job.id.clone(), index)) {
-                self.acting = true;
-                self.workers.spawn(async move {
-                    let result = source.verify_for_publication(&job).await;
-                    Outcome::Inspected(
-                        job.id,
-                        index,
-                        job.rule.subscription(&job.repository),
-                        result,
-                    )
-                });
-                return Ok(());
-            }
-            self.change(|b| {
-                b.job(&job.id)?.in_flight = Some(index);
-                Ok(())
-            })?;
-            self.workers.spawn(async move {
-                let result = publish(&source, &job, index, reconcile_only).await;
-                Outcome::Published { id: job.id, index, result }
-            });
+            return Ok(());
         }
-        self.acting = true;
+        self.change(|b| {
+            b.job(&job.id)?.in_flight = Some(index);
+            Ok(())
+        })?;
+        self.workers.spawn(async move {
+            let result = publish(&source, &job, index, reconcile_only).await;
+            Outcome::Published { id: job.id, index, result }
+        });
+        self.publishing = true;
         self.display();
         Ok(())
     }
@@ -454,7 +478,7 @@ impl Engine {
         match outcome {
             Outcome::Page(scan, result) => self.finish_page(*scan, result)?,
             Outcome::Inspected(id, index, subscription, result) => {
-                self.acting = false;
+                self.publishing = false;
                 if !self.book.jobs.iter().any(|j| {
                     j.id == id
                         && j.status == Status::Publishing
@@ -480,12 +504,11 @@ impl Engine {
                 }
             }
             Outcome::Review(id, result) => {
-                self.acting = false;
-                self.progress = None;
-                self.review_cancel = None;
+                self.reviews.remove(&id);
                 self.change(|b| {
-                    let job = b.job(&id)?;
-                    if job.status == Status::Running {
+                    if let Some(job) =
+                        b.jobs.iter_mut().find(|job| job.id == id && job.status == Status::Running)
+                    {
                         match result {
                             Ok(report) => job.reviewed(report.summary, report.findings),
                             Err(e) if e.kind == ErrorKind::Stale => job.stale(&e.message),
@@ -496,7 +519,7 @@ impl Engine {
                 })?;
             }
             Outcome::Published { id, index, result } => {
-                self.acting = false;
+                self.publishing = false;
                 let credential = self
                     .book
                     .jobs
@@ -572,13 +595,6 @@ impl Engine {
             };
             if let Err(e) = result {
                 self.notice = Some(e);
-            }
-            if let Some((id, cancel)) = &self.review_cancel
-                && !self.book.jobs.iter().any(|j| {
-                    j.id == *id && j.status == Status::Running && self.book.enabled(&j.rule)
-                })
-            {
-                cancel.cancel();
             }
             self.display();
             if self.load_error.is_none() {

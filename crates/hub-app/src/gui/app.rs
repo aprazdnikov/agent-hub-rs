@@ -25,6 +25,7 @@ use crate::updater::{UpdateCommand, UpdateState};
 enum Tab {
     Attention,
     Tasks,
+    Office,
     Memory,
     Topics,
     Settings,
@@ -83,7 +84,7 @@ pub struct HubApp {
     tab: Tab,
     diagnostic_page: DiagnosticPage,
     exit: ExitChoice,
-    agents_open: bool,
+    office: super::agents::Office,
     restart: Confirm,
     tray_quit: bool,
     pending_exit: Option<Exit>,
@@ -109,6 +110,30 @@ impl HubApp {
         }
         self.tasks.leave_review();
         self.tab = tab;
+    }
+
+    fn office_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        send: &mut impl FnMut(Command),
+    ) {
+        use super::agents::Action;
+        match self.office.show(ui, snapshot, &mut self.tasks, send) {
+            Some(Action::Open(target)) => {
+                self.tasks.open_notification(target, snapshot);
+                self.tab = Tab::Tasks;
+            }
+            Some(Action::New(group)) => {
+                self.tasks.new_office_draft(group);
+                self.tab = Tab::Tasks;
+            }
+            Some(Action::Settings(group)) => {
+                self.form.open_team(group);
+                self.tab = Tab::Settings;
+            }
+            None => {}
+        }
     }
 
     fn theme_controls(ui: &mut egui::Ui, compact: bool) {
@@ -137,26 +162,34 @@ impl HubApp {
         }
     }
 
+    fn office_enabled(&self) -> bool {
+        self.snapshot.borrow().saved.as_ref().is_some_and(|s| s.team_alpha)
+    }
+
     fn sections(&mut self, ui: &mut egui::Ui, count: usize, ribbon: bool) {
         let attention = format!("Входящие · {count}");
         let sections = [
             (Tab::Attention, attention.as_str(), kylig_icons::TRAY),
             (Tab::Tasks, "Задачи", kylig_icons::CHECK_SQUARE),
+            (Tab::Office, "Офис", kylig_icons::SQUARES_FOUR),
             (Tab::Topics, "Темы Telegram", kylig_icons::CHATS),
             (Tab::Memory, "Память", kylig_icons::DATABASE),
             (Tab::Settings, "Настройки", kylig_icons::GEAR),
         ];
+        let enabled = self.office_enabled();
+        let sections: Vec<_> =
+            sections.into_iter().filter(|(tab, _, _)| *tab != Tab::Office || enabled).collect();
         if ribbon {
             let mut selected =
                 sections.iter().position(|(tab, _, _)| *tab == self.tab).unwrap_or_default();
-            if kylig_ui::Tabs::new(&mut selected, sections.map(|(_, label, _)| label))
+            if kylig_ui::Tabs::new(&mut selected, sections.iter().map(|&(_, label, _)| label))
                 .id_salt("workspace-navigation")
                 .options(kylig_ui::TabsOptions {
                     padding: if ui.available_width() < 610.0 { 7.0 } else { 10.0 },
                     ..Default::default()
                 })
                 .variant(kylig_ui::TabsVariant::Underline)
-                .icons(sections.map(|(_, _, glyph)| Some(glyph)))
+                .icons(sections.iter().map(|&(_, _, glyph)| Some(glyph)))
                 .show(ui)
                 .changed()
                 && let Some((tab, _, _)) = sections.get(selected)
@@ -184,6 +217,7 @@ impl HubApp {
     fn navigation(&mut self, ui: &mut egui::Ui, count: usize) -> egui::Rangef {
         let workspace = theme::workspace_design(ui.ctx());
         let width = ui.available_width();
+        let extra = if self.office_enabled() { 90.0 } else { 0.0 };
         let row = ui.allocate_ui_with_layout(
             egui::vec2(width, 32.0),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -221,7 +255,7 @@ impl HubApp {
                     brand.set_right(label.rect.right());
                     Self::drag_area(ui, "window-title", brand);
 
-                    let same_row = workspace && ui.available_width() >= 575.0;
+                    let same_row = workspace && ui.available_width() >= 575.0 + extra;
                     if same_row {
                         ui.separator();
                         self.sections(ui, count, true);
@@ -234,7 +268,7 @@ impl HubApp {
         );
         if !row.inner {
             ui.add_space(if workspace { 3.0 } else { 6.0 });
-            self.sections(ui, count, workspace && width >= 630.0);
+            self.sections(ui, count, workspace && width >= 630.0 + extra);
         }
         row.response.rect.y_range()
     }
@@ -330,7 +364,7 @@ impl HubApp {
             tab: Tab::Attention,
             diagnostic_page: DiagnosticPage::default(),
             exit,
-            agents_open: false,
+            office: super::agents::Office::default(),
             restart: Confirm::Hidden,
             tray_quit: false,
             pending_exit: None,
@@ -709,7 +743,14 @@ impl eframe::App for HubApp {
             self.tab = Tab::Attention;
             send(Command::RefreshTaskIndex);
         }
+        if self.tab == Tab::Office && !self.office_enabled() {
+            self.tab = Tab::Tasks;
+        }
+        let previous = self.tab;
         let margin = self.window_header(ui, &snapshot, frame);
+        if self.tab == Tab::Office && previous != self.tab {
+            send(Command::RefreshTaskIndex);
+        }
         self.confirm_tray_quit(ui);
         self.confirm_restart(ui, active(&snapshot));
         self.confirm_pending_exit(ui);
@@ -721,11 +762,6 @@ impl eframe::App for HubApp {
                 }
                 match self.tab {
                     Tab::Attention => {
-                        if snapshot.saved.as_ref().is_some_and(|s| s.team_alpha)
-                            && ui.button("Агенты").clicked()
-                        {
-                            self.agents_open = true;
-                        }
                         if self.automation.inbox(ui, super::tasks::attention_count(&snapshot)) {
                             return;
                         }
@@ -750,7 +786,18 @@ impl eframe::App for HubApp {
                             self.memory.open_project(project);
                             self.tab = Tab::Memory;
                         }
+                        if let Some((group, id)) = self.tasks.take_office_target() {
+                            if self.office_enabled() {
+                                self.office.select_task(group, id);
+                                self.navigate(Tab::Office);
+                                send(Command::RefreshTaskIndex);
+                            } else {
+                                self.form.open_team(group);
+                                self.navigate(Tab::Settings);
+                            }
+                        }
                     }
+                    Tab::Office => self.office_tab(ui, &snapshot, &mut send),
                     Tab::Memory => {
                         egui::ScrollArea::vertical().id_salt("memory_outer").show(ui, |ui| {
                             self.memory.project_picker(
@@ -765,14 +812,6 @@ impl eframe::App for HubApp {
             });
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         super::window_resize::show(ui);
-        if self.agents_open {
-            let target = super::agents::window(ui.ctx(), &mut self.agents_open, &snapshot);
-            if let Some(target) = target {
-                self.tasks.open_notification(target, &snapshot);
-                self.tab = Tab::Tasks;
-                self.agents_open = false;
-            }
-        }
         if save_sent {
             self.save_requested = Some(snapshot.save_revision);
         }
@@ -847,11 +886,17 @@ mod tests {
     #[case(theme::Design::Kylig, 608.0)]
     #[case(theme::Design::Kylig, 780.0)]
     #[case(theme::Design::Kylig, 960.0)]
-    fn desktop_navigation_keeps_sections_visible_and_opens_memory(
+    fn desktop_navigation_opens_the_office_only_when_enabled(
         #[case] design: theme::Design,
         #[case] width: f32,
+        #[values(false, true)] office: bool,
     ) {
         let mut app = app();
+        let (_tx, watched) = watch::channel(Snapshot {
+            saved: Some(hub_core::settings::Draft { team_alpha: office, ..Default::default() }),
+            ..Default::default()
+        });
+        app.snapshot = watched;
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         theme::set_design(&ctx, design);
@@ -885,8 +930,15 @@ mod tests {
                 .iter()
                 .filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text)
-                        if ["Входящие · 12", "Задачи", "Темы Telegram", "Память", "Настройки"]
-                            .contains(&text.galley.text()) =>
+                        if [
+                            "Входящие · 12",
+                            "Задачи",
+                            "Офис",
+                            "Темы Telegram",
+                            "Память",
+                            "Настройки",
+                        ]
+                        .contains(&text.galley.text()) =>
                     {
                         Some((
                             text.galley.text().to_owned(),
@@ -899,10 +951,11 @@ mod tests {
             labels
         };
         let labels = draw(Vec::new());
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 5 + usize::from(office));
         assert!(labels.iter().all(|(_, center)| center.x >= 0.0 && center.x < width));
-        let pos = labels.iter().find(|(text, _)| text == "Память").unwrap().1;
-        if width >= 600.0 {
+        let destination = if office { "Офис" } else { "Память" };
+        let pos = labels.iter().find(|(text, _)| text == destination).unwrap().1;
+        if width >= if office { 750.0 } else { 600.0 } {
             assert!(labels.iter().all(|(_, center)| (center.y - pos.y).abs() < 1.0));
         }
         draw(vec![egui::Event::PointerMoved(pos)]);
@@ -914,7 +967,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }]);
         }
-        assert_eq!(app.tab, Tab::Memory);
+        assert_eq!(app.tab, if office { Tab::Office } else { Tab::Memory });
     }
 
     #[test]

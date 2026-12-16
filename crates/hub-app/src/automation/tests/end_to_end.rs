@@ -38,6 +38,15 @@ if "--version" in sys.argv:
     sys.exit(0)
 material = sys.stdin.read()
 assert "fixture-model" in sys.argv
+if "WAIT_CAPACITY" in material:
+    import os, pathlib, re, time
+    name = re.search(r"WAIT_CAPACITY_[0-9]+", material).group(0)
+    root = pathlib.Path(__file__).parent
+    (root / name).write_text(str(os.getpid()))
+    while not (root / "release").exists():
+        time.sleep(0.02)
+    print(json.dumps({"summary":name,"findings":[]}))
+    sys.exit(0)
 if "WAIT_FOR_CANCEL" in material:
     import os, pathlib, time
     marker = pathlib.Path(__file__).with_suffix(".pid")
@@ -601,6 +610,106 @@ async fn local_mr_over_128_kib_reads_pinned_context_for_each_chunk() {
     assert_eq!(reopened.jobs[0].findings[79].body, "Finding 79");
 }
 
+// A local agent process per review. The live office test keeps this same queue saturated.
+pub(crate) struct ReviewLoad {
+    dir: tempfile::TempDir,
+    handle: Handle,
+    slots: Arc<Semaphore>,
+}
+
+impl ReviewLoad {
+    pub(crate) async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = agent(dir.path());
+        let (_saved, snap) = watch::channel(Snapshot { saved: Some(draft), ..Snapshot::default() });
+        // The engine itself must enforce its ceiling even if the caller offers more permits.
+        let slots = Arc::new(Semaphore::new(6));
+        let handle = spawn(
+            &tokio::runtime::Handle::current(),
+            dir.path().join("store.json"),
+            dir.path().into(),
+            snap,
+            slots.clone(),
+            Arc::new(|| {}),
+        );
+        handle.send(Command::Install(sample_zip())).unwrap();
+        wait(&handle, |v| v.plugins.len() == 2).await;
+        handle.send(Command::Enable { plugin: "review-inbox".into(), enabled: true }).unwrap();
+        for index in 0..6 {
+            let mut tool = binding("review-inbox", "review_request", "demo");
+            tool.instruction = format!("WAIT_CAPACITY_{index}");
+            let id = tool.id.clone();
+            persist(&handle, specialist(&format!("Reviewer {index}"), vec![tool])).await.unwrap();
+            handle.send(Command::PollBinding(id)).unwrap();
+            wait(&handle, |v| v.jobs.len() == index + 1).await;
+        }
+        let ids: Vec<_> = handle.snapshot().jobs.iter().map(|job| job.id.clone()).collect();
+        for id in &ids {
+            handle.send(Command::Start(id.clone())).unwrap();
+        }
+        let view =
+            wait(&handle, |v| v.progress.len() == 5 && v.jobs[5].status == Status::Queued).await;
+        assert!(
+            view.jobs[..5]
+                .iter()
+                .all(|job| job.status == Status::Running && view.progress.contains_key(&job.id))
+        );
+        assert_eq!(slots.available_permits(), 1);
+        let started = |index| dir.path().join(format!("WAIT_CAPACITY_{index}")).is_file();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(0..5).all(started) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!started(5));
+        Self { dir, handle, slots }
+    }
+
+    pub(crate) fn assert_full(&self) {
+        let view = self.handle.snapshot();
+        assert_eq!(view.progress.len(), 5);
+        assert!(view.jobs[..5].iter().all(|job| job.status == Status::Running));
+        assert_eq!(view.jobs[5].status, Status::Queued);
+    }
+
+    pub(crate) async fn release(&self) -> Arc<View> {
+        fs::write(self.dir.path().join("release"), "").unwrap();
+        let done = wait(&self.handle, |v| {
+            v.progress.is_empty()
+                && v.jobs.iter().all(|job| matches!(job.status, Status::Review | Status::Cancelled))
+        })
+        .await;
+        assert_eq!(self.slots.available_permits(), 6);
+        done
+    }
+}
+
+#[tokio::test]
+async fn five_parallel_reviews_cancel_individually_and_admit_the_sixth() {
+    let load = ReviewLoad::start().await;
+    load.assert_full();
+    let handle = &load.handle;
+    let view = handle.snapshot();
+    let ids: Vec<_> = view.jobs.iter().map(|job| job.id.clone()).collect();
+    handle.send(Command::Skip(ids[2].clone())).unwrap();
+    let next = wait(handle, |v| v.progress.contains_key(&ids[5])).await;
+    assert_eq!(next.jobs[2].status, Status::Cancelled);
+    assert!(!next.progress.contains_key(&ids[2]));
+    assert_eq!(next.progress.len(), 5);
+    for index in [0, 1, 3, 4] {
+        assert!(next.progress[&ids[index]].same_channel(&view.progress[&ids[index]]));
+    }
+    let done = load.release().await;
+    for (index, job) in done.jobs.iter().enumerate() {
+        if index != 2 {
+            assert_eq!(job.status, Status::Review);
+            assert_eq!(job.summary, format!("WAIT_CAPACITY_{index}"));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelling_running_review_stops_agent_process() {
@@ -637,16 +746,15 @@ async fn cancelling_running_review_stops_agent_process() {
     .unwrap();
     let pid = fs::read_to_string(marker).unwrap();
     let view = handle.snapshot();
-    let progress = view.progress.as_ref().unwrap();
-    assert_eq!(progress.0, id);
-    assert!(progress.1.borrow().events.back().unwrap().1.contains("Ожидание ответа"));
+    let progress = &view.progress[&id];
+    assert!(progress.borrow().events.back().unwrap().1.contains("Ожидание ответа"));
     handle
         .send(Command::Checked {
             revision: view.jobs[0].revision(),
             command: Box::new(Command::Skip(id.clone())),
         })
         .unwrap();
-    wait(&handle, |v| v.jobs[0].status == Status::Cancelled && v.progress.is_none()).await;
+    wait(&handle, |v| v.jobs[0].status == Status::Cancelled && v.progress.is_empty()).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while Path::new("/proc").join(&pid).exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;

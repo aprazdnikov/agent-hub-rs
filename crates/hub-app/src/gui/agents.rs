@@ -1,321 +1,416 @@
-//! Interactive cutaway office backed by the local execution snapshot.
+//! Each floor owns a team. Independent tasks are managed in the Tasks view.
+mod handoff;
+mod plan;
+mod scene;
+mod station;
+
+use super::{tasks::TasksView, theme::primary_button};
 use crate::{
-    local_execution::Live,
+    desktop_tasks::TaskRow,
+    local_execution::{Activity, Live},
     notifications::{Destination, TaskTarget},
-    supervisor::Snapshot,
+    supervisor::{Command, Snapshot},
 };
-use eframe::egui::{self, Color32, FontId, Rect, Sense, TextureHandle, pos2, vec2};
-use hub_core::tasks::team::{Lineup, Role};
+use eframe::egui;
+use hub_core::tasks::team::{Group, Role, Teams};
 use std::time::Duration;
 
-#[derive(Clone)]
-struct Artwork {
-    building: TextureHandle,
-    people: [TextureHandle; 3],
+pub(super) enum Action {
+    Open(TaskTarget),
+    New(Option<Group>),
+    Settings(Group),
 }
 
-impl Artwork {
-    fn load(ctx: &egui::Context) -> Self {
-        let id = egui::Id::unique("office-artwork-v1");
-        if let Some(art) = ctx.data(|d| d.get_temp::<Self>(id)) {
-            return art;
-        }
-        let texture = |name, bytes: &[u8]| {
-            let rgba = image::load_from_memory(bytes).expect("bundled office artwork").into_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            ctx.load_texture(
-                name,
-                egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
-                egui::TextureOptions::LINEAR,
-            )
-        };
-        let art = Self {
-            building: texture(
-                "office exterior",
-                include_bytes!("../../../../assets/agent-office.jpg"),
-            ),
-            people: [
-                texture("office planner", include_bytes!("../../../../assets/office-agent-0.png")),
-                texture(
-                    "office implementer",
-                    include_bytes!("../../../../assets/office-agent-1.png"),
-                ),
-                texture("office reviewer", include_bytes!("../../../../assets/office-agent-2.png")),
-            ],
-        };
-        ctx.data_mut(|d| d.insert_temp(id, art.clone()));
-        art
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Selection {
+    group: Group,
+    role: Option<Role>,
+}
+
+#[derive(Default)]
+pub(super) struct Office {
+    selected: Selection,
+    following: Option<(Group, uuid::Uuid)>,
+    north: station::Station,
+    south: station::Station,
+    lobby: station::Station,
+    scene: scene::Scene,
+}
+
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    live: &'a Live,
+    activity: &'a Activity,
+    group: Group,
+    row: Option<&'a TaskRow>,
+}
+
+impl<'a> Job<'a> {
+    fn title(self) -> String {
+        self.row.map_or_else(|| format!("Задача #{}", self.live.id), task_title)
     }
-}
 
-struct Occupant<'a> {
-    floor: usize,
-    role: &'a str,
-    backend: &'a str,
-    options: String,
-    working: bool,
-}
+    fn owner(self) -> Group {
+        self.activity.team.as_ref().map_or(self.group, |team| team.group)
+    }
 
-fn team(lineup: &Lineup, active: Option<Role>) -> Vec<Occupant<'_>> {
-    [
-        (Role::Planner, &lineup.planner),
-        (Role::Implementer, &lineup.implementer),
-        (Role::Reviewer, &lineup.reviewer),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(floor, (role, position))| Occupant {
-        floor,
-        role: role.label(),
-        backend: position.backend.name(),
-        options: position.options.summary(),
-        working: active == Some(role),
-    })
-    .collect()
-}
+    fn automatic(self) -> bool {
+        self.activity.team.as_ref().is_some_and(|team| team.dispatch.automatic())
+    }
 
-fn scene(ui: &mut egui::Ui, people: &[Occupant<'_>], job: Option<&Live>) {
-    let art = Artwork::load(ui.ctx());
-    let width = ui.available_width().min((ui.ctx().content_rect().height() * 0.96).max(340.));
-    let (outer, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), width * 2. / 3.), Sense::hover());
-    let area = Rect::from_center_size(outer.center(), vec2(width, outer.height()));
-    let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
-    let painter = ui.painter_at(area);
-    painter.image(art.building.id(), area, uv, Color32::WHITE);
-    let id = ui.make_persistent_id(("office-person", job.map(|j| j.token), people.len()));
-    let mut selected = ui.data(|d| d.get_temp::<usize>(id));
-    let working = people.iter().find(|p| p.working).map(|p| p.floor);
-    for person in people {
-        let i = person.floor;
-        let active = person.working;
-        let moving = active && job.is_some_and(|job| job.interaction.is_none());
-        let t = if moving {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-            ui.input(|input| input.time) as f32
+    fn role(self) -> Option<Role> {
+        self.activity.position
+    }
+
+    fn waiting(self) -> bool {
+        self.live.interaction.is_some() && self.activity.asking.is_none_or(|g| g == self.group)
+    }
+
+    fn label(self) -> &'a str {
+        self.activity.parallel.iter().find(|t| t.team.group == self.group).map_or(
+            &self.live.status,
+            |t| {
+                if t.finished { "Ждёт объединения" } else { t.label.as_str() }
+            },
+        )
+    }
+
+    fn lineup(self) -> Option<&'a hub_core::tasks::team::Lineup> {
+        self.activity
+            .parallel
+            .iter()
+            .find(|t| t.team.group == self.group)
+            .map(|t| &t.team.lineup)
+            .or_else(|| self.activity.acting_team().map(|t| &t.lineup))
+    }
+
+    fn status(self) -> &'static str {
+        if self.waiting() {
+            "Ждёт ответа"
+        } else if self.activity.parallel.iter().any(|t| t.team.group == self.group && t.finished) {
+            "Шаг готов"
         } else {
-            0.
-        };
-        let x = [0.46, 0.54, 0.47][i] + 0.021 * (t * 0.85).sin();
-        let feet = area.min + vec2(width * x, area.height() * [0.409, 0.634, 0.861][i]);
-        let texture = &art.people[i];
-        let h = area.height() * 0.122;
-        let size = vec2(h * texture.aspect_ratio(), h);
-        let figure =
-            Rect::from_min_size(feet - vec2(size.x / 2., h + (t * 3.).sin().abs() * 1.5), size);
-        let hit = ui
-            .interact(figure.expand(5.), id.with(i), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{} · {}\n{}", person.role, person.backend, person.options));
-        if hit.clicked() {
-            selected = Some(i);
-            ui.data_mut(|d| d.insert_temp(id, i));
-        }
-        let focused = selected.or(working) == Some(i);
-        painter.add(egui::Shape::ellipse_filled(
-            feet,
-            vec2(size.x * 0.55, 2.5),
-            if focused { Color32::from_rgb(112, 229, 206) } else { Color32::from_black_alpha(65) },
-        ));
-        painter.image(texture.id(), figure, uv, Color32::WHITE);
-        if active || hit.hovered() || focused {
-            let label = if active && job.is_some_and(|j| j.interaction.is_some()) {
-                "Ждёт ответа"
-            } else if active {
-                job.map_or(person.role, |j| j.status.as_str())
-            } else {
-                person.role
-            };
-            let text = hub_core::render::truncate(label, if width < 500. { 22 } else { 38 });
-            let galley = painter.layout_no_wrap(
-                text,
-                FontId::proportional(12.),
-                Color32::from_rgb(26, 41, 53),
-            );
-            let x = (feet.x - galley.size().x / 2.).clamp(
-                area.left() + 6.,
-                (area.right() - galley.size().x - 6.).max(area.left() + 6.),
-            );
-            let at = pos2(x, figure.top() - galley.size().y - 7.);
-            let bubble = Rect::from_min_size(at, galley.size()).expand2(vec2(5., 2.));
-            painter.rect_filled(bubble.expand(1.), 3., Color32::from_rgb(45, 64, 76));
-            painter.rect_filled(bubble, 3., Color32::from_rgb(255, 253, 239));
-            painter.galley(at, galley, Color32::BLACK);
+            match self.role() {
+                Some(Role::Planner) => "Составляет план",
+                Some(Role::Implementer) => "Выполняет шаг",
+                Some(Role::Reviewer) => "Проверяет результат",
+                None if self.live.run.is_some() => "Проверка",
+                None => "Подготовка",
+            }
         }
     }
-    if let Some(person) = people.iter().find(|p| Some(p.floor) == selected.or(working)) {
+}
+
+struct Studio<'a> {
+    snapshot: &'a Snapshot,
+    teams: &'a Teams,
+    jobs: Vec<Job<'a>>,
+}
+
+impl<'a> Studio<'a> {
+    fn new(snapshot: &'a Snapshot, teams: &'a Teams) -> Self {
+        let mut jobs = Vec::new();
+        for live in snapshot.local_jobs.iter().filter(|j| j.active) {
+            let Some(activity) = snapshot.task_activity.get(&live.token) else {
+                continue;
+            };
+            let Some(primary) = activity.acting_team() else {
+                continue;
+            };
+            let row = snapshot.task_index.as_ref().ok().and_then(|rows| {
+                rows.iter().find(|r| r.id == live.id && r.project == live.project)
+            });
+            let job = |group| Job { live, activity, group, row };
+            if activity.parallel.is_empty() {
+                jobs.push(job(primary.group));
+            } else {
+                jobs.extend(activity.parallel.iter().map(|t| job(t.team.group)));
+            }
+        }
+        Self { snapshot, teams, jobs }
+    }
+
+    fn job(&self, group: Group) -> Option<Job<'a>> {
+        self.jobs.iter().copied().find(|job| job.group == group)
+    }
+
+    fn reserved(&self, group: Group) -> Option<Job<'a>> {
+        if self.job(group).is_some() {
+            return None;
+        }
+        self.jobs.iter().copied().find(|job| job.activity.holds(group))
+    }
+
+    fn available(&self, group: Group) -> bool {
+        !self.jobs.iter().any(|job| job.activity.holds(group))
+    }
+
+    fn available_for(&self, group: Group, token: Option<uuid::Uuid>) -> bool {
+        !self.jobs.iter().any(|job| Some(job.live.token) != token && job.activity.holds(group))
+    }
+
+    fn running(&self, id: u64) -> bool {
+        // The global task index may still show a draft during an ordinary Git preflight.
+        self.snapshot.local_jobs.iter().any(|job| job.active && job.id == id)
+    }
+}
+
+fn task_title(row: &TaskRow) -> String {
+    format!("#{} · {}", row.id, row.title)
+}
+
+impl Office {
+    fn station(&mut self, group: Group) -> &mut station::Station {
+        match group {
+            Group::North => &mut self.north,
+            Group::South => &mut self.south,
+            Group::Lobby => &mut self.lobby,
+        }
+    }
+
+    pub(super) fn select_task(&mut self, group: Group, id: u64) {
+        self.following = None;
+        self.selected = Selection { group, role: None };
+        self.station(group).select(id);
+    }
+
+    fn follow_task(&mut self, ui: &egui::Ui, studio: &Studio<'_>, send: &mut impl FnMut(Command)) {
+        if let Some((group, token)) = self.following
+            && self.selected.group == group
+            && studio.job(group).is_none_or(|j| j.live.token != token)
+            && let Some(job) = studio.jobs.iter().find(|job| job.live.token == token)
+            && job.group != group
+        {
+            self.selected = Selection { group: job.group, role: None };
+        }
+        for group in Group::ALL {
+            self.station(group).poll(ui, send);
+            if let Some(id) = self.station(group).follow
+                && let Some(job) = studio.jobs.iter().find(|job| job.live.id == id)
+            {
+                self.station(group).follow = None;
+                if self.selected.group == group {
+                    self.selected = Selection { group: job.group, role: None };
+                }
+            }
+            if let Some(job) = studio.job(group) {
+                self.station(group).select(job.live.id);
+            }
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        tasks: &mut TasksView,
+        send: &mut impl FnMut(Command),
+    ) -> Option<Action> {
+        let settings = snapshot.saved.as_ref().filter(|s| s.team_alpha)?;
+        let studio = Studio::new(snapshot, &settings.teams);
+        self.follow_task(ui, &studio, send);
+        let mut action = None;
         ui.horizontal_wrapped(|ui| {
-            ui.strong(person.role);
-            ui.label(person.backend);
-            ui.label(&person.options);
-            if !person.working {
-                ui.weak("Свободен");
+            ui.heading("Офис агентов");
+            let waiting = Group::ALL.iter().filter(|g| studio.reserved(**g).is_some()).count();
+            ui.weak(format!("Команд в работе · {} из {}", studio.jobs.len(), Group::ALL.len()));
+            if waiting > 0 {
+                ui.weak(format!("Ожидают · {waiting}"));
+            }
+            ui.add_space(6.);
+            if ui.button("Новая задача").clicked() {
+                let group = self.selected.group;
+                action = Some(Action::New(studio.available(group).then_some(group)));
+            }
+            self.scene.animation_control(ui);
+        });
+        ui.add_space(8.);
+        let width = ui.available_width();
+        let height = ui.available_height();
+        let side = (width * 0.355).clamp(345., 470.);
+        let mut inspector = |this: &mut Self, ui: &mut egui::Ui| {
+            egui::Frame::group(ui.style()).fill(ui.visuals().panel_fill).inner_margin(14).show(
+                ui,
+                |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.;
+                    if let Some(next) = this.inspect(ui, &studio, tasks, send) {
+                        action = Some(next);
+                    }
+                },
+            );
+        };
+        if width >= 850. {
+            ui.horizontal_top(|ui| {
+                let left = width - side - ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(left);
+                        self.scene.show(ui, &studio, &mut self.selected, (height - 72.).max(200.));
+                    },
+                );
+                ui.vertical(|ui| {
+                    ui.set_width(side);
+                    egui::ScrollArea::vertical()
+                        .id_salt("office-inspector")
+                        .show(ui, |ui| inspector(self, ui));
+                });
+            });
+        } else {
+            egui::ScrollArea::vertical().id_salt("office-compact").show(ui, |ui| {
+                self.scene.show(ui, &studio, &mut self.selected, (height * 0.58).max(190.));
+                ui.add_space(6.);
+                inspector(self, ui);
+            });
+        }
+        action
+    }
+
+    fn inspect(
+        &mut self,
+        ui: &mut egui::Ui,
+        studio: &Studio<'_>,
+        tasks: &mut TasksView,
+        send: &mut impl FnMut(Command),
+    ) -> Option<Action> {
+        let mut action = None;
+        if let Err(message) = &studio.snapshot.task_index {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        let Selection { group, role } = self.selected;
+        let profile = studio.teams.profile(group);
+        let job = studio.job(group);
+        self.following = job.map(|job| (group, job.live.token));
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(&profile.name);
+            if ui.link("Настройки команды").clicked() {
+                action = Some(Action::Settings(group));
             }
         });
-    } else if !people.is_empty() {
-        ui.weak("Выберите персонажа на этаже");
+        let specialty = studio.teams.specialty(group);
+        if !specialty.is_empty() {
+            ui.add(
+                egui::Label::new(egui::RichText::new(specialty).color(scene::accent(ui, group)))
+                    .truncate(),
+            )
+            .on_hover_text(specialty);
+        }
+        if let Some(active) = studio.reserved(group) {
+            ui.weak(if active.owner() == group && active.activity.delegated() {
+                "Ждёт результат"
+            } else {
+                "Ждёт передачи"
+            });
+            ui.separator();
+            ui.strong(active.title());
+            ui.label(&active.live.status);
+            if ui.link(format!("К команде «{}»", studio.teams.profile(active.group).name)).clicked()
+            {
+                self.selected = Selection { group: active.group, role: None };
+            }
+            return action;
+        }
+        ui.separator();
+        let station = self.station(group);
+        let row = if let Some(job) = job {
+            action = live_controls(ui, studio, job, tasks, send).or(action);
+            station.handoff.controls(ui, studio, job, send);
+            job.row
+        } else {
+            let row = station.choose(ui, studio, group);
+            if let Some(row) = row {
+                action = station.controls(ui, studio, group, row, send).or(action);
+            } else if primary_button(ui, true, "Создать черновик").clicked() {
+                action = Some(Action::New(Some(group)));
+            }
+            row
+        };
+        if station.handoff.editing() {
+            return action;
+        }
+        if let Some(office) = row.and_then(|row| row.office.as_deref()) {
+            plan::show(ui, studio, job, office, station);
+        }
+        ui.separator();
+        let assigned = job.and_then(Job::lineup);
+        let saved =
+            row.and_then(|row| row.office.as_ref()).and_then(|office| office.lineup.as_ref());
+        let lineup = assigned.or(saved).unwrap_or(&profile.lineup);
+        ui.strong("Состав");
+        let active = job.and_then(Job::role);
+        let focused = role.or(active);
+        for (member, position) in lineup.positions() {
+            let name = super::look::agent_title(position.backend);
+            let prefix = if active == Some(member) { "● " } else { "" };
+            let label = format!("{prefix}{} · {name}", member.label());
+            ui.horizontal(|ui| {
+                self.scene.portrait(ui, group, member);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    if ui.selectable_label(focused == Some(member), label).clicked() {
+                        self.selected = Selection { group, role: Some(member) };
+                    }
+                    if focused == Some(member) {
+                        ui.small(position.options.summary());
+                    }
+                });
+            });
+        }
+        if saved.is_some() || assigned.is_some() {
+            ui.weak("Состав закреплён за запуском.");
+        }
+        action
     }
 }
 
-fn title(snapshot: &Snapshot, job: &Live) -> String {
-    snapshot
-        .task_index
-        .as_ref()
-        .ok()
-        .and_then(|rows| rows.iter().find(|r| r.id == job.id && r.project == job.project))
-        .map_or_else(|| format!("Задача #{}", job.id), |r| format!("#{} · {}", job.id, r.title))
-}
-
-pub(super) fn window(
-    ctx: &egui::Context,
-    open: &mut bool,
-    snapshot: &Snapshot,
-) -> Option<TaskTarget> {
-    let mut target = None;
-    egui::Window::new("Офис агентов").open(open).default_width(760.).vscroll(true).show(
-        ctx,
-        |ui| {
-            let id = ui.make_persistent_id("office-team");
-            let mut teams = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut teams, true, "Команды");
-                ui.selectable_value(&mut teams, false, "Одиночные");
-            });
-            ui.data_mut(|d| d.insert_temp(id, teams));
-            let jobs: Vec<_> = snapshot
-                .local_jobs
-                .iter()
-                .filter(|j| {
-                    j.active
-                        && snapshot.task_activity.get(&j.token).is_some_and(|a| a.team.is_some())
-                            == teams
-                })
-                .collect();
-            let choice = id.with(teams);
-            let mut job = ui
-                .data(|d| d.get_temp::<uuid::Uuid>(choice))
-                .and_then(|token| jobs.iter().copied().find(|j| j.token == token))
-                .or_else(|| jobs.first().copied());
-            if jobs.len() > 1
-                && let Some(current) = job
-            {
-                egui::ComboBox::from_id_salt(choice)
-                    .selected_text(title(snapshot, current))
-                    .show_ui(ui, |ui| {
-                        for candidate in jobs {
-                            if ui
-                                .selectable_label(
-                                    candidate.token == current.token,
-                                    title(snapshot, candidate),
-                                )
-                                .clicked()
-                            {
-                                job = Some(candidate);
-                                ui.data_mut(|d| d.insert_temp(choice, candidate.token));
-                            }
-                        }
-                    });
-            }
-            let activity = job.and_then(|j| snapshot.task_activity.get(&j.token));
-            let people = if teams {
-                activity
-                    .and_then(|a| a.team.as_deref())
-                    .or_else(|| snapshot.saved.as_ref().map(|s| &s.team_lineup))
-                    .map_or_else(Vec::new, |l| team(l, activity.and_then(|a| a.position)))
-            } else {
-                job.into_iter()
-                    .map(|j| {
-                        let backend = snapshot
-                            .task_index
-                            .as_ref()
-                            .ok()
-                            .and_then(|rows| {
-                                rows.iter().find(|r| r.id == j.id && r.project == j.project)
-                            })
-                            .map_or("", |r| r.backend.as_str());
-                        Occupant {
-                            floor: 1,
-                            role: "Одиночный агент",
-                            backend,
-                            options: String::new(),
-                            working: true,
-                        }
-                    })
-                    .collect()
-            };
-            scene(ui, &people, job);
-            if let Some(job) = job {
-                if ui.link(title(snapshot, job)).clicked() {
-                    target = Some(TaskTarget {
-                        project: job.project.clone(),
-                        id: job.id,
-                        destination: Destination::Chat,
-                    });
-                }
-                ui.label(&job.status);
-                if let Some(last) = activity.and_then(|a| a.steps().back())
-                    && last != &job.status
-                {
-                    ui.small(last);
-                }
-                if let Some(start) = activity.and_then(|a| a.launched_at) {
-                    let s = start.elapsed().as_secs();
-                    ui.small(format!("Длительность {}:{:02}", s / 60, s % 60));
-                    ctx.request_repaint_after(Duration::from_secs(1));
-                }
-            } else {
-                ui.weak("Нет активных запусков");
-            }
-        },
-    );
-    target
+fn live_controls(
+    ui: &mut egui::Ui,
+    studio: &Studio<'_>,
+    job: Job<'_>,
+    tasks: &mut TasksView,
+    send: &mut impl FnMut(Command),
+) -> Option<Action> {
+    let live = job.live;
+    let open = ui.link(job.title()).clicked();
+    ui.strong(job.label());
+    if let Some(group) = job.activity.busy_specialist {
+        ui.small(format!(
+            "«{}» занята. Шаг выполняет основная команда.",
+            studio.teams.profile(group).name
+        ));
+    } else if !job.activity.parallel.is_empty() {
+        ui.small(format!(
+            "{} · основная команда «{}»",
+            live.status,
+            studio.teams.profile(job.owner()).name
+        ));
+    } else if job.activity.specialist.is_some() {
+        ui.small(format!(
+            "Назначил планировщик команды «{}»",
+            studio.teams.profile(job.owner()).name
+        ));
+    }
+    if job.activity.parallel.is_empty()
+        && let Some(last) = job.activity.steps().back().filter(|s| *s != &live.status)
+    {
+        ui.small(last);
+    }
+    if let Some(start) = job.activity.launched_at {
+        let s = start.elapsed().as_secs();
+        ui.weak(format!("{} · {} мин {:02} с", job.status(), s / 60, s % 60));
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+    tasks.office_decision(ui, studio.snapshot, live, send);
+    open.then(|| {
+        Action::Open(TaskTarget {
+            project: live.project.clone(),
+            id: live.id,
+            destination: Destination::Chat,
+        })
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn clicking_a_character_selects_its_role() {
-        let ctx = egui::Context::default();
-        let lineup = Lineup::default();
-        let people = team(&lineup, None);
-        let frame = |events| {
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 620.))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| scene(ui, &people, None),
-            );
-            out.textures_delta.clear();
-            out
-        };
-        let out = frame(vec![]);
-        let texture = Artwork::load(&ctx).people[2].id();
-        let pos = out
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
-                    Some(mesh.calc_bounds().center())
-                }
-                _ => None,
-            })
-            .expect("visible reviewer");
-        for pressed in [true, false] {
-            let out = frame(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                },
-            ]);
-            if !pressed {
-                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==lineup.reviewer.backend.name())));
-            }
-        }
-    }
-}
+mod tests;

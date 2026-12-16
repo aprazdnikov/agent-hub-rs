@@ -383,7 +383,7 @@ impl Book {
     }
     pub fn view(&self, notice: Option<String>) -> View {
         View {
-            progress: None,
+            progress: std::collections::BTreeMap::new(),
             registrations: self
                 .plugins
                 .iter()

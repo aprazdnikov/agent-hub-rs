@@ -561,7 +561,7 @@ pub struct Settings {
     pub snapshots_dir: PathBuf,
     pub default_backend: BackendKind,
     pub team_alpha: bool,
-    pub team_lineup: crate::tasks::team::Lineup,
+    pub teams: Box<crate::tasks::team::Teams>,
     pub roles: AgentRoles,
     pub claude: ClaudeSettings,
     pub codex: CodexSettings,
@@ -808,7 +808,7 @@ pub struct Draft {
     pub snapshots_dir: String,
     pub default_backend: BackendKind,
     pub team_alpha: bool,
-    pub team_lineup: crate::tasks::team::Lineup,
+    pub teams: Box<crate::tasks::team::Teams>,
     pub roles: AgentRoles,
     pub cli: String,
     pub effort: Option<ReasoningEffort>,
@@ -841,7 +841,7 @@ impl Default for Draft {
             snapshots_dir: String::new(),
             default_backend: BackendKind::Claude,
             team_alpha: false,
-            team_lineup: crate::tasks::team::Lineup::default(),
+            teams: Box::default(),
             roles: AgentRoles::default(),
             cli: String::new(),
             effort: None,
@@ -875,7 +875,7 @@ impl fmt::Debug for Draft {
             workspace_root,
             snapshots_dir,
             default_backend,
-            team_lineup,
+            teams,
             team_alpha,
             roles,
             cli,
@@ -905,7 +905,7 @@ impl fmt::Debug for Draft {
             .field("workspace_root", workspace_root)
             .field("snapshots_dir", snapshots_dir)
             .field("default_backend", default_backend)
-            .field("team_lineup", team_lineup)
+            .field("teams", teams)
             .field("team_alpha", team_alpha)
             .field("roles", roles)
             .field("cli", cli)
@@ -974,7 +974,7 @@ impl Draft {
     /// Parses every field and reports all errors at once, in form order.
     pub fn execution(&self, home: &Path) -> Result<ExecutionSettings, Vec<FieldError>> {
         let mut errors = self.effort_errors();
-        if let Err(message) = self.team_lineup.validate() {
+        if let Err(message) = self.teams.validate() {
             errors.push(FieldError { field: Field::Role("team"), message });
         }
         let cli = check(&mut errors, Field::Cli, parse_cli(&self.cli, home));
@@ -1022,7 +1022,7 @@ impl Draft {
             memory_project: None,
             memory: self.memory,
             team_alpha: self.team_alpha,
-            team_lineup: self.team_lineup.clone(),
+            teams: self.teams.clone(),
             roles: self.roles,
             claude: ClaudeSettings {
                 cli,
@@ -1048,7 +1048,7 @@ impl Draft {
 
     pub fn parse(&self, home: &Path) -> Result<Settings, Vec<FieldError>> {
         let mut errors = self.effort_errors();
-        if let Err(message) = self.team_lineup.validate() {
+        if let Err(message) = self.teams.validate() {
             errors.push(FieldError { field: Field::Role("team"), message });
         }
         let actions = check(&mut errors, Field::Actions, actions::parse(&self.actions, home));
@@ -1122,7 +1122,7 @@ impl Draft {
             snapshots_dir,
             default_backend: self.default_backend,
             team_alpha: self.team_alpha,
-            team_lineup: self.team_lineup.clone(),
+            teams: self.teams.clone(),
             roles: self.roles,
             claude: ClaudeSettings {
                 cli,
@@ -1173,7 +1173,7 @@ impl Draft {
             snapshots_dir: settings.snapshots_dir.display().to_string(),
             default_backend: settings.default_backend,
             team_alpha: settings.team_alpha,
-            team_lineup: settings.team_lineup.clone(),
+            teams: settings.teams.clone(),
             roles: settings.roles,
             cli: cli_text(settings.claude.cli.as_deref()),
             effort: settings.claude.effort,
@@ -1461,7 +1461,10 @@ pub struct AgentsFile {
     #[serde(default, skip_serializing_if = "is_default")]
     pub team_alpha: bool,
     #[serde(default, skip_serializing_if = "is_default")]
-    pub team_lineup: crate::tasks::team::Lineup,
+    pub teams: Box<crate::tasks::team::Teams>,
+    /// Early office builds stored one lineup without a group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_lineup: Option<crate::tasks::team::Lineup>,
     pub default: Option<String>,
     /// Both role keys are left out when they hold the defaults: versions before 1.1.2
     /// refuse an unknown key inside `[agents]`, so a downgrade keeps reading the file.
@@ -1607,7 +1610,8 @@ impl SettingsFile {
             workspace: WorkspaceFile { root: settings.workspace_root.display().to_string() },
             agents: AgentsFile {
                 team_alpha: settings.team_alpha,
-                team_lineup: settings.team_lineup.clone(),
+                teams: settings.teams.clone(),
+                team_lineup: None,
                 default: Some(settings.default_backend.name().to_owned()),
                 implementer: (settings.roles.implementer != AgentRoles::default().implementer)
                     .then(|| settings.roles.implementer.name().to_owned()),
@@ -1695,7 +1699,13 @@ impl SettingsFile {
             snapshots_dir: self.snapshots.dir.clone().unwrap_or_default(),
             default_backend: modes.default_backend,
             team_alpha: self.agents.team_alpha,
-            team_lineup: self.agents.team_lineup.clone(),
+            teams: {
+                let mut teams = self.agents.teams.clone();
+                if let Some(legacy) = &self.agents.team_lineup {
+                    teams.north.lineup.clone_from(legacy);
+                }
+                teams
+            },
             roles,
             cli: self.claude.cli.clone().unwrap_or_default(),
             effort: self.claude.effort,
@@ -2010,16 +2020,16 @@ mod tests {
         };
         let roles = AgentRoles { implementer: BackendKind::Hermes, reviewer: BackendKind::Qwen };
         let mut form = Draft { team_alpha: true, roles, ..draft() };
-        form.team_lineup.planner.options.model = "planner-model".into();
-        form.team_lineup.implementer.options.effort = "high".into();
-        form.team_lineup.reviewer.backend = BackendKind::Pi;
-        form.team_lineup.reviewer.options.pi_approval = "default".into();
+        form.teams.north.lineup.planner.options.model = "planner-model".into();
+        form.teams.north.lineup.implementer.options.effort = "high".into();
+        form.teams.north.lineup.reviewer.backend = BackendKind::Pi;
+        form.teams.north.lineup.reviewer.options.pi_approval = "default".into();
         let settings = form.parse(&home()).unwrap();
         let encoded = toml::to_string(&SettingsFile::from_settings(&settings, &home())).unwrap();
         assert!(encoded.contains("implementer = \"hermes\""), "{encoded}");
         assert!(encoded.contains("reviewer = \"qwen\""), "{encoded}");
         let restored: SettingsFile = toml::from_str(&encoded).unwrap();
-        assert_eq!(restored.to_draft(keys()).unwrap().team_lineup, form.team_lineup);
+        assert_eq!(restored.to_draft(keys()).unwrap().teams, form.teams);
         assert!(restored.to_draft(keys()).unwrap().team_alpha);
         assert!(ExecutionSettings::from(&settings).team_alpha);
         assert_eq!(restored.to_draft(keys()).unwrap().roles, roles);
@@ -2030,6 +2040,58 @@ mod tests {
         assert!(!written.contains("implementer"), "{written}");
         assert!(!written.contains("reviewer"), "{written}");
         assert_eq!(Draft::from_settings(&untouched).roles, AgentRoles::default());
+    }
+
+    #[test]
+    fn legacy_lineup_keeps_the_top_floor_and_all_three_profiles_round_trip() {
+        let keys = || Keys {
+            token: "1:a".into(),
+            api_key: String::new(),
+            speech_key: String::new(),
+            qwen_key: String::new(),
+        };
+        let settings = draft().parse(&home()).unwrap();
+        let mut file = SettingsFile::from_settings(&settings, &home());
+        let mut old = crate::tasks::team::Lineup::default();
+        old.planner.options.model = "legacy-model".into();
+        file.agents.team_lineup = Some(old.clone());
+        let raw = toml::to_string(&file).unwrap();
+        let mut form = toml::from_str::<SettingsFile>(&raw).unwrap().to_draft(keys()).unwrap();
+        assert_eq!(form.teams.north.lineup, old);
+        assert!(form.teams.south.lineup.planner.options.model.is_empty());
+        form.teams.lobby.name = "Доставка".into();
+        form.teams.lobby.lineup.reviewer.options.model = "review-model".into();
+        form.teams.south.name = "Склад".into();
+        form.teams.south.lineup.planner.options.model = "another-model".into();
+        let file = SettingsFile::from_settings(&form.parse(&home()).unwrap(), &home());
+        let saved = toml::to_string(&file).unwrap();
+        assert!(!saved.contains("team_lineup"));
+        let restored = toml::from_str::<SettingsFile>(&saved).unwrap().to_draft(keys()).unwrap();
+        assert_eq!(restored.teams, form.teams);
+        assert_eq!(restored.execution(&home()).unwrap().teams, form.teams);
+        form.teams.south.name.clone_from(&form.teams.north.name);
+        assert!(form.parse(&home()).is_err());
+    }
+
+    #[test]
+    fn two_floor_settings_keep_saved_names_and_models_when_the_lobby_is_added() {
+        use crate::tasks::team::{Group, Teams};
+        let mut original = Teams::default();
+        for group in Group::ALL {
+            assert_eq!(original.profile(group).name, format!("Команда {}", group.floor()));
+        }
+        original.north.name = "Команда 1".into();
+        original.south.name = "Поддержка".into();
+        original.south.lineup.planner.options.model = "planner-model".into();
+        let mut two = toml::Value::try_from(&original).unwrap();
+        two.as_table_mut().unwrap().remove("lobby");
+        let mut migrated: Teams = two.try_into().unwrap();
+        migrated.validate().unwrap();
+        assert_eq!(migrated.north, original.north);
+        assert_eq!(migrated.south, original.south);
+        assert_eq!(migrated.lobby.lineup, original.lobby.lineup);
+        migrated.lobby.name = "  пОдДержка ".into();
+        assert!(migrated.validate().is_err());
     }
 
     #[test]
@@ -2995,7 +3057,7 @@ pub struct ExecutionSettings {
     pub memory_project: Option<crate::domain::AbsolutePath>,
     pub memory: MemorySettings,
     pub team_alpha: bool,
-    pub team_lineup: crate::tasks::team::Lineup,
+    pub teams: Box<crate::tasks::team::Teams>,
     /// Shared roles a project inherits; frozen with the rest of the run configuration.
     pub roles: AgentRoles,
     pub claude: ClaudeSettings,
@@ -3012,7 +3074,7 @@ impl From<&Settings> for ExecutionSettings {
             memory_project: None,
             memory: settings.memory,
             team_alpha: settings.team_alpha,
-            team_lineup: settings.team_lineup.clone(),
+            teams: settings.teams.clone(),
             roles: settings.roles,
             claude: settings.claude.clone(),
             codex: settings.codex.clone(),

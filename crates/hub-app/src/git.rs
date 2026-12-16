@@ -391,4 +391,5 @@ pub async fn run(request: Request, cancel: CancellationToken) -> Result<String, 
 
 pub mod collection;
 mod isolated;
+pub(crate) mod parallel;
 pub(crate) use isolated::worktree;

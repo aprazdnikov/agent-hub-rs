@@ -1,7 +1,12 @@
 //! Local task management without credentials or a Telegram topic.
 use hub_core::{
     domain::BackendKind,
-    tasks::{RunState, Task, TaskStatus, git::PreparationState, service::TaskService},
+    tasks::{
+        RunState, Task, TaskStatus,
+        git::PreparationState,
+        service::TaskService,
+        team::{Delegation, Dispatch, Group, Lineup},
+    },
 };
 use hub_telegram::hub::tasks::{Request, Snapshot, manage::manage};
 use std::{path::Path, sync::Arc};
@@ -47,7 +52,92 @@ pub struct TaskRow {
     pub files: usize,
     /// Passed and total checks of the last run, when it reported any; feeds «Проверки · X/Y».
     pub checks: Option<(usize, usize)>,
+    pub office: Option<Arc<OfficeTask>>,
 }
+
+/// Lightweight plan information, without large reports or diffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeTask {
+    pub revision: u64,
+    pub rules_revision: u64,
+    pub isolated: bool,
+    pub group: Option<Group>,
+    pub completed: usize,
+    pub steps: Vec<String>,
+    pub authors: Vec<Option<Group>>,
+    pub dependencies: Vec<Option<Vec<usize>>>,
+    pub multiple_repositories: bool,
+    pub proposals: Vec<Option<Delegation>>,
+    pub dispatch: Dispatch,
+    pub lineup: Option<Lineup>,
+    pub resumable: bool,
+}
+
+impl OfficeTask {
+    pub(crate) fn done(&self, index: usize) -> bool {
+        index < self.completed || self.authors.get(index).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn from_task(
+        task: &Task,
+        rules_revision: impl FnOnce() -> u64,
+    ) -> Option<Arc<Self>> {
+        if task.archived
+            || task.queue.is_some()
+            || !task.messages.is_empty()
+            || matches!(task.status, TaskStatus::Deferred | TaskStatus::Accepted)
+        {
+            return None;
+        }
+        let resume = task.resumable_team();
+        let team = resume.or_else(|| {
+            task.team
+                .as_ref()
+                .filter(|team| task.runs.last().is_some_and(|run| run.id == team.attempt))
+        });
+        if team.is_none()
+            && (!task.runs.is_empty() || task.active() || (task.git.is_some() && !task.isolated))
+        {
+            return None;
+        }
+        let planned = team.filter(|team| team.plan.is_some());
+        Some(Arc::new(Self {
+            revision: task.revision,
+            rules_revision: rules_revision(),
+            isolated: task.isolated,
+            group: team.map(|team| team.group),
+            completed: team.map_or(0, hub_core::tasks::team::Team::next_step),
+            multiple_repositories: task.agent_worktrees,
+            steps: team
+                .and_then(|team| team.plan.as_ref())
+                .map(|plan| plan.steps.iter().map(|step| step.title.clone()).collect())
+                .unwrap_or_default(),
+            authors: planned
+                .and_then(|t| {
+                    t.plan.as_ref().map(|plan| {
+                        (0..plan.steps.len())
+                            .map(|i| {
+                                t.report(i).map(|r| r.author.as_ref().map_or(t.group, |a| a.group))
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default(),
+            dependencies: planned
+                .and_then(|t| t.plan.as_ref())
+                .map(|p| p.steps.iter().map(|s| s.depends_on.clone()).collect())
+                .unwrap_or_default(),
+            proposals: planned
+                .and_then(|t| t.plan.as_ref())
+                .map(|p| p.steps.iter().map(|step| step.delegate.clone()).collect())
+                .unwrap_or_default(),
+            dispatch: team.map_or(Dispatch::Manual, |t| Dispatch::new(t.auto_delegate, t.parallel)),
+            lineup: planned.and_then(|team| team.lineup.clone()),
+            resumable: resume.is_some(),
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskProgress {
     Running,
@@ -102,6 +192,7 @@ impl From<&Task> for TaskRow {
             summary: attention.map_or_else(String::new, |(_, text)| excerpt(text)),
             files: run.map_or(0, |run| run.files.len()),
             checks,
+            office: None,
         }
     }
 }
@@ -178,7 +269,10 @@ pub fn index(
             .filter(|task| {
                 root.as_ref().is_none_or(|root| task.project.starts_with(root.as_path()))
             })
-            .map(TaskRow::from)
+            .map(|task| TaskRow {
+                office: OfficeTask::from_task(task, || book.rules(&task.project).revision),
+                ..TaskRow::from(task)
+            })
             .collect()
     })
 }

@@ -1,7 +1,7 @@
 //! Chat, result review and execution parameters for the selected durable task.
 use super::drafts::Source;
 use super::{
-    Availability, BackendKind, Command, Effect, LaunchMode, Page, QueueBlock, Request, Scope,
+    AfterCreate, Availability, BackendKind, Command, Effect, Page, QueueBlock, Request, Scope,
     Snapshot, Task, TaskStatus, TasksView, attachments, quote, result,
 };
 use crate::chat_files::{self, Upload};
@@ -15,36 +15,26 @@ use hub_core::tasks::RunState;
 
 const CHAT_COLUMN_WIDTH: f32 = 976.0;
 
-fn team_launch_button(
-    ui: &mut egui::Ui,
-    snapshot: &Snapshot,
-    isolated: bool,
-    start: bool,
-    blocked: Option<&str>,
-) -> bool {
-    let reason = if !snapshot.saved.as_ref().is_some_and(|draft| draft.team_alpha) {
-        Some("Включите «Команда агентов (альфа)» в настройках агентов.")
-    } else if !isolated {
-        Some("Выберите отдельный Git worktree.")
-    } else {
-        blocked
-    };
-    ui.add_enabled(start && reason.is_none(), egui::Button::new("Запустить командой"))
-        .on_disabled_hover_text(
-            reason.unwrap_or("Введите поручение и дождитесь готовности проекта."),
-        )
-        .clicked()
-}
-
-fn team_plan(ui: &mut egui::Ui, task: &Task) {
+fn team_plan(ui: &mut egui::Ui, task: &Task, snapshot: &Snapshot) {
     if let Some(team) = &task.team {
         ui.collapsing("План команды", |ui| {
             if let Some(plan) = &team.plan {
                 for (index, step) in plan.steps.iter().enumerate() {
                     ui.label(format!("{}. {}", index + 1, step.title))
                         .on_hover_text(format!("{}\n{}", step.instruction, step.expected_result));
-                    if let Some(report) = team.reports.get(index) {
+                    if let Some(report) = team.report(index) {
                         ui.collapsing(format!("Результат шага {}", index + 1), |ui| {
+                            if let Some(author) = &report.author {
+                                let name = snapshot.saved.as_ref().map_or_else(
+                                    || format!("Этаж {}", author.group.floor()),
+                                    |draft| draft.teams.profile(author.group).name.clone(),
+                                );
+                                let agent = agent_title(author.position.backend);
+                                ui.small(format!(
+                                    "{name} · {agent} · {}",
+                                    author.position.options.summary()
+                                ));
+                            }
                             ui.label(&report.summary);
                             ui.monospace(&report.diff);
                         });
@@ -276,6 +266,27 @@ fn task_heading(ui: &mut egui::Ui, task: &Task) {
     ui.add(egui::Label::new(RichText::new(&task.title).heading().strong()).wrap());
 }
 
+#[derive(Clone, Copy)]
+enum ComposerMode {
+    Standard,
+    InlineResult,
+    TeamDraft(hub_core::tasks::team::Group),
+}
+
+impl ComposerMode {
+    fn submit_label(self, launch: bool, enqueue: bool) -> &'static str {
+        if matches!(self, Self::TeamDraft(_)) {
+            "Запустить одного агента"
+        } else if launch {
+            "Запустить"
+        } else if enqueue {
+            "В очередь"
+        } else {
+            "Отправить"
+        }
+    }
+}
+
 struct ComposerGuards {
     dirty: bool,
     conflict: bool,
@@ -323,7 +334,14 @@ impl TasksView {
             return;
         }
         ui.heading("Новая задача");
-        ui.weak("Выберите исполнителя и опишите ожидаемый результат.");
+        if let Some(group) = self.draft_group
+            && self.local_mode == Some(true)
+            && let Some(settings) = snapshot.saved.as_ref()
+        {
+            ui.weak(format!("«Сохранить черновик» вернёт вас в офис команды «{}». «Начать задачу» запустит одного агента.", settings.teams.profile(group).name));
+        } else {
+            ui.weak("Выберите исполнителя и опишите ожидаемый результат.");
+        }
         ui.add_space(12.0);
         crate::gui::theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -415,39 +433,47 @@ impl TasksView {
                     && valid
                     && !self.mutation_pending()
                     && !self.file_picker.pending();
-                let start = save && blocked.is_none();
-                let launch = primary_button(ui, start, "Начать задачу")
-                    .on_disabled_hover_text(blocked.unwrap_or_default())
-                    .clicked()
-                    || (start && submit);
-                let team = scope.as_ref().is_some_and(|s| s.0.is_none())
-                    && team_launch_button(
-                        ui,
-                        snapshot,
-                        self.new_isolated.unwrap_or(self.rules.saved.isolate_new_tasks),
-                        start,
-                        blocked,
-                    );
-                let save_draft = ui
-                    .add_enabled(save, kylig_ui::Button::new("Сохранить черновик").ghost())
-                    .clicked();
-                if scope.is_some() && ui.link("Правила проекта").clicked() {
-                    self.open_rules();
-                }
-                if team {
-                    Some(Some(LaunchMode::Team))
-                } else if launch {
-                    Some(Some(LaunchMode::Single))
-                } else {
-                    save_draft.then_some(None)
-                }
+                self.new_task_buttons(ui, save, scope.is_some(), blocked, submit)
             })
             .inner;
-        if let (Some(start), Some(scope)) = (choice, scope) {
-            self.create_task(scope, title, workspace.choice, start, send);
+        if let (Some(after), Some(scope)) = (choice, scope) {
+            self.create_task(scope, title, workspace.choice, after, send);
         }
         if let Some(batch) = self.file_picker.poll(&mut self.prompt) {
             self.new_files.extend(batch.individual());
+        }
+    }
+
+    fn new_task_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        save: bool,
+        has_scope: bool,
+        blocked: Option<&str>,
+        submit: bool,
+    ) -> Option<AfterCreate> {
+        let queue = blocked == Some(hub_core::tasks::queue::TASK_LIMIT);
+        let start = save && blocked.is_none();
+        let label = if queue {
+            "Поставить в очередь"
+        } else {
+            "Начать задачу"
+        };
+        let launch = primary_button(ui, start || (queue && save), label)
+            .on_disabled_hover_text(blocked.unwrap_or_default())
+            .clicked()
+            || (start && submit);
+        let save_draft =
+            ui.add_enabled(save, kylig_ui::Button::new("Сохранить черновик").ghost()).clicked();
+        if has_scope && ui.link("Правила проекта").clicked() {
+            self.open_rules();
+        }
+        if launch && queue {
+            Some(AfterCreate::Queue)
+        } else if launch {
+            Some(AfterCreate::Start { rules_revision: self.rules.saved.revision })
+        } else {
+            save_draft.then_some(AfterCreate::Draft)
         }
     }
 
@@ -456,7 +482,7 @@ impl TasksView {
         scope: Scope,
         title: String,
         choice: super::git::RepositoryChoice,
-        start: Option<LaunchMode>,
+        after: AfterCreate,
         send: &mut impl FnMut(Command),
     ) {
         // The creation request now owns these paths, even if the view closes
@@ -483,15 +509,7 @@ impl TasksView {
                 options: self.new_options.clone(),
             }
         };
-        self.dispatch(
-            scope,
-            request,
-            Effect::Create {
-                start_with_rules: start.map(|mode| (mode, self.rules.saved.revision)),
-                open: true,
-            },
-            send,
-        );
+        self.dispatch(scope, request, Effect::Create { after, open: true }, send);
     }
 
     // The single reason «Начать задачу» is held back, in the original chain order.
@@ -695,7 +713,11 @@ impl TasksView {
         if draft {
             self.prompt_conflict(ui, task, next);
             ui.add_space(6.0);
-            self.composer(ui, task, available, next, false, send);
+            let mode = snapshot
+                .start_failure(&task.project, task.id, task.revision)
+                .and_then(|error| error.group)
+                .map_or(ComposerMode::Standard, ComposerMode::TeamDraft);
+            self.composer(ui, task, available, next, mode, send);
             return;
         }
         let mut history_rect = ui.available_rect_before_wrap();
@@ -727,7 +749,14 @@ impl TasksView {
                         ui.collapsing(
                             "Добавить сообщение в очередь",
                             |ui| {
-                                self.composer(ui, task, available, next, false, send);
+                                self.composer(
+                                    ui,
+                                    task,
+                                    available,
+                                    next,
+                                    ComposerMode::Standard,
+                                    send,
+                                );
                             },
                         );
                     });
@@ -743,10 +772,15 @@ impl TasksView {
                         if self.drafts.source(task).is_none()
                             && let Some(run) = task.runs.last()
                         {
-                            self.recovery_actions(ui, task, run, next, available, send);
+                            self.recovery_actions(ui, task, run, next, available);
                         }
                     }
-                    self.composer(ui, task, available, next, inline_result, send);
+                    let mode = if inline_result {
+                        ComposerMode::InlineResult
+                    } else {
+                        ComposerMode::Standard
+                    };
+                    self.composer(ui, task, available, next, mode, send);
                     // The bottom panel anchors its previous content height. Relayout
                     // before painting when text wraps or the controls change height.
                     if (ui.min_size().y.min(available_height) - panel_height).abs() > 0.5 {
@@ -1209,7 +1243,7 @@ impl TasksView {
         task: &Task,
         available: &Availability,
         next: &mut String,
-        inline_result: bool,
+        mode: ComposerMode,
         send: &mut impl FnMut(Command),
     ) {
         let Some(backend) = self.scope.as_ref().map(|scope| scope.2) else { return };
@@ -1220,19 +1254,15 @@ impl TasksView {
             && !matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred);
         let prepared = self.drafts.source(task);
         let enqueue = prepared.is_none() && self.queue_composer(task, available, backend);
-        let button = if first
-            && self.local_context()
-            && self.team_starts.contains(&(task.project.clone(), task.id))
-        {
-            "Запустить командой"
-        } else if first || prepared.is_some() {
-            "Запустить"
-        } else if enqueue {
-            "В очередь"
-        } else {
-            "Отправить"
-        };
+        let button = mode.submit_label(first || prepared.is_some(), enqueue);
         let editable = (!first || can_edit_prompt) && !self.mutation_pending();
+        if let ComposerMode::TeamDraft(group) = mode
+            && primary_button(ui, available.edit && *next == task.prompt, "Повторить в офисе")
+                .on_disabled_hover_text("Сохраните изменения поручения перед переходом в офис.")
+                .clicked()
+        {
+            self.office_target = Some((group, task.id));
+        }
         if let Some(source) = prepared {
             self.prepared_summary(ui, task, source, next);
         }
@@ -1282,10 +1312,14 @@ impl TasksView {
                                 next,
                                 can_edit_prompt && !self.file_picker.pending(),
                             );
-                        if inline_result && ui.button("Результат").clicked() {
+                        if matches!(mode, ComposerMode::InlineResult)
+                            && ui.button("Результат").clicked()
+                        {
                             self.result_view.select(result::Tab::Summary, Some(task.id));
                         }
-                        let shortcut = prepared.is_none() && guards.submit_shortcut(ui, submit);
+                        let shortcut = !matches!(mode, ComposerMode::TeamDraft(_))
+                            && prepared.is_none()
+                            && guards.submit_shortcut(ui, submit);
                         (launch || shortcut, saved, guards.blocked)
                     })
                     .inner;
@@ -1432,7 +1466,7 @@ impl TasksView {
         crate::gui::theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Параметры задачи");
-            team_plan(ui, task);
+            team_plan(ui, task, snapshot);
             ui.weak(format!(
                 "Назначен {}",
                 BackendKind::parse(&task.backend)
@@ -1463,64 +1497,6 @@ impl TasksView {
         crate::gui::theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Управление задачей");
-            if self.scope.as_ref().is_some_and(|scope| scope.0.is_none())
-                && snapshot.saved.as_ref().is_some_and(|draft| draft.team_alpha)
-                && task.runs.is_empty()
-            {
-                let ready = available.launch
-                    && task.isolated
-                    && next == task.prompt
-                    && !task.archived
-                    && task.queue.is_none()
-                    && !self.mutation_pending();
-                if ui
-                    .add_enabled(ready, egui::Button::new("Запустить командой"))
-                    .on_hover_text("Для команды сохраните поручение и выберите отдельный worktree.")
-                    .clicked()
-                {
-                    self.request(
-                        Request::StartTeam {
-                            resume: None,
-                            id: task.id,
-                            revision: task.revision,
-                            rules_revision: self.rules.saved.revision,
-                        },
-                        send,
-                    );
-                }
-            }
-            if self.local_context()
-                && available.launch
-                && snapshot.saved.as_ref().is_some_and(|s| s.team_alpha)
-                && let Some(team) = task.resumable_team()
-            {
-                ui.menu_button("Продолжить командой", |ui| {
-                    ui.label(
-                        "Текущие файлы worktree будут сохранены. Выберите, откуда продолжить.",
-                    );
-                    for index in 0..=team.reports.len() {
-                        let label = match &team.plan {
-                            None => "Составить план заново".into(),
-                            Some(plan) => plan.steps.get(index).map_or_else(
-                                || "Перейти к проверке".into(),
-                                |step| format!("С шага {} · {}", index + 1, step.title),
-                            ),
-                        };
-                        if ui.button(label).clicked() {
-                            self.request(
-                                Request::StartTeam {
-                                    resume: Some(index),
-                                    id: task.id,
-                                    revision: task.revision,
-                                    rules_revision: self.rules.saved.revision,
-                                },
-                                send,
-                            );
-                            ui.close();
-                        }
-                    }
-                });
-            }
             self.show_queue_controls(ui, task, next, snapshot, send);
             self.workflow_controls(ui, task, !available.edit || task.queue.is_some(), send);
         });
@@ -1693,7 +1669,6 @@ impl TasksView {
         run: &hub_core::tasks::Run,
         next: &mut String,
         available: &Availability,
-        send: &mut impl FnMut(Command),
     ) {
         if !matches!(run.state, RunState::Failed | RunState::Interrupted)
             || task.archived
@@ -1705,28 +1680,9 @@ impl TasksView {
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(team) = task.resumable_team().filter(|team| team.attempt <= run.id) {
-                let latest = task.runs.last().is_some_and(|last| last.id == run.id);
-                if primary_button(
-                    ui,
-                    self.local_context() && latest && available.launch,
-                    "Повторить командой",
-                )
-                .on_hover_text(if team.plan.is_none() {
-                    "Планировщик начнёт заново с текущими настройками команды."
-                } else {
-                    "Продолжить с первого незавершённого шага сохранённым составом."
-                })
-                .clicked()
+                if primary_button(ui, available.edit, "Продолжить в офисе").clicked()
                 {
-                    self.request(
-                        Request::StartTeam {
-                            id: task.id,
-                            revision: task.revision,
-                            rules_revision: self.rules.saved.revision,
-                            resume: Some(team.reports.len()),
-                        },
-                        send,
-                    );
+                    self.office_target = Some((team.group, task.id));
                 }
             } else if primary_button(ui, available.edit, "Повторить шаг").clicked() {
                 self.prepare_step(task, Source::Retry(run.id), next);
@@ -1748,7 +1704,7 @@ impl TasksView {
     ) {
         let source = self.result_view.selected_run(task);
         if let Some(run) = source {
-            self.recovery_actions(ui, task, run, next, available, send);
+            self.recovery_actions(ui, task, run, next, available);
         }
         if task.status == TaskStatus::NeedsReview && !task.archived && task.queue.is_none() {
             egui::Panel::bottom(ui.scope_id().with("review_actions"))

@@ -1,10 +1,26 @@
 use hub_core::tasks::activity::History;
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Turn {
+    pub index: usize,
+    pub team: Arc<super::team::Assignment>,
+    pub label: String,
+    pub finished: bool,
+}
+
 /// Recent public events for a single desktop run, shared by successive GUI snapshots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
-    pub(crate) team: Option<Arc<hub_core::tasks::team::Lineup>>,
+    pub(super) git_only: bool,
+    pub(crate) team: Option<Arc<super::team::Assignment>>,
+    pub(crate) parallel: Vec<Turn>,
+    pub(crate) completed: Vec<usize>,
+    pub(crate) asking: Option<hub_core::tasks::team::Group>,
+    pub(crate) specialist: Option<Arc<super::team::Assignment>>,
+    pub(crate) busy_specialist: Option<hub_core::tasks::team::Group>,
+    pub(crate) transfer: Option<Arc<super::handoff::Transfer>>,
+    pub(crate) boundary: Option<hub_core::tasks::team::Boundary>,
     pub(crate) position: Option<hub_core::tasks::team::Role>,
     live: Arc<VecDeque<String>>,
     history: Arc<History>,
@@ -13,9 +29,28 @@ pub struct Activity {
 }
 
 impl Activity {
-    pub(super) fn preparing(team: Option<hub_core::tasks::team::Lineup>) -> Self {
-        let mut activity =
-            Self { team: team.map(Arc::new), launched_at: Some(Instant::now()), ..Self::default() };
+    pub(crate) fn uses_task_slot(&self) -> bool {
+        !self.git_only && self.team.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn working(
+        group: hub_core::tasks::team::Group,
+        role: hub_core::tasks::team::Role,
+    ) -> Self {
+        let assignment = super::team::Assignment {
+            group,
+            dispatch: hub_core::tasks::team::Dispatch::Manual,
+            lineup: hub_core::tasks::team::Lineup::default(),
+            resume: None,
+        };
+        let mut activity = Self::preparing(Some(Arc::new(assignment)));
+        activity.position = Some(role);
+        activity
+    }
+
+    pub(super) fn preparing(team: Option<Arc<super::team::Assignment>>) -> Self {
+        let mut activity = Self { team, launched_at: Some(Instant::now()), ..Self::default() };
         activity.stage(super::PREPARING);
         activity
     }

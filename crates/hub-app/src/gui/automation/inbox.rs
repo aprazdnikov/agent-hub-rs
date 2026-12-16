@@ -63,11 +63,7 @@ impl ReviewChat {
         error: &mut Option<String>,
     ) {
         let view = handle.snapshot();
-        let progress = view
-            .progress
-            .as_ref()
-            .filter(|(id, _)| id == &job.id)
-            .map(|(_, receiver)| receiver.borrow().clone());
+        let progress = view.progress.get(&job.id).map(|receiver| receiver.borrow().clone());
         let mut status = "Ожидание запуска агента".to_owned();
         if let Some(p) = &progress
             && let Some((at, event)) = p.events.back()
@@ -249,6 +245,15 @@ impl Reviews {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.feed, Feed::Current, "Текущие");
             ui.selectable_value(&mut self.feed, Feed::History, "История");
+            ui.weak(format!(
+                "В работе · {}/{}",
+                view.progress.len(),
+                crate::automation::MAX_CONCURRENT_REVIEWS
+            ));
+            let queued = view.jobs.iter().filter(|job| job.status == Status::Queued).count();
+            if queued > 0 {
+                ui.weak(format!("В очереди · {queued}"));
+            }
             if ui.button("Проверить события").clicked() {
                 send(handle, error, Command::Poll);
             }
