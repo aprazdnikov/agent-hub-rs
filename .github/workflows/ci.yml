@@ -22,6 +22,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check Ferron v1 manifest and fixture coverage
+        if: runner.os == 'Linux'
+        run: python3 scripts/ferron-contract.py
       - name: macOS authorization script regression tests
         run: node --test scripts/test-macos-authorization.mjs
       - name: Mini App Markdown regression tests

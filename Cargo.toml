@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hub-core", "crates/hub-memory", "crates/hub-agent", "crates/hub-claude", "crates/hub-codex", "crates/hub-qwen", "crates/hub-hermes", "crates/hub-opencode", "crates/hub-pi", "crates/hub-telegram", "crates/hub-app", "docs/prototypes/kylig"]
+members = ["crates/hub-protocol", "crates/hub-client", "crates/hub-core", "crates/hub-memory", "crates/hub-agent", "crates/hub-claude", "crates/hub-codex", "crates/hub-qwen", "crates/hub-hermes", "crates/hub-opencode", "crates/hub-pi", "crates/hub-telegram", "crates/hub-app", "docs/prototypes/kylig"]
 
 [workspace.package]
 version = "1.6.0"

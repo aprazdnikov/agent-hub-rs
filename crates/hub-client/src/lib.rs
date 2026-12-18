@@ -1,0 +1,169 @@
+//! One synchronous connection per project. Drop on transport failure.
+//! Connection establishment and access proof belong to the host.
+use hub_protocol::{
+    Event, Failure, Hello, Kind, Method, ProjectId, Reply, Request, Rpc, RpcError, Subscribe,
+    TaskStatus, View, Welcome, read, write,
+};
+use serde_json::Value;
+use std::io::{BufRead, Write};
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Protocol(Kind),
+    Remote(RpcError),
+}
+impl From<Kind> for Error {
+    fn from(k: Kind) -> Self {
+        Self::Protocol(k)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Io(e.into())
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+pub struct Client<R, W> {
+    reader: R,
+    writer: W,
+    id: u64,
+    welcome: Option<Welcome>,
+    view: Option<View>,
+}
+impl<R: BufRead, W: Write> Client<R, W> {
+    pub fn new(reader: R, writer: W) -> Self {
+        Self { reader, writer, id: 0, welcome: None, view: None }
+    }
+    pub fn hello(&mut self) -> Result<Welcome> {
+        if self.id != 0 {
+            return Err(Kind::Unsupported.into());
+        }
+        let reply = self.exchange(Hello {
+            client: "ferron".into(),
+            min_version: "1.0".into(),
+            max_version: "1.0".into(),
+        })?;
+        if reply.version != "1.0" {
+            return Err(Kind::IncompatibleVersion.into());
+        }
+        self.welcome = Some(reply.clone());
+        Ok(reply)
+    }
+    pub fn view(&self) -> Option<&View> {
+        self.view.as_ref()
+    }
+    pub fn subscribe(&mut self, project_id: ProjectId) -> Result<()> {
+        self.supports::<Subscribe>()?;
+        self.view = None;
+        let view = self.exchange(Subscribe { project_id })?;
+        self.install(view);
+        Ok(())
+    }
+    fn install(&mut self, mut view: View) {
+        for task in &mut view.tasks {
+            if task.status == TaskStatus::Unknown {
+                task.allowed_actions.clear();
+            }
+        }
+        self.view = Some(view);
+    }
+    fn supports<M: Method>(&self) -> Result<()> {
+        let hello = self.welcome.as_ref().ok_or(Kind::Unavailable)?;
+        if M::CAPABILITY.is_empty() || hello.capabilities.iter().any(|c| c == M::CAPABILITY) {
+            Ok(())
+        } else {
+            Err(Kind::Unsupported.into())
+        }
+    }
+    pub fn call<M: Method>(&mut self, params: M) -> Result<M::Output> {
+        self.supports::<M>()?;
+        if matches!(M::NAME, "system.hello" | "events.subscribe") {
+            return Err(Kind::Unsupported.into());
+        }
+        if let Some(project) = params.project() {
+            project.check(&self.view.as_ref().ok_or(Kind::Unavailable)?.project_id)?;
+        }
+        let result = self.exchange(params);
+        if M::NAME == "access.revoke" {
+            self.view = None;
+        }
+        result
+    }
+    fn exchange<M: Method>(&mut self, params: M) -> Result<M::Output> {
+        self.id += 1;
+        let request =
+            Request { jsonrpc: Rpc::V2, id: self.id.to_string(), method: M::NAME.into(), params };
+        let result = self.roundtrip(&request);
+        if let Err(error) = &result {
+            match error {
+                Error::Remote(e)
+                    if !matches!(
+                        e.data.kind,
+                        Kind::AccessDenied
+                            | Kind::WrongProject
+                            | Kind::Expired
+                            | Kind::StaleRevision
+                            | Kind::StaleRules
+                            | Kind::StaleRun
+                            | Kind::StaleResult
+                            | Kind::OutcomeUnknown
+                    ) => {}
+                _ => self.view = None,
+            }
+        }
+        result
+    }
+    fn roundtrip<M: Method>(&mut self, request: &Request<M>) -> Result<M::Output> {
+        write(&mut self.writer, request)?;
+        loop {
+            let msg: Value = read(&mut self.reader)?;
+            if msg.get("method").is_some() {
+                self.apply(msg)?;
+                continue;
+            }
+            if msg.get("id").and_then(Value::as_str) != Some(&request.id)
+                || msg.get("result").is_some() == msg.get("error").is_some()
+            {
+                return Err(Kind::Unavailable.into());
+            }
+            if msg.get("error").is_some() {
+                return Err(Error::Remote(serde_json::from_value::<Failure>(msg)?.error));
+            }
+            let reply: Reply<M::Output> = serde_json::from_value(msg)?;
+            request.params.check(&reply.result)?;
+            return Ok(reply.result);
+        }
+    }
+    /// Returns false for a duplicate. Any error invalidates the snapshot.
+    pub fn changed(&mut self) -> Result<bool> {
+        let result = read(&mut self.reader).map_err(Error::from).and_then(|msg| self.apply(msg));
+        if result.is_err() {
+            self.view = None;
+        }
+        result
+    }
+    fn apply(&mut self, msg: Value) -> Result<bool> {
+        if msg.get("id").is_some() {
+            return Err(Kind::Unsupported.into());
+        }
+        let next = serde_json::from_value::<Event>(msg)?.params;
+        let old = self.view.as_ref().ok_or(Kind::Unavailable)?;
+        old.project_id.check(&next.project_id)?;
+        if old.cursor.epoch != next.cursor.epoch {
+            return Err(Kind::Unavailable.into());
+        }
+        if next.cursor.seq.0 <= old.cursor.seq.0 {
+            return Ok(false);
+        }
+        if next.cursor.seq.0 - old.cursor.seq.0 != 1 {
+            return Err(Kind::Unavailable.into());
+        }
+        self.install(next);
+        Ok(true)
+    }
+}

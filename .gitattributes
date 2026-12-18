@@ -1,3 +1,4 @@
 # The distributed plugin ZIP contains these source files byte for byte.
 /docs/examples/review-inbox/manifest.toml text eol=lf
 /docs/examples/review-inbox/review_inbox.py text eol=lf
+/protocol/ferron/v1/** text eol=lf
