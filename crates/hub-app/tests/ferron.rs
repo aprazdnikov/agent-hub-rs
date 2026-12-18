@@ -115,3 +115,22 @@ fn desktop_open_reuses_owner() {
         Err(hub_app::instance::InstanceError::Running)
     ));
 }
+
+#[test]
+fn invalid_signal_cannot_steal_focus() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock = temp.path().join("agent-hub.lock");
+    let signal = lock.with_extension("activate");
+    fs::create_dir(&signal).unwrap();
+    fs::write(signal.join("unexpected"), "").unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        hub_app::gui::app::desktop_request(&lock, ui.ctx());
+    });
+    out.textures_delta.clear();
+    assert!(
+        !out.viewport_output[&eframe::egui::ViewportId::ROOT]
+            .commands
+            .contains(&eframe::egui::ViewportCommand::Focus)
+    );
+}

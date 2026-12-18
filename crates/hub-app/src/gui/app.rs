@@ -642,10 +642,9 @@ impl HubApp {
 /// Wake even a hidden window. No settings or task state cross this boundary.
 pub fn desktop_request(lock: &std::path::Path, ctx: &egui::Context) {
     let signal = lock.with_extension("activate");
-    if signal.is_dir() && !signal.is_symlink() {
+    if signal.is_dir() && !signal.is_symlink() && std::fs::remove_dir(&signal).is_ok() {
         reveal_window(ctx);
         ctx.request_repaint();
-        let _ = std::fs::remove_dir(signal);
     }
 }
 

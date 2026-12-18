@@ -172,7 +172,11 @@ impl Executor for WriteBranch {
         Box::pin(async move {
             let cwd = session.cwd.as_path();
             if cwd.join(".git").is_file() {
-                assert_eq!(settings.memory_project.as_ref().unwrap().as_path(), self.0);
+                assert_eq!(
+                    std::fs::canonicalize(settings.memory_project.as_ref().unwrap().as_path())
+                        .unwrap(),
+                    self.0
+                );
                 std::fs::write(
                     cwd.join("agent-branch.txt"),
                     git(cwd, &["branch", "--show-current"]),

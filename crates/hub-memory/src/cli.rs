@@ -44,7 +44,11 @@ impl Options {
             if slot.is_some() {
                 return Err("duplicate memory MCP option".into());
             }
-            *slot = Some(args.next().ok_or("missing memory MCP option value")?);
+            let value = args
+                .next()
+                .filter(|v| v != "--read-only")
+                .ok_or("missing memory MCP option value")?;
+            *slot = Some(value);
         }
         let project_dir = PathBuf::from(project_dir.ok_or("missing --project-dir")?);
         if !project_dir.is_absolute() || !project_dir.is_dir() {
@@ -64,5 +68,20 @@ impl Options {
             return Err("--actor must contain 1 to 128 bytes".into());
         }
         Ok(Self { project_dir, store_dir, actor, read_only })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_actor_cannot_consume_read_only_flag() {
+        let args = vec![
+            "--project-dir".into(),
+            std::env::temp_dir().into_os_string(),
+            "--actor".into(),
+            "--read-only".into(),
+        ];
+        assert!(Options::parse(args).is_err());
     }
 }

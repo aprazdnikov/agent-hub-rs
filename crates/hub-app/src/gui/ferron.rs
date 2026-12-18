@@ -25,12 +25,22 @@ pub(super) fn program(path: &Path) -> io::Result<PathBuf> {
     Ok(file)
 }
 
-pub(super) fn launch(binary: &Path, project: &Path) -> io::Result<Child> {
-    if !project.is_absolute() || !project.is_dir() {
-        return Err(io::Error::other("Папка проекта недоступна"));
+fn check_project(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || !path.is_dir()
+        || fs::canonicalize(path)? != path && dunce::canonicalize(path)? != path
+    {
+        return Err(io::Error::other("Путь к проекту изменился или недоступен"));
     }
-    let binary = program(binary)?;
-    let mut command = Command::new(&binary);
+    Ok(())
+}
+
+pub(super) fn launch(binary: &Path, project: &Path) -> io::Result<Child> {
+    check_project(project)?;
+    if program(binary)? != binary {
+        return Err(io::Error::other("Путь к Ferron изменился. Выберите программу заново."));
+    }
+    let mut command = Command::new(binary);
     // Keep the desktop session, but not provider keys or Hub/CLI configuration.
     command.env_clear();
     for key in [
@@ -62,12 +72,7 @@ pub(super) fn launch(binary: &Path, project: &Path) -> io::Result<Child> {
     if let Some(dir) = binary.parent() {
         command.current_dir(dir);
     }
-    command
-        .arg(fs::canonicalize(project)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    command.arg(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
 fn invalid() -> io::Error {
@@ -133,11 +138,15 @@ impl Target {
 
     pub(super) fn folder(self) -> io::Result<PathBuf> {
         let (project, repository, id, collection) = match self {
-            Self::Project(path) => return Ok(path),
+            Self::Project(path) => {
+                check_project(&path)?;
+                return Ok(path);
+            }
             Self::Worktree { project, repository, id, collection } => {
                 (project, repository, id, collection)
             }
         };
+        check_project(&project)?;
         let source = match repository {
             Some(relative) => checked_child(&project, &relative).map_err(io::Error::other)?,
             None => project,
@@ -167,9 +176,10 @@ mod tests {
     fn literal_argument_and_unavailable_program() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().join("Проект с пробелами $(touch injected)");
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("Проект с пробелами $(touch injected)");
         fs::create_dir(&project).unwrap();
-        let binary = temp.path().join("тест Ferron");
+        let binary = root.join("тест Ferron");
         assert!(launch(&binary, &project).is_err());
         fs::write(
             &binary,
@@ -183,6 +193,31 @@ mod tests {
             fs::read_to_string(project.join("argument")).unwrap(),
             fs::canonicalize(project).unwrap().to_str().unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_redirected_program_and_checkout() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("selected");
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::copy("/usr/bin/true", &file).unwrap();
+        let selected = program(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        symlink("/usr/bin/true", &file).unwrap();
+        let redirected = launch(&selected, &project);
+        if let Ok(mut child) = redirected {
+            child.wait().unwrap();
+            panic!("followed program symlink")
+        }
+        let other = root.join("other");
+        fs::rename(&project, &other).unwrap();
+        symlink(&other, &project).unwrap();
+        assert!(Target::Project(project.clone()).folder().is_err());
+        assert!(launch(&fs::canonicalize("/usr/bin/true").unwrap(), &project).is_err());
     }
 
     #[test]
