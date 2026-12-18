@@ -11,6 +11,7 @@ use kylig_ui::{Button, ProgressRing, Select, SelectItem, Switch, TextField};
 pub(super) use navigation::agent_choice;
 use navigation::{AgentPage, Section};
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -53,6 +54,9 @@ pub struct SettingsForm {
     team: Group,
     autostart: Option<super::autostart::Control>,
     scale: super::scale::Control,
+    ferron_path: Option<PathBuf>,
+    pub(super) ferron: Option<PathBuf>,
+    ferron_error: Option<String>,
     draft: Draft,
     synced: Option<Draft>,
     project: Option<String>,
@@ -289,6 +293,9 @@ impl SettingsForm {
     }
 
     pub fn set_scale_path(&mut self, path: PathBuf) {
+        let file = path.with_file_name("ferron.json");
+        self.ferron = fs::read(&file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        self.ferron_path = Some(file);
         self.scale = super::scale::Control::new(path);
     }
 
@@ -1076,6 +1083,15 @@ impl SettingsForm {
         messages(ui, errors, Field::BackgroundTimeout);
     }
 
+    fn save_ferron(&mut self, selected: Option<&Path>) -> std::io::Result<()> {
+        let file =
+            self.ferron_path.as_ref().ok_or_else(|| std::io::Error::other("Нет пути настроек"))?;
+        let binary = selected.map(super::ferron::program).transpose()?;
+        crate::atomic::write_atomic(file, &serde_json::to_vec(&binary)?)?;
+        self.ferron = binary;
+        Ok(())
+    }
+
     fn application(&mut self, ui: &mut egui::Ui, updates: impl FnOnce(&mut egui::Ui)) {
         theme::card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1087,6 +1103,29 @@ impl SettingsForm {
                 "Светлая тема"
             });
             self.scale.show(ui);
+        });
+        theme::card(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong("Ferron IDE");
+            ui.small("Выберите доверенный исполняемый файл. Выбор сохраняется сразу.");
+            ui.small("При открытии Ferron получит путь к папке.");
+            if let Some(binary) = &self.ferron {
+                ui.monospace(binary.display().to_string());
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(Button::new("Выбрать Ferron…")).clicked()
+                    && let Some(file) =
+                        rfd::FileDialog::new().set_title("Исполняемый файл Ferron").pick_file()
+                {
+                    self.ferron_error = self.save_ferron(Some(&file)).err().map(|e| e.to_string());
+                }
+                if self.ferron.is_some() && ui.button("Сбросить выбор").clicked() {
+                    self.ferron_error = self.save_ferron(None).err().map(|e| e.to_string());
+                }
+            });
+            if let Some(error) = &self.ferron_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
         });
         if let Some(control) = &mut self.autostart {
             theme::card(ui).show(ui, |ui| {
@@ -1693,6 +1732,24 @@ mod tests {
         form.draft.workspace_root =
             std::env::temp_dir().join("missing-workspace-for-form").display().to_string();
         assert!(form.check(&home_or_root()).0.is_empty());
+    }
+
+    #[test]
+    fn ferron_preference_is_local_and_resettable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.toml");
+        let binary = std::env::current_exe().unwrap();
+        let mut form = SettingsForm::default();
+        form.set_scale_path(path.clone());
+        form.save_ferron(Some(&binary)).unwrap();
+        assert!(form.save_ferron(Some(Path::new("relative"))).is_err());
+        let mut next = SettingsForm::default();
+        next.set_scale_path(path.clone());
+        assert_eq!(next.ferron, Some(std::fs::canonicalize(binary).unwrap()));
+        next.save_ferron(None).unwrap();
+        form.set_scale_path(path);
+        assert!(form.ferron.is_none());
+        assert!(!dir.path().join("settings.toml").exists());
     }
 
     #[test]

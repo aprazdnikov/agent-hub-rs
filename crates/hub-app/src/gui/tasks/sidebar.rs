@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 pub(in crate::gui) enum SidebarAction {
     Tasks,
     Memory(PathBuf),
+    Ferron(PathBuf),
 }
 
 #[derive(Default)]
@@ -302,6 +303,7 @@ enum Intent {
     Chat(PathBuf, Option<u64>),
     Active(PathBuf, u64, Tab),
     Memory(PathBuf),
+    Ferron(PathBuf),
     Rules(PathBuf),
     New(Option<PathBuf>),
     Filter(PathBuf, TaskFilter),
@@ -394,6 +396,10 @@ fn project_menu(
         }
         if ui.button("Память проекта").clicked() {
             *intent = Some(Intent::Memory(project.to_owned()));
+            ui.close();
+        }
+        if ui.button("Открыть в Ferron").clicked() {
+            *intent = Some(Intent::Ferron(project.to_owned()));
             ui.close();
         }
         if ui.button("Правила проекта").clicked() {
@@ -977,6 +983,7 @@ impl TasksView {
         let path = match intent {
             Intent::Active(p, ..)
             | Intent::Chat(p, _)
+            | Intent::Ferron(p)
             | Intent::Memory(p)
             | Intent::Rules(p)
             | Intent::New(Some(p)) => p,
@@ -993,6 +1000,9 @@ impl TasksView {
         };
         let root = self.sidebar.catalog.sources.root()?;
         let project = checked_project(path, root.as_ref())?;
+        if matches!(intent, Intent::Ferron(_)) {
+            return Ok(Some(SidebarAction::Ferron(project)));
+        }
         if let Intent::Active(_, id, tab) = intent {
             self.navigate(&project, Some(*id), *tab);
             return Ok(Some(SidebarAction::Tasks));
@@ -1003,7 +1013,7 @@ impl TasksView {
             Intent::Memory(_) => return Ok(Some(SidebarAction::Memory(project))),
             Intent::Rules(_) => self.open_rules(),
             Intent::New(_) => self.page = Page::New,
-            Intent::Filter(..) | Intent::Active(..) | Intent::Chat(..) => {}
+            Intent::Ferron(_) | Intent::Filter(..) | Intent::Active(..) | Intent::Chat(..) => {}
         }
         Ok(Some(SidebarAction::Tasks))
     }
@@ -1064,6 +1074,11 @@ impl TasksView {
         let picked = self.sidebar.picked(ui.ctx()).map(|project| Intent::Chat(project, None));
         let intent = self.sidebar.contents(ui, snapshot, current);
         match self.apply_navigation(&picked.or(intent)?) {
+            Ok(Some(SidebarAction::Ferron(project))) => {
+                self.sidebar.error = None;
+                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::Project(project));
+                None
+            }
             Ok(action) => {
                 self.sidebar.error = None;
                 if action.is_some() {
@@ -1559,6 +1574,10 @@ mod tests {
         screen.click("Архив", 1);
         assert_eq!(screen.view.sidebar.branches[&hub].filter, Some(TaskFilter::Archived));
         screen.click("Старый отчёт", 0);
+        assert_eq!(screen.view.focused, Some(archived));
+        screen.click(kylig_icons::DOTS_THREE, 0);
+        screen.click("Открыть в Ferron", 0);
+        assert!(screen.view.error.as_ref().unwrap().contains("Ferron"));
         assert_eq!(screen.view.focused, Some(archived));
         screen.click(kylig_icons::DOTS_THREE, 0);
         screen.click("Память проекта", 0);

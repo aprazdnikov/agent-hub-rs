@@ -43,6 +43,26 @@ impl Drop for InstanceLock {
     }
 }
 
+/// Only the GUI acknowledges this empty signal. A CLI may hold the same profile lock.
+pub fn request_desktop(lock: &Path) -> io::Result<()> {
+    let owner = OpenOptions::new().write(true).open(lock)?;
+    match owner.try_lock() {
+        Ok(()) => return Err(io::Error::other("Окно Agent Hub не запущено")),
+        Err(TryLockError::Error(error)) => return Err(error),
+        Err(TryLockError::WouldBlock) => {}
+    }
+    let signal = lock.with_extension("activate");
+    fs::create_dir(&signal)?;
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if !signal.try_exists()? {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_dir(signal);
+    Err(io::Error::new(io::ErrorKind::TimedOut, "Окно Agent Hub не ответило"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

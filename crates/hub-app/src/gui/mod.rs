@@ -3,6 +3,7 @@ pub mod app;
 mod automation;
 mod autostart;
 mod emoji;
+mod ferron;
 mod folder;
 mod log;
 pub mod look;

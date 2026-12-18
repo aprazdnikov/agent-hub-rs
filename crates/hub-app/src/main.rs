@@ -29,6 +29,27 @@ const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref().is_some_and(|arg| arg == "--capabilities-json") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "app_version":env!("CARGO_PKG_VERSION"),
+                "ipc_versions":[],
+                "features":["memory_mcp","memory_read_only","desktop_open"]
+            })
+        );
+        return ExitCode::SUCCESS;
+    }
+    if command.as_deref().is_some_and(|arg| arg == "--open-desktop") {
+        let Some(dirs) = AppDirs::locate() else { return ExitCode::FAILURE };
+        return match hub_app::instance::request_desktop(&dirs.lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("agent-hub: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("--version")) {
         println!("agent-hub {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -134,6 +155,7 @@ fn run() -> anyhow::Result<()> {
         window_options(),
         Box::new(move |creation| {
             let repaint = window_repaint(&core, creation.egui_ctx.clone(), &ui_settings, &logs);
+            core.spawn(watch_desktop(dirs.lock(), creation.egui_ctx.clone()));
             let (notifications, notification_clicks) =
                 hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
             let (automation, engine) = hub_app::automation::prepare(
@@ -195,6 +217,13 @@ fn run() -> anyhow::Result<()> {
     restart_after_shutdown(requested, save_on_exit.borrow().save_status, lock, &program)?;
     tracing::info!("agent-hub stopped");
     Ok(())
+}
+
+async fn watch_desktop(lock: std::path::PathBuf, context: egui::Context) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        hub_app::gui::app::desktop_request(&lock, &context);
+    }
 }
 
 fn restart_after_shutdown(

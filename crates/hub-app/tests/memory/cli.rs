@@ -6,11 +6,21 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
 async fn invoke(root: &std::path::Path, calls: &[Value]) -> anyhow::Result<Output> {
-    std::fs::create_dir_all(root.join("project"))?;
+    invoke_project(root, &root.join("project"), false, calls).await
+}
+
+async fn invoke_project(
+    root: &std::path::Path,
+    project: &std::path::Path,
+    read_only: bool,
+    calls: &[Value],
+) -> anyhow::Result<Output> {
+    std::fs::create_dir_all(project)?;
     let mut process = Command::new(env!("CARGO_BIN_EXE_agent-hub"))
         .arg("--memory-mcp")
         .arg("--project-dir")
-        .arg(root.join("project"))
+        .arg(project)
+        .args(read_only.then_some("--read-only"))
         .arg("--store-dir")
         .arg(root.join("memory-data"))
         .arg("--actor")
@@ -208,12 +218,35 @@ async fn binding_cli_and_independent_mcp_process_resolve_same_project() -> anyho
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let mut calls = handshake();
     calls.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_get","arguments":{"key":"bound"}}}));
-    let replies = responses(&invoke(root.path(), &calls).await?)?;
+    let replies = responses(&invoke_project(root.path(), &target, true, &calls).await?)?;
+    let other = root.path().join("other/project");
+    let foreign = responses(&invoke_project(root.path(), &other, true, &calls).await?)?;
+    assert_eq!(foreign[1]["result"]["isError"], true);
     let body = replies
         .iter()
         .find(|reply| reply.get("id") == Some(&json!(2)))
         .and_then(|reply| reply.pointer("/result/structuredContent/body"));
     assert_eq!(body, Some(&json!("Shared through binding")));
     assert!(!root.path().join("config").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_read_only_rejects_direct_write() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("копия проекта");
+    let mut calls = handshake();
+    calls.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    calls.push(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_write","arguments":{"key":"bound","kind":"decision","expected_revision":0,"title":"Title","body":"Body","sources":["test"]}}}));
+    calls.push(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":"Body"}}}));
+    let replies = responses(&invoke_project(temp.path(), &project, true, &calls).await?)?;
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["memory_search", "memory_get"]
+    );
+    assert_eq!(replies[2]["error"]["code"], -32602);
+    assert_eq!(replies[3]["result"]["structuredContent"]["hits"], json!([]));
+    assert!(!temp.path().join("memory-data").exists());
     Ok(())
 }

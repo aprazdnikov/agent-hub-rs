@@ -112,7 +112,7 @@ impl Opener {
         self.start_with(destination.label(), ctx, move || destination.launch());
     }
 
-    fn start_with(
+    pub(super) fn start_with(
         &mut self,
         label: String,
         ctx: &egui::Context,

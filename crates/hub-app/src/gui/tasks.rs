@@ -195,6 +195,7 @@ pub struct TasksView {
     new_repository: Option<PathBuf>,
     draft_worktree_block: Option<&'static str>,
     branch: git::BranchStatus,
+    pub(super) ferron: Option<PathBuf>,
     workspace_opener: crate::gui::folder::Opener,
     workspace_cache: Option<(WorkspaceKey, hub_telegram::execution::Workspace)>,
     local_project: context::LocalProject,
@@ -263,6 +264,16 @@ impl TasksView {
 
     pub(in crate::gui) fn autosave(&mut self, ctx: &egui::Context) {
         self.drafts.autosave(ctx);
+    }
+
+    fn open_ferron(&mut self, ctx: &egui::Context, target: super::ferron::Target) {
+        let Some(binary) = self.ferron.clone() else {
+            self.error = Some("Выберите Ferron в настройках приложения.".into());
+            return;
+        };
+        self.workspace_opener.start_with("Ferron".into(), ctx, move || {
+            super::ferron::launch(&binary, &target.folder()?)
+        });
     }
 
     fn open_rules(&mut self) {

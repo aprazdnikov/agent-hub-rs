@@ -7,8 +7,15 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Serves newline-delimited MCP messages until EOF or a transport error.
 /// A message may contain at most 1 MiB before its newline. Oversized input
 /// terminates the connection without reading the remainder of the line.
-pub fn serve<R: BufRead, W: Write>(store: Store, mut reader: R, mut writer: W) -> io::Result<()> {
-    let mut session = Session::new(store);
+pub fn serve<R: BufRead, W: Write>(store: Store, reader: R, writer: W) -> io::Result<()> {
+    serve_session(Session::new(store), reader, writer)
+}
+
+pub(crate) fn serve_session(
+    mut session: Session,
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+) -> io::Result<()> {
     loop {
         let mut line = Vec::new();
         let read = reader.by_ref().take(1_048_577).read_until(b'\n', &mut line)?;

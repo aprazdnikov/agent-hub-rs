@@ -639,6 +639,16 @@ impl HubApp {
     }
 }
 
+/// Wake even a hidden window. No settings or task state cross this boundary.
+pub fn desktop_request(lock: &std::path::Path, ctx: &egui::Context) {
+    let signal = lock.with_extension("activate");
+    if signal.is_dir() && !signal.is_symlink() {
+        reveal_window(ctx);
+        ctx.request_repaint();
+        let _ = std::fs::remove_dir(signal);
+    }
+}
+
 fn reveal_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -693,6 +703,7 @@ impl eframe::App for HubApp {
             }
         }
         self.form.poll(ctx);
+        self.tasks.ferron.clone_from(&self.form.ferron);
         self.topics.poll(ctx);
         self.tasks.autosave(ctx);
         self.tasks.update(&mut |command| {

@@ -54,3 +54,64 @@ fn scripted_cli() {
     assert!(root.join("finished").exists());
     assert_eq!(fs::read_to_string(repo.join("sample.txt")).unwrap(), "after\n");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capabilities_while_gui_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock = temp.path().join("agent-hub/agent-hub.lock");
+    let _owner = hub_app::instance::InstanceLock::acquire(&lock).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-hub"))
+        .env_clear()
+        .env("HOME", temp.path())
+        .env("XDG_DATA_HOME", temp.path())
+        .arg("--capabilities-json")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut example: serde_json::Value =
+        serde_json::from_str(include_str!("../../../protocol/ferron/v1/capabilities.json"))
+            .unwrap();
+    example["app_version"] = env!("CARGO_PKG_VERSION").into();
+    assert_eq!(info, example);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(lock.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_open_reuses_owner() {
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    let lock = temp.path().join("agent-hub/agent-hub.lock");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-hub"));
+    command
+        .env_clear()
+        .env("HOME", temp.path())
+        .env("XDG_DATA_HOME", temp.path())
+        .arg("--open-desktop");
+    assert!(!command.output().unwrap().status.success());
+    assert!(!lock.exists());
+    let _owner = hub_app::instance::InstanceLock::acquire(&lock).unwrap();
+    let mut child = command.spawn().unwrap();
+    let ctx = eframe::egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut activated = false;
+    while !activated && Instant::now() < deadline {
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            hub_app::gui::app::desktop_request(&lock, ui.ctx());
+        });
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&eframe::egui::ViewportId::ROOT].commands;
+        activated = commands.contains(&eframe::egui::ViewportCommand::Focus)
+            && commands.contains(&eframe::egui::ViewportCommand::Visible(true));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(activated);
+    assert!(matches!(
+        hub_app::instance::InstanceLock::acquire(&lock),
+        Err(hub_app::instance::InstanceError::Running)
+    ));
+}

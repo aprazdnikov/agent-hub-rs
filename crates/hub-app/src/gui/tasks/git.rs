@@ -397,6 +397,15 @@ impl TasksView {
                 exists && !self.workspace_opener.is_pending(),
                 kylig_ui::Button::new("Открыть папку"),
             );
+            if ui
+                .add_enabled(
+                    exists && !self.workspace_opener.is_pending(),
+                    kylig_ui::Button::new("Открыть в Ferron"),
+                )
+                .clicked()
+            {
+                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::task(task));
+            }
             if open.clicked() {
                 self.workspace_opener.start(crate::gui::folder::Destination::Folder(dir), ui.ctx());
             } else if !exists {

@@ -160,7 +160,7 @@ async fn failed_isolated_starts_remain_on_their_drafts_across_slot_reuse_and_ret
     assert_eq!(std::fs::read_to_string(a.project.join("before-run.txt")).unwrap(), "already there");
 }
 
-struct WriteBranch;
+struct WriteBranch(std::path::PathBuf);
 impl Executor for WriteBranch {
     fn run<'a>(
         &'a self,
@@ -172,6 +172,7 @@ impl Executor for WriteBranch {
         Box::pin(async move {
             let cwd = session.cwd.as_path();
             if cwd.join(".git").is_file() {
+                assert_eq!(settings.memory_project.as_ref().unwrap().as_path(), self.0);
                 std::fs::write(
                     cwd.join("agent-branch.txt"),
                     git(cwd, &["branch", "--show-current"]),
@@ -219,7 +220,7 @@ async fn queued_child_worktree_precedes_agent_and_coexists_with_collection_job()
     let service = Arc::new(TaskService::new(Box::new(Store(book))));
     let runtime = SharedRuntime::new(Runtime::new(
         service.clone(),
-        Arc::new(WriteBranch),
+        Arc::new(WriteBranch(std::fs::canonicalize(collection).unwrap())),
         Arc::new(crate::git::LocalGitRunner),
     ));
     start(&runtime, &ordinary);
@@ -273,7 +274,7 @@ async fn parent_git_policy_prepares_and_verifies_child_on_later_steps() {
     let service = Arc::new(TaskService::new(Box::new(Store(book))));
     let runtime = SharedRuntime::new(Runtime::new(
         service.clone(),
-        Arc::new(WriteBranch),
+        Arc::new(WriteBranch(std::fs::canonicalize(collection).unwrap())),
         Arc::new(crate::git::LocalGitRunner),
     ));
     let settings = Arc::new(hub_core::settings::Draft::default().execution(collection).unwrap());
