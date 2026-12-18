@@ -26,17 +26,21 @@ fn scripted_cli() {
     let repo = root.join("repo");
     fs::create_dir(&repo).unwrap();
     fs::write(repo.join("sample.txt"), "before\n").unwrap();
-    let mut child = fixture(SCRIPT)
+    let mut command = fixture(SCRIPT);
+    command
         .env("USERPROFILE", root)
         .arg("7")
         .current_dir(&repo)
-        .env_clear()
         .env("FERRON_TEST_PROFILE", root)
         .env("HOME", root)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::piped());
+    assert!(
+        command
+            .get_envs()
+            .any(|(key, value)| key == "USERPROFILE" && value == Some(root.as_os_str()))
+    );
+    let mut child = command.spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "fixture-start");
     assert!(root.join("started").exists());

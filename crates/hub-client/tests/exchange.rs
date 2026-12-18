@@ -68,3 +68,66 @@ fn subscription_boundaries() {
         ));
     }
 }
+
+#[cfg(test)]
+fn session() -> String {
+    let hello = include_str!("../../../protocol/ferron/v1/hello.jsonl")
+        .lines()
+        .nth(1)
+        .unwrap()
+        .replace("tasks.read", "tasks.read\",\"tasks.write");
+    let initial = include_str!("../../../protocol/ferron/v1/events.jsonl").lines().nth(1).unwrap();
+    format!("{hello}\n{initial}\n")
+}
+
+#[test]
+fn revoked_subscription() {
+    for state in ["revoked", "denied", "expired"] {
+        let input = session()
+            + &format!(
+                r#"{{"jsonrpc":"2.0","id":"3","result":{{"request_id":"r","state":"{state}","actions":[]}}}}
+"#
+            );
+        let mut c = Client::new(input.as_bytes(), vec![]);
+        c.hello().unwrap();
+        c.subscribe(ProjectId("p1".into())).unwrap();
+        c.call(AccessStatus { request_id: "r".into() }).unwrap();
+        assert!(c.view().is_none());
+        assert!(matches!(
+            c.call(Preview {
+                project_id: ProjectId("p1".into()),
+                task_id: "t".into(),
+                expected_revision: Counter(1)
+            }),
+            Err(Error::Protocol(Kind::Unavailable))
+        ));
+    }
+}
+
+#[test]
+fn reject_cross_project_revoke() {
+    let input = session();
+    let mut c = Client::new(input.as_bytes(), vec![]);
+    c.hello().unwrap();
+    c.subscribe(ProjectId("p1".into())).unwrap();
+    let request = Revoke {
+        project_id: ProjectId("p2".into()),
+        binding_id: "b".into(),
+        operation_id: serde_json::from_str(r#""00000000-0000-4000-8000-000000000001""#).unwrap(),
+    };
+    assert!(matches!(c.call(request), Err(Error::Protocol(Kind::WrongProject))));
+}
+
+#[test]
+fn unknown_receipt_status() {
+    let mut lines = include_str!("../../../protocol/ferron/v1/tasks.jsonl").lines();
+    let create: Request<Create> = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let input = session()
+        + &lines.next().unwrap().replace("\"16\"", "\"3\"").replace("planned", "future")
+        + "\n";
+    let mut c = Client::new(input.as_bytes(), vec![]);
+    c.hello().unwrap();
+    c.subscribe(ProjectId("p1".into())).unwrap();
+    let result = c.call(create.params).unwrap();
+    assert!(result.task.allowed_actions.is_empty());
+}

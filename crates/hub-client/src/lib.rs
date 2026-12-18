@@ -1,8 +1,8 @@
 //! One synchronous connection per project. Drop on transport failure.
 //! Connection establishment and access proof belong to the host.
 use hub_protocol::{
-    Event, Failure, Hello, Kind, Method, ProjectId, Reply, Request, Rpc, RpcError, Subscribe,
-    TaskStatus, View, Welcome, read, write,
+    Event, Failure, Hello, Kind, Method, ProjectId, Reply, Request, Response, Rpc, RpcError,
+    Subscribe, View, Welcome, read, write,
 };
 use serde_json::Value;
 use std::io::{BufRead, Write};
@@ -61,15 +61,11 @@ impl<R: BufRead, W: Write> Client<R, W> {
         self.supports::<Subscribe>()?;
         self.view = None;
         let view = self.exchange(Subscribe { project_id })?;
-        self.install(view);
+        self.view = Some(view);
         Ok(())
     }
     fn install(&mut self, mut view: View) {
-        for task in &mut view.tasks {
-            if task.status == TaskStatus::Unknown {
-                task.allowed_actions.clear();
-            }
-        }
+        view.restrict_actions();
         self.view = Some(view);
     }
     fn supports<M: Method>(&self) -> Result<()> {
@@ -86,7 +82,11 @@ impl<R: BufRead, W: Write> Client<R, W> {
             return Err(Kind::Unsupported.into());
         }
         if let Some(project) = params.project() {
-            project.check(&self.view.as_ref().ok_or(Kind::Unavailable)?.project_id)?;
+            if let Some(view) = &self.view {
+                project.check(&view.project_id)?;
+            } else if M::NAME != "access.revoke" {
+                return Err(Kind::Unavailable.into());
+            }
         }
         let result = self.exchange(params);
         if M::NAME == "access.revoke" {
@@ -134,8 +134,12 @@ impl<R: BufRead, W: Write> Client<R, W> {
             if msg.get("error").is_some() {
                 return Err(Error::Remote(serde_json::from_value::<Failure>(msg)?.error));
             }
-            let reply: Reply<M::Output> = serde_json::from_value(msg)?;
+            let mut reply: Reply<M::Output> = serde_json::from_value(msg)?;
             request.params.check(&reply.result)?;
+            if reply.result.invalidates_view() {
+                self.view = None;
+            }
+            reply.result.restrict_actions();
             return Ok(reply.result);
         }
     }

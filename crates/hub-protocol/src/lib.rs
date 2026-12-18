@@ -428,9 +428,46 @@ pub struct Receipt {
     pub active: Option<Active>,
 }
 
+impl Card {
+    pub fn restrict_actions(&mut self) {
+        if self.status == TaskStatus::Unknown {
+            self.allowed_actions.clear();
+        }
+    }
+}
+
+/// Apply forward-compatibility rules before exposing a reply to the host.
+pub trait Response {
+    fn restrict_actions(&mut self) {}
+    fn invalidates_view(&self) -> bool {
+        false
+    }
+}
+impl Response for Welcome {}
+impl Response for Plan {}
+impl Response for Resolved {}
+impl Response for Saved {}
+impl Response for Access {
+    fn invalidates_view(&self) -> bool {
+        !matches!(self.state, AccessState::Pending | AccessState::Granted)
+    }
+}
+impl Response for Receipt {
+    fn restrict_actions(&mut self) {
+        self.task.restrict_actions();
+    }
+}
+impl Response for View {
+    fn restrict_actions(&mut self) {
+        for task in &mut self.tasks {
+            task.restrict_actions();
+        }
+    }
+}
+
 /// The same registry drives typed calls and the published schema index.
 pub trait Method: Serialize + DeserializeOwned + JsonSchema {
-    type Output: DeserializeOwned + Serialize + JsonSchema;
+    type Output: Response + DeserializeOwned + Serialize + JsonSchema;
     const NAME: &'static str;
     const CAPABILITY: &'static str;
     fn project(&self) -> Option<&ProjectId>;
@@ -458,7 +495,7 @@ macro_rules! methods {
                 methods!(@scope self $(, $field)?)
             }
             fn check(&self, _reply: &Self::Output) -> Result<(), Kind> {
-                $(self.$field.check(&_reply.$field)?;)?
+                $(methods!(@check self, _reply, $out, $field);)?
                 Ok(())
             }
         })*
@@ -473,6 +510,12 @@ macro_rules! methods {
             })
         }
     };
+    (@check $s:ident, $r:ident, Access, $field:ident) => {
+        if let Some(id) = &$r.$field { $s.$field.check(id)?; }
+    };
+    (@check $s:ident, $r:ident, $out:ident, $field:ident) => {
+        $s.$field.check(&$r.$field)?;
+    };
     (@scope $s:ident, $field:ident) => { Some(&$s.$field) };
     (@scope $s:ident) => { None };
 }
@@ -481,7 +524,7 @@ Hello => Welcome, "system.hello", "";
 AccessRequest => Access, "access.request", "";
 AccessStatus => Access, "access.status", "";
 Bind => Access, "access.bind", "";
-Revoke => Access, "access.revoke", "";
+Revoke => Access, "access.revoke", "", project_id;
 Resolve => Resolved, "projects.resolve", "tasks.read";
 Subscribe => View, "events.subscribe", "tasks.read", project_id;
 Create => Receipt, "tasks.create", "tasks.write", project_id;
