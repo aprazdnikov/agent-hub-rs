@@ -416,3 +416,21 @@ fn reset_hides_snapshot_until_explicit_request() {
         ]
     );
 }
+
+#[test]
+fn public_agents_requires_project_grant_and_preserves_unknown_cli() {
+    let response = line(include_str!("../../../protocol/ferron/v1/read.jsonl"), 6);
+    let input = session([grant(), response]);
+    let mut out = vec![];
+    let mut c = client(&input, &mut out);
+    c.hello().unwrap();
+    let agents = || Agents { project_id: project() };
+    assert!(c.call(agents()).is_err());
+    c.call(request()).unwrap();
+    assert!(c.call(Agents { project_id: ProjectId("other".into()) }).is_err());
+    let list = c.call(agents()).unwrap();
+    assert_eq!(list.agents[0].state, "available");
+    assert_eq!(list.agents[1].backend, "future-cli");
+    assert_eq!(list.agents[1].state, "unknown");
+    assert_eq!(methods(&out), ["system.hello", "access.request", "agents.list"]);
+}
