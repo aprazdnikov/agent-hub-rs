@@ -1,6 +1,9 @@
 """Linux/X11 regression. Run under Xvfb or an isolated desktop without networking."""
 import ctypes as c
+import json
 import os
+import socket
+import uuid
 from pathlib import Path
 import re
 import subprocess as sp
@@ -69,6 +72,29 @@ def run(home, order):
         hub("--open-desktop")
         pid = hub("--start-service")
         assert owner in (None, pid) and int(pid) != gui.pid
+        with socket.socket(socket.AF_UNIX) as ipc:
+            ipc.settimeout(3)
+            ipc.connect(str(data / "run/ferron.sock"))
+            stream = ipc.makefile("rb")
+
+            def call(method, **params):
+                frame = dict(jsonrpc="2.0", id="1", method=method, params=params)
+                ipc.sendall(json.dumps(frame).encode() + b"\n")
+                return json.loads(stream.readline())["result"]
+
+            hello = call("system.hello", client="ferron", min_version="1.0", max_version="1.0")
+            assert hello["capabilities"] == ["tasks.read"]
+            for _ in range(50):
+                reply = call("access.request", root=str(home), operation_id=str(uuid.uuid4()),
+                             actions=["tasks.read"])
+                if reply["state"] == "pending":
+                    break
+                assert reply["state"] == "desktop_required"
+                time.sleep(.1)
+            assert reply["state"] == "pending"
+            time.sleep(.4)
+            assert call("access.status", request_id=reply["request_id"])["state"] == "pending"
+            stream.close()
         close_window(wid)
         assert gui.wait(timeout=8) == 0
         assert hub("--start-service") == pid

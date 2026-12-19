@@ -1,0 +1,222 @@
+use super::access::{Session, Shared, fresh};
+use crate::supervisor::{AgentState, Snapshot};
+use anyhow::{Result, ensure};
+use hub_core::tasks::service::TaskService;
+use hub_protocol::{self as wire, Kind, Request};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::watch,
+    time::timeout,
+};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub(super) struct Source {
+    pub tasks: Arc<TaskService>,
+    pub snapshot: watch::Receiver<Snapshot>,
+    pub commits: watch::Receiver<()>,
+}
+impl Source {
+    pub fn new(tasks: Arc<TaskService>, snapshot: watch::Receiver<Snapshot>) -> Self {
+        let (tx, commits) = watch::channel(());
+        assert!(tasks.observe_commits(move || {
+            tx.send_replace(());
+        }));
+        Self { tasks, snapshot, commits }
+    }
+}
+pub(super) fn parse<T: DeserializeOwned>(p: Value) -> Result<T, Kind> {
+    serde_json::from_value(p).map_err(|_| Kind::Unsupported)
+}
+struct Subscription {
+    last: Value,
+    epoch: String,
+    seq: u64,
+}
+impl Subscription {
+    fn advance(&mut self, mut view: Value) -> Option<Value> {
+        if view == self.last {
+            return None;
+        }
+        self.last = view.clone();
+        self.seq += 1;
+        *view.get_mut("cursor")? = json!({"epoch":self.epoch,"seq":self.seq.to_string()});
+        Some(view)
+    }
+}
+struct Connection {
+    session: Session,
+    source: Source,
+    subscription: Option<Subscription>,
+}
+impl Connection {
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
+        if self.session.client.is_empty() {
+            if method != "system.hello" {
+                return Err(Kind::AccessDenied);
+            }
+            let q: wire::Hello = parse(p)?;
+            let version = q.negotiate()?;
+            if q.client.trim().is_empty()
+                || q.client.len() > 80
+                || q.client.chars().any(char::is_control)
+            {
+                return Err(Kind::AccessDenied);
+            }
+            self.session.client = q.client;
+            return Ok(
+                json!({"version":version,"app_version":env!("CARGO_PKG_VERSION"),"capabilities":["tasks.read"],"limits":{"frame_bytes":wire::MAX,"prompt_bytes":16384,"title_bytes":256}}),
+            );
+        }
+        if method == "system.health" {
+            return Ok(json!({"ok":true}));
+        }
+        if method.starts_with("access.") {
+            if method == "access.revoke" {
+                self.subscription = None;
+            }
+            return self.session.access(method, p, &self.source);
+        }
+        let scope = self.session.authorized()?;
+        match method {
+            "projects.list" => return Ok(json!({"projects":[scope]})),
+            "projects.resolve" => {
+                let q: wire::Resolve = parse(p)?;
+                if q.root != scope.actual_root {
+                    return Err(Kind::WrongProject);
+                }
+                return Ok(json!(scope));
+            }
+            _ => {}
+        }
+        let q: wire::Subscribe = parse(p.clone())?;
+        let id = q.project_id;
+        scope.project_id.check(&id)?;
+        match method {
+            "agents.list" => {
+                let agents = self
+                    .source
+                    .snapshot
+                    .borrow()
+                    .agents
+                    .iter()
+                    .map(|a| {
+                        let state = match a.state {
+                            AgentState::Ready { .. } => "available",
+                            AgentState::Unavailable(_) => "unavailable",
+                        };
+                        json!({"backend":a.kind.name(),"state":state})
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"project_id":id,"agents":agents}))
+            }
+            "worktrees.list" => {
+                Ok(json!({"project_id":id,"worktrees":self.source.worktrees(&scope)?}))
+            }
+            "tasks.list" => Ok(json!({"project_id":id,"tasks":self.source.view(&scope)?.tasks})),
+            "queue.list" => Ok(json!({"project_id":id,"queue":self.source.view(&scope)?.queue})),
+            "tasks.get" => {
+                let q: wire::GetTask = parse(p)?;
+                let task = self
+                    .source
+                    .view(&scope)?
+                    .tasks
+                    .into_iter()
+                    .find(|t| t.task_id == q.task_id)
+                    .ok_or(Kind::WrongProject)?;
+                Ok(json!({"project_id":id,"task":task}))
+            }
+            "events.subscribe" => {
+                // Arm both watches before reading. A concurrent commit either appears
+                // in the initial view or leaves an unread wakeup for the next turn.
+                self.source.commits.borrow_and_update();
+                self.source.snapshot.borrow_and_update();
+                let mut sub = Subscription { last: Value::Null, epoch: fresh(), seq: 0 };
+                let view =
+                    sub.advance(json!(self.source.view(&scope)?)).ok_or(Kind::Unavailable)?;
+                self.subscription = Some(sub);
+                Ok(view)
+            }
+            _ => Err(Kind::Unsupported),
+        }
+    }
+    fn changed(&mut self) -> Result<Option<Value>, Kind> {
+        let Some(sub) = &mut self.subscription else { return Ok(None) };
+        let scope = self.session.authorized()?;
+        Ok(sub
+            .advance(json!(self.source.view(&scope)?))
+            .map(|params| json!({"jsonrpc":"2.0","method":"events.changed","params":params})))
+    }
+}
+async fn send(out: &mut tokio::net::unix::OwnedWriteHalf, v: &Value) -> Result<()> {
+    let mut bytes = vec![];
+    wire::write(&mut bytes, v)?;
+    // No pending queue. A blocked reader must reconnect and resubscribe.
+    timeout(Duration::from_secs(1), out.write_all(&bytes)).await??;
+    Ok(())
+}
+pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) -> Result<()> {
+    let cred = stream.peer_cred()?;
+    ensure!(cred.uid() == super::uid()?, "peer");
+    let executable = std::fs::read_link(format!(
+        "/proc/{}/exe",
+        cred.pid().ok_or_else(|| anyhow::anyhow!("peer"))?
+    ))?
+    .into_os_string()
+    .into_string()
+    .map_err(|_| anyhow::anyhow!("peer"))?;
+    let session =
+        Session { registry, client: String::new(), executable, channel: Uuid::new_v4(), id: None };
+    let mut c = Connection { session, source, subscription: None };
+    let (input, mut out) = stream.into_split();
+    let mut input = BufReader::new(input);
+    let mut frame = vec![];
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        let left = wire::MAX + 1 - frame.len();
+        let mut bounded = (&mut input).take(left as u64);
+        let active = c.subscription.is_some();
+        let received = tokio::select! {
+            n = bounded.read_until(b'\n', &mut frame) => Some(n?),
+            _ = tick.tick(), if active => None,
+            result = c.source.commits.changed(), if active => {result?; None},
+            result = c.source.snapshot.changed(), if active => {result?; None},
+        };
+        let value = match received {
+            Some(0) => return Ok(()),
+            Some(_) => {
+                ensure!(frame.last() == Some(&b'\n'), "frame");
+                let q: Request<Value> = wire::read(&mut frame.as_slice())?;
+                frame.clear();
+                ensure!(q.id.len() <= 256 && q.params.is_object(), "request");
+                match c.call(&q.method, q.params) {
+                    Ok(result) => {
+                        if !q.method.starts_with("system.")
+                            && !q.method.starts_with("access.")
+                            && c.session.authorized().is_err()
+                        {
+                            return Ok(());
+                        }
+                        json!({"jsonrpc":"2.0","id":q.id,"result":result})
+                    }
+                    Err(kind) => {
+                        json!({"jsonrpc":"2.0","id":q.id,"error":{"code":-32000,"message":"Request rejected","data":{"kind":kind}}})
+                    }
+                }
+            }
+            None => match c.changed() {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(_) => return Ok(()),
+            },
+        };
+        if c.subscription.is_some() && c.session.authorized().is_err() {
+            return Ok(());
+        }
+        send(&mut out, &value).await?;
+    }
+}

@@ -125,7 +125,13 @@ impl Channel {
             if self.cancel.is_cancelled() {
                 return Answer::Deny;
             }
-            let interaction = Interaction { id, kind };
+            let interaction = Interaction {
+                deadline: jiff::Timestamp::now()
+                    .checked_add(self.timeout)
+                    .unwrap_or(jiff::Timestamp::MAX),
+                id,
+                kind,
+            };
             *pending = Some(Pending {
                 group: self.step.as_ref().map(|(g, _)| *g),
                 interaction: interaction.clone(),

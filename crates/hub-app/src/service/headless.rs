@@ -1,4 +1,9 @@
 //! Linux test profile only. The bootstrap socket has no project or task methods.
+mod desktop;
+pub use desktop::AccessPanel;
+mod access;
+mod rpc;
+mod view;
 use super::{AppDirs, Command, Notifications, Profile};
 use crate::{automation::Status, instance::InstanceLock, logging};
 use anyhow::{Context, Result, bail, ensure};
@@ -217,6 +222,10 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let profile = Profile::open(super::Mode::Isolated, dirs.clone(), home, env::current_exe()?)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
+    let public = Endpoint::bind(dirs.endpoint().with_file_name("ferron.sock"), &guard).await?;
+    let watched = profile.watched.clone();
+    let registry = access::Shared::default();
+    let slots = Arc::new(tokio::sync::Semaphore::new(32));
     let _logs = logging::init(&dirs.logs(), logging::LogBuffer::default())?;
     let commands = profile.commands.clone();
     let mut owner = profile.start(
@@ -224,8 +233,21 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         Notifications::default(),
         Arc::new(|| {}),
     )?;
+    let source = rpc::Source::new(owner.tasks.clone(), watched);
     loop {
         let (mut client, _) = tokio::select! {
+            accepted = public.listener.accept() => {
+                let (stream, _) = accepted?;
+                if let Ok(permit) = slots.clone().try_acquire_owned() {
+                    let registry = registry.clone();
+                    let source = source.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ = rpc::serve(stream, registry, source).await;
+                    });
+                }
+                continue;
+            },
             accepted=endpoint.listener.accept()=>accepted?,
             result=&mut owner.supervisor=>{result?;bail!("Сервис задач остановлен");}
         };
@@ -235,6 +257,10 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         let Ok(Ok(op)) = timeout(Duration::from_secs(1), client.read_u8()).await else { continue };
         if op == PING {
             let _ = client.write_u8(PING).await;
+            continue;
+        }
+        if op == desktop::ADMIN {
+            let _ = timeout(Duration::from_secs(1), desktop::serve(&mut client, &registry)).await;
             continue;
         }
         if op != STOP_IDLE {
@@ -262,3 +288,6 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         let _ = client.write_u8(0).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -68,7 +68,7 @@ pub(crate) fn reserved(path: &Path) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Proof {
+pub struct Proof {
     source: PathBuf,
     repos: Vec<PathBuf>,
     identities: Vec<String>,
@@ -89,7 +89,7 @@ fn identity(path: &Path) -> Result<String, Error> {
 }
 
 impl Proof {
-    pub(crate) fn capture(source: &Path, copy: &Path, repos: Vec<PathBuf>) -> Result<Self, Error> {
+    pub fn capture(source: &Path, copy: &Path, repos: Vec<PathBuf>) -> Result<Self, Error> {
         let origin = copy.parent().and_then(Path::parent).ok_or(Error::BindingChanged)?;
         if !reserved(copy) || !origin.starts_with(source) || repos.is_empty() {
             return Err(Error::BindingChanged);
@@ -111,7 +111,7 @@ impl Proof {
         }
         Ok(Self { source: source.into(), repos, identities })
     }
-    pub(crate) fn check(&self, copy: &Path) -> Result<(), Error> {
+    pub fn check(&self, copy: &Path) -> Result<(), Error> {
         if Self::capture(&self.source, copy, self.repos.clone()).as_ref().ok() != Some(self) {
             return Err(Error::BindingChanged);
         }

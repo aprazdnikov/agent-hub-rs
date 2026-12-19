@@ -97,13 +97,13 @@ use hub_memory::worktree::registered;
 
 /// Keep only the paths needed by the background opener.
 #[derive(Clone)]
-pub(super) enum Target {
+pub(crate) enum Target {
     Project(PathBuf),
     Worktree { project: PathBuf, repository: Option<PathBuf>, id: u64, collection: bool },
 }
 
 impl Target {
-    pub(super) fn task(task: &Task) -> Self {
+    pub(crate) fn task(task: &Task) -> Self {
         if task.selected_worktree() {
             Self::Worktree {
                 project: task.project.clone(),
@@ -143,7 +143,7 @@ impl Target {
         Ok(copy)
     }
 
-    pub(super) fn folder(self) -> io::Result<PathBuf> {
+    pub(crate) fn folder(self) -> io::Result<PathBuf> {
         let (project, repository, id, collection) = match self {
             Self::Project(path) => {
                 check_project(&path)?;

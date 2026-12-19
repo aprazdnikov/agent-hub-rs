@@ -1,0 +1,229 @@
+use super::{access::fresh, rpc::Source};
+use crate::{gui::ferron::Target, local_execution};
+use hub_core::tasks::{self, Task};
+use hub_protocol::{self as wire, Counter, Cursor, Kind, ProjectId, Resolved, View};
+use std::{num::NonZeroU32, path::Path};
+type Result<T> = std::result::Result<T, Kind>;
+
+impl Source {
+    pub fn resolve(&self, root: &str) -> Result<Resolved> {
+        let path = Path::new(root);
+        if root.len() > 4096
+            || root.chars().any(char::is_control)
+            || !path.is_absolute()
+            || !path.is_dir()
+            || !path.canonicalize().is_ok_and(|p| p == path)
+        {
+            return Err(Kind::WrongProject);
+        }
+        self.tasks
+            .inspect(|book| {
+                let mut parents = vec![];
+                for task in book.tasks() {
+                    if path.starts_with(&task.project) {
+                        if path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees")
+                            && (!task.selected_worktree()
+                                || !Target::task(task).folder().is_ok_and(|p| path.starts_with(p)))
+                        {
+                            continue;
+                        }
+                        parents.push(task.project.as_path());
+                    }
+                }
+                parents.sort_unstable();
+                parents.dedup();
+                let project = match parents.as_slice() {
+                    [p] => *p,
+                    [] if !path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees") => {
+                        path
+                    }
+                    _ => return Err(Kind::WrongProject),
+                };
+                if !project.canonicalize().is_ok_and(|p| p == project) {
+                    return Err(Kind::WrongProject);
+                }
+                Ok(Resolved {
+                    project_id: ProjectId(fresh()),
+                    canonical_root: project.to_str().ok_or(Kind::WrongProject)?.to_owned(),
+                    actual_root: root.into(),
+                    repository_id: fresh(),
+                    confirmed: true,
+                })
+            })
+            .map_err(|_| Kind::Unavailable)?
+    }
+    pub fn worktrees(&self, scope: &Resolved) -> Result<Vec<Resolved>> {
+        self.tasks
+            .inspect(|book| {
+                book.tasks()
+                    .iter()
+                    .filter(|t| {
+                        t.project == Path::new(&scope.canonical_root) && t.selected_worktree()
+                    })
+                    .filter_map(|t| {
+                        let actual_root =
+                            Target::task(t).folder().ok()?.into_os_string().into_string().ok()?;
+                        Some(Resolved { actual_root, ..scope.clone() })
+                    })
+                    .collect()
+            })
+            .map_err(|_| Kind::Unavailable)
+    }
+    pub fn view(&self, scope: &Resolved) -> Result<View> {
+        let mut view = View {
+            project_id: scope.project_id.clone(),
+            cursor: Cursor { epoch: String::new(), seq: Counter(0) },
+            tasks: vec![],
+            queue: vec![],
+            active: vec![],
+            pending: vec![],
+            results: vec![],
+        };
+        let root = Path::new(&scope.canonical_root);
+        self.tasks
+            .inspect(|book| {
+                let mut queue = vec![];
+                for t in book.tasks().iter().filter(|t| t.project == root) {
+                    append(&mut view, t);
+                    if let Some(q) = &t.queue {
+                        queue.push((
+                            q.sequence,
+                            wire::Queued {
+                                task_id: t.id.to_string(),
+                                state: if q.error.is_some() {
+                                    wire::QueueState::Paused
+                                } else {
+                                    wire::QueueState::Waiting
+                                },
+                                reason: if q.error.is_some() {
+                                    "paused".into()
+                                } else {
+                                    String::new()
+                                },
+                            },
+                        ));
+                    }
+                }
+                queue.sort_by_key(|q| q.0);
+                view.queue = queue.into_iter().map(|(_, q)| q).collect();
+            })
+            .map_err(|_| Kind::Unavailable)?;
+        let live = self.snapshot.borrow();
+        for job in live
+            .local_jobs
+            .iter()
+            .chain(live.local.iter())
+            .filter(|j| j.active && j.project == root)
+        {
+            let task_id = job.id.to_string();
+            let run_token = wire::RunToken(job.token.to_string());
+            if !view.tasks.iter().any(|t| t.task_id == task_id)
+                || view.active.iter().any(|j| j.run_token == run_token)
+            {
+                continue;
+            }
+            view.active.push(wire::Active {
+                task_id: task_id.clone(),
+                run_token: run_token.clone(),
+                run: job.run.and_then(NonZeroU32::new),
+                role: "agent".into(),
+            });
+            if let Some(i) = &job.interaction
+                && i.deadline > jiff::Timestamp::now()
+            {
+                let (kind, text) = match &i.kind {
+                    local_execution::Kind::Permission(t) => {
+                        (wire::Decision::Approval, t.summary.clone())
+                    }
+                    local_execution::Kind::Questions(q) => (
+                        wire::Decision::Question,
+                        q.iter()
+                            .map(hub_core::domain::Question::text)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                };
+                view.pending.push(wire::Pending {
+                    task_id,
+                    run_token,
+                    request_id: i.id.to_string(),
+                    kind,
+                    text: text.chars().take(4096).collect(),
+                    deadline: i.deadline.to_string(),
+                });
+            }
+        }
+        Ok(view)
+    }
+}
+fn append(view: &mut View, t: &Task) {
+    let status = match t.status {
+        tasks::TaskStatus::Planned => wire::TaskStatus::Planned,
+        tasks::TaskStatus::NeedsReview => wire::TaskStatus::NeedsReview,
+        tasks::TaskStatus::Accepted => wire::TaskStatus::Accepted,
+        tasks::TaskStatus::Deferred => wire::TaskStatus::Deferred,
+    };
+    view.tasks.push(wire::Card {
+        task_id: t.id.to_string(),
+        title: t.title.clone(),
+        status,
+        revision: Counter(t.revision),
+        archived: t.archived,
+        allowed_actions: vec![],
+    });
+    for r in &t.runs {
+        let state = match r.state {
+            tasks::RunState::Running => wire::RunState::Running,
+            tasks::RunState::Completed => wire::RunState::Completed,
+            tasks::RunState::Failed => wire::RunState::Failed,
+            tasks::RunState::Interrupted => wire::RunState::Interrupted,
+        };
+        if let (Some(run), Some(step)) = (NonZeroU32::new(r.id), NonZeroU32::new(r.step_number())) {
+            view.results.push(wire::Attempt {
+                task_id: t.id.to_string(),
+                run,
+                step,
+                state,
+                retry_of: r.retry_of.and_then(NonZeroU32::new),
+                rework_of: r.rework_of.and_then(NonZeroU32::new),
+            });
+        }
+    }
+}
+
+impl Source {
+    pub fn checkout(
+        &self,
+        scope: &Resolved,
+    ) -> Result<Option<(std::path::PathBuf, hub_memory::worktree::Proof)>> {
+        let path = Path::new(&scope.actual_root);
+        let Some(copy) = path.ancestors().find(|p| {
+            p.parent().and_then(Path::file_name).is_some_and(|v| v == ".agent-hub-worktrees")
+        }) else {
+            return Ok(None);
+        };
+        let collection = self
+            .tasks
+            .inspect(|book| {
+                book.tasks()
+                    .iter()
+                    .find(|t| {
+                        t.project == Path::new(&scope.canonical_root)
+                            && t.selected_worktree()
+                            && Target::task(t).folder().as_deref().is_ok_and(|p| p == copy)
+                    })
+                    .map(|t| t.agent_worktrees)
+            })
+            .map_err(|_| Kind::Unavailable)?
+            .ok_or(Kind::WrongProject)?;
+        let repos = if collection {
+            crate::git::collection::attached(copy).map_err(|_| Kind::WrongProject)?
+        } else {
+            vec![std::path::PathBuf::new()]
+        };
+        let proof =
+            hub_memory::worktree::Proof::capture(Path::new(&scope.canonical_root), copy, repos)
+                .map_err(|_| Kind::WrongProject)?;
+        Ok(Some((copy.into(), proof)))
+    }
+}

@@ -7435,6 +7435,7 @@ mod tests {
                 active: true,
                 status: "Waiting".into(),
                 interaction: Some(crate::execution::Interaction {
+                    deadline: jiff::Timestamp::now(),
                     id: uuid::Uuid::new_v4(),
                     kind: crate::execution::Kind::Permission(hub_core::domain::ToolRequest {
                         tool: "Read".into(),

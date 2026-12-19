@@ -1,0 +1,158 @@
+use super::{
+    access::{Action, Row, Shared},
+    peer,
+};
+use anyhow::{Result, ensure};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::{mpsc, watch},
+    time::timeout,
+};
+pub(super) const ADMIN: u8 = 3;
+async fn send(stream: &mut UnixStream, v: &impl serde::Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(v)?;
+    stream.write_u32(bytes.len().try_into()?).await?;
+    stream.write_all(&bytes).await?;
+    Ok(())
+}
+async fn receive<T: serde::de::DeserializeOwned>(stream: &mut UnixStream, max: usize) -> Result<T> {
+    let size = stream.read_u32().await? as usize;
+    ensure!(size <= max, "Размер сообщения Desktop");
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+pub(super) async fn serve(stream: &mut UnixStream, registry: &Shared) -> Result<()> {
+    let action = receive(stream, 128).await?;
+    let rows = registry.lock().map_err(|_| anyhow::anyhow!("Права доступа"))?.manage(&action);
+    send(stream, &rows).await
+}
+pub struct AccessPanel {
+    rows: watch::Receiver<Option<Vec<Row>>>,
+    actions: mpsc::Sender<Action>,
+}
+impl AccessPanel {
+    #[must_use]
+    pub fn new(core: &tokio::runtime::Handle, path: PathBuf, pid: i32) -> Self {
+        let (tx, rows) = watch::channel(None);
+        let (actions, mut rx) = mpsc::channel(8);
+        core.spawn(async move {
+            let mut action = Action::Poll;
+            loop {
+                let result: Result<Result<Vec<Row>>, _> = timeout(Duration::from_secs(1), async {
+                    let mut stream = UnixStream::connect(&path).await?;
+                    ensure!(peer(&stream)? == pid, "Сменился владелец");
+                    stream.write_u8(ADMIN).await?;
+                    send(&mut stream, &action).await?;
+                    receive(&mut stream, 1 << 20).await
+                })
+                .await;
+                if tx.send(result.ok().and_then(Result::ok)).is_err() {
+                    break;
+                }
+                action = tokio::select! {
+                next=rx.recv()=>if let Some(next)=next{next}else{break},
+                ()=tokio::time::sleep(Duration::from_millis(300))=>Action::Poll,
+                };
+            }
+        });
+        Self { rows, actions }
+    }
+    pub(crate) fn show(&self, ui: &mut egui::Ui) {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        ui.separator();
+        ui.heading("Доступ к задачам");
+        let rows = self.rows.borrow();
+        let Some(rows) = rows.as_ref() else {
+            ui.label("Нет связи с сервисом");
+            return;
+        };
+        if rows.is_empty() {
+            ui.label("Нет запросов и разрешений");
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in rows {
+                ui.push_id(&row.id, |ui| {
+                    ui.group(|ui| {
+                        ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
+                        ui.label(format!("Только чтение задач проекта {:?}", row.root));
+                        ui.horizontal(|ui| {
+                            if row.granted {
+                                if ui.button("Отозвать доступ").clicked() {
+                                    let _ = self.actions.try_send(Action::Revoke(row.id.clone()));
+                                }
+                            } else {
+                                if ui.button("Отказать").clicked() {
+                                    let _ = self.actions.try_send(Action::Deny(row.id.clone()));
+                                }
+                                if ui.button("Разрешить чтение").clicked() {
+                                    let _ = self.actions.try_send(Action::Approve(row.id.clone()));
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn desktop_consent_clicks_target_only_displayed_request() {
+    let (tx, rows) = watch::channel(None);
+    let (actions, mut rx) = mpsc::channel(1);
+    let panel = AccessPanel { rows, actions };
+    let ctx = egui::Context::default();
+    let draw = |events| {
+        let mut out =
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| panel.show(ui));
+        out.textures_delta.clear();
+        out
+    };
+    for label in ["Отказать", "Разрешить чтение", "Отозвать доступ"]
+    {
+        tx.send(Some(vec![Row {
+            id: "req".into(),
+            client: "ferron".into(),
+            executable: "/bin/test".into(),
+            root: "/tmp/A".into(),
+            granted: label == "Отозвать доступ",
+        }]))
+        .unwrap();
+        draw(vec![]);
+        let point = draw(vec![])
+            .shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text() == label
+                {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        for pressed in [true, false] {
+            draw(vec![
+                egui::Event::PointerMoved(point),
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let (("Отказать", Action::Deny(id))
+        | ("Разрешить чтение", Action::Approve(id))
+        | ("Отозвать доступ", Action::Revoke(id))) = (label, rx.try_recv().unwrap())
+        else {
+            panic!("wrong action")
+        };
+        assert_eq!(id, "req");
+    }
+}

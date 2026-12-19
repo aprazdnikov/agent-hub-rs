@@ -345,12 +345,17 @@ mod tests {
             run: Some(1),
             active: true,
             status: String::new(),
-            interaction: Some(Interaction { id: Uuid::new_v4(), kind: Kind::Questions(vec![]) }),
+            interaction: Some(Interaction {
+                deadline: jiff::Timestamp::now(),
+                id: Uuid::new_v4(),
+                kind: Kind::Questions(vec![]),
+            }),
         };
         let permission = Live {
             token: Uuid::new_v4(),
             id: 2,
             interaction: Some(Interaction {
+                deadline: jiff::Timestamp::now(),
                 id: Uuid::new_v4(),
                 kind: Kind::Permission(ToolRequest {
                     tool: "tool".into(),

@@ -176,7 +176,10 @@ fn isolated_window() -> anyhow::Result<()> {
                 update_commands: mpsc::channel(1).0,
                 exit: Arc::new(Mutex::new(Exit::Staying)),
             });
-            Ok(Box::new(app.with_isolated_owner(pid)))
+            Ok(Box::new(app.with_isolated_owner(
+                pid,
+                hub_app::service::AccessPanel::new(&core, dirs.endpoint(), pid),
+            )))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;

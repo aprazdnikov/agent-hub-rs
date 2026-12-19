@@ -11,6 +11,7 @@ name = "agent-hub"
 path = "src/main.rs"
 
 [dependencies]
+hub-protocol = { path = "../hub-protocol" }
 anyhow.workspace = true
 directories.workspace = true
 dunce.workspace = true
@@ -83,6 +84,7 @@ tray-icon.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
+hub-client = { path = "../hub-client" }
 log = "0.4"
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }

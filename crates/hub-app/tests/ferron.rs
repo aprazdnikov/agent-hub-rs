@@ -174,6 +174,33 @@ mod service {
         String::from_utf8(output.stdout).unwrap().trim().parse().unwrap()
     }
     struct Stop<'a>(&'a Path);
+    #[test]
+    fn public_socket_is_separate_and_requires_desktop() {
+        use hub_protocol::{AccessRequest, AccessState, OperationId};
+        use std::{io::BufReader, os::unix::net::UnixStream};
+        let temp = profile();
+        let home = temp.path();
+        let _stop = Stop(home);
+        pid(command(home, "--start-service").output().unwrap());
+        let path = socket(home).with_file_name("ferron.sock");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_ne!(fs::metadata(&path).unwrap().ino(), fs::metadata(socket(home)).unwrap().ino());
+        let stream = UnixStream::connect(&path).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut client =
+            hub_client::Client::new(BufReader::new(stream.try_clone().unwrap()), stream);
+        assert_eq!(client.hello().unwrap().capabilities, ["tasks.read"]);
+        assert!(client.call(hub_protocol::Health {}).unwrap().ok);
+        let reply = client
+            .call(AccessRequest {
+                root: home.display().to_string(),
+                operation_id: OperationId(uuid::Uuid::new_v4()),
+                actions: vec!["tasks.read".into()],
+            })
+            .unwrap();
+        assert_eq!(reply.state, AccessState::DesktopRequired);
+        assert!(reply.binding_id.is_none());
+    }
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
             let _ = command(self.0, "--stop-idle-service").output();

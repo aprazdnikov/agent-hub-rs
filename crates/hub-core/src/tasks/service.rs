@@ -29,6 +29,7 @@ impl State {
     }
 }
 pub struct TaskService {
+    on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<State>,
 }
 pub struct BusyLease {
@@ -43,6 +44,10 @@ impl Drop for BusyLease {
     }
 }
 impl TaskService {
+    /// Install a nonblocking wakeup for snapshot readers. Never reenter storage here.
+    pub fn observe_commits(&self, wake: impl Fn() + Send + Sync + 'static) -> bool {
+        self.on_change.set(Box::new(wake)).is_ok()
+    }
     #[must_use]
     pub fn new(mut storage: Box<dyn TaskStorage>) -> Self {
         let book = storage.load_tasks().and_then(|mut book| {
@@ -51,7 +56,10 @@ impl TaskService {
             }
             Ok(book)
         });
-        Self { state: Mutex::new(State { book, storage, leases: BTreeSet::new() }) }
+        Self {
+            on_change: std::sync::OnceLock::new(),
+            state: Mutex::new(State { book, storage, leases: BTreeSet::new() }),
+        }
     }
     /// Read a small projection without cloning run histories or changing the store.
     pub fn inspect<T>(&self, project: impl FnOnce(&TaskBook) -> T) -> Result<T, String> {
@@ -133,9 +141,15 @@ impl TaskService {
                 "{error}. Операции задач заблокированы до перезапуска приложения; проверьте предыдущие эффекты."
             );
             state.book = Err(error.clone());
+            if let Some(wake) = self.on_change.get() {
+                wake();
+            }
             return Err(error);
         }
         state.book = Ok(book);
+        if let Some(wake) = self.on_change.get() {
+            wake();
+        }
         Ok(Ok(result))
     }
     pub fn recover(&self) -> Result<(), String> {

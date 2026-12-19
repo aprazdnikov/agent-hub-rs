@@ -71,6 +71,8 @@ pub struct AppSetup {
 }
 
 pub struct HubApp {
+    #[cfg(target_os = "linux")]
+    access_panel: Option<crate::service::AccessPanel>,
     isolated_owner: Option<i32>,
     initial_window: Option<crate::autostart::Window>,
     commands: mpsc::Sender<Command>,
@@ -352,6 +354,8 @@ impl HubApp {
         let mut form = SettingsForm::with_autostart(autostart);
         form.set_scale_path(ui_settings);
         Self {
+            #[cfg(target_os = "linux")]
+            access_panel: None,
             isolated_owner: None,
             initial_window: Some(initial_window),
             commands,
@@ -381,8 +385,10 @@ impl HubApp {
     }
 
     #[must_use]
-    pub fn with_isolated_owner(mut self, pid: i32) -> Self {
+    #[cfg(target_os = "linux")]
+    pub fn with_isolated_owner(mut self, pid: i32, panel: crate::service::AccessPanel) -> Self {
         self.isolated_owner = Some(pid);
+        self.access_panel = Some(panel);
         self
     }
 
@@ -779,6 +785,8 @@ impl eframe::App for HubApp {
                 ui.label(format!("При открытии окна подтверждён сервис Agent Hub с PID {pid}."));
                 ui.label("Команды задач и внешние подключения отключены. Закрытие окна оставит сервис запущенным.");
                 if ui.button("Закрыть окно").clicked(){ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);}
+                #[cfg(target_os="linux")]
+                if let Some(panel)=&self.access_panel{panel.show(ui);}
             });
             return;
         }

@@ -34,6 +34,7 @@ pub struct Profile {
 }
 
 pub struct Owner {
+    pub tasks: Arc<hub_core::tasks::service::TaskService>,
     pub automation: automation::Handle,
     pub uploads: Uploads,
     pub supervisor: tokio::task::JoinHandle<()>,
@@ -130,14 +131,12 @@ impl Profile {
             commands: commands.clone(),
             snapshot: watched.clone(),
         }));
+        let tasks =
+            connector.task_service().ok_or_else(|| std::io::Error::other("Нет владельца задач"))?;
         if mode == Mode::Isolated {
-            connector
-                .task_service()
-                .ok_or_else(|| std::io::Error::other("Нет владельца задач"))?
-                .inspect(|_| ())
-                .map_err(|e| {
-                    std::io::Error::other(format!("Не удалось восстановить задачи: {e}"))
-                })?;
+            tasks.inspect(|_| ()).map_err(|e| {
+                std::io::Error::other(format!("Не удалось восстановить задачи: {e}"))
+            })?;
         }
         let supervisor = Supervisor::new(SupervisorSetup {
             connector,
@@ -154,7 +153,7 @@ impl Profile {
         let supervisor = core.spawn(supervisor.run(inbox));
 
         let uploads = Uploads::start(dirs.topics(), lock)?;
-        Ok(Owner { automation, uploads, supervisor })
+        Ok(Owner { tasks, automation, uploads, supervisor })
     }
 }
 
@@ -229,7 +228,7 @@ mod tests {
 #[cfg(target_os = "linux")]
 mod headless;
 #[cfg(target_os = "linux")]
-pub use headless::{isolated, run_isolated, start};
+pub use headless::{AccessPanel, isolated, run_isolated, start};
 
 #[cfg(not(target_os = "linux"))]
 pub fn run_isolated(_mode: &str) -> anyhow::Result<()> {
