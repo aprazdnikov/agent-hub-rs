@@ -75,6 +75,20 @@ pub(super) fn launch(binary: &Path, project: &Path) -> io::Result<Child> {
     command.arg(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
+pub(super) fn confirm_share(source: &Path, copy: &Path) -> bool {
+    let details = format!(
+        "Источник: {}\nРабочая копия: {}\n\nВсе записи, история и политика очистки станут общими для обоих путей. Привязка сохранится после закрытия Ferron. Подключить?",
+        source.display(),
+        copy.display()
+    );
+    rfd::MessageDialog::new()
+        .set_title("Подключить общую память?")
+        .set_description(details)
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
+
 fn invalid() -> io::Error {
     io::Error::other("Не подтверждена регистрация worktree задачи")
 }
@@ -117,6 +131,7 @@ fn registered(source: &Path, copy: &Path) -> io::Result<()> {
 }
 
 /// Keep only the paths needed by the background opener.
+#[derive(Clone)]
 pub(super) enum Target {
     Project(PathBuf),
     Worktree { project: PathBuf, repository: Option<PathBuf>, id: u64, collection: bool },
@@ -134,6 +149,33 @@ impl Target {
         } else {
             Self::Project(task.project.clone())
         }
+    }
+
+    pub(super) fn connect_memory(
+        &self,
+        base: &Path,
+        confirm: impl FnOnce(&Path, &Path) -> bool,
+    ) -> io::Result<PathBuf> {
+        let Self::Worktree { project, .. } = self else { return Err(invalid()) };
+        let copy = self.clone().folder()?;
+        let preview = hub_memory::BindingPreview::prepare(
+            base,
+            project,
+            &copy,
+            hub_memory::BindingMode::Share,
+        )
+        .map_err(|e| io::Error::other(e.user_message()))?;
+        if preview.source() != fs::canonicalize(project)? || preview.target() != copy {
+            return Err(invalid());
+        }
+        if !confirm(preview.source(), preview.target()) {
+            return Err(io::Error::other("Подключение памяти отменено"));
+        }
+        if self.clone().folder()? != copy {
+            return Err(invalid());
+        }
+        preview.apply().map_err(|e| io::Error::other(e.user_message()))?;
+        Ok(copy)
     }
 
     pub(super) fn folder(self) -> io::Result<PathBuf> {
@@ -218,6 +260,60 @@ mod tests {
         symlink(&other, &project).unwrap();
         assert!(Target::Project(project.clone()).folder().is_err());
         assert!(launch(&fs::canonicalize("/usr/bin/true").unwrap(), &project).is_err());
+    }
+
+    #[test]
+    fn worktree_memory_requires_confirmation_and_live_registration() {
+        use hub_memory::{EntryKind, MemoryReader, Store, WriteRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("memory");
+        let root = temp.path().join("source");
+        let clone = temp.path().join("clone");
+        fs::create_dir(&clone).unwrap();
+        let copy = root.join(".agent-hub-worktrees/1");
+        let admin = root.join(".git/worktrees/1");
+        fs::create_dir_all(&copy).unwrap();
+        fs::create_dir_all(&admin).unwrap();
+        let root = root.canonicalize().unwrap();
+        let copy = copy.canonicalize().unwrap();
+        fs::write(copy.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let backlink = admin.join("gitdir");
+        fs::write(&backlink, copy.join(".git").to_str().unwrap()).unwrap();
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(root.clone(), "codex", "Title", "Prompt").unwrap();
+        book.set_workspace(id, 1, true).unwrap();
+        let target = Target::task(book.get(id).unwrap());
+        Store::open(&base, &root, "test")
+            .unwrap()
+            .write(WriteRequest {
+                key: "pricing".into(),
+                expected_revision: 0,
+                kind: EntryKind::Context,
+                title: "Pricing".into(),
+                body: "demo".into(),
+                sources: vec!["test".into()],
+            })
+            .unwrap();
+        let hits = |dir: &Path| {
+            MemoryReader::new(&base, dir).unwrap().inspect("pricing", 0, 10).unwrap().matched_count
+        };
+        assert_eq!(hits(&target.clone().folder().unwrap()), 0);
+        assert!(target.connect_memory(&base, |_, _| false).is_err());
+        assert_eq!(hits(&copy), 0);
+        assert!(
+            target
+                .connect_memory(&base, |_, _| {
+                    fs::remove_file(&backlink).unwrap();
+                    true
+                })
+                .is_err()
+        );
+        assert_eq!(hits(&copy), 0);
+        fs::write(&backlink, copy.join(".git").to_str().unwrap()).unwrap();
+        let opened = target.connect_memory(&base, |a, b| a == root && b == copy).unwrap();
+        assert_eq!(hits(&opened), 1);
+        assert_eq!(hits(&clone), 0);
     }
 
     #[test]

@@ -999,10 +999,18 @@ impl TasksView {
             }
         };
         let root = self.sidebar.catalog.sources.root()?;
-        let project = checked_project(path, root.as_ref())?;
+        let checked = checked_project(path, root.as_ref());
         if matches!(intent, Intent::Ferron(_)) {
-            return Ok(Some(SidebarAction::Ferron(project)));
+            if checked.as_ref().ok() != Some(path) {
+                let catalog = &mut self.sidebar.catalog;
+                catalog.projects.remove(path);
+                catalog.pending = None;
+                catalog.checked = None;
+                return Err("Путь к проекту изменился или недоступен. Запуск Ferron отменён. Выберите проект заново.".into());
+            }
+            return Ok(Some(SidebarAction::Ferron(path.clone())));
         }
+        let project = checked?;
         if let Intent::Active(_, id, tab) = intent {
             self.navigate(&project, Some(*id), *tab);
             return Ok(Some(SidebarAction::Tasks));
@@ -1076,7 +1084,7 @@ impl TasksView {
         match self.apply_navigation(&picked.or(intent)?) {
             Ok(Some(SidebarAction::Ferron(project))) => {
                 self.sidebar.error = None;
-                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::Project(project));
+                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::Project(project), false);
                 None
             }
             Ok(action) => {
@@ -1263,6 +1271,34 @@ mod tests {
         std::fs::remove_dir(&project).unwrap();
         std::os::unix::fs::symlink(outside.path(), &project).unwrap();
         assert!(view.apply_navigation(&Intent::Memory(project)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ferron_navigation_rejects_redirect_inside_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let a = root.join("A");
+        let b = root.join("B");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let mut view = TasksView::default();
+        view.sidebar.catalog.sources.root = Some(root.clone());
+        view.sidebar.catalog.projects.insert(a.clone(), "A".into());
+        view.sidebar.catalog.checked = Some(Instant::now());
+        let intent = Intent::Ferron(a.clone());
+        assert_eq!(view.apply_navigation(&intent), Ok(Some(SidebarAction::Ferron(a.clone()))));
+        std::fs::rename(&a, root.join("old")).unwrap();
+        std::os::unix::fs::symlink(b, &a).unwrap();
+        let mut launches = 0;
+        let result = view.apply_navigation(&intent);
+        if matches!(result, Ok(Some(SidebarAction::Ferron(_)))) {
+            launches += 1;
+        }
+        assert_eq!(launches, 0);
+        assert!(result.unwrap_err().contains("изменился"));
+        assert!(!view.sidebar.catalog.projects.contains_key(&a));
+        assert!(view.sidebar.catalog.checked.is_none());
     }
 
     struct Screen {

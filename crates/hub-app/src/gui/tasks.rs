@@ -266,13 +266,21 @@ impl TasksView {
         self.drafts.autosave(ctx);
     }
 
-    fn open_ferron(&mut self, ctx: &egui::Context, target: super::ferron::Target) {
+    fn open_ferron(&mut self, ctx: &egui::Context, target: super::ferron::Target, share: bool) {
         let Some(binary) = self.ferron.clone() else {
             self.error = Some("Выберите Ferron в настройках приложения.".into());
             return;
         };
         self.workspace_opener.start_with("Ferron".into(), ctx, move || {
-            super::ferron::launch(&binary, &target.folder()?)
+            let folder = if share {
+                super::ferron::program(&binary)?;
+                let base = hub_memory::default_base()
+                    .ok_or_else(|| std::io::Error::other("Не найден каталог памяти"))?;
+                target.connect_memory(&base, super::ferron::confirm_share)?
+            } else {
+                target.folder()?
+            };
+            super::ferron::launch(&binary, &folder)
         });
     }
 

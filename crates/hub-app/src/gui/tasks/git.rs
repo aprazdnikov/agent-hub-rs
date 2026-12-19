@@ -404,7 +404,17 @@ impl TasksView {
                 )
                 .clicked()
             {
-                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::task(task));
+                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::task(task), false);
+            }
+            if task.selected_worktree()
+                && ui
+                    .add_enabled(
+                        exists && !self.workspace_opener.is_pending(),
+                        kylig_ui::Button::new("Подключить память проекта и открыть в Ferron…"),
+                    )
+                    .clicked()
+            {
+                self.open_ferron(ui.ctx(), crate::gui::ferron::Target::task(task), true);
             }
             if open.clicked() {
                 self.workspace_opener.start(crate::gui::folder::Destination::Folder(dir), ui.ctx());
