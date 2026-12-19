@@ -29,7 +29,12 @@ pub(super) async fn serve(stream: &mut UnixStream, registry: &Shared) -> Result<
     let rows = registry.lock().map_err(|_| anyhow::anyhow!("Права доступа"))?.manage(&action);
     send(stream, &rows).await
 }
+mod address;
 mod tasks;
+use address::Address;
+pub(super) fn fingerprint(path: PathBuf) -> Result<[u8; 32]> {
+    Address::pin(path)?.validate()
+}
 use crate::supervisor::{
     Command,
     console::{Dashboard, Input},
@@ -57,20 +62,29 @@ pub(super) async fn command(
     Ok(view.stopped)
 }
 pub(super) const IDENTITY: u8 = 6;
+pub(super) const BOOTSTRAP: u8 = 7;
+pub(super) async fn bootstrap(path: &std::path::Path) -> Result<(UnixStream, i32)> {
+    let (stream, owner) = connect(&Address::pin(path.to_owned())?, BOOTSTRAP).await?;
+    Ok((stream, owner.pid))
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Owner {
     pid: i32,
     generation: uuid::Uuid,
 }
-async fn connect(path: &std::path::Path, op: u8) -> Result<(UnixStream, Owner)> {
-    let mut stream = UnixStream::connect(path).await?;
+async fn connect(path: &Address, op: u8) -> Result<(UnixStream, Owner)> {
+    let expected = path.validate()?;
+    let mut stream = UnixStream::connect(&path.path).await?;
     let pid = peer(&stream)?;
     stream.write_u8(op).await?;
     let mut bytes = [0; 16];
     stream.read_exact(&mut bytes).await?;
+    let mut remote = [0; 32];
+    stream.read_exact(&mut remote).await?;
+    ensure!(remote == expected && path.validate()? == expected, "Подмена профиля");
     Ok((stream, Owner { pid, generation: uuid::Uuid::from_bytes(bytes) }))
 }
-async fn channel(path: &std::path::Path, owner: Owner, op: u8) -> Result<UnixStream> {
+async fn channel(path: &Address, owner: Owner, op: u8) -> Result<UnixStream> {
     let (stream, current) = connect(path, op).await?;
     ensure!(current == owner, "Сменился владелец");
     Ok(stream)
@@ -82,7 +96,7 @@ struct AccessPanel {
 }
 impl AccessPanel {
     #[must_use]
-    fn new(core: &tokio::runtime::Handle, path: PathBuf, owner: Owner) -> Self {
+    fn new(core: &tokio::runtime::Handle, path: Address, owner: Owner) -> Self {
         let tasks = Some(tasks::Panel::new(core, path.clone(), owner));
         let (tx, rows) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
@@ -158,13 +172,13 @@ impl AccessPanel {
 /// Replace both mailboxes and all drafts, decisions and confirmations as a unit.
 pub struct Desktop {
     core: tokio::runtime::Handle,
-    path: PathBuf,
+    path: Address,
     observed: watch::Receiver<Option<Owner>>,
     current: Option<(Owner, AccessPanel)>,
 }
 impl Desktop {
-    #[must_use]
-    pub fn new(core: &tokio::runtime::Handle, path: PathBuf) -> Self {
+    pub fn new(core: &tokio::runtime::Handle, path: PathBuf) -> Result<Self> {
+        let path = Address::pin(path)?;
         let (tx, observed) = watch::channel(None);
         let endpoint = path.clone();
         core.spawn(async move {
@@ -180,7 +194,7 @@ impl Desktop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         });
-        Self { core: core.clone(), path, observed, current: None }
+        Ok(Self { core: core.clone(), path, observed, current: None })
     }
     fn refresh(&mut self) {
         let next = *self.observed.borrow();

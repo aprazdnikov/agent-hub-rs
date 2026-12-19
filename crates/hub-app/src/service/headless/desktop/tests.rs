@@ -99,8 +99,7 @@ async fn owner_keeps_work_across_connections_and_checks_shutdown_tokens() {
 #[tokio::test]
 async fn replacement_even_with_same_pid_rejects_stale_commands_on_both_channels() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("owner.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (path, listener) = address(temp.path());
     let old =
         Owner { pid: i32::try_from(std::process::id()).unwrap(), generation: uuid::Uuid::new_v4() };
     let new = Owner { generation: uuid::Uuid::new_v4(), ..old };
@@ -110,6 +109,7 @@ async fn replacement_even_with_same_pid_rejects_stale_commands_on_both_channels(
                 let (mut socket, _) = listener.accept().await.unwrap();
                 assert_eq!(socket.read_u8().await.unwrap(), op);
                 socket.write_all(new.generation.as_bytes()).await.unwrap();
+                socket.write_all(&path.validate().unwrap()).await.unwrap();
                 let mut bytes = Vec::new();
                 socket.read_to_end(&mut bytes).await.unwrap();
                 bytes
@@ -180,4 +180,48 @@ async fn restarted_owner_pauses_inherited_queue_and_runs_new_work() {
     assert!(call(&tx, Input::Shutdown(vec![active.live[0].token])).await.stopped);
     owner.supervisor.await.unwrap();
     assert!(owner.tasks.read().unwrap().get(row.id).unwrap().runs.is_empty());
+}
+
+fn address(home: &std::path::Path) -> (Address, tokio::net::UnixListener) {
+    use std::os::unix::fs::PermissionsExt;
+    let run = home.join("data/agent-hub/run");
+    std::fs::create_dir_all(&run).unwrap();
+    for dir in [home, &run] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = run.join("owner.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (Address::pin(path).unwrap(), listener)
+}
+
+#[tokio::test]
+async fn discovery_and_commands_refuse_redirected_profile() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    let (selected, _first) = address(&a);
+    let (foreign, listener) = address(&b);
+    let original = foreign.validate().unwrap();
+    fs::remove_file(&selected.path).unwrap();
+    std::os::unix::fs::symlink(&foreign.path, &selected.path).unwrap();
+    for op in [IDENTITY, ADMIN, SETTINGS, TASKS] {
+        assert!(connect(&selected, op).await.is_err());
+    }
+    fs::remove_file(&selected.path).unwrap();
+    fs::rename(&foreign.path, &selected.path).unwrap();
+    // Even a direct socket moved into the selected directory belongs to B.
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), IDENTITY);
+        socket.write_all(uuid::Uuid::new_v4().as_bytes()).await.unwrap();
+        socket.write_all(&original).await.unwrap();
+    };
+    let ((), response) = tokio::join!(server, connect(&selected, IDENTITY));
+    assert!(response.is_err());
+    fs::rename(&selected.path, &foreign.path).unwrap();
+    fs::rename(&a, temp.path().join("saved")).unwrap();
+    fs::rename(&b, &a).unwrap();
+    assert!(selected.validate().is_err());
 }

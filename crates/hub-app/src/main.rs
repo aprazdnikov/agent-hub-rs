@@ -138,7 +138,6 @@ fn alert(text: &str) {
         .show();
 }
 
-/// Until the command transport is available this window only monitors the owner.
 #[cfg(target_os = "linux")]
 fn isolated_window() -> anyhow::Result<()> {
     let (dirs, home) = hub_app::service::isolated()?;
@@ -153,6 +152,7 @@ fn isolated_window() -> anyhow::Result<()> {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
     let core = runtime.handle().clone();
+    let desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
     let mut options = window_options();
     options.viewport =
         options.viewport.with_decorations(true).with_title(format!("Agent Hub · isolated {pid}"));
@@ -162,7 +162,7 @@ fn isolated_window() -> anyhow::Result<()> {
         Box::new(move |creation| {
             hub_app::gui::configure_theme(&creation.egui_ctx);
             core.spawn(watch_desktop(dirs.window_lock(), creation.egui_ctx.clone()));
-            Ok(Box::new(hub_app::service::Desktop::new(&core, dirs.endpoint())))
+            Ok(Box::new(desktop))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;

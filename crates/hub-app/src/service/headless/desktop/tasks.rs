@@ -1,5 +1,5 @@
 use super::{
-    Dashboard, Duration, Input, Owner, PathBuf, SETTINGS, TASKS, channel, mpsc, receive, send,
+    Address, Dashboard, Duration, Input, Owner, SETTINGS, TASKS, channel, mpsc, receive, send,
     timeout, watch,
 };
 use anyhow::Result;
@@ -14,13 +14,13 @@ pub(super) struct Panel {
     confirm: Option<Vec<Uuid>>,
     notice: Option<String>,
 }
-async fn exchange(path: &std::path::Path, owner: Owner, input: &Input) -> Result<Dashboard> {
+async fn exchange(path: &Address, owner: Owner, input: &Input) -> Result<Dashboard> {
     let mut stream = channel(path, owner, if input.admin() { SETTINGS } else { TASKS }).await?;
     send(&mut stream, input).await?;
     receive(&mut stream, 1 << 20).await
 }
 impl Panel {
-    pub(super) fn new(core: &tokio::runtime::Handle, path: PathBuf, owner: Owner) -> Self {
+    pub(super) fn new(core: &tokio::runtime::Handle, path: Address, owner: Owner) -> Self {
         let (tx, view) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {

@@ -111,19 +111,7 @@ fn peer(stream: &UnixStream) -> Result<i32> {
 
 async fn request(path: &Path, op: u8) -> Result<i32> {
     timeout(WAIT, async {
-        let dir = fs::symlink_metadata(path.parent().context("Нет каталога")?)?;
-        let socket = fs::symlink_metadata(path)?;
-        ensure!(
-            dir.is_dir()
-                && dir.uid() == uid()?
-                && dir.mode() & 0o777 == 0o700
-                && socket.file_type().is_socket()
-                && socket.uid() == uid()?
-                && socket.mode() & 0o777 == 0o600,
-            "Некорректный адрес сервиса"
-        );
-        let mut stream = UnixStream::connect(path).await?;
-        let pid = peer(&stream)?;
+        let (mut stream, pid) = desktop::bootstrap(path).await?;
         stream.write_u8(op).await?;
         ensure!(stream.read_u8().await? == op, "Сервис занят, остановка отменена");
         Ok(pid)
@@ -218,11 +206,26 @@ impl Endpoint {
     }
 }
 
+async fn read_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> {
+    let op = timeout(Duration::from_secs(1), client.read_u8()).await.ok()?.ok()?;
+    client.write_all(identity).await.ok()?;
+    match op {
+        desktop::BOOTSTRAP => timeout(Duration::from_secs(1), client.read_u8())
+            .await
+            .ok()?
+            .ok()
+            .filter(|v| matches!(*v, PING | STOP_IDLE)),
+        desktop::ADMIN | desktop::TASKS | desktop::SETTINGS => Some(op),
+        _ => None,
+    }
+}
+
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let profile = Profile::open(super::Mode::Isolated, dirs.clone(), home, env::current_exe()?)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
     let public = Endpoint::bind(dirs.endpoint().with_file_name("ferron.sock"), &guard).await?;
+    let selected = desktop::fingerprint(dirs.endpoint())?;
     let watched = profile.watched.clone();
     let registry = access::Shared::default();
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
@@ -234,6 +237,8 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         Arc::new(|| {}),
     )?;
     let source = rpc::Source::new(owner.tasks.clone(), watched);
+    let mut identity = source.namespace.as_bytes().to_vec();
+    identity.extend(selected);
     loop {
         let (mut client, _) = tokio::select! {
             accepted = public.listener.accept() => {
@@ -254,15 +259,9 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         if peer(&client).is_err() {
             continue;
         }
-        let Ok(Ok(op)) = timeout(Duration::from_secs(1), client.read_u8()).await else { continue };
+        let Some(op) = read_operation(&mut client, &identity).await else { continue };
         if op == PING {
             let _ = client.write_u8(PING).await;
-            continue;
-        }
-        if matches!(op, desktop::IDENTITY | desktop::ADMIN | desktop::TASKS | desktop::SETTINGS)
-            && (client.write_all(source.namespace.as_bytes()).await.is_err()
-                || op == desktop::IDENTITY)
-        {
             continue;
         }
         if op == desktop::ADMIN {
