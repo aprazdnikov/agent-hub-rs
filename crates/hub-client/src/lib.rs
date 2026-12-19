@@ -1,5 +1,7 @@
 //! One synchronous connection per project. Drop on transport failure.
 //! Connection establishment and access proof belong to the host.
+mod access;
+use access::{Call, Session};
 use hub_protocol::{
     Event, Failure, Hello, Kind, Method, ProjectId, Reply, Request, Response, Rpc, RpcError,
     Subscribe, View, Welcome, read, write,
@@ -34,16 +36,17 @@ pub struct Client<R, W> {
     id: u64,
     welcome: Option<Welcome>,
     view: Option<View>,
+    access: Option<Session>,
 }
 impl<R: BufRead, W: Write> Client<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
-        Self { reader, writer, id: 0, welcome: None, view: None }
+        Self { reader, writer, id: 0, welcome: None, view: None, access: None }
     }
     pub fn hello(&mut self) -> Result<Welcome> {
         if self.id != 0 {
             return Err(Kind::Unsupported.into());
         }
-        let reply = self.exchange(Hello {
+        let reply = self.exchange(&Hello {
             client: "ferron".into(),
             min_version: "1.0".into(),
             max_version: "1.0".into(),
@@ -59,8 +62,12 @@ impl<R: BufRead, W: Write> Client<R, W> {
     }
     pub fn subscribe(&mut self, project_id: ProjectId) -> Result<()> {
         self.supports::<Subscribe>()?;
+        self.access
+            .as_ref()
+            .ok_or(Kind::AccessDenied)?
+            .require(&project_id, Subscribe::CAPABILITY)?;
         self.view = None;
-        let view = self.exchange(Subscribe { project_id })?;
+        let view = self.exchange(&Subscribe { project_id })?;
         self.view = Some(view);
         Ok(())
     }
@@ -76,49 +83,62 @@ impl<R: BufRead, W: Write> Client<R, W> {
             Err(Kind::Unsupported.into())
         }
     }
-    pub fn call<M: Method>(&mut self, params: M) -> Result<M::Output> {
+    pub fn call<M: Call>(&mut self, params: M) -> Result<M::Output> {
         self.supports::<M>()?;
-        if matches!(M::NAME, "system.hello" | "events.subscribe") {
-            return Err(Kind::Unsupported.into());
+        params.authorize(self.access.as_ref())?;
+        if !M::CAPABILITY.is_empty() && params.project().is_some() && self.view.is_none() {
+            return Err(Kind::Unavailable.into());
         }
-        if let Some(project) = params.project() {
-            if let Some(view) = &self.view {
-                project.check(&view.project_id)?;
-            } else if M::NAME != "access.revoke" {
-                return Err(Kind::Unavailable.into());
+        // Never reuse a snapshot while replacing or revoking a binding.
+        if matches!(M::NAME, "access.request" | "access.bind" | "access.revoke") {
+            self.disconnect_project();
+        }
+        let result = self.exchange(&params).and_then(|reply| {
+            if let Err(kind) = params.accept(&reply, &mut self.access) {
+                self.disconnect_project();
+                return Err(kind.into());
             }
-        }
-        let result = self.exchange(params);
-        if M::NAME == "access.revoke" {
-            self.view = None;
+            Ok(reply)
+        });
+        if result.is_err() && M::NAME.starts_with("access.") {
+            self.disconnect_project();
         }
         result
     }
-    fn exchange<M: Method>(&mut self, params: M) -> Result<M::Output> {
+    fn disconnect_project(&mut self) {
+        self.view = None;
+        self.access = None;
+    }
+    fn exchange<M: Method>(&mut self, params: &M) -> Result<M::Output> {
         self.id += 1;
         let request =
             Request { jsonrpc: Rpc::V2, id: self.id.to_string(), method: M::NAME.into(), params };
         let result = self.roundtrip(&request);
         if let Err(error) = &result {
-            match error {
-                Error::Remote(e)
-                    if !matches!(
-                        e.data.kind,
-                        Kind::AccessDenied
-                            | Kind::WrongProject
-                            | Kind::Expired
-                            | Kind::StaleRevision
-                            | Kind::StaleRules
-                            | Kind::StaleRun
-                            | Kind::StaleResult
-                            | Kind::OutcomeUnknown
-                    ) => {}
-                _ => self.view = None,
-            }
+            self.invalidate(error);
         }
         result
     }
-    fn roundtrip<M: Method>(&mut self, request: &Request<M>) -> Result<M::Output> {
+
+    fn invalidate(&mut self, error: &Error) {
+        let kind = match error {
+            Error::Remote(e) => e.data.kind,
+            Error::Protocol(kind) => *kind,
+            Error::Io(_) => return self.disconnect_project(),
+        };
+        match kind {
+            Kind::AccessDenied | Kind::WrongProject | Kind::Expired => self.disconnect_project(),
+            Kind::StaleRevision
+            | Kind::StaleRules
+            | Kind::StaleRun
+            | Kind::StaleResult
+            | Kind::OutcomeUnknown => self.view = None,
+            _ if matches!(error, Error::Protocol(_)) => self.view = None,
+            _ => {}
+        }
+    }
+
+    fn roundtrip<M: Method>(&mut self, request: &Request<&M>) -> Result<M::Output> {
         write(&mut self.writer, request)?;
         loop {
             let msg: Value = read(&mut self.reader)?;
@@ -146,8 +166,8 @@ impl<R: BufRead, W: Write> Client<R, W> {
     /// Returns false for a duplicate. Any error invalidates the snapshot.
     pub fn changed(&mut self) -> Result<bool> {
         let result = read(&mut self.reader).map_err(Error::from).and_then(|msg| self.apply(msg));
-        if result.is_err() {
-            self.view = None;
+        if let Err(error) = &result {
+            self.invalidate(error);
         }
         result
     }

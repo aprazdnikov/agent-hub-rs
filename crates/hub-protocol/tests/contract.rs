@@ -59,3 +59,102 @@ fn schema_current() {
         .unwrap()
     );
 }
+
+#[test]
+fn utf8_in_ignored_field() {
+    let valid =
+        "{\"client\":\"f\",\"min_version\":\"1.0\",\"max_version\":\"1.0\",\"future\":\"да\"}\n";
+    read::<Hello>(&mut valid.as_bytes()).unwrap();
+    read::<serde_json::Value>(&mut valid.as_bytes()).unwrap();
+    let mut invalid = valid.as_bytes().to_vec();
+    let offset = valid.find("да").unwrap();
+    invalid[offset] = 0xff;
+    assert!(read::<serde_json::Value>(&mut invalid.as_slice()).is_err());
+    assert!(read::<Hello>(&mut invalid.as_slice()).is_err());
+}
+
+#[test]
+fn positive_attempt_numbers() {
+    use serde_json::{from_value, json};
+    let attempt = json!({"task_id":"t","run":1,"step":1,"state":"completed","retry_of":null,"rework_of":null});
+    from_value::<Attempt>(attempt.clone()).unwrap();
+    for field in ["run", "step", "retry_of", "rework_of"] {
+        let mut bad = attempt.clone();
+        bad[field] = json!(0);
+        assert!(from_value::<Attempt>(bad).is_err(), "{field}");
+    }
+    let mut active = json!({"task_id":"t","run":null,"run_token":"token","role":"agent"});
+    from_value::<Active>(active.clone()).unwrap();
+    active["run"] = json!(0);
+    assert!(from_value::<Active>(active).is_err());
+    assert!(from_value::<GetResult>(json!({"project_id":"p","task_id":"t","run":0})).is_err());
+    let mut rework = fixture("tasks.rework");
+    rework["params"]["run"] = json!(0);
+    assert!(from_value::<Request<Rework>>(rework).is_err());
+}
+
+#[cfg(test)]
+fn fixture(method: &str) -> serde_json::Value {
+    include_str!("../../../protocol/ferron/v1/tasks.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|v| v["method"] == method)
+        .unwrap()
+}
+
+#[test]
+fn revisions_follow_task_book() {
+    use hub_core::{
+        settings::AgentRoles,
+        tasks::{RunState as State, StepAction, TaskBook},
+    };
+    let mut book = TaskBook::default();
+    let roles = AgentRoles::default();
+    let now = "2026-12-18T12:00:00Z".parse().unwrap();
+    let id = book.create(std::env::temp_dir(), "qwen", "Edit", "Edit sample").unwrap();
+    let revision = |book: &TaskBook| book.get(id).unwrap().revision.to_string();
+    let mut events = include_str!("../../../protocol/ferron/v1/events.jsonl")
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    assert_eq!(events.next().unwrap()["result"]["tasks"][0]["revision"], revision(&book));
+    for _ in 0..2 {
+        assert_eq!(events.next().unwrap()["params"]["tasks"][0]["revision"], revision(&book));
+    }
+    let start = fixture("tasks.start");
+    let run = book
+        .begin(
+            id,
+            start["params"]["expected_revision"].as_str().unwrap().parse().unwrap(),
+            None,
+            now,
+            &roles,
+        )
+        .unwrap();
+    assert_eq!(events.next().unwrap()["params"]["tasks"][0]["revision"], revision(&book));
+    book.finish(id, run, State::Completed, now).unwrap();
+    let completed = events.next().unwrap();
+    assert_eq!(completed["params"]["tasks"][0]["revision"], revision(&book));
+    let rework = fixture("tasks.rework");
+    let request = &rework["params"];
+    assert_eq!(request["expected_revision"], revision(&book));
+    let action = StepAction::Rework {
+        run: serde_json::from_value(request["run"].clone()).unwrap(),
+        instructions: request["instructions"].as_str().unwrap().into(),
+    };
+    let second = book.begin_step(id, book.get(id).unwrap().revision, &action, now, &roles).unwrap();
+    book.finish(id, second, State::Failed, now).unwrap();
+    let last = events.next().unwrap();
+    assert_eq!(last["params"]["tasks"][0]["revision"], revision(&book));
+    let actual = &book.get(id).unwrap().runs[1];
+    let example = &last["params"]["results"][1];
+    assert_eq!(example["run"], actual.id);
+    assert_eq!(example["step"], actual.step_number());
+    assert_eq!(example["rework_of"], actual.rework_of.unwrap());
+    let receipt: Reply<Receipt> = serde_json::from_str(
+        include_str!("../../../protocol/ferron/v1/tasks.jsonl").lines().last().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt.result.task.revision.0.to_string(), request["expected_revision"]);
+    assert!(receipt.result.active.unwrap().run.is_none());
+}

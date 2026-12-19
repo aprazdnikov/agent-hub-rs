@@ -1,133 +1,303 @@
+#![cfg(test)]
 use hub_client::*;
 use hub_protocol::*;
+use serde_json::{Value, json};
 
-#[test]
-fn memory_exchange() {
-    let mut input =
-        include_str!("../../../protocol/ferron/v1/hello.jsonl").lines().nth(1).unwrap().to_owned()
-            + "\n";
-    input.push_str(
-        include_str!("../../../protocol/ferron/v1/events.jsonl").split_once('\n').unwrap().1,
-    );
-    let mut output = vec![];
-    let mut client = Client::new(input.as_bytes(), &mut output);
-    client.hello().unwrap();
-    let project = ProjectId("p1".into());
-    client.subscribe(project.clone()).unwrap();
-    assert!(client.view().unwrap().active[0].run.is_none());
-    for _ in 0..5 {
-        assert!(client.changed().unwrap());
+const EVENTS: &str = include_str!("../../../protocol/ferron/v1/events.jsonl");
+const TASKS: &str = include_str!("../../../protocol/ferron/v1/tasks.jsonl");
+const ACCESS: &str = include_str!("../../../protocol/ferron/v1/access.jsonl");
+const HELLO: &str = include_str!("../../../protocol/ferron/v1/hello.jsonl");
+
+fn line(file: &str, n: usize) -> Value {
+    serde_json::from_str(file.lines().nth(n - 1).unwrap()).unwrap()
+}
+fn session(extra: impl IntoIterator<Item = Value>) -> Vec<u8> {
+    let mut welcome = line(HELLO, 2);
+    welcome["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "review"]);
+    let mut input = vec![];
+    let mut id = 0;
+    for mut msg in std::iter::once(welcome).chain(extra) {
+        if msg.get("id").is_some() {
+            id += 1;
+            msg["id"] = json!(id.to_string());
+        }
+        write(&mut input, &msg).unwrap();
     }
-    assert_eq!(client.view().unwrap().results.len(), 2);
-    assert!(client.changed().is_err());
-    assert!(client.view().is_none());
-    assert!(
-        client
-            .call(Preview {
-                project_id: project,
-                task_id: "t".into(),
-                expected_revision: Counter(1)
-            })
-            .is_err()
-    );
-    assert_eq!(output.split(|b| *b == b'\n').count(), 3);
+    input
+}
+fn grant() -> Value {
+    let mut reply = line(ACCESS, 14);
+    reply["result"]["actions"] = json!(["tasks.read", "tasks.write", "review"]);
+    reply
+}
+fn request() -> AccessRequest {
+    let mut req: Request<AccessRequest> = serde_json::from_value(line(ACCESS, 11)).unwrap();
+    req.params.actions = vec!["tasks.read".into(), "tasks.write".into(), "review".into()];
+    req.params
+}
+fn project() -> ProjectId {
+    ProjectId("p1".into())
+}
+fn status() -> AccessStatus {
+    AccessStatus { request_id: "granted".into() }
+}
+fn create() -> Create {
+    serde_json::from_value(line(TASKS, 1)["params"].clone()).unwrap()
+}
+type TestClient<'a> = Client<&'a [u8], &'a mut Vec<u8>>;
+fn subscribed<'a>(input: &'a [u8], out: &'a mut Vec<u8>) -> TestClient<'a> {
+    let mut c = Client::new(input, out);
+    c.hello().unwrap();
+    c.call(request()).unwrap();
+    c.subscribe(project()).unwrap();
+    c
+}
+fn methods(out: &[u8]) -> Vec<String> {
+    std::str::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap()["method"].as_str().unwrap().into())
+        .collect()
 }
 
 #[test]
-fn subscription_boundaries() {
-    let welcome = include_str!("../../../protocol/ferron/v1/hello.jsonl")
-        .lines()
-        .nth(1)
-        .unwrap()
-        .replace("tasks.read", "tasks.read\",\"tasks.write");
-    let mut lines = include_str!("../../../protocol/ferron/v1/events.jsonl").lines().skip(1);
-    let initial = lines.next().unwrap();
-    let event = lines.next().unwrap();
-    for bad in [
-        event.replace("p1", "p2"),
-        event.replace("boot", "new"),
-        event.replace("\"seq\":\"2\"", "\"seq\":\"4\""),
-    ] {
-        let input = format!("{welcome}\n{initial}\n{event}\n{event}\n{bad}\n");
-        let mut c = Client::new(input.as_bytes(), vec![]);
+fn no_project_frames_without_grant() {
+    for state in ["pending", "denied", "expired", "revoked"] {
+        let mut reply = line(ACCESS, 12);
+        reply["result"]["state"] = json!(state);
+        let input = session([line(ACCESS, 12), reply, line(EVENTS, 2)]);
+        let mut output = vec![];
+        let mut c = Client::new(input.as_slice(), &mut output);
         c.hello().unwrap();
-        c.subscribe(ProjectId("p1".into())).unwrap();
+        c.call(request()).unwrap();
+        c.call(status()).unwrap();
+        assert!(c.subscribe(project()).is_err());
+        assert!(c.call(Resolve { root: "/a/demo".into() }).is_err());
+        assert!(c.view().is_none());
+        assert_eq!(methods(&output), ["system.hello", "access.request", "access.status"]);
+    }
+}
+#[test]
+fn grant_scopes_root_project_and_actions() {
+    let input = session([line(ACCESS, 12), line(ACCESS, 14), line(EVENTS, 2), line(TASKS, 2)]);
+    let mut output = vec![];
+    let mut c = Client::new(input.as_slice(), &mut output);
+    c.hello().unwrap();
+    c.call(request()).unwrap();
+    c.call(status()).unwrap();
+    assert!(c.call(Resolve { root: "/b/demo".into() }).is_err());
+    assert!(c.subscribe(ProjectId("p2".into())).is_err());
+    c.subscribe(project()).unwrap();
+    assert!(c.call(create()).is_err());
+    assert_eq!(
+        methods(&output),
+        ["system.hello", "access.request", "access.status", "events.subscribe"]
+    );
+}
+#[test]
+fn memory_exchange() {
+    let input = session(std::iter::once(grant()).chain((2..=7).map(|n| line(EVENTS, n))));
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    assert!(c.view().unwrap().active[0].run.is_none());
+    for _ in 0..5 {
+        assert!(c.changed().unwrap());
+    }
+    assert_eq!(c.view().unwrap().results.len(), 2);
+    assert!(c.changed().is_err());
+    assert!(c.view().is_none());
+    assert!(c.call(create()).is_err());
+    assert_eq!(methods(&output).len(), 3);
+}
+#[test]
+fn subscription_boundaries() {
+    let event = line(EVENTS, 3);
+    for (field, val) in
+        [("/params/project_id", "p2"), ("/params/cursor/epoch", "new"), ("/params/cursor/seq", "4")]
+    {
+        let mut bad = event.clone();
+        *bad.pointer_mut(field).unwrap() = json!(val);
+        let input = session([grant(), line(EVENTS, 2), event.clone(), event.clone(), bad]);
+        let mut output = vec![];
+        let mut c = subscribed(&input, &mut output);
         assert!(c.changed().unwrap());
         assert!(!c.changed().unwrap());
         assert!(c.changed().is_err());
         assert!(c.view().is_none());
-        assert!(matches!(
-            c.call(Create {
-                project_id: ProjectId("p1".into()),
-                operation_id: serde_json::from_str(r#""00000000-0000-4000-8000-000000000001""#)
-                    .unwrap(),
-                title: "test".into(),
-                prompt: "test".into()
-            }),
-            Err(Error::Protocol(Kind::Unavailable))
-        ));
+        assert!(c.call(create()).is_err());
+        assert_eq!(methods(&output).len(), 3);
     }
 }
-
-#[cfg(test)]
-fn session() -> String {
-    let hello = include_str!("../../../protocol/ferron/v1/hello.jsonl")
-        .lines()
-        .nth(1)
-        .unwrap()
-        .replace("tasks.read", "tasks.read\",\"tasks.write");
-    let initial = include_str!("../../../protocol/ferron/v1/events.jsonl").lines().nth(1).unwrap();
-    format!("{hello}\n{initial}\n")
-}
-
 #[test]
 fn revoked_subscription() {
     for state in ["revoked", "denied", "expired"] {
-        let input = session()
-            + &format!(
-                r#"{{"jsonrpc":"2.0","id":"3","result":{{"request_id":"r","state":"{state}","actions":[]}}}}
-"#
-            );
-        let mut c = Client::new(input.as_bytes(), vec![]);
-        c.hello().unwrap();
-        c.subscribe(ProjectId("p1".into())).unwrap();
-        c.call(AccessStatus { request_id: "r".into() }).unwrap();
+        let mut reply = line(ACCESS, 12);
+        reply["result"]["state"] = json!(state);
+        let input = session([grant(), line(EVENTS, 2), reply, line(EVENTS, 2)]);
+        let mut output = vec![];
+        let mut c = subscribed(&input, &mut output);
+        c.call(status()).unwrap();
         assert!(c.view().is_none());
-        assert!(matches!(
-            c.call(Preview {
-                project_id: ProjectId("p1".into()),
-                task_id: "t".into(),
-                expected_revision: Counter(1)
-            }),
-            Err(Error::Protocol(Kind::Unavailable))
-        ));
+        assert!(c.call(create()).is_err());
+        assert!(c.subscribe(project()).is_err());
+        assert_eq!(methods(&output).len(), 4);
+    }
+}
+#[test]
+fn reject_cross_project_revoke() {
+    let input = session([grant(), line(EVENTS, 2)]);
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    let mut revoke: Request<Revoke> = serde_json::from_value(line(ACCESS, 17)).unwrap();
+    revoke.params.project_id = ProjectId("p2".into());
+    assert!(matches!(c.call(revoke.params), Err(Error::Protocol(Kind::WrongProject))));
+}
+#[test]
+fn unknown_receipt_status() {
+    let mut receipt = line(TASKS, 2);
+    receipt["result"]["task"]["status"] = json!("future");
+    let input = session([grant(), line(EVENTS, 2), receipt]);
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    assert!(c.call(create()).unwrap().task.allowed_actions.is_empty());
+}
+#[test]
+fn reject_substituted_operation() {
+    let mut receipt = line(TASKS, 2);
+    receipt["result"]["operation_id"] = line(TASKS, 6)["result"]["operation_id"].clone();
+    let input = session([grant(), line(EVENTS, 2), receipt]);
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    assert!(c.call(create()).is_err());
+}
+#[test]
+fn reject_foreign_diff() {
+    for (key, value) in [("task_id", json!("foreign")), ("run", json!(9))] {
+        let mut result = line(TASKS, 20);
+        result["result"]["attempt"][key] = value;
+        let input = session([grant(), line(EVENTS, 2), result]);
+        let mut output = vec![];
+        let mut c = subscribed(&input, &mut output);
+        let req: Request<GetResult> = serde_json::from_value(line(TASKS, 19)).unwrap();
+        assert!(c.call(req.params).is_err());
+    }
+}
+#[test]
+fn reject_foreign_task_and_active() {
+    let start: Request<Start> = serde_json::from_value(line(TASKS, 5)).unwrap();
+    for field in ["task", "active"] {
+        let mut receipt = line(TASKS, 6);
+        receipt["result"][field]["task_id"] = json!("foreign");
+        let reply: Reply<Receipt> = serde_json::from_value(receipt).unwrap();
+        assert!(start.params.check(&reply.result).is_err());
     }
 }
 
 #[test]
-fn reject_cross_project_revoke() {
-    let input = session();
-    let mut c = Client::new(input.as_bytes(), vec![]);
+fn no_grant_from_unsolicited_status_or_before_request() {
+    let input = session([grant()]);
+    let mut output = vec![];
+    let mut c = Client::new(input.as_slice(), &mut output);
     c.hello().unwrap();
-    c.subscribe(ProjectId("p1".into())).unwrap();
-    let request = Revoke {
-        project_id: ProjectId("p2".into()),
-        binding_id: "b".into(),
-        operation_id: serde_json::from_str(r#""00000000-0000-4000-8000-000000000001""#).unwrap(),
-    };
-    assert!(matches!(c.call(request), Err(Error::Protocol(Kind::WrongProject))));
+    assert!(c.subscribe(project()).is_err());
+    assert!(c.call(status()).is_err());
+    assert!(c.call(Resolve { root: "/a/demo".into() }).is_err());
+    assert_eq!(methods(&output), ["system.hello"]);
 }
 
 #[test]
-fn unknown_receipt_status() {
-    let mut lines = include_str!("../../../protocol/ferron/v1/tasks.jsonl").lines();
-    let create: Request<Create> = serde_json::from_str(lines.next().unwrap()).unwrap();
-    let input = session()
-        + &lines.next().unwrap().replace("\"16\"", "\"3\"").replace("planned", "future")
-        + "\n";
-    let mut c = Client::new(input.as_bytes(), vec![]);
+fn lost_read_grant_hides_snapshot() {
+    let mut denied = grant();
+    denied["result"]["actions"] = json!([]);
+    for reply in [line(ACCESS, 12), denied] {
+        let input = session([grant(), line(EVENTS, 2), reply, line(EVENTS, 3)]);
+        let mut output = vec![];
+        let mut c = subscribed(&input, &mut output);
+        c.call(status()).unwrap();
+        assert!(c.view().is_none());
+        assert!(c.changed().is_err());
+        assert!(c.subscribe(project()).is_err());
+        assert_eq!(methods(&output).len(), 4);
+    }
+}
+
+#[test]
+fn resolve_must_match_grant() {
+    let mut reply = line(include_str!("../../../protocol/ferron/v1/projects.jsonl"), 2);
+    reply["result"]["project_id"] = json!("p2");
+    let input = session([grant(), line(EVENTS, 2), reply, line(EVENTS, 2)]);
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    assert!(c.call(Resolve { root: "/a/demo".into() }).is_err());
+    assert!(c.view().is_none());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output).len(), 4);
+}
+
+#[test]
+fn bound_read_and_revoke() {
+    let input = session([
+        line(ACCESS, 16),
+        line(include_str!("../../../protocol/ferron/v1/projects.jsonl"), 2),
+        line(EVENTS, 2),
+        line(ACCESS, 18),
+    ]);
+    let mut output = vec![];
+    let mut c = Client::new(input.as_slice(), &mut output);
     c.hello().unwrap();
-    c.subscribe(ProjectId("p1".into())).unwrap();
-    let result = c.call(create.params).unwrap();
-    assert!(result.task.allowed_actions.is_empty());
+    let bind: Request<Bind> = serde_json::from_value(line(ACCESS, 15)).unwrap();
+    c.call(bind.params).unwrap();
+    let resolved = c.call(Resolve { root: "/a/demo".into() }).unwrap();
+    c.subscribe(resolved.project_id).unwrap();
+    let revoke: Request<Revoke> = serde_json::from_value(line(ACCESS, 17)).unwrap();
+    c.call(revoke.params).unwrap();
+    assert!(c.view().is_none());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output).len(), 5);
+}
+
+#[test]
+fn granted_write_and_read_result() {
+    let input =
+        session([line(ACCESS, 12), grant(), line(EVENTS, 2), line(TASKS, 2), line(TASKS, 20)]);
+    let mut output = vec![];
+    let mut c = Client::new(input.as_slice(), &mut output);
+    c.hello().unwrap();
+    c.call(request()).unwrap();
+    c.call(status()).unwrap();
+    c.subscribe(project()).unwrap();
+    let created = c.call(create()).unwrap();
+    let req: Request<GetResult> = serde_json::from_value(line(TASKS, 19)).unwrap();
+    let saved = c.call(req.params).unwrap();
+    assert_eq!(saved.attempt.task_id, created.task.task_id);
+    assert_eq!(saved.attempt.run.get(), 1);
+    assert!(saved.truncated);
+}
+
+#[test]
+fn reject_status_from_another_request() {
+    let mut reply = grant();
+    reply["result"]["request_id"] = json!("unrelated");
+    let input = session([line(ACCESS, 12), reply, line(EVENTS, 2)]);
+    let mut output = vec![];
+    let mut c = Client::new(input.as_slice(), &mut output);
+    c.hello().unwrap();
+    c.call(request()).unwrap();
+    assert!(c.call(status()).is_err());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output).len(), 3);
+}
+
+#[test]
+fn reject_wrong_preview_and_decision_token() {
+    let preview: Request<Preview> = serde_json::from_value(line(TASKS, 3)).unwrap();
+    let mut plan: Reply<Plan> = serde_json::from_value(line(TASKS, 4)).unwrap();
+    preview.params.check(&plan.result).unwrap();
+    plan.result.task_id = "other".into();
+    assert!(preview.params.check(&plan.result).is_err());
+    let approve: Request<Approve> = serde_json::from_value(line(TASKS, 13)).unwrap();
+    let mut receipt: Reply<Receipt> = serde_json::from_value(line(TASKS, 14)).unwrap();
+    approve.params.check(&receipt.result).unwrap();
+    receipt.result.active.as_mut().unwrap().run_token = RunToken("other".into());
+    assert!(approve.params.check(&receipt.result).is_err());
 }

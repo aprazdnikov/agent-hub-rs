@@ -2,6 +2,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroU32;
 
 pub const MAX: usize = 1 << 20;
 pub fn read<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
@@ -25,7 +26,9 @@ pub fn read<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(serde_json::from_str(text)?)
 }
 
 #[derive(Default)]
@@ -161,9 +164,9 @@ impl ProjectId {
         if self == other && !self.0.is_empty() { Ok(()) } else { Err(Kind::WrongProject) }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct RunToken(pub String);
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct OperationId(pub uuid::Uuid);
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -273,7 +276,7 @@ pub struct Card {
 pub struct Active {
     pub task_id: String,
     pub run_token: RunToken,
-    pub run: Option<u32>,
+    pub run: Option<NonZeroU32>,
     pub role: String,
 }
 
@@ -297,11 +300,11 @@ pub struct Queued {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Attempt {
     pub task_id: String,
-    pub run: u32,
-    pub step: u32,
+    pub run: NonZeroU32,
+    pub step: NonZeroU32,
     pub state: RunState,
-    pub retry_of: Option<u32>,
-    pub rework_of: Option<u32>,
+    pub retry_of: Option<NonZeroU32>,
+    pub rework_of: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -393,7 +396,7 @@ pub struct Answer {
 pub struct GetResult {
     pub project_id: ProjectId,
     pub task_id: String,
-    pub run: u32,
+    pub run: NonZeroU32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -414,7 +417,7 @@ pub struct Rework {
     pub operation_id: OperationId,
     pub task_id: String,
     pub expected_revision: Counter,
-    pub run: u32,
+    pub run: NonZeroU32,
     pub instructions: String,
     pub rules_revision: Counter,
     pub preview_id: String,
@@ -449,7 +452,7 @@ impl Response for Resolved {}
 impl Response for Saved {}
 impl Response for Access {
     fn invalidates_view(&self) -> bool {
-        !matches!(self.state, AccessState::Pending | AccessState::Granted)
+        self.state != AccessState::Granted || !self.actions.iter().any(|a| a == "tasks.read")
     }
 }
 impl Response for Receipt {
@@ -463,6 +466,33 @@ impl Response for View {
             task.restrict_actions();
         }
     }
+}
+
+impl Receipt {
+    fn verify(
+        &self,
+        operation: &OperationId,
+        task: Option<&str>,
+        token: Option<&RunToken>,
+    ) -> Result<(), Kind> {
+        if self.operation_id != *operation {
+            return Err(Kind::OperationConflict);
+        }
+        if task.is_some_and(|id| id != self.task.task_id) {
+            return Err(Kind::StaleRevision);
+        }
+        if let Some(active) = &self.active
+            && (active.task_id != self.task.task_id
+                || token.is_some_and(|t| t != &active.run_token))
+        {
+            return Err(Kind::StaleRun);
+        }
+        Ok(())
+    }
+}
+
+fn correlate(matches: bool, kind: Kind) -> Result<(), Kind> {
+    if matches { Ok(()) } else { Err(kind) }
 }
 
 /// The same registry drives typed calls and the published schema index.
@@ -486,7 +516,7 @@ fn schema<M: Method>() -> serde_json::Value {
 }
 
 macro_rules! methods {
-    ($($ty:ident => $out:ident, $name:literal, $cap:literal $(, $field:ident)?; )*) => {
+    ($($ty:ident => $out:ident, $name:literal, $cap:literal $(, $field:ident)? $(=> $verify:expr)?; )*) => {
         $(impl Method for $ty {
             type Output = $out;
             const NAME: &'static str = $name;
@@ -496,6 +526,7 @@ macro_rules! methods {
             }
             fn check(&self, _reply: &Self::Output) -> Result<(), Kind> {
                 $(methods!(@check self, _reply, $out, $field);)?
+                $($verify(self, _reply)?;)?
                 Ok(())
             }
         })*
@@ -522,16 +553,26 @@ macro_rules! methods {
 methods! {
 Hello => Welcome, "system.hello", "";
 AccessRequest => Access, "access.request", "";
-AccessStatus => Access, "access.status", "";
-Bind => Access, "access.bind", "";
+AccessStatus => Access, "access.status", ""
+    => |q: &AccessStatus, r: &Access| correlate(q.request_id == r.request_id, Kind::AccessDenied);
+Bind => Access, "access.bind", ""
+    => |q: &Bind, r: &Access| correlate(r.binding_id.as_ref().is_none_or(|id|id == &q.binding_id), Kind::AccessDenied);
 Revoke => Access, "access.revoke", "", project_id;
-Resolve => Resolved, "projects.resolve", "tasks.read";
+Resolve => Resolved, "projects.resolve", "tasks.read"
+    => |q: &Resolve, r: &Resolved| correlate(r.confirmed && r.actual_root == q.root, Kind::WrongProject);
 Subscribe => View, "events.subscribe", "tasks.read", project_id;
-Create => Receipt, "tasks.create", "tasks.write", project_id;
-Preview => Plan, "tasks.preview", "tasks.write", project_id;
-Start => Receipt, "tasks.start", "tasks.write", project_id;
-Approve => Receipt, "approvals.respond", "interactions", project_id;
-Answer => Receipt, "questions.respond", "interactions", project_id;
-GetResult => Saved, "results.get", "review", project_id;
-Rework => Receipt, "tasks.rework", "review", project_id;
+Create => Receipt, "tasks.create", "tasks.write", project_id
+    => |q: &Create, r: &Receipt| r.verify(&q.operation_id, None, None);
+Preview => Plan, "tasks.preview", "tasks.write", project_id
+    => |q: &Preview, r: &Plan| correlate(q.task_id == r.task_id, Kind::StaleRevision);
+Start => Receipt, "tasks.start", "tasks.write", project_id
+    => |q: &Start, r: &Receipt| r.verify(&q.operation_id, Some(&q.task_id), None);
+Approve => Receipt, "approvals.respond", "interactions", project_id
+    => |q: &Approve, r: &Receipt| r.verify(&q.operation_id, Some(&q.task_id), Some(&q.run_token));
+Answer => Receipt, "questions.respond", "interactions", project_id
+    => |q: &Answer, r: &Receipt| r.verify(&q.operation_id, Some(&q.task_id), Some(&q.run_token));
+GetResult => Saved, "results.get", "review", project_id
+    => |q: &GetResult, r: &Saved| correlate(q.task_id == r.attempt.task_id && q.run == r.attempt.run, Kind::StaleResult);
+Rework => Receipt, "tasks.rework", "review", project_id
+    => |q: &Rework, r: &Receipt| r.verify(&q.operation_id, Some(&q.task_id), None);
 }
