@@ -328,3 +328,88 @@ async fn registered_task_memory_rejects_replaced_checkout() -> anyhow::Result<()
     assert_eq!(hub_memory::MemoryReader::new(&base, &copy)?.get("pricing", None)?.revision, 1);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn mcp_pins_consent_before_open_and_between_calls() -> anyhow::Result<()> {
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::{MetadataExt, symlink},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let a = root.join("A");
+    let b = root.join("B");
+    let base = root.join("store");
+    for dir in [&a, &b] {
+        fs::create_dir(dir)?;
+        hub_memory::Store::open(&base, dir, "test")?.write(hub_memory::WriteRequest {
+            key: "money".into(),
+            kind: hub_memory::EntryKind::Context,
+            title: "Money".into(),
+            body: dir.display().to_string(),
+            expected_revision: 0,
+            sources: vec!["user".into()],
+        })?;
+    }
+    let meta = a.metadata()?;
+    let id = format!("{}:{}", meta.dev(), meta.ino());
+    let saved = root.join("saved");
+    for after_init in [false, true] {
+        for read in [true, false] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_agent-hub"));
+            cmd.env_clear()
+                .arg("--memory-mcp")
+                .arg("--project-dir")
+                .arg(&a)
+                .arg("--project-identity")
+                .arg(&id)
+                .arg("--store-dir")
+                .arg(&base)
+                .args(read.then_some("--read-only"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let swap = || -> std::io::Result<()> {
+                fs::rename(&a, &saved)?;
+                symlink(&b, &a)
+            };
+            if !after_init {
+                swap()?;
+            }
+            let mut child = cmd.spawn()?;
+            if after_init {
+                let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
+                for msg in handshake() {
+                    writeln!(stdin, "{msg}")?;
+                }
+                let mut line = String::new();
+                BufReader::new(child.stdout.as_mut().ok_or_else(|| anyhow::anyhow!("stdout"))?)
+                    .read_line(&mut line)?;
+                assert!(line.contains("serverInfo"));
+                swap()?;
+                let params = if read {
+                    json!({"name":"memory_get","arguments":{"key":"money"}})
+                } else {
+                    json!({"name":"memory_write","arguments":{"key":"money","title":"Money","body":"changed","kind":"context","expected_revision":1,"sources":["user"]}})
+                };
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params})
+                )?;
+            }
+            let out = child.wait_with_output()?;
+            fs::remove_file(&a)?;
+            fs::rename(&saved, &a)?;
+            assert!(!out.status.success() && out.stdout.is_empty());
+            for dir in [&a, &b] {
+                let entry = hub_memory::MemoryReader::new(&base, dir)?.get("money", None)?;
+                assert_eq!(entry.revision, 1);
+                assert_eq!(entry.body, dir.display().to_string());
+            }
+        }
+    }
+    Ok(())
+}

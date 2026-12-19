@@ -5,18 +5,59 @@ use crate::{MemoryReader, Store, protocol::Session, stdio::serve_session};
 /// Runs the local memory MCP server using arguments after `--memory-mcp`.
 /// Errors contain diagnostics only, never argument values or memory contents.
 pub fn run_cli(args: Vec<OsString>) -> Result<(), String> {
-    let Options { project_dir, store_dir, actor, read_only } = Options::parse(args)?;
-    let session = if read_only {
-        MemoryReader::new(&store_dir, &project_dir).map(Session::read_only)
+    let Options { project_dir, store_dir, actor, read_only, identity } = Options::parse(args)?;
+    let pin = identity.map(|id| Pin::open(&project_dir, id)).transpose()?;
+    // Resolve only once. Never follow a changed symlink after validating the approved directory.
+    let project = if pin.is_some() {
+        project_dir
     } else {
-        Store::open(&store_dir, &project_dir, &actor).map(Session::new)
+        project_dir.canonicalize().map_err(|_| "invalid project directory")?
+    };
+    let session = if read_only {
+        MemoryReader::new_canonical(&store_dir, project).map(Session::read_only)
+    } else {
+        Store::open_canonical(&store_dir, &project, &actor).map(Session::new)
     }
     .map_err(|error| error.to_string())?;
-    serve_session(session, io::stdin().lock(), io::stdout().lock())
+    serve_session(session, io::stdin().lock(), io::stdout().lock(), pin.as_ref())
         .map_err(|error| format!("memory MCP I/O failed ({:?})", error.kind()))
 }
 
+pub(crate) struct Pin {
+    path: PathBuf,
+    directory: std::fs::File,
+    expected: OsString,
+}
+impl Pin {
+    fn open(path: &std::path::Path, expected: OsString) -> Result<Self, String> {
+        let directory = std::fs::File::open(path).map_err(|_| "project identity unavailable")?;
+        let pin = Self { path: path.to_owned(), directory, expected };
+        pin.check().map_err(|_| "project identity changed")?;
+        Ok(pin)
+    }
+    pub(crate) fn check(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = self.directory.metadata()?;
+            let current = self.path.symlink_metadata()?;
+            if self.path.canonicalize()? == self.path
+                && current.is_dir()
+                && meta.is_dir()
+                && (current.dev(), current.ino()) == (meta.dev(), meta.ino())
+                && self.expected == std::ffi::OsStr::new(&format!("{}:{}", meta.dev(), meta.ino()))
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (&self.directory, &self.path, &self.expected);
+        Err(io::Error::other("project identity changed"))
+    }
+}
+
 struct Options {
+    identity: Option<OsString>,
     project_dir: PathBuf,
     store_dir: PathBuf,
     actor: String,
@@ -29,6 +70,7 @@ impl Options {
         let mut project_dir = None;
         let mut store_dir = None;
         let mut actor = None;
+        let mut identity = None;
         let mut read_only = false;
         while let Some(option) = args.next() {
             let slot = match option.to_str() {
@@ -38,6 +80,7 @@ impl Options {
                     read_only = true;
                     continue;
                 }
+                Some("--project-identity") => &mut identity,
                 Some("--actor") => &mut actor,
                 Some(_) | None => return Err("unknown memory MCP option".into()),
             };
@@ -67,7 +110,7 @@ impl Options {
         if actor.trim().is_empty() || actor.len() > 128 {
             return Err("--actor must contain 1 to 128 bytes".into());
         }
-        Ok(Self { project_dir, store_dir, actor, read_only })
+        Ok(Self { identity, project_dir, store_dir, actor, read_only })
     }
 }
 

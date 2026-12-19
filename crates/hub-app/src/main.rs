@@ -40,12 +40,16 @@ fn main() -> ExitCode {
         };
     }
     if command.as_deref().is_some_and(|arg| arg == "--capabilities-json") {
+        let mut features = vec!["memory_mcp", "memory_read_only", "desktop_open"];
+        if cfg!(unix) {
+            features.push("memory_project_identity");
+        }
         println!(
             "{}",
             serde_json::json!({
                 "app_version":env!("CARGO_PKG_VERSION"),
                 "ipc_versions":[],
-                "features":["memory_mcp","memory_read_only","desktop_open"]
+                "features":features
             })
         );
         return ExitCode::SUCCESS;

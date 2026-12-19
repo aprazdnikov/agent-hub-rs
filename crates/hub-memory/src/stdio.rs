@@ -8,13 +8,14 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// A message may contain at most 1 MiB before its newline. Oversized input
 /// terminates the connection without reading the remainder of the line.
 pub fn serve<R: BufRead, W: Write>(store: Store, reader: R, writer: W) -> io::Result<()> {
-    serve_session(Session::new(store), reader, writer)
+    serve_session(Session::new(store), reader, writer, None)
 }
 
 pub(crate) fn serve_session(
     mut session: Session,
     mut reader: impl BufRead,
     mut writer: impl Write,
+    pin: Option<&crate::cli::Pin>,
 ) -> io::Result<()> {
     loop {
         let mut line = Vec::new();
@@ -27,6 +28,9 @@ pub(crate) fn serve_session(
         }
         if line.len() > MAX_LINE_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "MCP input line exceeds 1 MiB"));
+        }
+        if let Some(pin) = pin {
+            pin.check()?;
         }
         if let Some(response) = session.handle(&line) {
             serde_json::to_writer(&mut writer, &response)?;

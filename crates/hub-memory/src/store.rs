@@ -86,12 +86,14 @@ struct Header {
 impl Store {
     /// Opens local memory at the caller's chosen location; no network access is performed.
     pub fn open(base: &Path, project: &Path, actor: &str) -> Result<Self, Error> {
+        Self::open_canonical(base, &fs::canonicalize(project)?, actor)
+    }
+    pub(crate) fn open_canonical(base: &Path, project: &Path, actor: &str) -> Result<Self, Error> {
         validate_actor(actor)?;
-        let project = fs::canonicalize(project)?;
         if !project.is_dir() {
             return Err(Error::InvalidInput("project must be an existing directory"));
         }
-        let binding = bindings::Location::resolve(base, &project)?;
+        let binding = bindings::Location::resolve(base, project)?;
         let directory = binding.directory()?;
         let project_id = directory
             .file_name()
@@ -498,7 +500,9 @@ pub struct MemoryPage {
 
 impl MemoryReader {
     pub fn new(base: &Path, project: &Path) -> Result<Self, Error> {
-        let project = fs::canonicalize(project)?;
+        Self::new_canonical(base, fs::canonicalize(project)?)
+    }
+    pub(crate) fn new_canonical(base: &Path, project: PathBuf) -> Result<Self, Error> {
         if !project.is_dir() {
             return Err(Error::InvalidInput("project must be an existing directory"));
         }
