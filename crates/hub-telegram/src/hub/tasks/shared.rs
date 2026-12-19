@@ -261,7 +261,24 @@ impl<A: Agents> Hub<A> {
             }
             settings.memory.enabled = session.preferences.memory.unwrap_or(settings.memory.enabled);
         }
-        execution.dispatch(project, request, Arc::new(settings))?;
+        let origin = task
+            .queue
+            .as_ref()
+            .and_then(|q| q.origin)
+            .filter(|o| !o.board_only() && matches!(request, Request::RunQueued { .. }));
+        let dispatch = || execution.dispatch(project, request, Arc::new(settings));
+        if let Some(origin) = origin {
+            self.tasks.admit_topic(
+                TopicKey {
+                    chat: hub_core::domain::ChatId(origin.chat),
+                    thread: hub_core::domain::ThreadId(origin.thread),
+                },
+                dispatch,
+            )?;
+        } else {
+            dispatch()?;
+        }
+
         super::manage::manage(&self.tasks, project, backend, Request::Get(id))
     }
     pub(in crate::hub) fn pump_queue(&mut self) {
@@ -286,7 +303,7 @@ impl<A: Agents> Hub<A> {
                 };
                 if self.topic_unavailable(key) {
                     // A confirmed deletion must pause even if cleanup failed.
-                    return self.deleted.contains(&key);
+                    return self.topic_missing(key);
                 }
                 origin.user.is_none()
                     || self.follows.entries.get(&key).is_none_or(|follow| {

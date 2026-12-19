@@ -81,6 +81,26 @@ impl TaskService {
     pub fn pending_cleanup(&self) -> HashSet<TopicKey> {
         self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
+    #[must_use]
+    pub fn topic_missing(&self, key: TopicKey) -> bool {
+        self.pending_cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    }
+    /// Serialize a topic's final admission with a concurrent negative probe.
+    /// The callback must not re-enter the topic registry.
+    pub fn admit_topic(
+        &self,
+        key: TopicKey,
+        claim: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let missing = self.pending_cleanup.lock().map_err(|_| "Проверка темы недоступна")?;
+        if missing.contains(&key) {
+            return Err("Тема Telegram недоступна".into());
+        }
+        claim()
+    }
     /// Freeze pre-existing intents for this owner without rewriting imported data.
     #[must_use]
     pub fn pause_inherited(mut self) -> Self {

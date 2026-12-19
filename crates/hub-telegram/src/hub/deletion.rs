@@ -99,8 +99,11 @@ fn sync_summary(
 }
 
 impl<A: Agents> Hub<A> {
+    pub(super) fn topic_missing(&self, key: TopicKey) -> bool {
+        self.deleted.contains(&key) || self.tasks.topic_missing(key)
+    }
     pub(super) fn topic_unavailable(&self, key: TopicKey) -> bool {
-        self.deleting.contains_key(&key) || self.deleted.contains(&key)
+        self.deleting.contains_key(&key) || self.topic_missing(key)
     }
 
     pub(super) fn delete_topic(
@@ -120,7 +123,7 @@ impl<A: Agents> Hub<A> {
         // A marked row was already proved gone; the button finishes the sync cleanup —
         // including the queue detach, idempotent and 0 when nothing is bound. Cleaning only
         // the rows would leave a bound orphan `origin` that no later sync can reach.
-        if self.deleted.contains(&key) {
+        if self.topic_missing(key) {
             if self.check_force_cleanup(key).is_err() {
                 let _ = reply.send(Err("Дождитесь завершения активной задачи.".into()));
                 return;
@@ -281,6 +284,7 @@ impl<A: Agents> Hub<A> {
         self.last_progress.remove(&key);
         self.alive_verified.remove(&key);
         self.replace_topics(topics);
+        self.deleted.insert(key);
         self.tasks.finish_cleanup(key);
         Ok(())
     }
@@ -344,7 +348,7 @@ impl<A: Agents> Hub<A> {
             .keys()
             .copied()
             .filter(|key| {
-                self.deleted.contains(key)
+                self.topic_missing(*key)
                     && key.thread.0 > 1
                     && key.chat == self.telegram_identity.chat
             })
@@ -370,6 +374,7 @@ impl<A: Agents> Hub<A> {
         let settings = self.settings.clone();
         let identity = self.telegram_identity.clone();
         let pacing = self.sync_probe_pacing;
+        let tasks = self.tasks.clone();
         tokio::spawn(async move {
             let mut stale = Vec::new();
             let mut verified_alive = Vec::new();
@@ -391,7 +396,11 @@ impl<A: Agents> Hub<A> {
                     tokio::time::sleep(pacing).await;
                 }
                 match sender.messenger().probe_topic(key).await {
-                    Ok(false) => stale.push(key),
+                    Ok(false) => {
+                        // The remaining walk may stall or lose its mailbox.
+                        tasks.mark_missing(key);
+                        stale.push(key);
+                    }
                     Ok(true) => {
                         alive += 1;
                         verified_alive.push(key);
@@ -481,8 +490,7 @@ impl<A: Agents> Hub<A> {
                 // Already cleaned by another path; local state matches Telegram, nothing to report.
                 continue;
             }
-            // Admission closes immediately. Only physical removal waits for idle.
-            self.tasks.mark_missing(key);
+            // Admission already closed when the individual probe returned.
             self.deleted.insert(key);
             if self.check_force_cleanup(key).is_err() {
                 // The row still sits on disk for a topic Telegram proved gone. It must reach the
