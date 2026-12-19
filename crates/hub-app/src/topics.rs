@@ -57,6 +57,7 @@ pub fn load_recent_projects(topics_path: &Path) -> Result<RecentProjects, StoreE
 }
 
 pub struct FileTopics {
+    pub(crate) defer_cleanup: bool,
     path: PathBuf,
     notifications: Notifications,
 }
@@ -68,7 +69,7 @@ static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 impl FileTopics {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path, notifications: Notifications::default() }
+        Self { defer_cleanup: false, path, notifications: Notifications::default() }
     }
 
     pub(crate) fn with_notifications(mut self, notifications: Notifications) -> Self {
@@ -129,7 +130,8 @@ impl TaskStorage for FileTopics {
         tracing::info!("opening task storage for cold recovery");
         let _guard = UPLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let book = self.read_tasks()?;
-        if self.path.with_extension("tasks.json").is_file()
+        if !self.defer_cleanup
+            && self.path.with_extension("tasks.json").is_file()
             && let Err(error) = Ownership::load(&self.path).and_then(|mut ownership| {
                 ownership.remember_saved_drafts(&book)?;
                 ownership.finish(&book)
@@ -154,7 +156,9 @@ impl TaskStorage for FileTopics {
             .and_then(|directory| directory.sync_all())
             .map_err(|e| format!("Запись задач могла сохраниться, но её долговечность не подтверждена: {e}. Перезапустите бота перед повтором."))?;
         self.notifications.saved(&previous, book);
-        if let Err(error) = ownership.finish(book) {
+        if !self.defer_cleanup
+            && let Err(error) = ownership.finish(book)
+        {
             tracing::warn!(%error, "Не удалось подтвердить очистку вложений задач");
         }
         if previous.tasks().iter().any(|task| book.get(task.id).is_err()) {

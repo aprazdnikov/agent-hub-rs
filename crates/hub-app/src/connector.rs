@@ -247,10 +247,18 @@ impl TelegramConnector {
         topics: PathBuf,
         notifications: Notifications,
     ) -> Self {
+        Self::for_profile(home, topics, notifications, crate::service::Mode::Desktop)
+    }
+    pub(crate) fn for_profile(
+        home: PathBuf,
+        topics: PathBuf,
+        notifications: Notifications,
+        mode: crate::service::Mode,
+    ) -> Self {
+        let mut storage = FileTopics::new(topics.clone()).with_notifications(notifications);
+        storage.defer_cleanup = mode == crate::service::Mode::Isolated;
         let results = Arc::new(crate::results::FileResults::new(&topics));
-        let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(
-            FileTopics::new(topics.clone()).with_notifications(notifications),
-        )));
+        let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(storage)));
         Self {
             reviews: None,
             execution: std::sync::Mutex::new(None),

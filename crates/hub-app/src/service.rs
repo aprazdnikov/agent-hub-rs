@@ -118,10 +118,11 @@ impl Profile {
         } else {
             automation::Handle::disconnected()
         };
-        let connector = TelegramConnector::with_notifications(
+        let connector = TelegramConnector::for_profile(
             home.clone(),
             dirs.topics(),
             notifications.clone(),
+            mode,
         )
         .with_reviews(automation.remote(watched.clone()))
         .with_memory_program(memory_program)

@@ -292,6 +292,62 @@ cli="{}"
     }
 
     #[test]
+    fn isolated_recovery_preserves_external_uploads_and_delete_intent() {
+        use hub_core::tasks::{RunState, TaskBook, service::TaskStorage};
+        for recover in [false, true] {
+            let temp = profile();
+            let home = temp.path();
+            let external = tempfile::tempdir().unwrap();
+            let project = external.path().canonicalize().unwrap();
+            let data = home.join("data/agent-hub");
+            fs::create_dir_all(&data).unwrap();
+            let mut book = TaskBook::default();
+            if recover {
+                let id = book.create(project.clone(), "qwen", "Edit", "Edit sample").unwrap();
+                book.begin(
+                    id,
+                    1,
+                    None,
+                    "2026-12-19T10:00:00Z".parse().unwrap(),
+                    &hub_core::settings::AgentRoles::default(),
+                )
+                .unwrap();
+            }
+            let tasks = data.join("topics.tasks.json");
+            fs::write(&tasks, book.encode().unwrap()).unwrap();
+            let key = "a".repeat(32);
+            let files = [project.clone(), project.join(".agent-hub-worktrees/42")].map(|root| {
+                let dir = hub_core::attachments::uploads_dir(&root).join(&key);
+                fs::create_dir_all(&dir).unwrap();
+                let file = dir.join("sample.txt");
+                fs::write(&file, b"external").unwrap();
+                file
+            });
+            let owners = data.join("topics.uploads.json");
+            let intent = serde_json::json!([{"id":42,"project":project,"isolated":true,"deleting":true,"files":[{"key":key,"name":"sample.txt"}]}]);
+            fs::write(&owners, intent.to_string()).unwrap();
+            let _stop = Stop(home);
+            assert!(pid(command(home, "--start-service").output().unwrap()) > 0);
+            assert!(command(home, "--stop-idle-service").output().unwrap().status.success());
+            if recover {
+                let restored = TaskBook::decode(&fs::read(tasks).unwrap()).unwrap();
+                assert_eq!(restored.get(1).unwrap().runs[0].state, RunState::Interrupted);
+            }
+            for file in &files {
+                assert_eq!(fs::read(file).unwrap(), b"external");
+            }
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&fs::read(&owners).unwrap()).unwrap(),
+                intent
+            );
+            let mut ordinary = hub_app::topics::FileTopics::new(data.join("topics.json"));
+            ordinary.load_tasks().unwrap();
+            assert!(files.iter().all(|file| !file.exists() && !file.parent().unwrap().exists()));
+            assert_eq!(fs::read_to_string(owners).unwrap(), "[]");
+        }
+    }
+
+    #[test]
     fn recovery_error_is_not_readiness() {
         let temp = profile();
         let home = temp.path();
