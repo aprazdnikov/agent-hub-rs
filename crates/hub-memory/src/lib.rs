@@ -46,3 +46,5 @@ pub use store::context::{ContextBrief, ContextPacket, ContextRequest, ContextSel
 /// Explicitly selected, versioned procedure; never injected into agent sessions.
 pub const CONTINUE_WORK_V1: &str =
     include_str!("../../../docs/guide/procedures/continue-work-v1.md");
+
+pub mod worktree;

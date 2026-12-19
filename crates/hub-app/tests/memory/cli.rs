@@ -250,3 +250,81 @@ async fn memory_read_only_rejects_direct_write() -> anyhow::Result<()> {
     assert!(!temp.path().join("memory-data").exists());
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn registered_task_memory_rejects_replaced_checkout() -> anyhow::Result<()> {
+    use std::{fs, path::Path};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let source = root.join("source");
+    let copy = source.join(".agent-hub-worktrees/1");
+    fs::create_dir(&source)?;
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        let out = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&source)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Ok(())
+    };
+    git(&["init"])?;
+    git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+    ])?;
+    git(&["worktree", "add", "--detach", ".agent-hub-worktrees/1"])?;
+    let base = root.join("memory-data");
+    let store = hub_memory::Store::open(&base, &source, "test")?;
+    store.write(hub_memory::WriteRequest {
+        key: "pricing".into(),
+        expected_revision: 0,
+        kind: hub_memory::EntryKind::Context,
+        title: "Pricing".into(),
+        body: "source".into(),
+        sources: vec!["user".into()],
+    })?;
+    let confirm = || {
+        hub_memory::BindingPreview::prepare_task(
+            &base,
+            &source,
+            &copy,
+            vec![Path::new("").to_owned()],
+        )?
+        .apply()
+    };
+    confirm()?;
+    let mut read = handshake();
+    read.push(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_get","arguments":{"key":"pricing"}}}));
+    for _ in 0..2 {
+        let reply = responses(&invoke_project(&root, &copy, true, &read).await?)?;
+        assert_eq!(
+            reply.last().and_then(|v| v.pointer("/result/structuredContent/body")),
+            Some(&json!("source"))
+        );
+    }
+    git(&["worktree", "remove", ".agent-hub-worktrees/1"])?;
+    git(&["clone", "--no-local", ".", ".agent-hub-worktrees/1"])?;
+    for ro in [true, false] {
+        let out = invoke_project(&root, &copy, ro, &[]).await?;
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    assert!(confirm().is_err());
+    assert_eq!(store.get("pricing", None)?.revision, 1);
+    fs::remove_dir_all(&copy)?;
+    git(&["worktree", "add", "--detach", ".agent-hub-worktrees/1"])?;
+    assert!(hub_memory::MemoryReader::new(&base, &copy).is_err());
+    confirm()?;
+    assert_eq!(hub_memory::MemoryReader::new(&base, &copy)?.get("pricing", None)?.revision, 1);
+    Ok(())
+}

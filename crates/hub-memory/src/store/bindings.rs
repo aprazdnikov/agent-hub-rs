@@ -1,6 +1,9 @@
 //! Explicit, user-local project bindings. Repository files never grant access.
 use super::{DATA_FILE, MemoryLock, Store, filesystem, lock, portable, unique_map};
-use crate::{Error, SnapshotToken};
+use crate::{
+    Error, SnapshotToken,
+    worktree::{Proof, reserved},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -28,6 +31,7 @@ pub struct BindingPreview {
     target: PathBuf,
     mode: BindingMode,
     confirmation: String,
+    proof: Option<Proof>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +47,9 @@ struct Registry {
     schema_version: u32,
     #[serde(deserialize_with = "unique_map")]
     paths: BTreeMap<String, Option<PathBuf>>,
+    // None marks an explicit CLI alias in a reserved task directory.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_map")]
+    checkouts: BTreeMap<String, Option<Proof>>,
 }
 impl Registry {
     fn read(base: &Path) -> Result<Self, Error> {
@@ -50,7 +57,11 @@ impl Registry {
         let file =
             directory.map(|d| d.open(DATA_FILE, filesystem::OpenMode::Read)).transpose()?.flatten();
         let Some(file) = file else {
-            return Ok(Self { schema_version: 1, paths: BTreeMap::new() });
+            return Ok(Self {
+                schema_version: 1,
+                paths: BTreeMap::new(),
+                checkouts: BTreeMap::new(),
+            });
         };
         let mut bytes = Vec::new();
         file.take(MAX_REGISTRY + 1).read_to_end(&mut bytes)?;
@@ -76,7 +87,15 @@ impl Registry {
     }
     fn resolve(&self, path: &Path) -> Result<PathBuf, Error> {
         match self.paths.get(path_text(path)?) {
-            Some(Some(identity)) => Ok(identity.clone()),
+            Some(Some(identity)) => {
+                match self.checkouts.get(path_text(path)?) {
+                    Some(Some(proof)) => proof.check(path)?,
+                    // Older GUI and CLI records at this reserved path are indistinguishable.
+                    None if reserved(path) => return Err(Error::BindingChanged),
+                    _ => (),
+                }
+                Ok(identity.clone())
+            }
             Some(None) => Err(Error::BindingChanged),
             None => Ok(path.to_owned()),
         }
@@ -142,6 +161,24 @@ impl BindingPreview {
         target: &Path,
         mode: BindingMode,
     ) -> Result<Self, Error> {
+        Self::prepare_inner(base, source, target, mode, None)
+    }
+    pub fn prepare_task(
+        base: &Path,
+        source: &Path,
+        target: &Path,
+        repos: Vec<PathBuf>,
+    ) -> Result<Self, Error> {
+        let proof = Proof::capture(&source.canonicalize()?, target, repos)?;
+        Self::prepare_inner(base, source, target, BindingMode::Share, Some(proof))
+    }
+    fn prepare_inner(
+        base: &Path,
+        source: &Path,
+        target: &Path,
+        mode: BindingMode,
+        proof: Option<Proof>,
+    ) -> Result<Self, Error> {
         let source = source_path(source, mode)?;
         let target = fs::canonicalize(target).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -158,10 +195,16 @@ impl BindingPreview {
         }
         let location = Location::resolve(base, &source)?;
         let registry = Registry::read(&location.base)?;
-        if registry.paths.contains_key(path_text(&target)?) {
+        if let Some(old) = registry.paths.get(path_text(&target)?)
+            && !(reserved(&target)
+                && old.as_ref() == Some(&location.identity)
+                && mode == BindingMode::Share
+                && registry.resolve(&target).is_err())
+        {
             return Err(Error::BindingOccupied);
         }
-        let destination = Location::resolve(base, &target)?;
+        let destination =
+            Location { base: location.base.clone(), cwd: target.clone(), identity: target.clone() };
         if let Some(directory) = filesystem::Directory::existing(&destination.directory()?)?
             && directory.open(DATA_FILE, filesystem::OpenMode::Read)?.is_some()
         {
@@ -174,7 +217,7 @@ impl BindingPreview {
         }
         let confirmation =
             confirmation(&registry.bytes()?, &location, &target, mode, &snapshot.token())?;
-        Ok(Self { location, source, target, mode, confirmation })
+        Ok(Self { location, source, target, mode, confirmation, proof })
     }
     #[must_use]
     pub fn base(&self) -> &Path {
@@ -209,13 +252,21 @@ impl BindingPreview {
         // and both publications are short.
         let _registry_lock = registry_lock(&registry_directory)?;
         let source = self.location.store()?;
-        let destination = Location::resolve(&self.location.base, &self.target)?;
-        let target_id = portable::digest(path_text(&destination.identity)?.as_bytes());
+        let target_id = portable::digest(path_text(&self.target)?.as_bytes());
         let target_directory = filesystem::Directory::create(&self.location.base, &target_id)?;
         // Nonblocking locks: opposing operations fail Busy instead of deadlocking.
         let _source_lock = lock(&source.directory)?;
         let _target_lock = lock(&target_directory)?;
-        let current = Self::prepare(&self.location.base, &self.source, &self.target, self.mode)?;
+        if let Some(proof) = &self.proof {
+            proof.check(&self.target)?;
+        }
+        let current = Self::prepare_inner(
+            &self.location.base,
+            &self.source,
+            &self.target,
+            self.mode,
+            self.proof.clone(),
+        )?;
         if current.confirmation != self.confirmation {
             return Err(Error::StalePreview);
         }
@@ -223,7 +274,11 @@ impl BindingPreview {
         registry
             .paths
             .insert(path_text(&self.target)?.to_owned(), Some(self.location.identity.clone()));
+        if reserved(&self.target) {
+            registry.checkouts.insert(path_text(&self.target)?.to_owned(), self.proof.clone());
+        }
         if self.mode == BindingMode::Move {
+            registry.checkouts.remove(path_text(&self.source)?);
             registry.paths.insert(path_text(&self.source)?.to_owned(), None);
         }
         let bytes = registry.bytes()?;
@@ -318,6 +373,7 @@ pub fn purge(base: &Path, project: &Path, living: &[PathBuf]) -> Result<PurgeRep
     }
     let data_lock = if shared { None } else { existing.as_ref().map(lock).transpose()? };
     if removed_paths > 0 {
+        registry.checkouts.retain(|key, _| registry.paths.contains_key(key));
         registry_directory.persist(&registry.bytes()?)?;
     }
     // A binding preview may leave the directory seeded with only its lock file; that is

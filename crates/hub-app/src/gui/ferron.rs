@@ -93,42 +93,7 @@ fn invalid() -> io::Error {
     io::Error::other("Не подтверждена регистрация worktree задачи")
 }
 
-fn pointer(base: &Path, name: &str, prefix: &str) -> io::Result<PathBuf> {
-    let path = base.join(name);
-    let meta = fs::symlink_metadata(&path)?;
-    if !meta.is_file() || meta.len() > 8192 {
-        return Err(invalid());
-    }
-    let text = fs::read_to_string(path)?;
-    let value = text.trim_end_matches(['\r', '\n']).strip_prefix(prefix).ok_or_else(invalid)?;
-    if value.is_empty() {
-        return Err(invalid());
-    }
-    fs::canonicalize(base.join(value))
-}
-
-// Check both directions without invoking Git or trusting a copied .git file.
-fn registered(source: &Path, copy: &Path) -> io::Result<()> {
-    let git = source.join(".git");
-    let common = if fs::symlink_metadata(&git)?.is_dir() {
-        fs::canonicalize(git)?
-    } else {
-        let admin = pointer(source, ".git", "gitdir: ")?;
-        if admin.join("commondir").try_exists()? {
-            pointer(&admin, "commondir", "")?
-        } else {
-            admin
-        }
-    };
-    let admin = pointer(copy, ".git", "gitdir: ")?;
-    if admin.parent() != Some(common.join("worktrees").as_path())
-        || pointer(&admin, "commondir", "")? != common
-        || pointer(&admin, "gitdir", "")? != copy.join(".git")
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
+use hub_memory::worktree::registered;
 
 /// Keep only the paths needed by the background opener.
 #[derive(Clone)]
@@ -158,13 +123,13 @@ impl Target {
     ) -> io::Result<PathBuf> {
         let Self::Worktree { project, .. } = self else { return Err(invalid()) };
         let copy = self.clone().folder()?;
-        let preview = hub_memory::BindingPreview::prepare(
-            base,
-            project,
-            &copy,
-            hub_memory::BindingMode::Share,
-        )
-        .map_err(|e| io::Error::other(e.user_message()))?;
+        let repos = if matches!(self, Self::Worktree { collection: true, .. }) {
+            crate::git::collection::attached(&copy).map_err(io::Error::other)?
+        } else {
+            vec![PathBuf::new()]
+        };
+        let preview = hub_memory::BindingPreview::prepare_task(base, project, &copy, repos)
+            .map_err(|e| io::Error::other(e.user_message()))?;
         if preview.source() != fs::canonicalize(project)? || preview.target() != copy {
             return Err(invalid());
         }
@@ -314,6 +279,18 @@ mod tests {
         let opened = target.connect_memory(&base, |a, b| a == root && b == copy).unwrap();
         assert_eq!(hits(&opened), 1);
         assert_eq!(hits(&clone), 0);
+        let before = MemoryReader::new(&base, &copy).unwrap();
+        fs::remove_file(&backlink).unwrap();
+        assert!(before.get("pricing", None).is_err());
+        assert!(Store::open(&base, &copy, "test").is_err());
+        fs::write(&backlink, copy.join(".git").to_str().unwrap()).unwrap();
+        assert_eq!(hits(&copy), 1);
+        fs::rename(&copy, temp.path().join("old")).unwrap();
+        fs::create_dir(&copy).unwrap();
+        fs::copy(temp.path().join("old/.git"), copy.join(".git")).unwrap();
+        assert!(MemoryReader::new(&base, &copy).is_err());
+        assert!(Store::open(&base, &copy, "test").is_err());
+        assert_eq!(hits(&root), 1);
     }
 
     #[test]
