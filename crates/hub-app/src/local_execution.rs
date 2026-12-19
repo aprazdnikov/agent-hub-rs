@@ -2,6 +2,7 @@
 mod activity;
 mod channel;
 mod files;
+pub(crate) mod fixture;
 mod handoff;
 mod shared;
 mod team;
@@ -66,6 +67,9 @@ fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result<Prompt, St
 }
 
 pub trait Executor: Send + Sync + 'static {
+    fn capture_changes(&self) -> bool {
+        true
+    }
     fn memory_base(&self) -> Option<PathBuf> {
         None
     }
@@ -703,6 +707,17 @@ impl Worker {
         Prompt::new(text, images).ok_or_else(|| "Пустое поручение".into())
     }
 
+    async fn attempt_baseline(&self, cwd: &Path) -> crate::task_diff::TaskBaseline {
+        if self.executor.capture_changes() {
+            crate::task_diff::baseline_for_task(
+                cwd,
+                self.channel.worktree_workspace.get().is_some(),
+            )
+            .await
+        } else {
+            crate::task_diff::TaskBaseline::Single(None)
+        }
+    }
     async fn execute_attempt(
         &self,
         session: &TopicSession,
@@ -729,11 +744,7 @@ impl Worker {
         } else {
             None
         };
-        let mut baseline = crate::task_diff::baseline_for_task(
-            cwd,
-            self.channel.worktree_workspace.get().is_some(),
-        )
-        .await;
+        let mut baseline = self.attempt_baseline(cwd).await;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
             let outcome =

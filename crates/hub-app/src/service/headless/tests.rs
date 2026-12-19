@@ -611,3 +611,25 @@ async fn review_collection_repository() {
     assert!(rig.source.resolve(rig.root.to_str().unwrap()).is_err());
     assert_eq!(client.call("tasks.list", params).await["error"]["data"]["kind"], "access_denied");
 }
+
+#[tokio::test]
+async fn fixture_inventory_and_no_public_admin() {
+    let rig = Rig::new();
+    rig.snapshot_tx.send_modify(|s| s.fixture = true);
+    let (mut client, g) = rig.grant().await;
+    let params = json!({"project_id":g["project_id"]});
+    let agents = client.call("agents.list", params.clone()).await;
+    let list = agents["result"]["agents"].as_array().unwrap();
+    assert_eq!(list.len(), 7);
+    for agent in &list[..6] {
+        assert_eq!(agent["reason"], "isolated_profile");
+        assert_eq!(agent["authorization"], "unknown");
+    }
+    assert_eq!(
+        list[6],
+        json!({"backend":"fixture","state":"available","authorization":"not_required","mode":"offline","model":"scripted","limits":{"parallel":1,"prompt_bytes":16384}})
+    );
+    for method in ["service.shutdown", "settings.save", "tasks.start"] {
+        assert!(client.call(method, params.clone()).await.get("error").is_some());
+    }
+}

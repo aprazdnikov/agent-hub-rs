@@ -71,9 +71,6 @@ pub struct AppSetup {
 }
 
 pub struct HubApp {
-    #[cfg(target_os = "linux")]
-    access_panel: Option<crate::service::AccessPanel>,
-    isolated_owner: Option<i32>,
     initial_window: Option<crate::autostart::Window>,
     commands: mpsc::Sender<Command>,
     snapshot: watch::Receiver<Snapshot>,
@@ -354,9 +351,6 @@ impl HubApp {
         let mut form = SettingsForm::with_autostart(autostart);
         form.set_scale_path(ui_settings);
         Self {
-            #[cfg(target_os = "linux")]
-            access_panel: None,
-            isolated_owner: None,
             initial_window: Some(initial_window),
             commands,
             snapshot,
@@ -382,14 +376,6 @@ impl HubApp {
             form,
             automation: super::automation::Panel::default(),
         }
-    }
-
-    #[must_use]
-    #[cfg(target_os = "linux")]
-    pub fn with_isolated_owner(mut self, pid: i32, panel: crate::service::AccessPanel) -> Self {
-        self.isolated_owner = Some(pid);
-        self.access_panel = Some(panel);
-        self
     }
 
     #[must_use]
@@ -719,9 +705,6 @@ impl eframe::App for HubApp {
                 }
             }
         }
-        if self.isolated_owner.is_some() {
-            return;
-        }
         self.form.poll(ctx);
         self.tasks.ferron.clone_from(&self.form.ferron);
         self.topics.poll(ctx);
@@ -779,17 +762,6 @@ impl eframe::App for HubApp {
         }
         let previous = self.tab;
         let margin = self.window_header(ui, &snapshot, frame);
-        if let Some(pid) = self.isolated_owner {
-            egui::CentralPanel::default().show(ui,|ui|{
-                ui.heading("Изолированный профиль");
-                ui.label(format!("При открытии окна подтверждён сервис Agent Hub с PID {pid}."));
-                ui.label("Команды задач и внешние подключения отключены. Закрытие окна оставит сервис запущенным.");
-                if ui.button("Закрыть окно").clicked(){ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);}
-                #[cfg(target_os="linux")]
-                if let Some(panel)=&self.access_panel{panel.show(ui);}
-            });
-            return;
-        }
         if self.tab == Tab::Office && previous != self.tab {
             send(Command::RefreshTaskIndex);
         }

@@ -154,32 +154,15 @@ fn isolated_window() -> anyhow::Result<()> {
     let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
     let core = runtime.handle().clone();
     let mut options = window_options();
-    options.viewport = options.viewport.with_title(format!("Agent Hub · isolated {pid}"));
+    options.viewport =
+        options.viewport.with_decorations(true).with_title(format!("Agent Hub · isolated {pid}"));
     eframe::run_native(
         "agent-hub",
         options,
         Box::new(move |creation| {
             hub_app::gui::configure_theme(&creation.egui_ctx);
             core.spawn(watch_desktop(dirs.window_lock(), creation.egui_ctx.clone()));
-            let app = HubApp::new(AppSetup {
-                autostart: Err("Изолированный профиль".into()),
-                initial_window: Window::Visible,
-                commands: mpsc::channel(1).0,
-                snapshot: watch::channel(Snapshot::default()).1,
-                logs: LogBuffer::default(),
-                tray: None,
-                notification_clicks: std::sync::mpsc::channel().1,
-                home,
-                logs_dir: dirs.logs(),
-                ui_settings: dirs.ui_settings(),
-                updates: watch::channel(UpdateState::Idle).1,
-                update_commands: mpsc::channel(1).0,
-                exit: Arc::new(Mutex::new(Exit::Staying)),
-            });
-            Ok(Box::new(app.with_isolated_owner(
-                pid,
-                hub_app::service::AccessPanel::new(&core, dirs.endpoint(), pid),
-            )))
+            Ok(Box::new(hub_app::service::AccessPanel::new(&core, dirs.endpoint(), pid)))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;

@@ -29,13 +29,42 @@ pub(super) async fn serve(stream: &mut UnixStream, registry: &Shared) -> Result<
     let rows = registry.lock().map_err(|_| anyhow::anyhow!("Права доступа"))?.manage(&action);
     send(stream, &rows).await
 }
+mod tasks;
+use crate::supervisor::{
+    Command,
+    console::{Dashboard, Input},
+};
+pub(super) const TASKS: u8 = 4;
+pub(super) const SETTINGS: u8 = 5;
+pub(super) async fn command(
+    stream: &mut UnixStream,
+    op: u8,
+    commands: &mpsc::Sender<Command>,
+) -> Result<bool> {
+    let input: Input = timeout(Duration::from_secs(1), receive(stream, 128 * 1024)).await??;
+    ensure!(input.admin() == (op == SETTINGS), "Неверный канал");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    commands
+        .send(Command::Console(input, tx))
+        .await
+        .map_err(|_| anyhow::anyhow!("Нет владельца"))?;
+    let view =
+        rx.await?.unwrap_or_else(|error| Dashboard { error: Some(error), ..Dashboard::default() });
+    let sent = send(stream, &view).await;
+    if !view.stopped {
+        sent?;
+    }
+    Ok(view.stopped)
+}
 pub struct AccessPanel {
+    tasks: Option<tasks::Panel>,
     rows: watch::Receiver<Option<Vec<Row>>>,
     actions: mpsc::Sender<Action>,
 }
 impl AccessPanel {
     #[must_use]
     pub fn new(core: &tokio::runtime::Handle, path: PathBuf, pid: i32) -> Self {
+        let tasks = Some(tasks::Panel::new(core, path.clone(), pid));
         let (tx, rows) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
@@ -58,9 +87,15 @@ impl AccessPanel {
                 };
             }
         });
-        Self { rows, actions }
+        Self { tasks, rows, actions }
     }
-    pub(crate) fn show(&self, ui: &mut egui::Ui) {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        if let Some(tasks) = &mut self.tasks {
+            tasks.show(ui);
+        }
+        self.permissions(ui);
+    }
+    fn permissions(&self, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         ui.separator();
         ui.heading("Доступ к задачам");
@@ -103,15 +138,28 @@ impl AccessPanel {
     }
 }
 
+impl eframe::App for AccessPanel {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.heading("Изолированный профиль");
+                ui.label("Закрытие окна оставит сервис запущенным.");
+                if ui.button("Закрыть окно").clicked(){ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);}
+            });
+            ui.label("Тестовый исполнитель fixture работает без сети. Настройки действуют до остановки сервиса.");
+            self.show(ui);
+        });
+    }
+}
 #[test]
 fn desktop_consent_clicks_target_only_displayed_request() {
     let (tx, rows) = watch::channel(None);
     let (actions, mut rx) = mpsc::channel(1);
-    let panel = AccessPanel { rows, actions };
+    let panel = AccessPanel { tasks: None, rows, actions };
     let ctx = egui::Context::default();
     let draw = |events| {
         let mut out =
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| panel.show(ui));
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| panel.permissions(ui));
         out.textures_delta.clear();
         out
     };
@@ -166,3 +214,6 @@ fn desktop_consent_clicks_target_only_displayed_request() {
         assert_eq!(id, "req");
     }
 }
+
+#[cfg(test)]
+mod tests;

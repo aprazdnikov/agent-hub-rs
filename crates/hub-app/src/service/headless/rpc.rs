@@ -100,20 +100,7 @@ impl Connection {
         scope.project_id.check(&id)?;
         match method {
             "agents.list" => {
-                let agents = self
-                    .source
-                    .snapshot
-                    .borrow()
-                    .agents
-                    .iter()
-                    .map(|a| {
-                        let state = match a.state {
-                            AgentState::Ready { .. } => "available",
-                            AgentState::Unavailable(_) => "unavailable",
-                        };
-                        json!({"backend":a.kind.name(),"state":state})
-                    })
-                    .collect::<Vec<_>>();
+                let agents = agent_list(&self.source.snapshot.borrow());
                 Ok(json!({"project_id":id,"agents":agents}))
             }
             "worktrees.list" => {
@@ -221,4 +208,28 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         }
         send(&mut out, &value).await?;
     }
+}
+
+fn agent_list(snapshot: &Snapshot) -> Vec<Value> {
+    use crate::supervisor::AgentAuth;
+    use hub_codex::protocol::CodexAuth;
+    if snapshot.fixture {
+        let mut agents=hub_core::domain::BackendKind::ALL.into_iter().map(|kind|
+            json!({"backend":kind.name(),"state":"unavailable","authorization":"unknown","reason":"isolated_profile"})
+        ).collect::<Vec<_>>();
+        agents.push(json!({"backend":"fixture","state":"available","authorization":"not_required","mode":"offline","model":"scripted","limits":{"parallel":1,"prompt_bytes":16384}}));
+        return agents;
+    }
+    snapshot.agents.iter().map(|a|match &a.state{
+        AgentState::Ready{auth,..}=>{
+            let authorization=match auth{
+                Some(AgentAuth::Codex(CodexAuth::ApiKey|CodexAuth::ChatGpt))=>"authorized",
+                Some(AgentAuth::Codex(CodexAuth::Missing))=>"unauthorized",
+                Some(AgentAuth::Codex(CodexAuth::NotRequired))=>"not_required",
+                _=>"unknown",
+            };
+            json!({"backend":a.kind.name(),"state":"available","authorization":authorization})
+        }
+        AgentState::Unavailable(_)=>json!({"backend":a.kind.name(),"state":"unavailable","authorization":"unknown","reason":"cli_unavailable"}),
+    }).collect()
 }

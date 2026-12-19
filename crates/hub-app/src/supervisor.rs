@@ -29,7 +29,9 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(5);
 pub const RETRY_MAX: Duration = Duration::from_mins(5);
 const OUTBOX_REFRESH: Duration = Duration::from_secs(5);
 
+pub mod console;
 pub enum Command {
+    Console(console::Input, oneshot::Sender<Result<console::Dashboard, String>>),
     RefreshTaskIndex,
     LocalStop(uuid::Uuid),
     TeamHandoff {
@@ -127,6 +129,7 @@ pub struct AgentStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
+    pub fixture: bool,
     pub local_only: bool,
     pub task_index: Result<Vec<crate::desktop_tasks::TaskRow>, String>,
     pub bot: BotStatus,
@@ -149,6 +152,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            fixture: false,
             local_only: false,
             task_index: Ok(Vec::new()),
             bot: BotStatus::Unconfigured,
@@ -300,6 +304,8 @@ struct Bot {
 
 pub struct Supervisor<C: Connector> {
     isolated: bool,
+    auto_queue: bool,
+    fixture_tasks: std::collections::BTreeSet<u64>,
     connector: C,
     notifications: Notifications,
     store: Option<Box<dyn SettingsStore>>,
@@ -477,6 +483,8 @@ impl<C: Connector> Supervisor<C> {
             .and_then(|service| make_execution(&connector, service));
         Self {
             isolated: false,
+            auto_queue: true,
+            fixture_tasks: std::collections::BTreeSet::new(),
             connector,
             local,
             store: Some(store),
@@ -512,6 +520,7 @@ impl<C: Connector> Supervisor<C> {
 
     pub(crate) fn without_integrations(mut self) -> Self {
         self.isolated = true;
+        self.state.fixture = true;
         self
     }
 
@@ -520,6 +529,9 @@ impl<C: Connector> Supervisor<C> {
         if !self.isolated && self.settings.is_some() {
             self.start();
         }
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
         loop {
             let mut saving = self.saving.take();
             let saved = async {
@@ -563,7 +575,7 @@ impl<C: Connector> Supervisor<C> {
             let event = tokio::select! {
                 biased;
                 command = commands.recv() => Event::Command(command),
-                () = tokio::time::sleep(Duration::from_millis(200)), if self.local.is_ok() => Event::LocalTick,
+                _ = tick.tick(), if self.local.is_ok() => Event::LocalTick,
                 alive = changed => Event::Views { alive },
                 () = sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() && can_retry => Event::Retry,
                 result = startup => Event::Started(result),
@@ -584,10 +596,30 @@ impl<C: Connector> Supervisor<C> {
         }
     }
 
+    fn idle_for_shutdown(&self) -> bool {
+        self.saving.is_none()
+            && self.connecting.is_none()
+            && self.bot.is_none()
+            && self.local.as_ref().is_ok_and(|runtime| !runtime.busy())
+            && self.connector.task_service().is_some_and(|tasks| {
+                tasks
+                    .inspect(|book| {
+                        book.tasks().iter().all(|task| !task.active())
+                            && !book.tasks().iter().any(|task| {
+                                (!self.isolated || self.fixture_tasks.contains(&task.id))
+                                    && task
+                                        .queue
+                                        .as_ref()
+                                        .is_some_and(|q| q.origin.is_none() && q.error.is_none())
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+    }
     async fn apply_event(&mut self, event: Event<C::Error>) -> bool {
         match event {
             Event::LocalTick => {
-                if !self.isolated {
+                if self.auto_queue {
                     self.pump_queue();
                 }
                 if Instant::now() >= self.task_index_next {
@@ -617,19 +649,7 @@ impl<C: Connector> Supervisor<C> {
             }
             Event::Command(Some(Command::QuitIfIdle(reply))) => {
                 // Check in the dispatcher so the queue cannot start between check and shutdown.
-                let idle = self.saving.is_none()
-                    && self.connecting.is_none()
-                    && self.bot.is_none()
-                    && self.local.as_ref().is_ok_and(|runtime| !runtime.busy())
-                    && self.connector.task_service().is_some_and(|tasks| {
-                        tasks
-                            .inspect(|book| {
-                                book.tasks().iter().all(|task| !task.active())
-                                    && (self.isolated || book.next_queued(false).is_none())
-                            })
-                            .unwrap_or(false)
-                    });
-                if !idle {
+                if !self.idle_for_shutdown() {
                     let _ = reply.send(false);
                     return true;
                 }
@@ -655,6 +675,12 @@ impl<C: Connector> Supervisor<C> {
                 }
                 self.stop().await;
                 return false;
+            }
+            Event::Command(Some(Command::Console(input, reply))) if self.isolated => {
+                let result = self.console(input).await;
+                let running = !result.as_ref().is_ok_and(|d| d.stopped);
+                let _ = reply.send(result);
+                return running;
             }
             Event::Command(Some(_)) if self.isolated => {}
             Event::Command(Some(command)) => {
@@ -740,6 +766,12 @@ impl<C: Connector> Supervisor<C> {
         };
         let Ok(runtime) = self.local.clone() else { return };
         if let Err(error) = service.dispatch_pending(false, |pending| {
+            if self.isolated
+                && (!self.fixture_tasks.contains(&pending.id)
+                    || !self.fixture_project(&pending.project))
+            {
+                return None;
+            }
             if !runtime.capacity_for(&hub_telegram::execution::Workspace::from(pending)) {
                 return None;
             }
@@ -933,7 +965,7 @@ impl<C: Connector> Supervisor<C> {
             }
             Command::ResetTopic(key) => tell(self.mailbox(), HubMessage::Reset(key)).await,
             // Shutdown commands are handled by apply_event before dispatch.
-            Command::QuitIfIdle(_) | Command::Quit(_) => {}
+            Command::Console(..) | Command::QuitIfIdle(_) | Command::Quit(_) => {}
         }
     }
 

@@ -1,0 +1,97 @@
+use super::*;
+use crate::{
+    dirs::AppDirs,
+    notifications::Notifications,
+    service::{Mode, Profile},
+};
+use std::sync::Arc;
+
+async fn call(tx: &mpsc::Sender<Command>, input: Input) -> Dashboard {
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    let op = if input.admin() { SETTINGS } else { TASKS };
+    send(&mut client, &input).await.unwrap();
+    let (result, view) =
+        tokio::join!(command(&mut server, op, tx), receive::<Dashboard>(&mut client, 1 << 20));
+    let view = view.unwrap();
+    assert_eq!(result.unwrap(), view.stopped);
+    view
+}
+
+#[tokio::test]
+async fn task_channel_cannot_control_settings_or_shutdown() {
+    let (tx, mut rx) = mpsc::channel(1);
+    for input in [Input::AutoQueue(false), Input::Shutdown(vec![])] {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        send(&mut client, &input).await.unwrap();
+        assert!(command(&mut server, TASKS, &tx).await.is_err());
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+async fn wait_for(tx: &mpsc::Sender<Command>, ready: impl Fn(&Dashboard) -> bool) -> Dashboard {
+    for _ in 0..100 {
+        let view = call(tx, Input::Poll).await;
+        if ready(&view) {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let view = call(tx, Input::Poll).await;
+    panic!("timeout: {}", serde_json::to_string(&view).unwrap())
+}
+#[tokio::test]
+async fn owner_keeps_work_across_connections_and_checks_shutdown_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let profile = Profile::open(
+        Mode::Isolated,
+        AppDirs::isolated(&home),
+        home,
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let tx = profile.commands.clone();
+    let owner = profile
+        .start(&tokio::runtime::Handle::current(), Notifications::default(), Arc::new(|| {}))
+        .unwrap();
+    assert!(!call(&tx, Input::AutoQueue(false)).await.auto);
+    let create = || Input::Create { title: "Fixture".into(), prompt: "Offline".into() };
+    let first = call(&tx, create()).await;
+    assert_eq!(first.error, None);
+    let row = &first.tasks[0];
+    let queue = || Input::Queue { id: row.id, revision: row.revision };
+    assert_eq!(call(&tx, queue()).await.error, None);
+    assert!(call(&tx, queue()).await.error.is_some());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let paused = call(&tx, Input::Poll).await;
+    assert!(paused.tasks[0].queued && paused.live.is_empty());
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    tx.send(Command::QuitIfIdle(reply)).await.unwrap();
+    assert!(!rx.await.unwrap());
+    assert!(call(&tx, Input::AutoQueue(true)).await.auto);
+    let waiting = |v: &Dashboard| v.live.iter().any(|j| j.interaction.is_some());
+    let view = wait_for(&tx, waiting).await;
+    let job = &view.live[0];
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    tx.send(Command::QuitIfIdle(reply)).await.unwrap();
+    assert!(!rx.await.unwrap());
+    assert!(call(&tx, Input::Shutdown(vec![])).await.error.is_some());
+    let answer = Input::Answer { token: job.token, id: job.interaction.unwrap(), allow: true };
+    assert_eq!(call(&tx, answer).await.error, None);
+    let done = wait_for(&tx, |v| v.live.is_empty()).await;
+    assert_eq!(done.tasks[0].attempts, 1);
+    assert_eq!(
+        owner.tasks.read().unwrap().get(row.id).unwrap().runs[0].state,
+        hub_core::tasks::RunState::Completed
+    );
+    let next = call(&tx, create()).await;
+    let second = &next.tasks[0];
+    let start = || Input::Start { id: second.id, revision: second.revision };
+    assert_eq!(call(&tx, start()).await.error, None);
+    assert!(call(&tx, start()).await.error.is_some());
+    let live = wait_for(&tx, waiting).await;
+    assert!(call(&tx, Input::Shutdown(vec![job.token])).await.error.is_some());
+    assert!(call(&tx, Input::Shutdown(vec![live.live[0].token])).await.stopped);
+    owner.supervisor.await.unwrap();
+    assert_eq!(owner.tasks.read().unwrap().get(second.id).unwrap().runs.len(), 1);
+}

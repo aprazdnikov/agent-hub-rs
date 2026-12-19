@@ -1,4 +1,4 @@
-//! Linux test profile only. The bootstrap socket has no project or task methods.
+//! Linux test profile only. Owner commands require the same executable and UID.
 mod desktop;
 pub use desktop::AccessPanel;
 mod access;
@@ -261,6 +261,15 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         }
         if op == desktop::ADMIN {
             let _ = timeout(Duration::from_secs(1), desktop::serve(&mut client, &registry)).await;
+            continue;
+        }
+        if matches!(op, desktop::TASKS | desktop::SETTINGS) {
+            if let Ok(Ok(true)) =
+                timeout(Duration::from_secs(20), desktop::command(&mut client, op, &commands)).await
+            {
+                owner.supervisor.await?;
+                return Ok(());
+            }
             continue;
         }
         if op != STOP_IDLE {

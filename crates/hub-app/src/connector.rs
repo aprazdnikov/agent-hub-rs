@@ -225,6 +225,7 @@ pub fn statuses(
 }
 
 pub struct TelegramConnector {
+    isolated: bool,
     reviews: Option<Arc<dyn hub_telegram::review_control::Control>>,
     execution: std::sync::Mutex<Option<Arc<dyn hub_telegram::execution::Control>>>,
     home: PathBuf,
@@ -260,6 +261,7 @@ impl TelegramConnector {
         let results = Arc::new(crate::results::FileResults::new(&topics));
         let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(storage)));
         Self {
+            isolated: mode == crate::service::Mode::Isolated,
             reviews: None,
             execution: std::sync::Mutex::new(None),
             home,
@@ -295,6 +297,13 @@ impl TelegramConnector {
 }
 
 impl Connector for TelegramConnector {
+    fn local_executor(&self) -> Result<Arc<dyn crate::local_execution::Executor>, String> {
+        if self.isolated {
+            return Ok(Arc::new(crate::local_execution::fixture::Fixture));
+        }
+        let memory_program = std::env::current_exe().map_err(|e| e.to_string())?;
+        Ok(Arc::new(crate::local_execution::CliExecutor { memory_program }))
+    }
     type Error = StartError;
 
     fn attach_execution(

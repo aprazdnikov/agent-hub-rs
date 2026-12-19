@@ -1,0 +1,177 @@
+//! Commands accepted only from the same-executable Desktop on the isolated profile.
+use super::{Connector, Control, Supervisor};
+use crate::local_execution::Answer;
+use hub_core::domain::BackendKind;
+use hub_telegram::hub::tasks::Request;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+pub enum Input {
+    Poll,
+    Create { title: String, prompt: String },
+    Start { id: u64, revision: u64 },
+    Queue { id: u64, revision: u64 },
+    Unqueue { id: u64, revision: u64 },
+    Cancel(Uuid),
+    Answer { token: Uuid, id: Uuid, allow: bool },
+    AutoQueue(bool),
+    Shutdown(Vec<Uuid>),
+}
+impl Input {
+    pub(crate) fn admin(&self) -> bool {
+        matches!(self, Self::AutoQueue(_) | Self::Shutdown(_))
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Dashboard {
+    pub tasks: Vec<Row>,
+    pub live: Vec<Job>,
+    pub auto: bool,
+    pub stopped: bool,
+    pub error: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Job {
+    pub token: Uuid,
+    pub id: u64,
+    pub status: String,
+    pub interaction: Option<Uuid>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Row {
+    pub id: u64,
+    pub revision: u64,
+    pub title: String,
+    pub status: String,
+    pub queued: bool,
+    pub attempts: usize,
+    pub editable: bool,
+}
+impl<C: Connector> Supervisor<C> {
+    fn dashboard(&self) -> Result<Dashboard, String> {
+        let local = self.local.as_ref().map_err(Clone::clone)?;
+        let live = local
+            .snapshots()
+            .into_iter()
+            .filter(|j| j.active)
+            .map(|j| Job {
+                token: j.token,
+                id: j.id,
+                status: j.status,
+                interaction: j.interaction.map(|i| i.id),
+            })
+            .collect();
+        let project = self.home.join("repo");
+        let errors = local.start_errors();
+        let tasks = self.connector.task_service().ok_or("Нет хранилища")?.inspect(|book| {
+            book.tasks()
+                .iter()
+                .rev()
+                .filter(|t| t.project == project)
+                .take(100)
+                .map(|t| {
+                    let status = t
+                        .queue
+                        .as_ref()
+                        .and_then(|q| q.error.clone())
+                        .or_else(|| {
+                            errors
+                                .iter()
+                                .find(|e| e.id == t.id && e.revision == t.revision)
+                                .map(|e| e.message.clone())
+                        })
+                        .unwrap_or_else(|| t.status.label().to_owned());
+                    Row {
+                        id: t.id,
+                        revision: t.revision,
+                        title: t.title.clone(),
+                        status,
+                        queued: t.queue.is_some(),
+                        attempts: t.runs.len(),
+                        editable: self.fixture_tasks.contains(&t.id),
+                    }
+                })
+                .collect()
+        })?;
+        Ok(Dashboard { tasks, live, auto: self.auto_queue, ..Dashboard::default() })
+    }
+    fn execute_console(&mut self, input: Input) -> Result<(), String> {
+        let project = self.home.join("repo");
+        let local = self.local.as_ref().map_err(Clone::clone)?;
+        let (target, request) = match input {
+            Input::Poll => return Ok(()),
+            Input::AutoQueue(enabled) => {
+                self.auto_queue = enabled;
+                return Ok(());
+            }
+            Input::Shutdown(_) => return Err("Требуется подтверждение".into()),
+            Input::Cancel(token) => return local.stop(token),
+            Input::Answer { token, id, allow } => {
+                return local.respond(token, id, if allow { Answer::Allow } else { Answer::Deny });
+            }
+            Input::Create { title, prompt } => {
+                if !project.exists() {
+                    std::fs::create_dir(&project).map_err(|e| e.to_string())?;
+                }
+                (
+                    None,
+                    Request::CreateConfigured {
+                        title,
+                        prompt,
+                        isolated: Some(false),
+                        repository: None,
+                        agent_worktrees: false,
+                        options: hub_core::options::OptionsDraft::default(),
+                    },
+                )
+            }
+            Input::Start { id, revision } => {
+                (Some(id), Request::StartChecked { id, revision, next: None, rules_revision: 0 })
+            }
+            Input::Queue { id, revision } => (
+                Some(id),
+                Request::Queue { id, revision, isolated: false, next: None, origin: None },
+            ),
+            Input::Unqueue { id, revision } => (Some(id), Request::Unqueue { id, revision }),
+        };
+        if target.is_some_and(|id| !self.fixture_tasks.contains(&id))
+            || !self.fixture_project(&project)
+        {
+            return Err("Доступны только новые тестовые задачи в repo текущего профиля".into());
+        }
+        let snapshot = self.local_request(&project, BackendKind::Qwen, request)?;
+        if target.is_none() {
+            self.fixture_tasks.insert(snapshot.tasks.first().ok_or("Нет новой задачи")?.id);
+        }
+        Ok(())
+    }
+    pub(super) fn fixture_project(&self, project: &std::path::Path) -> bool {
+        project == self.home.join("repo")
+            && project.canonicalize().is_ok_and(|p| p == project)
+            && self.connector.task_service().is_some_and(|s| {
+                s.inspect(|book| book.rules(project).revision == 0).unwrap_or(false)
+            })
+    }
+    pub(super) async fn console(&mut self, input: Input) -> Result<Dashboard, String> {
+        if let Input::Shutdown(mut expected) = input {
+            let mut view = self.dashboard()?;
+            let mut actual = view.live.iter().map(|j| j.token).collect::<Vec<_>>();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            if expected != actual {
+                view.error =
+                    Some("Состав запусков изменился. Подтвердите остановку заново.".into());
+                return Ok(view);
+            }
+            if let Ok(local) = &self.local {
+                local.shutdown().await;
+            }
+            self.stop().await;
+            return Ok(Dashboard { stopped: true, ..Dashboard::default() });
+        }
+        let error = self.execute_console(input).err();
+        Ok(Dashboard { error, ..self.dashboard()? })
+    }
+}
