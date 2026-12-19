@@ -86,7 +86,7 @@ struct Header {
 impl Store {
     /// Opens local memory at the caller's chosen location; no network access is performed.
     pub fn open(base: &Path, project: &Path, actor: &str) -> Result<Self, Error> {
-        Self::open_canonical(base, &fs::canonicalize(project)?, actor)
+        Self::open_canonical(base, &crate::worktree::canonical_project(project)?, actor)
     }
     pub(crate) fn open_canonical(base: &Path, project: &Path, actor: &str) -> Result<Self, Error> {
         validate_actor(actor)?;
@@ -500,7 +500,7 @@ pub struct MemoryPage {
 
 impl MemoryReader {
     pub fn new(base: &Path, project: &Path) -> Result<Self, Error> {
-        Self::new_canonical(base, fs::canonicalize(project)?)
+        Self::new_canonical(base, crate::worktree::canonical_project(project)?)
     }
     pub(crate) fn new_canonical(base: &Path, project: PathBuf) -> Result<Self, Error> {
         if !project.is_dir() {

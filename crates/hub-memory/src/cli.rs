@@ -11,7 +11,7 @@ pub fn run_cli(args: Vec<OsString>) -> Result<(), String> {
     let project = if pin.is_some() {
         project_dir
     } else {
-        project_dir.canonicalize().map_err(|_| "invalid project directory")?
+        crate::worktree::canonical_project(&project_dir).map_err(|_| "invalid project directory")?
     };
     let session = if read_only {
         MemoryReader::new_canonical(&store_dir, project).map(Session::read_only)

@@ -314,6 +314,11 @@ async fn registered_task_memory_rejects_replaced_checkout() -> anyhow::Result<()
         );
     }
     git(&["worktree", "remove", ".agent-hub-worktrees/1"])?;
+    std::os::unix::fs::symlink(&source, &copy)?;
+    for ro in [true, false] {
+        assert!(!invoke_project(&root, &copy, ro, &[]).await?.status.success());
+    }
+    fs::remove_file(&copy)?;
     git(&["clone", "--no-local", ".", ".agent-hub-worktrees/1"])?;
     for ro in [true, false] {
         let out = invoke_project(&root, &copy, ro, &[]).await?;

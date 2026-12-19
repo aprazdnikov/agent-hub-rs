@@ -46,6 +46,22 @@ pub fn registered(source: &Path, copy: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Do not lose a task alias by resolving a replacement symlink straight to its source.
+pub(crate) fn canonical_project(path: &Path) -> Result<PathBuf, Error> {
+    let project = path.canonicalize()?;
+    if reserved(path)
+        && (path.symlink_metadata()?.is_symlink()
+            || !reserved(&project)
+            || path.file_name() != project.file_name()
+            || path
+                .parent()
+                .is_none_or(|parent| !parent.symlink_metadata().is_ok_and(|meta| meta.is_dir())))
+    {
+        return Err(Error::BindingChanged);
+    }
+    Ok(project)
+}
+
 pub(crate) fn reserved(path: &Path) -> bool {
     path.parent().and_then(Path::file_name).is_some_and(|s| s == ".agent-hub-worktrees")
         && path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.parse::<u64>().is_ok())
