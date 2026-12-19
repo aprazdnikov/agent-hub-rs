@@ -45,8 +45,11 @@ fn create() -> Create {
     serde_json::from_value(line(TASKS, 1)["params"].clone()).unwrap()
 }
 type TestClient<'a> = Client<&'a [u8], &'a mut Vec<u8>>;
+fn client<'a>(input: &'a [u8], out: &'a mut Vec<u8>) -> TestClient<'a> {
+    Client::with_clock(input, out, || "2026-12-18T11:59:00Z".parse().unwrap())
+}
 fn subscribed<'a>(input: &'a [u8], out: &'a mut Vec<u8>) -> TestClient<'a> {
-    let mut c = Client::new(input, out);
+    let mut c = client(input, out);
     c.hello().unwrap();
     c.call(request()).unwrap();
     c.subscribe(project()).unwrap();
@@ -67,7 +70,7 @@ fn no_project_frames_without_grant() {
         reply["result"]["state"] = json!(state);
         let input = session([line(ACCESS, 12), reply, line(EVENTS, 2)]);
         let mut output = vec![];
-        let mut c = Client::new(input.as_slice(), &mut output);
+        let mut c = client(&input, &mut output);
         c.hello().unwrap();
         c.call(request()).unwrap();
         c.call(status()).unwrap();
@@ -81,7 +84,7 @@ fn no_project_frames_without_grant() {
 fn grant_scopes_root_project_and_actions() {
     let input = session([line(ACCESS, 12), line(ACCESS, 14), line(EVENTS, 2), line(TASKS, 2)]);
     let mut output = vec![];
-    let mut c = Client::new(input.as_slice(), &mut output);
+    let mut c = client(&input, &mut output);
     c.hello().unwrap();
     c.call(request()).unwrap();
     c.call(status()).unwrap();
@@ -197,7 +200,7 @@ fn reject_foreign_task_and_active() {
 fn no_grant_from_unsolicited_status_or_before_request() {
     let input = session([grant()]);
     let mut output = vec![];
-    let mut c = Client::new(input.as_slice(), &mut output);
+    let mut c = client(&input, &mut output);
     c.hello().unwrap();
     assert!(c.subscribe(project()).is_err());
     assert!(c.call(status()).is_err());
@@ -209,16 +212,14 @@ fn no_grant_from_unsolicited_status_or_before_request() {
 fn lost_read_grant_hides_snapshot() {
     let mut denied = grant();
     denied["result"]["actions"] = json!([]);
-    for reply in [line(ACCESS, 12), denied] {
-        let input = session([grant(), line(EVENTS, 2), reply, line(EVENTS, 3)]);
-        let mut output = vec![];
-        let mut c = subscribed(&input, &mut output);
-        c.call(status()).unwrap();
-        assert!(c.view().is_none());
-        assert!(c.changed().is_err());
-        assert!(c.subscribe(project()).is_err());
-        assert_eq!(methods(&output).len(), 4);
-    }
+    let input = session([grant(), line(EVENTS, 2), denied, line(EVENTS, 3)]);
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    c.call(status()).unwrap();
+    assert!(c.view().is_none());
+    assert!(c.changed().is_err());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output).len(), 4);
 }
 
 #[test]
@@ -243,7 +244,7 @@ fn bound_read_and_revoke() {
         line(ACCESS, 18),
     ]);
     let mut output = vec![];
-    let mut c = Client::new(input.as_slice(), &mut output);
+    let mut c = client(&input, &mut output);
     c.hello().unwrap();
     let bind: Request<Bind> = serde_json::from_value(line(ACCESS, 15)).unwrap();
     c.call(bind.params).unwrap();
@@ -261,7 +262,7 @@ fn granted_write_and_read_result() {
     let input =
         session([line(ACCESS, 12), grant(), line(EVENTS, 2), line(TASKS, 2), line(TASKS, 20)]);
     let mut output = vec![];
-    let mut c = Client::new(input.as_slice(), &mut output);
+    let mut c = client(&input, &mut output);
     c.hello().unwrap();
     c.call(request()).unwrap();
     c.call(status()).unwrap();
@@ -280,7 +281,7 @@ fn reject_status_from_another_request() {
     reply["result"]["request_id"] = json!("unrelated");
     let input = session([line(ACCESS, 12), reply, line(EVENTS, 2)]);
     let mut output = vec![];
-    let mut c = Client::new(input.as_slice(), &mut output);
+    let mut c = client(&input, &mut output);
     c.hello().unwrap();
     c.call(request()).unwrap();
     assert!(c.call(status()).is_err());
@@ -300,4 +301,118 @@ fn reject_wrong_preview_and_decision_token() {
     approve.params.check(&receipt.result).unwrap();
     receipt.result.active.as_mut().unwrap().run_token = RunToken("other".into());
     assert!(approve.params.check(&receipt.result).is_err());
+}
+
+#[test]
+fn granted_cannot_switch_project_via_pending() {
+    let mut foreign = grant();
+    foreign["result"]["project_id"] = json!("p2");
+    foreign["result"]["binding_id"] = json!("foreign");
+    let mut view = line(EVENTS, 2);
+    view["result"]["project_id"] = json!("p2");
+    let input = session([grant(), line(ACCESS, 12), foreign, view]);
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    c.hello().unwrap();
+    c.call(request()).unwrap();
+    let pending = c.call(status());
+    let second = c.call(status());
+    assert!(c.subscribe(ProjectId("p2".into())).is_err());
+    assert!(pending.is_err() && second.is_err());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output), ["system.hello", "access.request", "access.status"]);
+}
+
+#[test]
+fn grant_needs_binding_id() {
+    for binding in [Value::Null, json!(""), json!("  ")] {
+        let mut reply = grant();
+        reply["result"]["binding_id"] = binding;
+        let input = session([line(ACCESS, 12), reply, line(EVENTS, 2)]);
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello().unwrap();
+        c.call(request()).unwrap();
+        assert!(c.call(status()).is_err());
+        assert!(c.subscribe(project()).is_err());
+        assert_eq!(methods(&output).len(), 3);
+    }
+}
+
+#[test]
+fn pending_requires_valid_unexpired_deadline() {
+    for deadline in [Value::Null, json!(""), json!("invalid"), json!("2026-12-18T11:58:00Z")] {
+        let mut pending = line(ACCESS, 12);
+        pending["result"]["deadline"] = deadline;
+        let input = session([pending, grant(), line(EVENTS, 2)]);
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello().unwrap();
+        assert!(c.call(request()).is_err());
+        assert!(c.call(status()).is_err());
+        assert!(c.subscribe(project()).is_err());
+        assert_eq!(methods(&output).len(), 2);
+    }
+}
+
+#[test]
+fn deadline_is_exclusive_and_cannot_be_extended() {
+    use std::sync::{Arc, Mutex};
+    for decision in ["2026-12-18T12:00:00Z", "2026-12-18T12:00:01Z"] {
+        let mut later = line(ACCESS, 12);
+        later["result"]["deadline"] = json!("2026-12-18T12:05:00Z");
+        let mut approved = grant();
+        approved["result"]["deadline"] = later["result"]["deadline"].clone();
+        let input = session([line(ACCESS, 12), later, approved, line(EVENTS, 2)]);
+        let time = Arc::new(Mutex::new("2026-12-18T11:59:00Z".parse().unwrap()));
+        let clock = time.clone();
+        let mut output = vec![];
+        let mut c =
+            Client::with_clock(input.as_slice(), &mut output, move || *clock.lock().unwrap());
+        c.hello().unwrap();
+        let original = c.call(request()).unwrap();
+        let repeated = c.call(status()).unwrap();
+        *time.lock().unwrap() = decision.parse().unwrap();
+        assert!(matches!(c.call(status()), Err(Error::Protocol(Kind::Expired))));
+        assert_eq!(repeated.deadline, original.deadline);
+        assert!(c.call(status()).is_err());
+        assert!(c.subscribe(project()).is_err());
+        assert_eq!(
+            methods(&output),
+            ["system.hello", "access.request", "access.status", "access.status"]
+        );
+    }
+}
+
+#[test]
+fn reset_hides_snapshot_until_explicit_request() {
+    let input = session([
+        grant(),
+        line(EVENTS, 2),
+        line(ACCESS, 12),
+        line(ACCESS, 12),
+        grant(),
+        line(EVENTS, 2),
+    ]);
+    let mut output = vec![];
+    let mut c = subscribed(&input, &mut output);
+    assert!(c.call(status()).is_err());
+    assert!(c.view().is_none());
+    assert!(c.subscribe(project()).is_err());
+    c.call(request()).unwrap();
+    c.call(status()).unwrap();
+    c.subscribe(project()).unwrap();
+    assert!(c.view().is_some());
+    assert_eq!(
+        methods(&output),
+        [
+            "system.hello",
+            "access.request",
+            "events.subscribe",
+            "access.status",
+            "access.request",
+            "access.status",
+            "events.subscribe"
+        ]
+    );
 }

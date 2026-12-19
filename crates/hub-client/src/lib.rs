@@ -37,10 +37,27 @@ pub struct Client<R, W> {
     welcome: Option<Welcome>,
     view: Option<View>,
     access: Option<Session>,
+    clock: Box<dyn Fn() -> jiff::Timestamp + Send + Sync>,
 }
 impl<R: BufRead, W: Write> Client<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
-        Self { reader, writer, id: 0, welcome: None, view: None, access: None }
+        Self::with_clock(reader, writer, jiff::Timestamp::now)
+    }
+    /// Use a controlled UTC clock when replaying recorded access decisions.
+    pub fn with_clock(
+        reader: R,
+        writer: W,
+        clock: impl Fn() -> jiff::Timestamp + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            id: 0,
+            welcome: None,
+            view: None,
+            access: None,
+            clock: Box::new(clock),
+        }
     }
     pub fn hello(&mut self) -> Result<Welcome> {
         if self.id != 0 {
@@ -93,8 +110,8 @@ impl<R: BufRead, W: Write> Client<R, W> {
         if matches!(M::NAME, "access.request" | "access.bind" | "access.revoke") {
             self.disconnect_project();
         }
-        let result = self.exchange(&params).and_then(|reply| {
-            if let Err(kind) = params.accept(&reply, &mut self.access) {
+        let result = self.exchange(&params).and_then(|mut reply| {
+            if let Err(kind) = params.accept(&mut reply, &mut self.access, (self.clock)()) {
                 self.disconnect_project();
                 return Err(kind.into());
             }

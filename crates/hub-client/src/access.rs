@@ -4,11 +4,13 @@ use hub_protocol::{
     Access, AccessRequest, AccessState, AccessStatus, Answer, Approve, Bind, Create, GetResult,
     Kind, Method, Preview, ProjectId, Resolve, Resolved, Revoke, Rework, Start,
 };
+use jiff::Timestamp;
 
 pub struct Session {
     root: String,
     requested: Option<Vec<String>>,
     reply: Access,
+    pending_until: Option<Timestamp>,
 }
 
 impl Session {
@@ -28,7 +30,9 @@ impl Session {
     fn new(
         root: String,
         requested: Option<Vec<String>>,
-        reply: &Access,
+        reply: &mut Access,
+        now: Timestamp,
+        limit: Option<Timestamp>,
     ) -> Result<Option<Self>, Kind> {
         if !matches!(reply.state, AccessState::Pending | AccessState::Granted) {
             return Ok(None);
@@ -36,8 +40,32 @@ impl Session {
         if reply.request_id.is_empty() || root.trim().is_empty() {
             return Err(Kind::AccessDenied);
         }
-        let state = Self { root, requested, reply: reply.clone() };
+        if limit.is_some_and(|end| now >= end) {
+            return Err(Kind::Expired);
+        }
+        let pending_until = if reply.state == AccessState::Pending {
+            let end = reply
+                .deadline
+                .as_deref()
+                .ok_or(Kind::Expired)?
+                .parse::<Timestamp>()
+                .map_err(|_| Kind::Expired)?;
+            if now >= end {
+                return Err(Kind::Expired);
+            }
+            let effective = limit.map_or(end, |old| old.min(end));
+            if effective < end {
+                reply.deadline = Some(effective.to_string());
+            }
+            Some(effective)
+        } else {
+            None
+        };
+        let state = Self { root, requested, reply: reply.clone(), pending_until };
         if reply.state == AccessState::Granted {
+            if reply.binding_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return Err(Kind::AccessDenied);
+            }
             state.grant()?;
             if let Some(requested) = &state.requested
                 && reply.actions.iter().any(|a| !requested.contains(a))
@@ -54,7 +82,12 @@ pub trait Call: Method {
         let id = self.project().ok_or(Kind::WrongProject)?;
         session.ok_or(Kind::AccessDenied)?.require(id, Self::CAPABILITY)
     }
-    fn accept(self, _reply: &Self::Output, _session: &mut Option<Session>) -> Result<(), Kind> {
+    fn accept(
+        self,
+        _reply: &mut Self::Output,
+        _session: &mut Option<Session>,
+        _now: Timestamp,
+    ) -> Result<(), Kind> {
         Ok(())
     }
 }
@@ -74,25 +107,35 @@ impl Call for AccessRequest {
         }
         Ok(())
     }
-    fn accept(self, reply: &Access, session: &mut Option<Session>) -> Result<(), Kind> {
-        *session = Session::new(self.root, Some(self.actions), reply)?;
+    fn accept(
+        self,
+        reply: &mut Access,
+        session: &mut Option<Session>,
+        now: Timestamp,
+    ) -> Result<(), Kind> {
+        *session = Session::new(self.root, Some(self.actions), reply, now, None)?;
         Ok(())
     }
 }
 impl Call for Bind {
     fn authorize(&self, _session: Option<&Session>) -> Result<(), Kind> {
-        if self.root.trim().is_empty() || self.binding_id.is_empty() {
+        if self.root.trim().is_empty() || self.binding_id.trim().is_empty() {
             return Err(Kind::AccessDenied);
         }
         Ok(())
     }
-    fn accept(self, reply: &Access, session: &mut Option<Session>) -> Result<(), Kind> {
+    fn accept(
+        self,
+        reply: &mut Access,
+        session: &mut Option<Session>,
+        now: Timestamp,
+    ) -> Result<(), Kind> {
         if matches!(reply.state, AccessState::Granted | AccessState::Pending)
             && reply.binding_id.as_ref() != Some(&self.binding_id)
         {
             return Err(Kind::AccessDenied);
         }
-        *session = Session::new(self.root, None, reply)?;
+        *session = Session::new(self.root, None, reply, now, None)?;
         Ok(())
     }
 }
@@ -103,10 +146,18 @@ impl Call for AccessStatus {
         }
         Ok(())
     }
-    fn accept(self, reply: &Access, session: &mut Option<Session>) -> Result<(), Kind> {
+    fn accept(
+        self,
+        reply: &mut Access,
+        session: &mut Option<Session>,
+        now: Timestamp,
+    ) -> Result<(), Kind> {
         let previous = session.take().ok_or(Kind::AccessDenied)?;
+        if previous.reply.state == AccessState::Granted && reply.state == AccessState::Pending {
+            return Err(Kind::AccessDenied);
+        }
         if previous.reply.binding_id.is_some()
-            && reply.state == AccessState::Granted
+            && matches!(reply.state, AccessState::Pending | AccessState::Granted)
             && previous.reply.binding_id != reply.binding_id
         {
             return Err(Kind::AccessDenied);
@@ -114,7 +165,8 @@ impl Call for AccessStatus {
         if previous.reply.state == AccessState::Granted && reply.state == AccessState::Granted {
             previous.grant()?.check(reply.project_id.as_ref().ok_or(Kind::AccessDenied)?)?;
         }
-        *session = Session::new(previous.root, previous.requested, reply)?;
+        *session =
+            Session::new(previous.root, previous.requested, reply, now, previous.pending_until)?;
         Ok(())
     }
 }
@@ -136,7 +188,12 @@ impl Call for Resolve {
         }
         old.require(old.grant()?, Self::CAPABILITY)
     }
-    fn accept(self, reply: &Resolved, session: &mut Option<Session>) -> Result<(), Kind> {
+    fn accept(
+        self,
+        reply: &mut Resolved,
+        session: &mut Option<Session>,
+        _now: Timestamp,
+    ) -> Result<(), Kind> {
         session.as_ref().ok_or(Kind::AccessDenied)?.grant()?.check(&reply.project_id)
     }
 }

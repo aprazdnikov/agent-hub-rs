@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 hub-protocol = { path = "../hub-protocol" }
+jiff.workspace = true
