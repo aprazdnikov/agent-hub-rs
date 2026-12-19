@@ -181,3 +181,21 @@ fn revisions_follow_task_book() {
     assert_eq!(receipt.result.task.revision.0.to_string(), request["expected_revision"]);
     assert!(receipt.result.active.unwrap().run.is_none());
 }
+
+#[test]
+fn binding_secret_is_absent_from_debug() {
+    let frames = include_str!("../../../protocol/ferron/v1/access.jsonl");
+    for (n, line) in frames.lines().enumerate() {
+        if !line.contains("binding_id") {
+            continue;
+        }
+        let debug = if line.contains("access.bind") {
+            format!("{:?}", serde_json::from_str::<Request<Bind>>(line).unwrap())
+        } else if line.contains("access.revoke") {
+            format!("{:?}", serde_json::from_str::<Request<Revoke>>(line).unwrap())
+        } else {
+            format!("{:?}", serde_json::from_str::<Reply<Access>>(line).unwrap())
+        };
+        assert!(!debug.contains("handle"), "line {n}");
+    }
+}
