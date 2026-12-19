@@ -56,6 +56,8 @@ pub struct Message {
     pub text: String,
     rules_revision: u64,
     origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detached_user: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin_backend: Option<crate::domain::BackendKind>,
 }
@@ -110,6 +112,7 @@ impl Task {
     pub(super) fn detach_messages(&mut self, origin: &Origin) {
         for message in &mut self.messages {
             if message.origin.is_some_and(|o| o.chat == origin.chat && o.thread == origin.thread) {
+                message.detached_user = message.origin.is_some_and(|o| o.user.is_some());
                 message.origin = None;
                 message.origin_backend = None;
             }
@@ -208,7 +211,13 @@ impl TaskBook {
                 let origin_backend = origin.and_then(|_| {
                     topic_backend.or_else(|| crate::domain::BackendKind::parse(&task.backend))
                 });
-                task.messages.push(Message { text: value, rules_revision, origin, origin_backend });
+                task.messages.push(Message {
+                    text: value,
+                    rules_revision,
+                    origin,
+                    origin_backend,
+                    detached_user: false,
+                });
             }
             Change::Edit { index, text: value } => {
                 if !text(&value, MAX_PROMPT) {
@@ -233,7 +242,9 @@ impl TaskBook {
                 if !paused || rules_revision != rules {
                     return Err("Состояние очереди или правила изменились.".into());
                 }
-                task.messages.first_mut().ok_or(missing)?.rules_revision = rules_revision;
+                let message = task.messages.first_mut().ok_or(missing)?;
+                message.rules_revision = rules_revision;
+                message.detached_user = false;
             }
         }
         task.revision = next_revision;
@@ -261,7 +272,7 @@ impl Task {
                 chat: true,
                 next: None,
                 isolated: self.isolated,
-                error: None,
+                error: message.detached_user.then(|| super::queue::DETACHED.into()),
             });
         }
     }

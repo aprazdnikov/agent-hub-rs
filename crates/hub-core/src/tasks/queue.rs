@@ -32,6 +32,8 @@ pub struct Entry {
     /// Filled before side effects. An interrupted preflight requires an explicit requeue.
     pub error: Option<String>,
 }
+pub(super) const DETACHED: &str =
+    "Тема Telegram удалена. Проверьте задачу и повторно поставьте в очередь.";
 const CLAIMED: &str = "Запуск принят. Если приложение остановилось, проверьте рабочий каталог и повторно поставьте задачу в очередь.";
 
 impl Entry {
@@ -222,17 +224,14 @@ impl TaskBook {
         let mut detached = 0;
         for task in &mut self.tasks {
             task.detach_messages(origin);
-            // Only the origin is touched; status, revision and sequence are preserved.
+            // Preserve status, revision and sequence.
             if let Some(entry) = &mut task.queue
                 && entry
                     .origin
                     .is_some_and(|bound| bound.chat == origin.chat && bound.thread == origin.thread)
             {
                 if entry.origin.is_some_and(|o| o.user.is_some()) && entry.error.is_none() {
-                    entry.error = Some(
-                        "Тема Telegram удалена. Проверьте задачу и повторно поставьте в очередь."
-                            .into(),
-                    );
+                    entry.error = Some(DETACHED.into());
                 }
                 entry.origin = None;
                 entry.origin_backend = None;

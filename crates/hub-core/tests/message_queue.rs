@@ -277,11 +277,12 @@ fn desktop_and_telegram_share_one_admission_until_durable_claim() {
                 .dispatch_pending(false, |p| {
                     barrier.wait();
                     barrier.wait();
-                    Some(service.access(Access::Internal, |book, _| {
-                        book.claim_queue(p.id, p.revision).map(|_| ())
-                    }))
+                    Some(
+                        service
+                            .access(Access::Internal, |book, _| book.claim_queue(p.id, p.revision)),
+                    )
                 })
-                .unwrap()
+                .unwrap();
         });
         barrier.wait();
         let mut duplicate = false;
@@ -295,4 +296,17 @@ fn desktop_and_telegram_share_one_admission_until_durable_claim() {
         assert!(!duplicate);
     });
     assert!(service.pending(true).is_none());
+}
+
+#[test]
+fn deleted_topic_cannot_turn_a_follow_up_into_an_authorized_local_launch() {
+    let mut book = running();
+    let origin = Origin { chat: -10, thread: 1, user: Some(7) };
+    change(&mut book, Change::Add { text: "Next".into(), rules_revision: 0, origin: Some(origin) });
+    book.detach_topic_queue(&origin);
+    finish(&mut book, RunState::Completed);
+    let mut book = reopen(&book);
+    assert!(book.next_queued(true).is_none());
+    change(&mut book, Change::Resume { rules_revision: 0 });
+    assert!(book.next_queued(false).is_some());
 }
