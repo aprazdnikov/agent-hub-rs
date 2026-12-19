@@ -4,7 +4,10 @@ use hub_core::tasks::{self, Task};
 use hub_protocol::{self as wire, Counter, Cursor, Kind, ProjectId, Resolved, View};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
-use std::{num::NonZeroU32, path::Path};
+use std::{
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+};
 type Result<T> = std::result::Result<T, Kind>;
 
 impl Source {
@@ -23,19 +26,31 @@ impl Source {
         let (prefix, _) = bytes.split_first_chunk::<16>().ok_or(Kind::Unavailable)?;
         Ok(uuid::Uuid::from_bytes(*prefix).to_string())
     }
-    fn repository(&self, project: &Path, selected: &Path) -> Result<String> {
-        // Only called after validation of both worktree registration links.
-        let original = selected
-            .ancestors()
-            .find(|p| p.file_name().is_some_and(|v| v == ".agent-hub-worktrees"))
-            .and_then(Path::parent)
-            .unwrap_or(selected);
-        let repository = original
+    // Map each verified checkout to its original repository, not to the
+    // common container. Never infer membership from a user-supplied suffix.
+    fn checkouts(task: &Task) -> Vec<(PathBuf, PathBuf)> {
+        let Ok(workspace) = Target::task(task).folder() else { return vec![] };
+        let Ok(origin) = task.checked_workspace_project() else { return vec![] };
+        if !task.agent_worktrees {
+            return vec![(workspace, origin)];
+        }
+        let Ok(attached) = crate::git::collection::attached(&workspace) else { return vec![] };
+        attached
+            .into_iter()
+            .filter_map(|relative| {
+                let source = origin.join(&relative);
+                let copy = workspace.join(relative);
+                hub_memory::worktree::registered(&source, &copy).ok()?;
+                Some((copy, source))
+            })
+            .collect()
+    }
+    fn repository_root<'a>(project: &'a Path, selected: &'a Path) -> &'a Path {
+        selected
             .ancestors()
             .take_while(|p| p.starts_with(project))
             .find(|p| p.join(".git").exists())
-            .unwrap_or(project);
-        self.identity("repository", repository)
+            .unwrap_or(project)
     }
     pub fn resolve(&self, root: &str) -> Result<Resolved> {
         let path = Path::new(root);
@@ -49,25 +64,28 @@ impl Source {
         }
         self.tasks
             .inspect(|book| {
-                let mut parents = vec![];
-                for task in book.tasks() {
-                    if path.starts_with(&task.project) {
-                        if path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees")
-                            && (!task.selected_worktree()
-                                || !Target::task(task).folder().is_ok_and(|p| path.starts_with(p)))
-                        {
-                            continue;
+                let in_copy = path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees");
+                let mut candidates = vec![];
+                for task in book.tasks().iter().filter(|t| path.starts_with(&t.project)) {
+                    if !in_copy {
+                        candidates.push((
+                            task.project.as_path(),
+                            Self::repository_root(&task.project, path).to_owned(),
+                        ));
+                    } else if task.selected_worktree() {
+                        for (copy, source) in Self::checkouts(task) {
+                            if path.starts_with(&copy) && Self::repository_root(&copy, path) == copy
+                            {
+                                candidates.push((task.project.as_path(), source));
+                            }
                         }
-                        parents.push(task.project.as_path());
                     }
                 }
-                parents.sort_unstable();
-                parents.dedup();
-                let project = match parents.as_slice() {
-                    [p] => *p,
-                    [] if !path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees") => {
-                        path
-                    }
+                candidates.sort_unstable();
+                candidates.dedup();
+                let (project, repository) = match candidates.as_slice() {
+                    [(project, repository)] => (*project, repository.as_path()),
+                    [] if !in_copy => (path, path),
                     _ => return Err(Kind::WrongProject),
                 };
                 if !project.canonicalize().is_ok_and(|p| p == project) {
@@ -77,7 +95,7 @@ impl Source {
                     project_id: ProjectId(self.identity("project", project)?),
                     canonical_root: project.to_str().ok_or(Kind::WrongProject)?.to_owned(),
                     actual_root: root.into(),
-                    repository_id: self.repository(project, path)?,
+                    repository_id: self.identity("repository", repository)?,
                     confirmed: true,
                 })
             })
@@ -91,11 +109,10 @@ impl Source {
                     .filter(|t| {
                         t.project == Path::new(&scope.canonical_root) && t.selected_worktree()
                     })
-                    .filter_map(|t| {
-                        let actual_root =
-                            Target::task(t).folder().ok()?.into_os_string().into_string().ok()?;
-                        let repository_id =
-                            self.repository(&t.project, Path::new(&actual_root)).ok()?;
+                    .flat_map(Self::checkouts)
+                    .filter_map(|(copy, source)| {
+                        let actual_root = copy.into_os_string().into_string().ok()?;
+                        let repository_id = self.identity("repository", &source).ok()?;
                         Some(Resolved { actual_root, repository_id, ..scope.clone() })
                     })
                     .collect()
