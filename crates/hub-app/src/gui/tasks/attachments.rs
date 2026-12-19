@@ -159,7 +159,7 @@ impl Picker {
             && let Some(project) = project
         {
             let project = project.to_owned();
-            let uploads = uploads.cloned();
+            let uploads = uploads.map(crate::service::Uploads::client);
             let existing = files.to_owned();
             let ctx = ui.ctx().clone();
             let (tx, reply) = oneshot::channel();
@@ -311,6 +311,66 @@ mod tests {
             assert!(!picker.pending());
             assert_eq!(draft, "Текущий текст с правкой");
         }
+    }
+
+    #[test]
+    fn owner_drains_cancelled_changed_and_outstanding_imports_before_unlock() {
+        use crate::{instance::InstanceLock, service::Uploads};
+        let profile = tempfile::tempdir().unwrap();
+        let lock = profile.path().join("agent-hub.lock");
+        let project = tempfile::tempdir().unwrap();
+        let source = profile.path().join("sample.txt");
+        std::fs::write(&source, "sample").unwrap();
+        let owner = Uploads::start(
+            profile.path().join("topics.json"),
+            Arc::new(InstanceLock::acquire(&lock).unwrap()),
+        )
+        .unwrap();
+        let client = owner.client();
+        let pick = || {
+            let batch = client
+                .import(project.path().to_owned(), None, vec![source.clone()], vec![], vec![])
+                .unwrap();
+            let copy = project.path().join(batch.files()[0].relative_path());
+            assert!(copy.is_file());
+            (batch, copy)
+        };
+        let (kept, accepted) = pick();
+        kept.accept();
+        let (cancelled, cancel) = pick();
+        let (picker, tx) = waiting(Target::New);
+        drop(picker);
+        assert!(tx.send(Ok(Some(cancelled))).is_err());
+        let (rejected, overflow) = pick();
+        assert!(append(&mut "x".repeat(16384), rejected).is_err());
+        let (draft, removed) = pick();
+        drop(draft.individual().next());
+        let (changed, old) = pick();
+        let (file_picker, tx) = waiting(Target::New);
+        assert!(tx.send(Ok(Some(changed))).is_ok());
+        let mut view = super::super::TasksView { file_picker, ..Default::default() };
+        view.set_scope(Some((
+            None,
+            profile.path().to_owned(),
+            hub_core::domain::BackendKind::Qwen,
+        )));
+        // A later import on the same worker is a barrier for the previous releases.
+        let (late, unclaimed) = pick();
+        for path in [cancel, overflow, removed, old] {
+            assert!(!path.exists());
+        }
+        assert!(InstanceLock::acquire(&lock).is_err());
+        drop(owner);
+        let _next_owner = InstanceLock::acquire(&lock).unwrap();
+        assert!(!unclaimed.exists());
+        drop(late);
+        assert!(
+            client
+                .import(project.path().to_owned(), None, vec![source.clone()], vec![], vec![])
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(accepted).unwrap(), "sample");
+        assert!(source.is_file());
     }
 
     #[test]

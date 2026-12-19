@@ -3209,7 +3209,6 @@ mod tests {
         let mut book = hub_core::tasks::TaskBook::default();
         let id = book.create(root.as_path().into(), "qwen", "Чат", "Работай").unwrap();
         book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let topics = store.path().join("topics.json");
         std::fs::write(topics.with_extension("tasks.json"), book.encode().unwrap()).unwrap();
         let mut view = TasksView {
@@ -3218,13 +3217,15 @@ mod tests {
             tasks: book.tasks().to_vec(),
             focused: Some(id),
             refreshed: Some(Instant::now() + Duration::from_secs(3600)),
-            upload_store: Some(crate::service::Uploads::start(
-                topics.clone(),
-                std::sync::Arc::new(
-                    crate::instance::InstanceLock::acquire(&store.path().join("lock")).unwrap(),
-                ),
-                runtime.handle(),
-            )),
+            upload_store: Some(
+                crate::service::Uploads::start(
+                    topics.clone(),
+                    std::sync::Arc::new(
+                        crate::instance::InstanceLock::acquire(&store.path().join("lock")).unwrap(),
+                    ),
+                )
+                .unwrap(),
+            ),
             ..Default::default()
         };
         view.local_project.choose(project.path());

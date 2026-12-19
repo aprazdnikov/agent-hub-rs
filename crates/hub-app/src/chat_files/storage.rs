@@ -42,7 +42,7 @@ pub(super) fn import(
     import_batch(project, paths, &[], existing)
 }
 
-pub(super) fn import_batch(
+pub(crate) fn import_batch(
     project: &Path,
     paths: &[PathBuf],
     screenshots: &[std::sync::Arc<egui::ColorImage>],
@@ -149,7 +149,7 @@ pub(crate) fn thumbnail(project: &Path, file: &Upload) -> Result<egui::ColorImag
     ))
 }
 
-pub(super) fn discard_import(project: &Path, files: &[Upload]) {
+pub(crate) fn discard_import(project: &Path, files: &[Upload]) {
     if let Err(error) = purge(project, Path::new(""), files.iter()) {
         tracing::warn!(%error, project = %project.display(), "Не удалось удалить временные вложения");
     }

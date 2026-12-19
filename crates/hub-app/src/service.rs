@@ -152,73 +152,13 @@ impl Profile {
             if mode == Mode::Isolated { supervisor.without_integrations() } else { supervisor };
         let supervisor = core.spawn(supervisor.run(inbox));
 
-        let uploads = Uploads::start(dirs.topics(), lock, core);
+        let uploads = Uploads::start(dirs.topics(), lock)?;
         Ok(Owner { automation, uploads, supervisor })
     }
 }
 
-use crate::chat_files::{Imported, Upload};
-
-/// File pickers submit work without receiving a task storage path.
-#[derive(Clone)]
-pub struct Uploads(mpsc::Sender<Import>);
-struct Import {
-    project: PathBuf,
-    task: Option<u64>,
-    paths: Vec<PathBuf>,
-    images: Vec<Arc<egui::ColorImage>>,
-    existing: Vec<Upload>,
-    reply: tokio::sync::oneshot::Sender<Result<Imported, String>>,
-}
-impl Uploads {
-    pub(crate) fn start(
-        topics: PathBuf,
-        guard: Arc<InstanceLock>,
-        core: &tokio::runtime::Handle,
-    ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<Import>(8);
-        core.spawn(async move {
-            let storage = Arc::new(crate::topics::FileTopics::new(topics));
-            while let Some(request) = rx.recv().await {
-                let storage = storage.clone();
-                let lock = guard.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _lock = lock;
-                    let Import { project, task, paths, images, existing, reply } = request;
-                    if reply.is_closed() {
-                        return;
-                    }
-                    let result =
-                        crate::chat_files::import_batch(&project, &paths, &images, &existing)
-                            .and_then(|batch| {
-                                if let Some(id) = task {
-                                    storage.remember_uploads(&project, id, batch.files())?;
-                                }
-                                Ok(batch)
-                            });
-                    let _ = reply.send(result);
-                })
-                .await;
-            }
-        });
-        Self(tx)
-    }
-
-    pub(crate) fn import(
-        &self,
-        project: PathBuf,
-        task: Option<u64>,
-        paths: Vec<PathBuf>,
-        images: Vec<Arc<egui::ColorImage>>,
-        existing: Vec<Upload>,
-    ) -> Result<Imported, String> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.0
-            .try_send(Import { project, task, paths, images, existing, reply })
-            .map_err(|_| "Сервис вложений занят или остановлен.")?;
-        rx.blocking_recv().map_err(|_| "Сервис вложений остановлен.")?
-    }
-}
+mod uploads;
+pub use uploads::Uploads;
 
 #[cfg(test)]
 mod tests {

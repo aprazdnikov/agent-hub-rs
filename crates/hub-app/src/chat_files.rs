@@ -14,42 +14,37 @@ use std::{
 pub(crate) const MAX_FILES: usize = 16;
 const HEADER: &str = "Приложенные файлы:\n";
 
-/// Owns freshly copied files until their references have actually reached the draft.
-pub(crate) struct Imported {
-    project: PathBuf,
-    files: Vec<Upload>,
-}
+pub(crate) use storage::{discard_import, import_batch};
 
+/// A draft sends disposition only. The profile worker owns the temporary files.
+pub(crate) struct Imported {
+    files: Vec<Upload>,
+    finish: std::sync::Arc<dyn Fn(Vec<Upload>, bool) + Send + Sync>,
+}
 impl Imported {
+    pub(crate) fn new(
+        files: Vec<Upload>,
+        finish: impl Fn(Vec<Upload>, bool) + Send + Sync + 'static,
+    ) -> Self {
+        Self { files, finish: std::sync::Arc::new(finish) }
+    }
     pub(crate) fn files(&self) -> &[Upload] {
         &self.files
     }
-
     pub(crate) fn accept(mut self) {
-        self.files.clear();
+        (self.finish)(std::mem::take(&mut self.files), true);
     }
-
     pub(crate) fn individual(mut self) -> impl Iterator<Item = Self> {
-        let project = self.project.clone();
+        let finish = self.finish.clone();
         std::mem::take(&mut self.files)
             .into_iter()
-            .map(move |file| Self { project: project.clone(), files: vec![file] })
+            .map(move |file| Self { files: vec![file], finish: finish.clone() })
     }
 }
-
 impl Drop for Imported {
     fn drop(&mut self) {
-        if self.files.is_empty() {
-            return;
-        }
-        let project = self.project.clone();
-        let files = self.files.clone();
-        if std::thread::Builder::new()
-            .name("discard-chat-files".into())
-            .spawn(move || storage::discard_import(&project, &files))
-            .is_err()
-        {
-            storage::discard_import(&self.project, &self.files);
+        if !self.files.is_empty() {
+            (self.finish)(std::mem::take(&mut self.files), false);
         }
     }
 }
@@ -60,17 +55,13 @@ pub(crate) fn pick_batch(
     sources: &[PathBuf],
     existing: &[Upload],
 ) -> Result<Imported, String> {
-    import_batch(project, sources, &[], existing)
-}
-
-pub(crate) fn import_batch(
-    project: &Path,
-    paths: &[PathBuf],
-    screenshots: &[std::sync::Arc<egui::ColorImage>],
-    existing: &[Upload],
-) -> Result<Imported, String> {
-    let files = storage::import_batch(project, paths, screenshots, existing)?;
-    Ok(Imported { project: project.to_owned(), files })
+    let files = import_batch(project, sources, &[], existing)?;
+    let project = project.to_owned();
+    Ok(Imported::new(files, move |files, accepted| {
+        if !accepted {
+            discard_import(&project, &files);
+        }
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -111,7 +102,7 @@ impl Upload {
         &self.name
     }
 
-    fn relative_path(&self) -> PathBuf {
+    pub(crate) fn relative_path(&self) -> PathBuf {
         uploads_dir(Path::new("")).join(&self.key).join(&self.name)
     }
 }
