@@ -20,7 +20,7 @@ use hub_core::render::truncate;
 use hub_core::settings::OpencodeSettings;
 use serde_json::{Value, json};
 use tokio::io::AsyncRead;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -314,7 +314,7 @@ struct OpencodeProcess {
 
 impl OpencodeProcess {
     fn spawn(cli: &Path, cwd: &Path, handler: Handler) -> io::Result<Self> {
-        let mut command = Command::new(cli);
+        let mut command = hub_agent::cli::owned_command(cli)?;
         // No credentials or mode flags: authentication and permissions belong to OpenCode's
         // own configuration; approvals reach the user through the permission gate.
         command

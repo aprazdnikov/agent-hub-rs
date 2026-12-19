@@ -72,7 +72,7 @@ impl External {
             (true, 2) | (false, 1) => "review",
             _ => anyhow::bail!("Сценарий уже запущен"),
         };
-        let mut child = tokio::process::Command::new("/usr/bin/python3")
+        let mut child = hub_agent::cli::owned_command(std::path::Path::new("/usr/bin/python3"))?
             .env_clear()
             .env("HOME", &self.home)
             .current_dir(session.cwd.as_path())
@@ -81,7 +81,6 @@ impl External {
                 "-S",
                 "-c",
                 include_str!("../../tests/fixtures/owner_cli.py"),
-                &std::process::id().to_string(),
                 self.mode,
                 role,
             ])

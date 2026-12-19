@@ -56,6 +56,41 @@ pub fn locate(name: &str, configured: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// Launch a CLI as the owner's direct child. Both Linux launcher
+/// stages exec in place. Check the original parent *after* arming SIGKILL to
+/// cover death between fork and setpriv. No user data enters the shell program.
+/// Missing setpriv must fail closed, even when the target itself is executable.
+#[cfg(target_os = "linux")]
+pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
+    owned_command_for(cli, std::process::id())
+}
+
+#[cfg(target_os = "linux")]
+fn owned_command_for(cli: &Path, owner: u32) -> std::io::Result<Command> {
+    // Preserve spawn-time errors for absent programs (including auth probes).
+    let executable = which::which(cli)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
+    let mut command = Command::new("/usr/bin/setpriv");
+    command
+        .args([
+            "--pdeathsig",
+            "KILL",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"[ "$PPID" = "$0" ] || exit 125
+exec "$@""#,
+        ])
+        .arg(owner.to_string())
+        .arg(executable);
+    Ok(command)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
+    Ok(Command::new(cli))
+}
+
 pub async fn version_output(cli: &Path) -> Result<String, VersionError> {
     let mut command = Command::new(cli);
     command.arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
@@ -94,6 +129,33 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launcher_rejects_reparenting_before_exec() {
+        let output = owned_command_for(Path::new("/usr/bin/printf"), 0)
+            .unwrap()
+            .arg("unexpected")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(125));
+        assert!(output.stdout.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launcher_preserves_literal_arguments() {
+        let literal = r#"$(printf expanded) ; * "$HOME" ' with spaces"#;
+        let output = owned_command(Path::new("/usr/bin/printf"))
+            .unwrap()
+            .args(["%s", literal])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, literal.as_bytes());
+    }
 
     #[rstest]
     #[case("2.1.287", Some(Version { major: 2, minor: 1, patch: 287 }))]

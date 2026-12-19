@@ -10,7 +10,6 @@ use hub_agent::{
 use hub_codex::{backend::probe, protocol::CodexAuth};
 use hub_core::settings::CodexSettings;
 use serde_json::{Map, Value, json};
-use tokio::process::Command;
 
 use super::{spawn, verify};
 
@@ -37,7 +36,7 @@ pub(super) async fn run(
 ) -> Result<String, String> {
     let cli = hub_codex::version::locate(settings.cli.as_deref()).map_err(|e| e.to_string())?;
     verify(&cli, cwd, &["--version"], MINIMUM).await?;
-    let mut command = Command::new(cli);
+    let mut command = super::review_command(cli)?;
     command.args([
         "app-server",
         "--strict-config",

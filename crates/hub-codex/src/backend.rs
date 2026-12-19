@@ -15,7 +15,7 @@ use hub_core::domain::{AgentEvent, Prompt, SessionId, TopicSession};
 use hub_core::settings::CodexSettings;
 use serde_json::json;
 use tokio::io::AsyncRead;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -297,7 +297,7 @@ pub(crate) struct AppServer {
 
 impl AppServer {
     pub(crate) fn spawn(cli: &Path, handler: Handler, stderr: Stderr) -> io::Result<Self> {
-        let mut command = Command::new(cli);
+        let mut command = hub_agent::cli::owned_command(cli)?;
         command
             .arg("app-server")
             .env_remove(HIDDEN_FROM_CHILD)

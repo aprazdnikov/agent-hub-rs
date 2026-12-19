@@ -44,7 +44,7 @@ def gone(pid):
 
 def run(root, case):
     home = root / "fixture"
-    mode = "run" if case == "crash" else case
+    mode = "run" if case in ("crash", "cancel") else case
     outside = root / "sample.txt"
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
@@ -113,10 +113,21 @@ def run(root, case):
         original = attempt()
         revision = task()["revision"]
         assert original["id"] == 1
+        if case == "cancel":
+            time.sleep(.8)
+            click(286, 139)
+            until(lambda: attempt()["state"] == "interrupted", "Desktop cancellation")
+            until(lambda: gone(child), "cancelled writer")
+            (home / "release").touch(exist_ok=False)
+            assert Path(folder, "sample.txt").read_bytes() == b"before\n"
+            assert not (home / "finished").exists() and owner() == pid
+            assert invocations() == ["implement"]
+            close_gui()
+            print("cancel: writer stopped, same owner, one interrupted attempt")
+            return
         if case == "crash":
             os.kill(pid, signal.SIGKILL)
-            until(lambda: gone(pid) and gone(child), "owner and writer stopped")
-            (home / "release").touch()
+            until(lambda: gone(pid), "owner exit")
             previous_pid = pid
             pid = owner()
             assert pid != previous_pid and task()["revision"] == revision + 1
@@ -124,8 +135,16 @@ def run(root, case):
             assert attempt()["state"] == "interrupted" and attempt()["diagnostic"]
             assert not attempt()["result"] and not attempt().get("workflow_report")
             recovered = book.read_bytes()
-            assert owner() == pid
-            time.sleep(1)
+            sample = Path(folder, "sample.txt")
+            stopped = gone(child)
+            assert sample.read_bytes() == b"before\n"
+            (home / "release").touch(exist_ok=False)
+            until(lambda: gone(child), "old writer exit after release")
+            print("recovered", attempt()["state"], "writer alive at recovery", not stopped,
+                  "after release", sample.read_bytes(), "finished", (home / "finished").exists(),
+                  "invocations", invocations())
+            assert sample.read_bytes() == b"before\n" and not (home / "finished").exists()
+            assert stopped and owner() == pid
             close_gui()
             hub("--stop-idle-service")
             pid = owner()

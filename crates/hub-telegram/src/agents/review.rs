@@ -41,10 +41,15 @@ pub async fn review_material(
         .map_err(|error| format!("{} · {error}", backend.title()))
 }
 
+fn review_command(cli: impl AsRef<Path>) -> Result<Command, String> {
+    hub_agent::cli::owned_command(cli.as_ref())
+        .map_err(|error| format!("Не удалось запустить CLI: {error}"))
+}
+
 async fn claude(settings: &ClaudeSettings, cwd: &Path) -> Result<Command, String> {
     let cli = hub_claude::version::locate(settings.cli.as_deref()).map_err(|e| e.to_string())?;
     verify(&cli, cwd, &["--version"], Version { major: 2, minor: 1, patch: 332 }).await?;
-    let mut command = Command::new(cli);
+    let mut command = review_command(cli)?;
     // --safe-mode retains the operator's login and disables user hooks, plugins and commands.
     command.args([
         "--print",
@@ -73,7 +78,7 @@ async fn claude(settings: &ClaudeSettings, cwd: &Path) -> Result<Command, String
 async fn pi(settings: &PiSettings, cwd: &Path) -> Result<Command, String> {
     let cli = hub_pi::version::locate(settings.cli.as_deref()).map_err(|e| e.to_string())?;
     verify(&cli, cwd, &["--version"], Version { major: 1, minor: 6, patch: 0 }).await?;
-    let mut command = Command::new(cli);
+    let mut command = review_command(cli)?;
     command.args([
         "--print",
         "--no-tools",
@@ -96,15 +101,15 @@ async fn hermes(settings: &HermesSettings, cwd: &Path) -> Result<Command, String
     let cli = hub_hermes::version::locate(settings.cli.as_deref()).map_err(|e| e.to_string())?;
     verify(&cli, cwd, &["acp", "--version"], Version { major: 0, minor: 23, patch: 4 }).await?;
     let profile_command = || {
-        let mut command = Command::new(&cli);
+        let mut command = review_command(&cli)?;
         if let Some(profile) = &settings.profile {
             command.arg("--profile").arg(profile);
         }
-        command
+        Ok::<_, String>(command)
     };
     // Hermes --safe-mode deliberately ignores the profile's default route. Resolve only the
     // selected model section before passing any untrusted input. Credentials remain with Hermes.
-    let mut config = profile_command();
+    let mut config = profile_command()?;
     config.args(["config", "get", "model", "--json"]);
     let route = invoke(config, cwd, &[]).await?;
     let route: serde_json::Value =
@@ -119,7 +124,7 @@ async fn hermes(settings: &HermesSettings, cwd: &Path) -> Result<Command, String
         .or_else(|| field("model"))
         .filter(|s| !s.trim().is_empty())
         .ok_or("Для ревью укажите модель Hermes в правиле или профиле")?;
-    let mut command = profile_command();
+    let mut command = profile_command()?;
     // chat forwards an explicit empty --toolsets to session.create as [], including on a
     // remote gateway. The gateway rejects an unsupported creation option before the first turn.
     command.args([
@@ -151,7 +156,7 @@ async fn hermes(settings: &HermesSettings, cwd: &Path) -> Result<Command, String
 async fn qwen(settings: &QwenSettings, cwd: &Path) -> Result<Command, String> {
     let cli = hub_qwen::version::locate(settings.cli.as_deref()).map_err(|e| e.to_string())?;
     verify(&cli, cwd, &["--version"], Version { major: 0, minor: 28, patch: 4 }).await?;
-    let mut command = Command::new(cli);
+    let mut command = review_command(cli)?;
     // Qwen's headless budget is checked before each tool dispatch; zero aborts on the first.
     command.args([
         "--safe-mode",
@@ -183,7 +188,7 @@ async fn qwen(settings: &QwenSettings, cwd: &Path) -> Result<Command, String> {
 }
 
 async fn verify(cli: &Path, cwd: &Path, args: &[&str], minimum: Version) -> Result<(), String> {
-    let mut command = Command::new(cli);
+    let mut command = review_command(cli)?;
     command.args(args);
     let version = tokio::time::timeout(Duration::from_secs(10), invoke(command, cwd, &[]))
         .await

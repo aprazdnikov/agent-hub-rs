@@ -1,15 +1,10 @@
 """One fixed offline turn. No user prompt, credentials or executable from the profile."""
-import ctypes
 import os
 from pathlib import Path
-import signal
 import sys
 import time
 
-owner, mode, role = sys.argv[1:]
-# Arm first, then check for death between fork and prctl.
-if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != int(owner):
-    sys.exit("owner lost")
+mode, role = sys.argv[1:]
 root = Path.home()
 repo = root / "repo"
 cwd = Path.cwd()

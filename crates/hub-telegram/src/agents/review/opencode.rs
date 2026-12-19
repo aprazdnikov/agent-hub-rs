@@ -21,7 +21,7 @@ pub(super) async fn run(
 ) -> Result<String, String> {
     let cli = hub_opencode::version::locate(settings.cli.as_deref()).map_err(|e| e.to_string())?;
     verify(&cli, cwd, &["--version"], MINIMUM).await?;
-    let mut inspect = command(&cli);
+    let mut inspect = command(&cli)?;
     inspect.args(["debug", "config"]);
     let config = invoke(inspect, cwd, &[]).await?;
     let config: Value =
@@ -65,7 +65,7 @@ pub(super) async fn run(
         }
     }
     let profile = Value::Object(profile).to_string();
-    let mut effective = command(&cli);
+    let mut effective = command(&cli)?;
     effective.env("OPENCODE_CONFIG_CONTENT", &profile).args(["debug", "config"]);
     let effective: Value = serde_json::from_str(&invoke(effective, cwd, &[]).await?)
         .map_err(|_| "OpenCode не вернул конфигурацию ревью")?;
@@ -76,7 +76,7 @@ pub(super) async fn run(
     {
         return Err("OpenCode не подтвердил отключение MCP и публикации сессий".into());
     }
-    let mut check = command(&cli);
+    let mut check = command(&cli)?;
     check.env("OPENCODE_CONFIG_CONTENT", &profile).args(["debug", "agent", AGENT]);
     let resolved = invoke(check, cwd, &[]).await?;
     verify_profile(
@@ -84,7 +84,7 @@ pub(super) async fn run(
         settings.model.as_deref(),
         settings.effort.map(ReasoningEffort::wire),
     )?;
-    let mut run = command(&cli);
+    let mut run = command(&cli)?;
     run.env("OPENCODE_CONFIG_CONTENT", profile).args(["run", "--format", "json", "--agent", AGENT]);
     if let Some(model) = &settings.model {
         run.arg("--model").arg(model);
@@ -95,8 +95,8 @@ pub(super) async fn run(
     review_text(&invoke(run, cwd, prompt.as_bytes()).await?)
 }
 
-fn command(cli: &Path) -> Command {
-    let mut command = Command::new(cli);
+fn command(cli: &Path) -> Result<Command, String> {
+    let mut command = super::review_command(cli)?;
     command
         .arg("--pure")
         .env("OPENCODE_DB", ":memory:")
@@ -104,7 +104,7 @@ fn command(cli: &Path) -> Command {
         .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1")
         .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)
         .env_remove("OPENCODE_AUTO_SHARE");
-    command
+    Ok(command)
 }
 
 fn verify_profile(raw: &str, model: Option<&str>, variant: Option<&str>) -> Result<(), String> {

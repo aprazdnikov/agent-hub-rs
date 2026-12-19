@@ -21,7 +21,7 @@ use hub_core::domain::{AgentEvent, Prompt, SessionId, TopicSession};
 use hub_core::render::truncate;
 use hub_core::settings::{QwenSettings, ReasoningEffort};
 use tokio::io::AsyncRead;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -327,7 +327,7 @@ struct QwenProcess {
 
 impl QwenProcess {
     fn spawn(cli: &Path, settings: &QwenSettings, handler: Handler) -> io::Result<Self> {
-        let mut command = Command::new(cli);
+        let mut command = hub_agent::cli::owned_command(cli)?;
         command
             .args(launch_args(settings))
             .env(NO_RELAUNCH, "true")
@@ -385,6 +385,8 @@ async fn log_stderr<R: AsyncRead + Unpin>(stderr: R) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod lifecycle;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;

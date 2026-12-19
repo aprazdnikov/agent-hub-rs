@@ -8,7 +8,6 @@ use futures::StreamExt;
 use hub_core::domain::{AgentEvent, Prompt, TopicSession};
 use hub_core::settings::ClaudeSettings;
 use tokio::io::AsyncRead;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
@@ -48,21 +47,23 @@ impl ClaudeBackend {
         inbox: mpsc::Receiver<Prompt>,
         conversation: Conversation,
     ) -> mpsc::Receiver<Prompt> {
-        let mut command = Command::new(&self.cli);
-        command
-            .args(cli_args_with_memory(
-                &self.settings,
-                session.session.as_ref(),
-                self.memory.as_ref(),
-            ))
-            .current_dir(session.cwd.as_path())
-            .env(ENTRYPOINT.0, ENTRYPOINT.1)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        hide_window(&mut command);
-        let mut child = match command.spawn() {
+        let spawn = hub_agent::cli::owned_command(&self.cli).and_then(|mut command| {
+            command
+                .args(cli_args_with_memory(
+                    &self.settings,
+                    session.session.as_ref(),
+                    self.memory.as_ref(),
+                ))
+                .current_dir(session.cwd.as_path())
+                .env(ENTRYPOINT.0, ENTRYPOINT.1)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            hide_window(&mut command);
+            command.spawn()
+        });
+        let mut child = match spawn {
             Ok(child) => child,
             Err(error) => {
                 fail(&conversation, format!("Не удалось запустить Claude: {error}")).await;

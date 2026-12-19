@@ -57,7 +57,7 @@ depends=$(cd "$work" && dpkg-shlibdeps -O -e debian/agent-hub/usr/bin/agent-hub)
 [[ $depends == 'shlibs:Depends='* && $depends == *libc6* ]] || fail 'could not determine shared-library dependencies'
 depends=${depends#shlibs:Depends=}
 # winit, glutin and their X11/Wayland backends load these at runtime.
-for dependency in libegl1 libgl1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1; do
+for dependency in util-linux libegl1 libgl1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1; do
     if [[ ", $depends," != *", $dependency,"* && ", $depends," != *", $dependency ("* ]]; then
         depends+=", $dependency"
     fi

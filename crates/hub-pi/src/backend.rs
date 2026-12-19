@@ -20,7 +20,7 @@ use hub_core::render::truncate;
 use hub_core::settings::PiSettings;
 use serde_json::Value;
 use tokio::io::AsyncRead;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -133,7 +133,8 @@ impl PiProcess {
         gate: &Gate,
     ) -> Result<Self, LinkError> {
         let resume = session.session.as_ref().map(SessionId::as_str);
-        let mut command = Command::new(cli);
+        let mut command =
+            hub_agent::cli::owned_command(cli).map_err(|e| LinkError::Refused(e.to_string()))?;
         command
             .args(protocol::session_args(resume, settings.model.as_deref()))
             .args(["--extension", bridge.path.as_str()])
