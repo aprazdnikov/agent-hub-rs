@@ -279,21 +279,24 @@ impl<A: Agents> Hub<A> {
             if !execution.capacity_for(&workspace) || self.check_workspace(&workspace).is_err() {
                 return None;
             }
-            if !pending.origin.is_none_or(|origin| {
+            if !pending.origin.filter(|o| !o.board_only()).is_none_or(|origin| {
                 let key = TopicKey {
                     chat: hub_core::domain::ChatId(origin.chat),
                     thread: hub_core::domain::ThreadId(origin.thread),
                 };
-                !self.deleting.contains_key(&key)
-                    && (origin.user.is_none()
-                        || self.follows.entries.get(&key).is_none_or(|follow| {
-                            follow.delivery.is_none()
-                                && execution
-                                    .snapshot_for(follow.session.cwd.as_path(), follow.id)
-                                    .is_none_or(|live| {
-                                        !live.active && follow.last.as_ref() == Some(&live)
-                                    })
-                        }))
+                if self.topic_unavailable(key) {
+                    // A confirmed deletion must pause even if cleanup failed.
+                    return self.deleted.contains(&key);
+                }
+                origin.user.is_none()
+                    || self.follows.entries.get(&key).is_none_or(|follow| {
+                        follow.delivery.is_none()
+                            && execution
+                                .snapshot_for(follow.session.cwd.as_path(), follow.id)
+                                .is_none_or(|live| {
+                                    !live.active && follow.last.as_ref() == Some(&live)
+                                })
+                    })
             }) {
                 return None;
             }
@@ -306,7 +309,7 @@ impl<A: Agents> Hub<A> {
         &mut self,
         pending: &hub_core::tasks::service::Pending,
     ) -> Result<(), String> {
-        let origin = pending.origin.map(|origin| {
+        let origin = pending.origin.filter(|o| !o.board_only()).map(|origin| {
             (
                 TopicKey {
                     chat: hub_core::domain::ChatId(origin.chat),
@@ -316,6 +319,9 @@ impl<A: Agents> Hub<A> {
             )
         });
         let session = if let Some((key, user)) = origin {
+            if self.topic_unavailable(key) {
+                return Err("Тема Telegram недоступна".into());
+            }
             let config = &self.settings.borrow().telegram;
             if key.chat != config.chat
                 || user.is_some_and(|user| {

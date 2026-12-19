@@ -67,10 +67,17 @@ async fn select(world: &World, board: MessageId, chat: ChatId, label: &str) {
 
 #[tokio::test]
 async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
+    check_board_queue(false).await;
+}
+#[tokio::test]
+async fn review_mini_revoked() {
+    check_board_queue(true).await;
+}
+async fn check_board_queue(revoke: bool) {
     use crate::mini_http::{PanelLinks, serve, tests::init_data};
     use reqwest::StatusCode;
 
-    let (world, execution, task) = shared_world().await;
+    let (mut world, execution, task) = shared_world().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let port = std::num::NonZeroU16::new(address.port()).unwrap();
@@ -127,6 +134,51 @@ async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
     assert_eq!(submit().await.unwrap().status(), StatusCode::FORBIDDEN);
     stop.cancel();
     server.await.unwrap().unwrap();
+    if revoke {
+        let mut draft = Draft::from_settings(&world.settings.borrow());
+        draft.users = "2".into();
+        world.settings.send_replace(Arc::new(draft.parse(&std::env::temp_dir()).unwrap()));
+    }
+    let lease = world.tasks.reserve().unwrap();
+    {
+        let mut state = execution.live.lock().unwrap();
+        let live = state.as_mut().unwrap();
+        live.active = false;
+        live.interaction = None;
+        world
+            .tasks
+            .access(hub_core::tasks::service::Access::Internal, |book, _| {
+                book.finish(task.id, 1, hub_core::tasks::RunState::Completed, ts())
+            })
+            .unwrap();
+    }
+    let saved = world.tasks.read().unwrap().encode().unwrap();
+    let reopened = hub_core::tasks::TaskBook::decode(&saved).unwrap();
+    assert!(reopened.next_queued(false).is_none());
+    let origin = reopened.next_queued(true).unwrap().1.origin.unwrap();
+    assert_eq!(origin.user, Some(1));
+    assert!(origin.board_only());
+    world.restart().await;
+    drop(lease);
+    if revoke {
+        eventually("revoked board step pauses", || {
+            world
+                .tasks
+                .read()
+                .unwrap()
+                .get(task.id)
+                .unwrap()
+                .queue
+                .as_ref()
+                .is_some_and(|q| q.error.is_some())
+        })
+        .await;
+        assert_eq!(execution.launches.load(Ordering::SeqCst), 1);
+    } else {
+        eventually("board step launches", || execution.launches.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(world.tasks.read().unwrap().get(task.id).unwrap().runs.len(), 2);
+    }
+    assert!(world.store.subscriptions.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -15,6 +15,18 @@ pub struct Origin {
     pub thread: i32,
     pub user: Option<u64>,
 }
+impl Origin {
+    /// Telegram topic IDs are positive. Zero carries Mini App authorization
+    /// without binding a topic or granting a delivery subscription.
+    #[must_use]
+    pub fn board(chat: i64, user: u64) -> Self {
+        Self { chat, thread: 0, user: Some(user) }
+    }
+    #[must_use]
+    pub fn board_only(self) -> bool {
+        self.thread == 0 && self.user.is_some()
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {

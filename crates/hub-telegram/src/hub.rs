@@ -7409,7 +7409,8 @@ mod tests {
                     (id, revision, action, false)
                 }
                 tasks::Request::RunQueued { id, revision } => {
-                    (id, revision, StepAction::Next(None), true)
+                    let step = self.tasks.read()?.get(id)?.queued_step().map(str::to_owned);
+                    (id, revision, StepAction::Next(step), true)
                 }
                 _ => return Err("unsupported".into()),
             };
@@ -7506,6 +7507,60 @@ mod tests {
     #[tokio::test]
     async fn queued_launch_rechecks_user_in_same_topic() {
         check_revocation(true).await;
+    }
+    #[tokio::test]
+    async fn review_deleted_after_lease() {
+        use crate::execution::Control;
+        let (world, execution, _) = shared_world().await;
+        let queued = task_op(
+            &world,
+            KEY,
+            tasks::Request::Create { title: "Queued".into(), prompt: "Inspect files".into() },
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        world.send(text(Some(7), 2, &format!("/task queue {} 1", queued.id))).await;
+        eventually("queue persisted", || {
+            world.tasks.read().unwrap().get(queued.id).unwrap().queue.is_some()
+        })
+        .await;
+
+        let lease = world.tasks.reserve().unwrap();
+        execution.stop(execution.snapshot().unwrap().token).unwrap();
+        *world.messenger.probes.lock().unwrap() = Some(Ok(false));
+        assert!(sync(&world).await.is_err());
+        drop(lease);
+        let paused = || {
+            world
+                .tasks
+                .read()
+                .unwrap()
+                .get(queued.id)
+                .unwrap()
+                .queue
+                .as_ref()
+                .is_some_and(|q| q.error.is_some())
+        };
+        eventually("deleted topic paused before retry", paused).await;
+        assert_eq!(execution.launches.load(Ordering::SeqCst), 1);
+        sync(&world).await.unwrap();
+        assert!(paused());
+        assert_eq!(execution.launches.load(Ordering::SeqCst), 1);
+        let next = world
+            .tasks
+            .access(hub_core::tasks::service::Access::Edit, |book, _| {
+                let id = book.create(queued.project.clone(), "qwen", "Allowed", "Offline")?;
+                book.enqueue(id, 1, None, false, None)?;
+                Ok(id)
+            })
+            .unwrap();
+        eventually("unrelated task starts", || {
+            execution.snapshot().is_some_and(|job| job.id == next)
+        })
+        .await;
+        assert!(paused());
+        assert!(world.tasks.read().unwrap().get(queued.id).unwrap().runs.is_empty());
     }
     async fn check_revocation(user_only: bool) {
         use crate::execution::Control;

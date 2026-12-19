@@ -114,14 +114,24 @@ impl<A: Agents> Hub<A> {
                     .map_err(|_| Error::Unavailable)?;
             }
             Operation::Message(_, input) => {
-                let origin = route.and_then(|(key, _)| {
-                    let topic = self.topics.get(&key)?;
-                    Some((
+                let origin = if let Some((key, _)) = route {
+                    let topic = self.topics.get(&key).ok_or(Error::Unavailable)?;
+                    (
                         Origin { chat: chat.0, thread: key.thread.0, user: Some(owner.0) },
                         topic.backend,
-                    ))
-                });
-                Edit::Message(input.submission(owner, chat, self.bot_id, origin))
+                    )
+                } else {
+                    let backend = self
+                        .tasks
+                        .inspect(|book| {
+                            let task = visible_task(book, root, id)?;
+                            hub_core::domain::BackendKind::parse(&task.backend)
+                                .ok_or(Error::Invalid)
+                        })
+                        .map_err(|_| Error::Unavailable)??;
+                    (Origin::board(chat.0, owner.0), backend)
+                };
+                Edit::Message(input.submission(owner, chat, self.bot_id, Some(origin)))
             }
             Operation::Agent(_, input) => Edit::Agent(input),
             Operation::List | Operation::Review(_) => return Err(Error::Invalid),
