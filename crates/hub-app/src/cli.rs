@@ -66,6 +66,9 @@ pub fn help() -> String {
         "  agent-hub --version    версия приложения\n",
         "  agent-hub --capabilities-json   возможности установленного приложения\n",
         "  agent-hub --open-desktop        показать запущенное окно\n",
+        "  agent-hub --service              сервис без окна (Linux, AGENT_HUB_ISOLATED_PROFILE)\n",
+        "  agent-hub --start-service        запустить в фоне или получить PID сервиса\n",
+        "  agent-hub --stop-idle-service    остановить свободный тестовый сервис\n",
         "  agent-hub --memory-mcp [--read-only] --project-dir <путь>   память проекта\n",
         "  agent-hub --cli        тот же разговор в терминале, без окна и Telegram (--tui так же)\n",
         "  agent-hub --autostart  старт при входе в систему (его включает окно)\n",
@@ -147,7 +150,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     }
     let dirs = AppDirs::locate().context("не найден домашний каталог пользователя")?;
     let lock = InstanceLock::acquire(&dirs.lock())
-        .map_err(|_| anyhow!("agent-hub уже запущен: закройте окно или другой терминал"))?;
+        .map_err(|_| anyhow!("agent-hub уже запущен: закройте окно или другой терминал. В тестовом профиле остановите свободный сервис через --stop-idle-service"))?;
     let _guard = logging::init(&dirs.logs(), LogBuffer::default())?;
     let home = home_or_root();
     let store = FileSettings::new(dirs.settings(), home.clone(), Box::new(Keyring));
@@ -764,7 +767,16 @@ mod tests {
     #[test]
     fn help_names_launch_keys_and_every_backend() {
         let text = help();
-        for key in ["--cli", "--tui", "--backend", "--dir", "--autostart"] {
+        for key in [
+            "--cli",
+            "--tui",
+            "--backend",
+            "--dir",
+            "--autostart",
+            "--service",
+            "--start-service",
+            "--stop-idle-service",
+        ] {
             assert!(text.contains(key), "в справке нет ключа {key}");
         }
         for kind in BackendKind::ALL {

@@ -1,0 +1,252 @@
+//! Linux test profile only. The bootstrap socket has no project or task methods.
+use super::{AppDirs, Command, Notifications, Profile};
+use crate::{automation::Status, instance::InstanceLock, logging};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env, fs, io,
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::{sleep, timeout},
+};
+
+const WAIT: Duration = Duration::from_secs(5);
+const PING: u8 = 1;
+const STOP_IDLE: u8 = 2;
+
+fn uid() -> io::Result<u32> {
+    Ok(fs::metadata("/proc/self")?.uid())
+}
+
+fn isolated() -> Result<(AppDirs, PathBuf)> {
+    let home = PathBuf::from(
+        env::var_os("AGENT_HUB_ISOLATED_PROFILE")
+            .context("Укажите AGENT_HUB_ISOLATED_PROFILE для тестового профиля")?,
+    );
+    ensure!(
+        home.is_absolute()
+            && home.canonicalize()? == home
+            && env::var_os("HOME").as_deref() == Some(home.as_os_str()),
+        "Нужен отдельный HOME"
+    );
+    let meta = fs::metadata(&home)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid()? && meta.mode() & 0o777 == 0o700,
+        "Нужен личный каталог 0700"
+    );
+    let dirs = AppDirs::locate().context("Нет профиля")?;
+    ensure!(
+        dirs.lock() == home.join("data/agent-hub/agent-hub.lock")
+            && dirs.settings() == home.join("config/agent-hub/settings.toml"),
+        "Укажите XDG_DATA_HOME=$HOME/data и XDG_CONFIG_HOME=$HOME/config"
+    );
+    for relative in ["data", "data/agent-hub", "config", "config/agent-hub", ".agent-hub"] {
+        match fs::symlink_metadata(home.join(relative)) {
+            Ok(m) => ensure!(m.is_dir() && m.uid() == meta.uid(), "Недопустимый каталог профиля"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((dirs, home))
+}
+
+pub fn run_isolated(mode: &str) -> Result<()> {
+    let (dirs, home) = isolated()?;
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    runtime.block_on(async {
+        match mode {
+            "--service" => serve(dirs, home).await,
+            "--start-service" => start(&dirs, &home).await,
+            "--stop-idle-service" => {
+                request(&dirs.endpoint(), STOP_IDLE).await?;
+                timeout(WAIT, async {
+                    loop {
+                        match InstanceLock::acquire(&dirs.lock()) {
+                            Ok(_) => return Ok(()),
+                            Err(crate::instance::InstanceError::Running) => {
+                                sleep(Duration::from_millis(20)).await;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                })
+                .await?
+            }
+            _ => bail!("unknown service mode"),
+        }
+    })
+}
+
+fn peer(stream: &UnixStream) -> Result<i32> {
+    let cred = stream.peer_cred()?;
+    ensure!(cred.uid() == uid()?, "Другой владелец соединения");
+    let pid = cred.pid().context("Нет PID")?;
+    let executable = fs::metadata(format!("/proc/{pid}/exe"))?;
+    let current = fs::metadata("/proc/self/exe")?;
+    ensure!(
+        (executable.dev(), executable.ino()) == (current.dev(), current.ino()),
+        "Другая программа"
+    );
+    Ok(pid)
+}
+
+async fn request(path: &Path, op: u8) -> Result<i32> {
+    timeout(WAIT, async {
+        let dir = fs::symlink_metadata(path.parent().context("Нет каталога")?)?;
+        let socket = fs::symlink_metadata(path)?;
+        ensure!(
+            dir.is_dir()
+                && dir.uid() == uid()?
+                && dir.mode() & 0o777 == 0o700
+                && socket.file_type().is_socket()
+                && socket.uid() == uid()?
+                && socket.mode() & 0o777 == 0o600,
+            "Некорректный адрес сервиса"
+        );
+        let mut stream = UnixStream::connect(path).await?;
+        let pid = peer(&stream)?;
+        stream.write_u8(op).await?;
+        ensure!(stream.read_u8().await? == op, "Сервис занят, остановка отменена");
+        Ok(pid)
+    })
+    .await?
+}
+
+async fn start(dirs: &AppDirs, home: &Path) -> Result<()> {
+    let path = dirs.endpoint();
+    if let Ok(pid) = request(&path, PING).await {
+        println!("{pid}");
+        return Ok(());
+    }
+    let mut child = std::process::Command::new(env::current_exe()?)
+        .arg("--service")
+        .current_dir(home)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // A competing launcher can win the owner lock. Report the answering PID in either case.
+    timeout(WAIT, async {
+        loop {
+            if let Ok(pid) = request(&path, PING).await {
+                let _ = child.try_wait()?;
+                println!("{pid}");
+                return Ok(());
+            }
+            if child.try_wait()?.is_some() && !path.exists() {
+                // A losing child can exit before the winner binds its socket.
+                if InstanceLock::acquire(&dirs.lock()).is_ok() {
+                    bail!("Сервис не запущен");
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("Нет ответа сервиса. Проверьте владельца профиля")?
+}
+
+struct Endpoint {
+    path: PathBuf,
+    ino: u64,
+    listener: UnixListener,
+}
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.ino() == self.ino && m.file_type().is_socket())
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+impl Endpoint {
+    async fn bind(path: PathBuf, _owner: &InstanceLock) -> Result<Self> {
+        let dir = path.parent().context("Нет каталога сервиса")?;
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        let m = fs::symlink_metadata(dir)?;
+        ensure!(
+            m.is_dir() && m.uid() == uid()? && m.mode() & 0o777 == 0o700,
+            "Небезопасный каталог сервиса"
+        );
+        if let Ok(old) = fs::symlink_metadata(&path) {
+            ensure!(old.file_type().is_socket() && old.uid() == uid()?, "Чужой адрес сервиса");
+            ensure!(
+                matches!(timeout(WAIT, UnixStream::connect(&path)).await?, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused),
+                "Адрес сервиса занят"
+            );
+            ensure!(old.ino() == fs::symlink_metadata(&path)?.ino(), "Адрес изменился");
+            fs::remove_file(&path)?;
+        }
+        let listener = UnixListener::bind(&path)?;
+        let ino = fs::symlink_metadata(&path)?.ino();
+        let endpoint = Self { path, ino, listener };
+        fs::set_permissions(&endpoint.path, fs::Permissions::from_mode(0o600))?;
+        Ok(endpoint)
+    }
+}
+
+async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
+    let profile = Profile::open(dirs.clone(), home, env::current_exe()?)?;
+    let guard = profile.guard();
+    let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
+    let _logs = logging::init(&dirs.logs(), logging::LogBuffer::default())?;
+    let commands = profile.commands.clone();
+    let mut owner = profile.start(
+        &tokio::runtime::Handle::current(),
+        Notifications::default(),
+        Arc::new(|| {}),
+    );
+    loop {
+        let (mut client, _) = tokio::select! {
+            accepted=endpoint.listener.accept()=>accepted?,
+            result=&mut owner.supervisor=>{result?;bail!("Сервис задач остановлен");}
+        };
+        if peer(&client).is_err() {
+            continue;
+        }
+        let Ok(Ok(op)) = timeout(Duration::from_secs(1), client.read_u8()).await else { continue };
+        if op == PING {
+            let _ = client.write_u8(PING).await;
+            continue;
+        }
+        if op != STOP_IDLE {
+            continue;
+        }
+        let view = owner.automation.snapshot();
+        if view.bots.iter().any(|bot| bot.enabled)
+            || view.jobs.iter().any(|job| {
+                matches!(job.status, Status::Queued | Status::Running | Status::Publishing)
+            })
+        {
+            let _ = client.write_u8(0).await;
+            continue;
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        commands
+            .send(Command::QuitIfIdle(reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("Нет диспетчера"))?;
+        if rx.await? {
+            owner.supervisor.await?;
+            let _ = client.write_u8(STOP_IDLE).await;
+            return Ok(());
+        }
+        let _ = client.write_u8(0).await;
+    }
+}

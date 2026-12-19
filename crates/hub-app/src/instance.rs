@@ -1,4 +1,4 @@
-//! One running copy per user: a second one would poll the same bot and fight over topics.
+//! The legacy owner lock protects tasks, the desktop lock protects the window.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -22,12 +22,13 @@ impl InstanceLock {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(failed)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .map_err(failed)?;
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        }
+        let file = options.create(true).write(true).truncate(false).open(path).map_err(failed)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(InstanceError::Running),
@@ -43,7 +44,7 @@ impl Drop for InstanceLock {
     }
 }
 
-/// Only the GUI acknowledges this empty signal. A CLI may hold the same profile lock.
+/// Only the GUI acknowledges this empty signal.
 pub fn request_desktop(lock: &Path) -> io::Result<()> {
     let owner = OpenOptions::new().write(true).open(lock)?;
     match owner.try_lock() {

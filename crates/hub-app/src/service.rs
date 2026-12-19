@@ -59,9 +59,11 @@ impl Profile {
             watched,
         })
     }
+    #[must_use]
     pub fn guard(&self) -> Arc<InstanceLock> {
         self.lock.clone()
     }
+    #[must_use]
     pub fn configured(&self) -> bool {
         matches!(self.loaded, Ok(Loaded::Ready(_)))
     }
@@ -110,7 +112,7 @@ impl Profile {
             home: home.clone(),
             loaded,
             snapshot,
-            repaint: Arc::clone(&repaint),
+            repaint,
         });
         core.spawn(engine);
         let supervisor = core.spawn(supervisor.with_notifications(notifications).run(inbox));
@@ -206,7 +208,7 @@ mod tests {
         let mut book = TaskBook::default();
         let id = book.create(project.clone(), "qwen", "Edit", &prompt).unwrap();
         let now = "2026-12-19T10:00:00Z".parse().unwrap();
-        book.begin(id, 1, None, now, &Default::default()).unwrap();
+        book.begin(id, 1, None, now, &hub_core::settings::AgentRoles::default()).unwrap();
         let path = topics.with_extension("tasks.json");
         fs::write(&path, book.encode().unwrap()).unwrap();
         crate::topics::FileTopics::new(topics.clone())
@@ -238,4 +240,14 @@ mod tests {
         wait.blocking_recv().unwrap();
         runtime.block_on(owner.supervisor).unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+mod headless;
+#[cfg(target_os = "linux")]
+pub use headless::run_isolated;
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_isolated(_mode: &str) -> anyhow::Result<()> {
+    anyhow::bail!("Тестовый сервис доступен только на Linux")
 }

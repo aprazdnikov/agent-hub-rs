@@ -84,7 +84,7 @@ fn capabilities_while_gui_running() {
 fn desktop_open_reuses_owner() {
     use std::time::{Duration, Instant};
     let temp = tempfile::tempdir().unwrap();
-    let lock = temp.path().join("agent-hub/agent-hub.lock");
+    let lock = temp.path().join("agent-hub/desktop.lock");
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-hub"));
     command
         .env_clear()
@@ -133,4 +133,123 @@ fn invalid_signal_cannot_steal_focus() {
             .commands
             .contains(&eframe::egui::ViewportCommand::Focus)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+mod service {
+    use super::*;
+    use std::{
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt, symlink},
+            net::UnixListener,
+        },
+        path::{Path, PathBuf},
+    };
+
+    fn command(home: &Path, mode: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-hub"));
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("AGENT_HUB_ISOLATED_PROFILE", home)
+            .current_dir(home)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+    fn profile() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        home
+    }
+    fn socket(home: &Path) -> PathBuf {
+        home.join("data/agent-hub/run/owner.sock")
+    }
+    fn pid(output: std::process::Output) -> u32 {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().parse().unwrap()
+    }
+    struct Stop<'a>(&'a Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = command(self.0, "--stop-idle-service").output();
+        }
+    }
+
+    #[test]
+    fn concurrent_headless_start_and_idle_console_handoff() {
+        use hub_app::instance::InstanceLock;
+        let temp = profile();
+        let home = temp.path();
+        let _stop = Stop(home);
+        let desktop = command(home, "--start-service").spawn().unwrap();
+        let ide = command(home, "--start-service").spawn().unwrap();
+        let owner = pid(desktop.wait_with_output().unwrap());
+        assert_eq!(owner, pid(ide.wait_with_output().unwrap()));
+        let path = socket(home);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+        let data = home.join("data/agent-hub");
+        assert!(InstanceLock::acquire(&data.join("agent-hub.lock")).is_err());
+        let window = InstanceLock::acquire(&data.join("desktop.lock")).unwrap();
+        drop(window);
+        let cli = command(home, "--cli").output().unwrap();
+        assert!(!cli.status.success());
+        assert!(String::from_utf8_lossy(&cli.stderr).contains("уже запущен"));
+        assert_eq!(owner, pid(command(home, "--start-service").output().unwrap()));
+        assert!(command(home, "--stop-idle-service").output().unwrap().status.success());
+        assert!(!path.exists());
+        assert!(InstanceLock::acquire(&data.join("agent-hub.lock")).is_ok());
+    }
+    #[test]
+    fn stale_endpoint_only_replaced_under_owner_lock() {
+        let temp = profile();
+        let home = temp.path();
+        let _stop = Stop(home);
+        let path = socket(home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        let live = UnixListener::bind(&path).unwrap();
+        let ino = fs::metadata(&path).unwrap().ino();
+        assert!(!command(home, "--service").output().unwrap().status.success());
+        assert_eq!(ino, fs::metadata(&path).unwrap().ino());
+        drop(live);
+        let owner = pid(command(home, "--start-service").output().unwrap());
+        assert!(owner > 0);
+        assert!(command(home, "--stop-idle-service").output().unwrap().status.success());
+        fs::write(home.join("keep"), "keep").unwrap();
+        symlink(home.join("keep"), &path).unwrap();
+        assert!(!command(home, "--service").output().unwrap().status.success());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(home.join("keep")).unwrap(), "keep");
+    }
+    #[test]
+    fn refuses_legacy_owner_and_nonisolated_profile() {
+        let temp = profile();
+        let home = temp.path();
+        let mut wrong = command(home, "--service");
+        wrong.env_remove("AGENT_HUB_ISOLATED_PROFILE");
+        assert!(!wrong.output().unwrap().status.success());
+        assert!(!home.join("data").exists());
+        let _legacy =
+            hub_app::instance::InstanceLock::acquire(&home.join("data/agent-hub/agent-hub.lock"))
+                .unwrap();
+        assert!(!command(home, "--service").output().unwrap().status.success());
+        assert!(!socket(home).exists());
+    }
+    #[test]
+    fn executed_child_does_not_inherit_owner_lock() {
+        let temp = profile();
+        let lock = temp.path().join("old.lock");
+        let _held = hub_app::instance::InstanceLock::acquire(&lock).unwrap();
+        let mut child = Command::new("/bin/sleep").arg("3").spawn().unwrap();
+        let fds = fs::read_dir(format!("/proc/{}/fd", child.id())).unwrap();
+        assert!(fds.filter_map(|f| fs::read_link(f.ok()?.path()).ok()).all(|file| file != lock));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

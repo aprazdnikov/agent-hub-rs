@@ -59,6 +59,16 @@ impl AppDirs {
     }
 
     #[must_use]
+    pub fn window_lock(&self) -> PathBuf {
+        self.data.join("desktop.lock")
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> PathBuf {
+        self.data.join("run/owner.sock")
+    }
+
+    #[must_use]
     pub fn lock(&self) -> PathBuf {
         self.data.join("agent-hub.lock")
     }

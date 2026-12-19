@@ -86,6 +86,7 @@ pub enum Command {
     SyncTopics {
         reply: oneshot::Sender<Result<String, String>>,
     },
+    QuitIfIdle(oneshot::Sender<bool>),
     Quit(oneshot::Sender<()>),
 }
 
@@ -605,6 +606,31 @@ impl<C: Connector> Supervisor<C> {
                     self.publish();
                 }
             }
+            Event::Command(Some(Command::QuitIfIdle(reply))) => {
+                // Check in the dispatcher so the queue cannot start between check and shutdown.
+                let idle = self.saving.is_none()
+                    && self.connecting.is_none()
+                    && self.bot.is_none()
+                    && self.local.as_ref().is_ok_and(|runtime| !runtime.busy())
+                    && self.connector.task_service().is_some_and(|tasks| {
+                        tasks
+                            .inspect(|book| {
+                                book.tasks().iter().all(|task| !task.active())
+                                    && book.next_queued(false).is_none()
+                            })
+                            .unwrap_or(false)
+                    });
+                if !idle {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                if let Ok(local) = &self.local {
+                    local.shutdown().await;
+                }
+                self.stop().await;
+                let _ = reply.send(true);
+                return false;
+            }
             Event::Command(Some(Command::Quit(done))) => {
                 if let Ok(local) = &mut self.local {
                     local.shutdown().await;
@@ -900,10 +926,8 @@ impl<C: Connector> Supervisor<C> {
                 }
             }
             Command::ResetTopic(key) => tell(self.mailbox(), HubMessage::Reset(key)).await,
-            Command::Quit(done) => {
-                // `run` handles Quit before dispatching here.
-                let _ = done.send(());
-            }
+            // Shutdown commands are handled by apply_event before dispatch.
+            Command::QuitIfIdle(_) | Command::Quit(_) => {}
         }
     }
 
@@ -1688,6 +1712,38 @@ mod tests {
         )
         .unwrap();
         created.tasks[0].id
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_preserves_another_clients_run() {
+        use hub_core::tasks::service::TaskService;
+        use hub_telegram::hub::tasks::Request;
+        let mut harness = harness(Ok(Loaded::Missing), &[], false);
+        let root = tempfile::tempdir().unwrap();
+        let project = home().join("projects");
+        let service = Arc::new(TaskService::new(Box::new(crate::topics::FileTopics::new(
+            root.path().join("topics.json"),
+        ))));
+        let id = create_local_task(&service, &project);
+        *harness.probe.tasks.lock().unwrap() = Some(service);
+        let (reply, result) = oneshot::channel();
+        harness
+            .send(Command::LocalTasks {
+                project,
+                backend: BackendKind::Qwen,
+                request: Request::StartChecked { id, revision: 1, next: None, rules_revision: 0 },
+                reply,
+            })
+            .await;
+        result.await.unwrap().unwrap();
+        harness.until("local started", |s| s.local.as_ref().is_some_and(|l| l.active)).await;
+        let (reply, stopped) = oneshot::channel();
+        harness.send(Command::QuitIfIdle(reply)).await;
+        assert!(!stopped.await.unwrap());
+        assert!(harness.snapshot.borrow().local.as_ref().unwrap().active);
+        let (done, wait) = oneshot::channel();
+        harness.send(Command::Quit(done)).await;
+        wait.await.unwrap();
     }
 
     #[tokio::test]
