@@ -419,7 +419,7 @@ impl TasksView {
                     self.file_picker.button(
                         ui,
                         scope.as_ref().map(|s| s.1.as_path()),
-                        self.upload_store.as_deref(),
+                        self.upload_store.as_ref(),
                         attachments::Target::New,
                         &files,
                         response.id,
@@ -1296,7 +1296,7 @@ impl TasksView {
                             self.file_picker.button(
                                 ui,
                                 Some(&task.project),
-                                self.upload_store.as_deref(),
+                                self.upload_store.as_ref(),
                                 attachments::Target::task(task),
                                 &files,
                                 editor,

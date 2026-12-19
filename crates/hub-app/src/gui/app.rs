@@ -391,8 +391,12 @@ impl HubApp {
     }
 
     #[must_use]
-    pub fn with_task_storage(mut self, dirs: &crate::dirs::AppDirs) -> Self {
-        self.tasks.set_upload_store(dirs.topics());
+    pub fn with_task_storage(
+        mut self,
+        dirs: &crate::dirs::AppDirs,
+        uploads: crate::service::Uploads,
+    ) -> Self {
+        self.tasks.set_upload_store(uploads);
         self.with_chat_drafts(dirs.chat_drafts())
     }
 

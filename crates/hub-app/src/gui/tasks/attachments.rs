@@ -117,7 +117,7 @@ impl Picker {
         &mut self,
         ui: &mut egui::Ui,
         project: Option<&Path>,
-        topics: Option<&Path>,
+        uploads: Option<&crate::service::Uploads>,
         target: Target,
         files: &[Upload],
         editor: egui::Id,
@@ -159,7 +159,7 @@ impl Picker {
             && let Some(project) = project
         {
             let project = project.to_owned();
-            let topics = topics.map(Path::to_owned);
+            let uploads = uploads.cloned();
             let existing = files.to_owned();
             let ctx = ui.ctx().clone();
             let (tx, reply) = oneshot::channel();
@@ -184,20 +184,17 @@ impl Picker {
                             "Можно добавить ещё {available} файлов. Выберите меньше файлов."
                         ));
                     }
-                    let batch = chat_files::import_batch(
-                        &project,
-                        &incoming.paths,
-                        &incoming.images,
-                        &existing,
+                    let task = match target {
+                        Target::Task { id, .. } => Some(id),
+                        Target::New => None,
+                    };
+                    let batch = uploads.ok_or("Не задано хранилище задач.")?.import(
+                        project,
+                        task,
+                        incoming.paths,
+                        incoming.images,
+                        existing,
                     )?;
-                    if let Target::Task { id, .. } = target {
-                        let path = topics.ok_or("Не задано хранилище задач.")?;
-                        crate::topics::FileTopics::new(path).remember_uploads(
-                            &project,
-                            id,
-                            batch.files(),
-                        )?;
-                    }
                     Ok(Some(batch))
                 })();
                 let _ = tx.send(result);

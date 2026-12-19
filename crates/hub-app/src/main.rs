@@ -7,8 +7,6 @@ use std::time::Duration;
 use anyhow::Context as _;
 use eframe::egui;
 use hub_app::autostart::{self, Launch, Window};
-use hub_app::config::FileSettings;
-use hub_app::connector::TelegramConnector;
 use hub_app::dirs::AppDirs;
 use hub_app::github::{GitHub, SelfReplace};
 use hub_app::gui::app::{AppSetup, Exit, ExitChoice, HubApp};
@@ -16,13 +14,11 @@ use hub_app::gui::home_or_root;
 use hub_app::gui::tray::{Tray, app_icon};
 use hub_app::instance::{InstanceError, InstanceLock};
 use hub_app::logging::{self, LogBuffer, Repaint};
-use hub_app::secrets::Keyring;
-use hub_app::supervisor::{Command, STOP_TIMEOUT, Snapshot, Supervisor, SupervisorSetup};
+use hub_app::supervisor::{Command, STOP_TIMEOUT, Snapshot};
 use hub_app::updater::{self, UpdateCommand, UpdateState, UpdaterSetup};
 use hub_app::updates::{Target, Version};
 use tokio::sync::{mpsc, oneshot, watch};
 
-const COMMANDS: usize = 32;
 const UPDATE_COMMANDS: usize = 4;
 const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 
@@ -99,46 +95,36 @@ fn alert(text: &str) {
         .show();
 }
 
-fn acquire_instance(
-    dirs: &AppDirs,
-    launch: Launch,
-) -> Result<Option<Arc<InstanceLock>>, InstanceError> {
-    match InstanceLock::acquire(&dirs.lock()) {
-        Ok(lock) => Ok(Some(Arc::new(lock))),
-        Err(InstanceError::Running) => {
-            if launch == Launch::Manual {
-                alert("agent-hub уже запущен — откройте его окно или значок в трее.");
-            }
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn run() -> anyhow::Result<()> {
     let launch = Launch::from_args(std::env::args_os().skip(1));
     // Taken before an update can replace the file: on Linux the path of a replaced running
     // binary reads "<path> (deleted)" afterwards.
     let program = std::env::current_exe()?;
     let dirs = AppDirs::locate().context("не найден домашний каталог пользователя")?;
-    let Some(lock) = acquire_instance(&dirs, launch)? else { return Ok(()) };
+    let home = home_or_root();
+    let profile = match hub_app::service::Profile::open(dirs.clone(), home.clone(), program.clone())
+    {
+        Ok(profile) => profile,
+        Err(InstanceError::Running) => {
+            if launch == Launch::Manual {
+                alert("agent-hub уже запущен — откройте его окно или значок в трее.");
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let lock = profile.guard();
     let logs = LogBuffer::default();
     let _guard = logging::init(&dirs.logs(), logs.clone())?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "agent-hub started");
-    let home = home_or_root();
-    let store = FileSettings::new(dirs.settings(), home.clone(), Box::new(Keyring));
-    let loaded = store.load();
-    let configured = matches!(&loaded, Ok(hub_app::config::Loaded::Ready(_)));
+    let configured = profile.configured();
     let autostart = autostart::system(&program);
-    if let Err(error) = &loaded {
-        tracing::error!(%error, "settings not loaded");
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("agent-hub-core")
         .build()?;
-    let (commands, inbox) = mpsc::channel(COMMANDS);
-    let (snapshot, watched) = watch::channel(Snapshot::default());
+    let commands = profile.commands.clone();
+    let watched = profile.watched.clone();
     let checks = watched.clone();
     let save_on_exit = watched.clone();
     let (update_commands, update_inbox) = mpsc::channel(UPDATE_COMMANDS);
@@ -147,9 +133,7 @@ fn run() -> anyhow::Result<()> {
     let window_exit = Arc::clone(&exit);
     let core = runtime.handle().clone();
     let window = commands.clone();
-    let memory_program = program.clone();
     let ui_settings = dirs.ui_settings();
-    let save_guard = Arc::clone(&lock);
     eframe::run_native(
         "agent-hub",
         window_options(),
@@ -158,36 +142,7 @@ fn run() -> anyhow::Result<()> {
             core.spawn(watch_desktop(dirs.lock(), creation.egui_ctx.clone()));
             let (notifications, notification_clicks) =
                 hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
-            let (automation, engine) = hub_app::automation::prepare(
-                dirs.automation(),
-                home.clone(),
-                watched.clone(),
-                // Only background integrations share this limit. User tasks run independently.
-                Arc::new(tokio::sync::Semaphore::new(hub_app::automation::MAX_CONCURRENT_REVIEWS)),
-                Arc::clone(&repaint),
-            );
-            let connector = TelegramConnector::with_notifications(
-                home.clone(),
-                dirs.topics(),
-                notifications.clone(),
-            )
-            .with_reviews(automation.remote(watched.clone()))
-            .with_memory_program(memory_program)
-            .with_memory_control(Arc::new(hub_app::memory::Control {
-                commands: window.clone(),
-                snapshot: watched.clone(),
-            }));
-            let supervisor = Supervisor::new(SupervisorSetup {
-                connector,
-                store: Box::new(store),
-                save_guard: Some(save_guard),
-                home: home.clone(),
-                loaded,
-                snapshot,
-                repaint: Arc::clone(&repaint),
-            });
-            core.spawn(engine);
-            core.spawn(supervisor.with_notifications(notifications).run(inbox));
+            let owner = profile.start(&core, notifications, Arc::clone(&repaint));
             spawn_updater(&core, checks, update_state, update_inbox, Arc::clone(&repaint));
             let tray = Tray::create(repaint)
                 .inspect_err(|error| tracing::warn!(%error, "no tray: closing the window quits"))
@@ -207,7 +162,9 @@ fn run() -> anyhow::Result<()> {
                 update_commands,
                 exit: window_exit,
             });
-            Ok(Box::new(app.with_task_storage(&dirs).with_automation(automation)))
+            Ok(Box::new(
+                app.with_task_storage(&dirs, owner.uploads).with_automation(owner.automation),
+            ))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;

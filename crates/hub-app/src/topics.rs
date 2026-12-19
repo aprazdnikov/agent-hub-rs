@@ -119,8 +119,13 @@ fn upload_error(e: &io::Error) -> String {
     format!("Не удалось обновить список вложений задач: {e}")
 }
 
+#[cfg(test)]
+thread_local! {pub(crate) static COLD_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
 impl TaskStorage for FileTopics {
     fn load_tasks(&mut self) -> Result<hub_core::tasks::TaskBook, String> {
+        #[cfg(test)]
+        COLD_LOADS.set(COLD_LOADS.get() + 1);
         let _guard = UPLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let book = self.read_tasks()?;
         if self.path.with_extension("tasks.json").is_file()

@@ -4,12 +4,17 @@ use std::path::PathBuf;
 
 use directories::ProjectDirs;
 
+#[derive(Clone)]
 pub struct AppDirs {
     config: PathBuf,
     data: PathBuf,
 }
 
 impl AppDirs {
+    #[cfg(test)]
+    pub(crate) fn isolated(home: &std::path::Path) -> Self {
+        Self { config: home.join("config"), data: home.join("data") }
+    }
     #[must_use]
     pub fn locate() -> Option<Self> {
         ProjectDirs::from("", "", "agent-hub").map(|dirs| Self {

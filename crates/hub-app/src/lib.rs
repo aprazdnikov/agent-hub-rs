@@ -17,6 +17,7 @@ pub mod instance;
 pub mod logging;
 pub mod notifications;
 pub mod secrets;
+pub mod service;
 pub mod speech;
 pub mod supervisor;
 pub mod topics;

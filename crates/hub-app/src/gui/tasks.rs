@@ -214,7 +214,7 @@ pub struct TasksView {
     parameter_editor: Option<parameters::Editor>,
     file_picker: attachments::Picker,
     image_previews: attachments::Previews,
-    upload_store: Option<PathBuf>,
+    upload_store: Option<crate::service::Uploads>,
     new_files: Vec<crate::chat_files::Imported>,
     drafts: drafts::Drafts,
     message_editor: Option<message_queue::Editor>,
@@ -254,8 +254,8 @@ impl QueueBlock {
     }
 }
 impl TasksView {
-    pub(in crate::gui) fn set_upload_store(&mut self, topics: PathBuf) {
-        self.upload_store = Some(topics);
+    pub(in crate::gui) fn set_upload_store(&mut self, uploads: crate::service::Uploads) {
+        self.upload_store = Some(uploads);
     }
 
     pub(in crate::gui) fn load_drafts(&mut self, path: PathBuf) {
@@ -3209,6 +3209,7 @@ mod tests {
         let mut book = hub_core::tasks::TaskBook::default();
         let id = book.create(root.as_path().into(), "qwen", "Чат", "Работай").unwrap();
         book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let topics = store.path().join("topics.json");
         std::fs::write(topics.with_extension("tasks.json"), book.encode().unwrap()).unwrap();
         let mut view = TasksView {
@@ -3217,7 +3218,13 @@ mod tests {
             tasks: book.tasks().to_vec(),
             focused: Some(id),
             refreshed: Some(Instant::now() + Duration::from_secs(3600)),
-            upload_store: Some(topics.clone()),
+            upload_store: Some(crate::service::Uploads::start(
+                topics.clone(),
+                std::sync::Arc::new(
+                    crate::instance::InstanceLock::acquire(&store.path().join("lock")).unwrap(),
+                ),
+                runtime.handle(),
+            )),
             ..Default::default()
         };
         view.local_project.choose(project.path());
