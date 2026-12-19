@@ -310,3 +310,13 @@ fn deleted_topic_cannot_turn_a_follow_up_into_an_authorized_local_launch() {
     change(&mut book, Change::Resume { rules_revision: 0 });
     assert!(book.next_queued(false).is_some());
 }
+
+#[test]
+fn deleted_topic_cannot_release_an_unattributed_step_to_desktop() {
+    let mut book = running();
+    let origin = Origin { chat: -10, thread: 1, user: None };
+    change(&mut book, Change::Add { text: "Next".into(), rules_revision: 0, origin: Some(origin) });
+    book.detach_deleted_topic(&origin);
+    finish(&mut book, RunState::Completed);
+    assert!(reopen(&book).next_queued(false).is_none());
+}

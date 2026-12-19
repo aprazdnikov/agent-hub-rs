@@ -109,10 +109,10 @@ impl Task {
         }
     }
 
-    pub(super) fn detach_messages(&mut self, origin: &Origin) {
+    pub(super) fn detach_messages(&mut self, origin: &Origin, deleted: bool) {
         for message in &mut self.messages {
             if message.origin.is_some_and(|o| o.chat == origin.chat && o.thread == origin.thread) {
-                message.detached_user = message.origin.is_some_and(|o| o.user.is_some());
+                message.detached_user = deleted || message.origin.is_some_and(|o| o.user.is_some());
                 message.origin = None;
                 message.origin_backend = None;
             }

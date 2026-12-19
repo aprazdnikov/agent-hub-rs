@@ -1,5 +1,7 @@
 //! One owner of the task book and persistence. Clients submit whole synchronous transactions.
 use super::TaskBook;
+use crate::domain::TopicKey;
+use std::collections::HashSet;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -29,6 +31,7 @@ impl State {
     }
 }
 pub struct TaskService {
+    pending_cleanup: Mutex<HashSet<TopicKey>>,
     inherited: BTreeSet<u64>,
     dispatcher: Mutex<()>,
     on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -59,11 +62,24 @@ impl TaskService {
             Ok(book)
         });
         Self {
+            pending_cleanup: Mutex::default(),
             inherited: BTreeSet::new(),
             dispatcher: Mutex::new(()),
             on_change: std::sync::OnceLock::new(),
             state: Mutex::new(State { book, storage, leases: BTreeSet::new() }),
         }
+    }
+    /// The owner outlives Telegram connections. Keep confirmed deletions
+    /// until both the queue and topic store have committed cleanup.
+    pub fn mark_missing(&self, key: TopicKey) {
+        self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key);
+    }
+    pub fn finish_cleanup(&self, key: TopicKey) {
+        self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    }
+    #[must_use]
+    pub fn pending_cleanup(&self) -> HashSet<TopicKey> {
+        self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
     /// Freeze pre-existing intents for this owner without rewriting imported data.
     #[must_use]

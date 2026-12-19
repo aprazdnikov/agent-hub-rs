@@ -233,16 +233,26 @@ impl TaskBook {
     /// Clears the queue origin of every task bound to a Telegram topic, leaving the queued work
     /// intact. User submissions require explicit requeue after access is lost. Returns the number of entries unbound.
     pub fn detach_topic_queue(&mut self, origin: &Origin) -> usize {
+        self.detach_bound(origin, false)
+    }
+    /// Confirmed deletion also removes the authority for Desktop-originated
+    /// topic work. Never silently turn it into an unattended local intent.
+    pub fn detach_deleted_topic(&mut self, origin: &Origin) -> usize {
+        self.detach_bound(origin, true)
+    }
+    fn detach_bound(&mut self, origin: &Origin, deleted: bool) -> usize {
         let mut detached = 0;
         for task in &mut self.tasks {
-            task.detach_messages(origin);
+            task.detach_messages(origin, deleted);
             // Preserve status, revision and sequence.
             if let Some(entry) = &mut task.queue
                 && entry
                     .origin
                     .is_some_and(|bound| bound.chat == origin.chat && bound.thread == origin.thread)
             {
-                if entry.origin.is_some_and(|o| o.user.is_some()) && entry.error.is_none() {
+                if (deleted || entry.origin.is_some_and(|o| o.user.is_some()))
+                    && entry.error.is_none()
+                {
                     entry.error = Some(DETACHED.into());
                 }
                 entry.origin = None;

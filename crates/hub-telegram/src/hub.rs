@@ -367,6 +367,7 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
     if execution.is_none() {
         let _ = tasks.recover();
     }
+    let deleted = tasks.pending_cleanup();
     let hub = Hub {
         review_chat,
         reviews,
@@ -423,7 +424,7 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
         shutdown: None,
         snapshotting: HashSet::new(),
         deleting: HashMap::new(),
-        deleted: HashSet::new(),
+        deleted,
         alive_verified: HashMap::new(),
         sync_probe_pacing,
         sync_alive_ttl,
@@ -2189,6 +2190,7 @@ impl<A: Agents> Hub<A> {
 #[cfg(test)]
 mod tests {
     mod board;
+    mod deleted_queue;
     mod subscriptions;
 
     use std::collections::{HashSet, VecDeque};

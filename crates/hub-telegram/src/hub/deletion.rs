@@ -121,6 +121,10 @@ impl<A: Agents> Hub<A> {
         // including the queue detach, idempotent and 0 when nothing is bound. Cleaning only
         // the rows would leave a bound orphan `origin` that no later sync can reach.
         if self.deleted.contains(&key) {
+            if self.check_force_cleanup(key).is_err() {
+                let _ = reply.send(Err("Дождитесь завершения активной задачи.".into()));
+                return;
+            }
             let answer = self.clean_proven_gone(key).map(|_| ()).map_err(|error| match error {
                 CleanupError::Disk(message) => message,
                 CleanupError::Queue(error) => format!(
@@ -220,6 +224,7 @@ impl<A: Agents> Hub<A> {
     pub(super) fn finish_deletion(&mut self, done: DeletionDone) {
         let Some(reply) = self.deleting.remove(&done.key) else { return };
         let result = done.result.and_then(|()| {
+            self.tasks.mark_missing(done.key);
             self.deleted.insert(done.key);
             self.clean_deleted_topic(done.key)
         });
@@ -276,11 +281,12 @@ impl<A: Agents> Hub<A> {
         self.last_progress.remove(&key);
         self.alive_verified.remove(&key);
         self.replace_topics(topics);
+        self.tasks.finish_cleanup(key);
         Ok(())
     }
 
     /// Finish a topic Telegram already proved missing: durable queue detach first, then the
-    /// disk rows. Only the queue origin changes; task status is preserved. The two writes are
+    /// disk rows. Pending intents pause and task status is preserved. The two writes are
     /// not one atomic operation, and this order makes the crash window recoverable: the
     /// surviving marked row is already unbound, so the next sync's detach returns 0 and the
     /// cleanup finishes. A failed detach aborts before touching the disk — dropping the rows
@@ -289,7 +295,7 @@ impl<A: Agents> Hub<A> {
         let origin = Origin { chat: key.chat.0, thread: key.thread.0, user: None };
         let detached = self
             .tasks
-            .access(Access::Edit, |book, _| Ok(book.detach_topic_queue(&origin)))
+            .access(Access::Edit, |book, _| Ok(book.detach_deleted_topic(&origin)))
             .map_err(CleanupError::Queue)?;
         self.clean_deleted_topic(key).map_err(CleanupError::Disk)?;
         Ok(detached)
@@ -446,12 +452,13 @@ impl<A: Agents> Hub<A> {
         let mut queue_failed = 0;
         let mut detached = 0;
         let mut skipped = 0;
-        // Retry the cleanups a previous disk failure left on disk. These keys keep the `deleted`
-        // marker, so no busy check applies: the topic is already proven gone and a manual delete
-        // never re-probes them (delete_topic short-circuits on the marker too); only an in-flight
-        // delete owns its row and answers with its own reply.
+        // A confirmed deletion can still have an operation in flight.
         for key in done.pending {
             if !self.topics.contains_key(&key) || self.deleting.contains_key(&key) {
+                continue;
+            }
+            if self.check_force_cleanup(key).is_err() {
+                skipped += 1;
                 continue;
             }
             match self.clean_proven_gone(key) {
@@ -470,14 +477,14 @@ impl<A: Agents> Hub<A> {
             }
         }
         for key in done.stale {
-            // A probe answer is only a decision when the topic is still unbound and free; an active
-            // operation may have started while the walk was running. A queued-only topic stays
-            // eligible here: its queue is detached below instead of blocking the proven removal.
             if !self.topics.contains_key(&key) {
                 // Already cleaned by another path; local state matches Telegram, nothing to report.
                 continue;
             }
-            if self.topic_unavailable(key) || self.check_force_cleanup(key).is_err() {
+            // Admission closes immediately. Only physical removal waits for idle.
+            self.tasks.mark_missing(key);
+            self.deleted.insert(key);
+            if self.check_force_cleanup(key).is_err() {
                 // The row still sits on disk for a topic Telegram proved gone. It must reach the
                 // busy count, or the report would claim "Все темы актуальны" over a real deferral.
                 skipped += 1;
@@ -488,10 +495,6 @@ impl<A: Agents> Hub<A> {
                 );
                 continue;
             }
-            // Mark deleted before cleanup, as finish_deletion does: the inbound gate drops
-            // delayed TopicCreated/text for a topic the walk proved missing, and a cleanup
-            // that failed on disk stays retryable — by the Delete button or by the next sync.
-            self.deleted.insert(key);
             match self.clean_proven_gone(key) {
                 Ok(count) => {
                     removed += 1;
