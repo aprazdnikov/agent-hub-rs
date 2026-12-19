@@ -299,6 +299,7 @@ struct Bot {
 }
 
 pub struct Supervisor<C: Connector> {
+    isolated: bool,
     connector: C,
     notifications: Notifications,
     store: Option<Box<dyn SettingsStore>>,
@@ -475,6 +476,7 @@ impl<C: Connector> Supervisor<C> {
             .ok_or_else(|| "Локальный сервис задач недоступен".to_owned())
             .and_then(|service| make_execution(&connector, service));
         Self {
+            isolated: false,
             connector,
             local,
             store: Some(store),
@@ -508,9 +510,14 @@ impl<C: Connector> Supervisor<C> {
         self
     }
 
+    pub(crate) fn without_integrations(mut self) -> Self {
+        self.isolated = true;
+        self
+    }
+
     pub async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         self.publish();
-        if self.settings.is_some() {
+        if !self.isolated && self.settings.is_some() {
             self.start();
         }
         loop {
@@ -580,7 +587,9 @@ impl<C: Connector> Supervisor<C> {
     async fn apply_event(&mut self, event: Event<C::Error>) -> bool {
         match event {
             Event::LocalTick => {
-                self.pump_queue();
+                if !self.isolated {
+                    self.pump_queue();
+                }
                 if Instant::now() >= self.task_index_next {
                     self.refresh_task_index();
                 }
@@ -616,7 +625,7 @@ impl<C: Connector> Supervisor<C> {
                         tasks
                             .inspect(|book| {
                                 book.tasks().iter().all(|task| !task.active())
-                                    && book.next_queued(false).is_none()
+                                    && (self.isolated || book.next_queued(false).is_none())
                             })
                             .unwrap_or(false)
                     });
@@ -647,6 +656,7 @@ impl<C: Connector> Supervisor<C> {
                 self.stop().await;
                 return false;
             }
+            Event::Command(Some(_)) if self.isolated => {}
             Event::Command(Some(command)) => {
                 if matches!(command, Command::Start | Command::Stop) {
                     self.retry = None;

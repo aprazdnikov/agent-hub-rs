@@ -226,6 +226,9 @@ pub struct Handle {
     commands: mpsc::Sender<Command>,
 }
 impl Handle {
+    pub(crate) fn disconnected() -> Self {
+        Self { view: watch::channel(Arc::new(View::default())).1, commands: mpsc::channel(1).0 }
+    }
     #[must_use]
     pub fn snapshot(&self) -> Arc<View> {
         self.view.borrow().clone()

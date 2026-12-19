@@ -228,6 +228,70 @@ mod service {
         assert_eq!(fs::read_to_string(home.join("keep")).unwrap(), "keep");
     }
     #[test]
+    fn populated_isolated_profile_never_contacts_keyring_or_providers() {
+        let temp = profile();
+        let home = temp.path();
+        let _stop = Stop(home);
+        let bus = UnixListener::bind(home.join("bus")).unwrap();
+        bus.set_nonblocking(true).unwrap();
+        let config = home.join("config/agent-hub");
+        fs::create_dir_all(&config).unwrap();
+        let cli = home.join("qwen");
+        fs::write(&cli, "#!/bin/sh\ntouch \"$HOME/provider-started\"\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = format!(
+            r#"[telegram]
+chat=-100
+users=[1]
+[workspace]
+root="{}"
+[qwen]
+cli="{}"
+"#,
+            home.display(),
+            cli.display()
+        );
+        let _: hub_core::settings::SettingsFile = toml::from_str(&settings).unwrap();
+        fs::write(config.join("settings.toml"), settings).unwrap();
+        let data = home.join("data/agent-hub");
+        fs::create_dir_all(&data).unwrap();
+        let mut book = hub_core::tasks::TaskBook::default();
+        let id = book.create(home.into(), "qwen", "Test", "fixture").unwrap();
+        book.enqueue(id, 1, None, false, None).unwrap();
+        let tasks = book.encode().unwrap();
+        fs::write(data.join("topics.tasks.json"), &tasks).unwrap();
+        fs::write(data.join("automation-v1.json"), "disabled-fixture").unwrap();
+        let mut service = command(home, "--service")
+            .env("PATH", "/usr/bin:/bin")
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("bus").display()))
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if socket(home).exists() || bus.accept().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let ready = socket(home).exists();
+        if !ready {
+            let _ = service.kill();
+            let _ = service.wait();
+        }
+        assert!(ready, "startup blocked by keyring or external service");
+        assert_eq!(pid(command(home, "--start-service").output().unwrap()), service.id());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(command(home, "--stop-idle-service").output().unwrap().status.success());
+        assert!(service.wait().unwrap().success());
+        assert!(matches!(bus.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        assert!(!home.join("provider-started").exists());
+        assert_eq!(fs::read(data.join("topics.tasks.json")).unwrap(), tasks);
+        assert_eq!(
+            fs::read_to_string(data.join("automation-v1.json")).unwrap(),
+            "disabled-fixture"
+        );
+    }
+
+    #[test]
     fn recovery_error_is_not_readiness() {
         let temp = profile();
         let home = temp.path();

@@ -47,8 +47,16 @@ impl Profile {
         memory_program: PathBuf,
     ) -> Result<Self, crate::instance::InstanceError> {
         let lock = Arc::new(InstanceLock::acquire(&dirs.lock())?);
-        let store = FileSettings::new(dirs.settings(), home.clone(), Box::new(Keyring));
-        let loaded = store.load();
+        let secrets: Box<dyn crate::secrets::Secrets> = match mode {
+            Mode::Desktop => Box::new(Keyring),
+            Mode::Isolated => Box::<crate::secrets::MemorySecrets>::default(),
+        };
+        let store = FileSettings::new(dirs.settings(), home.clone(), secrets);
+        // A test fixture may contain production-looking providers or a bot configuration.
+        let loaded = match mode {
+            Mode::Desktop => store.load(),
+            Mode::Isolated => Ok(Loaded::Missing),
+        };
         if let Err(error) = &loaded {
             tracing::error!(%error,"settings not loaded");
         }
@@ -96,14 +104,20 @@ impl Profile {
             snapshot,
             watched,
         } = self;
-        let (automation, engine) = crate::automation::prepare(
-            dirs.automation(),
-            home.clone(),
-            watched.clone(),
-            // Only background integrations share this limit. User tasks run independently.
-            Arc::new(tokio::sync::Semaphore::new(crate::automation::MAX_CONCURRENT_REVIEWS)),
-            Arc::clone(&repaint),
-        );
+        let automation = if mode == Mode::Desktop {
+            let (automation, engine) = crate::automation::prepare(
+                dirs.automation(),
+                home.clone(),
+                watched.clone(),
+                // Only background integrations share this limit. User tasks run independently.
+                Arc::new(tokio::sync::Semaphore::new(crate::automation::MAX_CONCURRENT_REVIEWS)),
+                Arc::clone(&repaint),
+            );
+            core.spawn(engine);
+            automation
+        } else {
+            automation::Handle::disconnected()
+        };
         let connector = TelegramConnector::with_notifications(
             home.clone(),
             dirs.topics(),
@@ -133,8 +147,10 @@ impl Profile {
             snapshot,
             repaint,
         });
-        core.spawn(engine);
-        let supervisor = core.spawn(supervisor.with_notifications(notifications).run(inbox));
+        let supervisor = supervisor.with_notifications(notifications);
+        let supervisor =
+            if mode == Mode::Isolated { supervisor.without_integrations() } else { supervisor };
+        let supervisor = core.spawn(supervisor.run(inbox));
 
         let uploads = Uploads::start(dirs.topics(), lock, core);
         Ok(Owner { automation, uploads, supervisor })

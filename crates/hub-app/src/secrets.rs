@@ -60,18 +60,22 @@ impl Secrets for Keyring {
     }
 }
 
-#[cfg(test)]
 #[derive(Default)]
 pub struct MemorySecrets(std::sync::Mutex<std::collections::HashMap<Secret, String>>);
 
-#[cfg(test)]
 impl Secrets for MemorySecrets {
     fn read(&self, secret: Secret) -> Result<Option<String>, SecretError> {
-        Ok(self.0.lock().unwrap().get(&secret).cloned())
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| SecretError("Недоступно временное хранилище".into()))?
+            .get(&secret)
+            .cloned())
     }
 
     fn write(&self, secret: Secret, value: Option<&str>) -> Result<(), SecretError> {
-        let mut stored = self.0.lock().unwrap();
+        let mut stored =
+            self.0.lock().map_err(|_| SecretError("Недоступно временное хранилище".into()))?;
         match value {
             Some(value) => stored.insert(secret, value.to_owned()),
             None => stored.remove(&secret),

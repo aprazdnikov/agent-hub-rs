@@ -151,6 +151,9 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let dirs = AppDirs::locate().context("не найден домашний каталог пользователя")?;
     let lock = InstanceLock::acquire(&dirs.lock())
         .map_err(|_| anyhow!("agent-hub уже запущен: закройте окно или другой терминал. В тестовом профиле остановите свободный сервис через --stop-idle-service"))?;
+    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+        return Err(anyhow!("В тестовом профиле запуск внешних исполнителей отключён"));
+    }
     let _guard = logging::init(&dirs.logs(), LogBuffer::default())?;
     let home = home_or_root();
     let store = FileSettings::new(dirs.settings(), home.clone(), Box::new(Keyring));
