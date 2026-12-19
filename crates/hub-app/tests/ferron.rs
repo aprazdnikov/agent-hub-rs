@@ -375,6 +375,97 @@ cli="{}"
     }
 
     #[test]
+    fn deleted_topic_survives_owner_crash() {
+        use hub_core::tasks::{TaskBook, queue::Origin};
+        use std::{os::unix::process::ExitStatusExt, time::Duration};
+        if std::env::var_os("HUB_TEST_PENDING_DELETION").is_some() {
+            hold_confirmed_deletion();
+            unreachable!();
+        }
+        let temp = profile();
+        let home = temp.path();
+        let data = home.join("data/agent-hub");
+        fs::create_dir_all(&data).unwrap();
+        let mut book = TaskBook::default();
+        for thread in [7, 8] {
+            let id = book.create(home.join("repo"), "qwen", "Inspect", "Offline").unwrap();
+            book.enqueue(id, 1, None, false, Some(Origin { chat: -100, thread, user: Some(42) }))
+                .unwrap();
+        }
+        let path = data.join("topics.tasks.json");
+        let bytes = book.encode().unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("HUB_TEST_PENDING_DELETION", "1")
+            .args(["--exact", "service::deleted_topic_survives_owner_crash", "--nocapture"])
+            .spawn()
+            .unwrap();
+        for _ in 0..400 {
+            if home.join("confirmed").exists() || child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        assert!(home.join("confirmed").exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let _stop = Stop(home);
+        pid(command(home, "--start-service").output().unwrap());
+        let recovered = fs::read(&path).unwrap();
+        let book = TaskBook::decode(&recovered).unwrap();
+        let gone = book.get(1).unwrap();
+        let entry = gone.queue.as_ref().unwrap();
+        assert!(entry.origin.is_none() && entry.error.is_some() && gone.runs.is_empty());
+        assert_eq!(book.next_queued(true).unwrap().0.id, 2);
+        assert!(command(home, "--stop-idle-service").status().unwrap().success());
+        pid(command(home, "--start-service").output().unwrap());
+        assert_eq!(fs::read(path).unwrap(), recovered);
+    }
+
+    fn hold_confirmed_deletion() {
+        use hub_app::{
+            dirs::AppDirs,
+            notifications::Notifications,
+            service::{Mode, Profile},
+        };
+        use hub_core::domain::{ChatId, ThreadId, TopicKey};
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let profile = Profile::open(
+            Mode::Isolated,
+            AppDirs::locate().unwrap(),
+            home.clone(),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let owner = profile
+            .start(runtime.handle(), Notifications::default(), std::sync::Arc::new(|| {}))
+            .unwrap();
+        let _lease = owner.tasks.reserve().unwrap();
+        owner.tasks.mark_missing(TopicKey { chat: ChatId(-100), thread: ThreadId(7) }).unwrap();
+        fs::write(home.join("confirmed"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+
+    #[test]
+    fn corrupt_deletion_journal_prevents_readiness() {
+        let temp = profile();
+        let home = temp.path();
+        let data = home.join("data/agent-hub");
+        fs::create_dir_all(&data).unwrap();
+        let path = data.join("topics.missing.json");
+        fs::write(&path, b"[").unwrap();
+        let _stop = Stop(home);
+        assert!(!command(home, "--start-service").output().unwrap().status.success());
+        assert_eq!(fs::read(path).unwrap(), b"[");
+        assert!(!socket(home).exists());
+    }
+    #[test]
     fn recovery_error_is_not_readiness() {
         let temp = profile();
         let home = temp.path();

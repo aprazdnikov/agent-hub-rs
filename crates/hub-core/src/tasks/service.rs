@@ -9,6 +9,13 @@ use std::{
 };
 
 pub trait TaskStorage: Send + 'static {
+    /// Persistent stores journal confirmed Telegram deletions before the sweep continues.
+    fn load_missing(&mut self) -> Result<HashSet<TopicKey>, String> {
+        Ok(HashSet::new())
+    }
+    fn save_missing(&mut self, _keys: &HashSet<TopicKey>) -> Result<(), String> {
+        Ok(())
+    }
     fn load_tasks(&mut self) -> Result<TaskBook, String>;
     fn save_tasks(&mut self, book: &TaskBook) -> Result<(), String>;
 }
@@ -55,14 +62,25 @@ impl TaskService {
     }
     #[must_use]
     pub fn new(mut storage: Box<dyn TaskStorage>) -> Self {
-        let book = storage.load_tasks().and_then(|mut book| {
-            if book.recover() {
+        let mut pending = HashSet::new();
+        let book = storage.load_missing().and_then(|keys| {
+            pending = keys;
+            let mut book = storage.load_tasks()?;
+            let previous = (!pending.is_empty()).then(|| book.clone());
+            for key in &pending {
+                book.detach_deleted_topic(&super::queue::Origin {
+                    chat: key.chat.0,
+                    thread: key.thread.0,
+                    user: None,
+                });
+            }
+            if book.recover() || previous.is_some_and(|old| old != book) {
                 storage.save_tasks(&book)?;
             }
             Ok(book)
         });
         Self {
-            pending_cleanup: Mutex::default(),
+            pending_cleanup: Mutex::new(pending),
             inherited: BTreeSet::new(),
             dispatcher: Mutex::new(()),
             on_change: std::sync::OnceLock::new(),
@@ -71,11 +89,37 @@ impl TaskService {
     }
     /// The owner outlives Telegram connections. Keep confirmed deletions
     /// until both the queue and topic store have committed cleanup.
-    pub fn mark_missing(&self, key: TopicKey) {
-        self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key);
+    pub fn mark_missing(&self, key: TopicKey) -> Result<(), String> {
+        // Same lock order as admit_topic -> dispatch. A failed write must never reopen admission.
+        let mut pending = self.pending_cleanup.lock().map_err(|_| "Проверка темы недоступна")?;
+        pending.insert(key);
+        if let Err(error) = self.persist_missing(&pending) {
+            // If only the journal is unwritable, make the queued intent safe on disk too.
+            self.access(Access::Internal, |book, _| {
+                book.detach_deleted_topic(&super::queue::Origin {
+                    chat: key.chat.0,
+                    thread: key.thread.0,
+                    user: None,
+                });
+                Ok(())
+            })?;
+            return Err(error);
+        }
+        Ok(())
     }
-    pub fn finish_cleanup(&self, key: TopicKey) {
-        self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    pub fn finish_cleanup(&self, key: TopicKey) -> Result<(), String> {
+        let mut pending = self.pending_cleanup.lock().map_err(|_| "Проверка темы недоступна")?;
+        let mut next = pending.clone();
+        if next.remove(&key) {
+            self.persist_missing(&next)?;
+            *pending = next;
+        }
+        Ok(())
+    }
+    fn persist_missing(&self, pending: &HashSet<TopicKey>) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "Сервис задач недоступен")?;
+        state.book.as_ref().map_err(Clone::clone)?;
+        state.storage.save_missing(pending)
     }
     #[must_use]
     pub fn pending_cleanup(&self) -> HashSet<TopicKey> {

@@ -144,6 +144,7 @@ impl<A: Agents> Hub<A> {
         self.deleting.insert(key, reply);
         let sender = self.sender.clone();
         let mailbox = self.mailbox.clone();
+        let tasks = self.tasks.clone();
         let pending = self.results.store.pending(key.chat);
         let settings = self.settings.clone();
         let identity = self.telegram_identity.clone();
@@ -156,7 +157,8 @@ impl<A: Agents> Hub<A> {
                 if mailbox.is_closed() || settings.borrow().telegram != identity {
                     return Err("Настройки Telegram изменились. Обновите список тем.".into());
                 }
-                sender.messenger().delete_topic(key).await.map_err(|error| error.to_string())
+                sender.messenger().delete_topic(key).await.map_err(|error| error.to_string())?;
+                tasks.mark_missing(key)
             }.await;
             let _ = mailbox.send(HubMessage::DeletionDone(DeletionDone { key, result })).await;
         });
@@ -227,7 +229,6 @@ impl<A: Agents> Hub<A> {
     pub(super) fn finish_deletion(&mut self, done: DeletionDone) {
         let Some(reply) = self.deleting.remove(&done.key) else { return };
         let result = done.result.and_then(|()| {
-            self.tasks.mark_missing(done.key);
             self.deleted.insert(done.key);
             self.clean_deleted_topic(done.key)
         });
@@ -285,7 +286,7 @@ impl<A: Agents> Hub<A> {
         self.alive_verified.remove(&key);
         self.replace_topics(topics);
         self.deleted.insert(key);
-        self.tasks.finish_cleanup(key);
+        self.tasks.finish_cleanup(key).map_err(failed)?;
         Ok(())
     }
 
@@ -343,16 +344,14 @@ impl<A: Agents> Hub<A> {
                 candidates.push(key);
             }
         }
-        let pending = self
-            .topics
-            .keys()
-            .copied()
-            .filter(|key| {
-                self.topic_missing(*key)
-                    && key.thread.0 > 1
-                    && key.chat == self.telegram_identity.chat
-            })
+        // A crash can also leave only the journal entry after the topic row was removed.
+        let mut pending: Vec<_> = self
+            .tasks
+            .pending_cleanup()
+            .into_iter()
+            .filter(|key| key.thread.0 > 1 && key.chat == self.telegram_identity.chat)
             .collect();
+        pending.sort_unstable();
         (candidates, pending, cached_alive, busy)
     }
 
@@ -398,7 +397,12 @@ impl<A: Agents> Hub<A> {
                 match sender.messenger().probe_topic(key).await {
                     Ok(false) => {
                         // The remaining walk may stall or lose its mailbox.
-                        tasks.mark_missing(key);
+                        if let Err(error) = tasks.mark_missing(key) {
+                            let _ = reply.send(Err(format!(
+                                "Не удалось сохранить запрет запуска из удалённой темы: {error}"
+                            )));
+                            return;
+                        }
                         stale.push(key);
                     }
                     Ok(true) => {
@@ -463,7 +467,7 @@ impl<A: Agents> Hub<A> {
         let mut skipped = 0;
         // A confirmed deletion can still have an operation in flight.
         for key in done.pending {
-            if !self.topics.contains_key(&key) || self.deleting.contains_key(&key) {
+            if !self.tasks.topic_missing(key) || self.deleting.contains_key(&key) {
                 continue;
             }
             if self.check_force_cleanup(key).is_err() {

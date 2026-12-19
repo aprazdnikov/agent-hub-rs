@@ -2,11 +2,13 @@
 
 use crate::chat_files::{Upload, ownership::Ownership};
 use crate::notifications::Notifications;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use hub_core::domain::{ChatId, ThreadId, TopicKey};
 use hub_core::projects::RecentProjects;
 use hub_core::tasks::service::TaskStorage;
 use hub_core::topics::{
@@ -124,6 +126,41 @@ fn upload_error(e: &io::Error) -> String {
 thread_local! {pub(crate) static COLD_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
 
 impl TaskStorage for FileTopics {
+    fn load_missing(&mut self) -> Result<HashSet<TopicKey>, String> {
+        let path = self.path.with_extension("missing.json");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+            Ok(m) if m.is_file() && m.len() <= 1024 * 1024 => {}
+            _ => return Err("Проверьте журнал удалённых тем".into()),
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, i32)> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Журнал удалённых тем: {e}"))?;
+        rows.into_iter()
+            .map(|(chat, thread)| {
+                if thread <= 1 {
+                    return Err("Недопустимый номер удалённой темы".into());
+                }
+                Ok(TopicKey { chat: ChatId(chat), thread: ThreadId(thread) })
+            })
+            .collect()
+    }
+    fn save_missing(&mut self, keys: &HashSet<TopicKey>) -> Result<(), String> {
+        let mut rows: Vec<_> = keys.iter().map(|key| (key.chat.0, key.thread.0)).collect();
+        rows.sort_unstable();
+        let bytes = serde_json::to_vec(&rows).map_err(|e| e.to_string())?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("Журнал удалённых тем заполнен".into());
+        }
+        let path = self.path.with_extension("missing.json");
+        write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        fs::File::open(path.parent().ok_or("Нет каталога тем")?)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn load_tasks(&mut self) -> Result<hub_core::tasks::TaskBook, String> {
         #[cfg(test)]
         COLD_LOADS.set(COLD_LOADS.get() + 1);
@@ -238,6 +275,28 @@ mod tests {
     fn ts() -> jiff::Timestamp {
         jiff::Timestamp::from_second(1_700_000_000).unwrap()
     }
+    #[test]
+    fn failed_journal_write_keeps_admission_closed_and_detaches_the_queue() {
+        use hub_core::tasks::{TaskBook, queue::Origin, service::TaskService};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("topics.json");
+        let mut book = TaskBook::default();
+        let id = book.create(root.path().to_owned(), "qwen", "Inspect", "Offline").unwrap();
+        book.enqueue(id, 1, None, false, Some(Origin { chat: -100, thread: 7, user: Some(1) }))
+            .unwrap();
+        fs::write(path.with_extension("tasks.json"), book.encode().unwrap()).unwrap();
+        let owner = TaskService::new(Box::new(FileTopics::new(path.clone())));
+        fs::create_dir(path.with_extension("missing.json")).unwrap();
+        let key = TopicKey { chat: ChatId(-100), thread: ThreadId(7) };
+        assert!(owner.mark_missing(key).is_err());
+        assert!(owner.topic_missing(key));
+        assert!(owner.finish_cleanup(key).is_err());
+        assert!(owner.topic_missing(key));
+        let disk = FileTopics::new(path).read_tasks().unwrap();
+        let queue = disk.get(id).unwrap().queue.as_ref().unwrap();
+        assert!(queue.origin.is_none() && queue.error.is_some());
+    }
+
     #[test]
     fn missing_file_means_no_topics() {
         let dir = tempfile::tempdir().unwrap();

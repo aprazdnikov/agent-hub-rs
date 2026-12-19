@@ -2369,6 +2369,7 @@ mod tests {
 
     #[derive(Default, Clone)]
     struct MemoryStore {
+        missing: Arc<StdMutex<std::collections::HashSet<TopicKey>>>,
         tasks: Arc<StdMutex<hub_core::tasks::TaskBook>>,
         saved: Arc<StdMutex<Vec<Topics>>>,
         titles: Arc<StdMutex<Titles>>,
@@ -2389,6 +2390,16 @@ mod tests {
     }
 
     impl hub_core::tasks::service::TaskStorage for MemoryStore {
+        fn load_missing(&mut self) -> Result<std::collections::HashSet<TopicKey>, String> {
+            Ok(self.missing.lock().unwrap().clone())
+        }
+        fn save_missing(
+            &mut self,
+            keys: &std::collections::HashSet<TopicKey>,
+        ) -> Result<(), String> {
+            self.missing.lock().unwrap().clone_from(keys);
+            Ok(())
+        }
         fn load_tasks(&mut self) -> Result<hub_core::tasks::TaskBook, String> {
             Ok(self.tasks.lock().unwrap().clone())
         }
@@ -2588,6 +2599,10 @@ mod tests {
                     self.store.clone(),
                 )));
             }
+            self.attach_bot();
+        }
+
+        fn attach_bot(&mut self) {
             self.handle = spawn(HubSetup {
                 reviews: self.reviews.clone(),
                 mini_app: self.mini_app.subscribe(),
