@@ -35,7 +35,11 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("agent-hub: {error:#}");
-                ExitCode::FAILURE
+                if matches!(error.downcast_ref::<InstanceError>(), Some(InstanceError::Running)) {
+                    ExitCode::from(75)
+                } else {
+                    ExitCode::FAILURE
+                }
             }
         };
     }
@@ -120,8 +124,12 @@ fn run() -> anyhow::Result<()> {
     let program = std::env::current_exe()?;
     let dirs = AppDirs::locate().context("не найден домашний каталог пользователя")?;
     let home = home_or_root();
-    let profile = match hub_app::service::Profile::open(dirs.clone(), home.clone(), program.clone())
-    {
+    let profile = match hub_app::service::Profile::open(
+        hub_app::service::Mode::Desktop,
+        dirs.clone(),
+        home.clone(),
+        program.clone(),
+    ) {
         Ok(profile) => profile,
         Err(InstanceError::Running) => {
             if launch == Launch::Manual {
@@ -161,7 +169,7 @@ fn run() -> anyhow::Result<()> {
             core.spawn(watch_desktop(dirs.window_lock(), creation.egui_ctx.clone()));
             let (notifications, notification_clicks) =
                 hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
-            let owner = profile.start(&core, notifications, Arc::clone(&repaint));
+            let owner = profile.start(&core, notifications, Arc::clone(&repaint))?;
             spawn_updater(&core, checks, update_state, update_inbox, Arc::clone(&repaint));
             let tray = Tray::create(repaint)
                 .inspect_err(|error| tracing::warn!(%error, "no tray: closing the window quits"))

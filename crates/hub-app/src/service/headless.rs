@@ -134,7 +134,7 @@ async fn start(dirs: &AppDirs, home: &Path) -> Result<()> {
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     // A competing launcher can win the owner lock. Report the answering PID in either case.
     timeout(WAIT, async {
@@ -144,11 +144,15 @@ async fn start(dirs: &AppDirs, home: &Path) -> Result<()> {
                 println!("{pid}");
                 return Ok(());
             }
-            if child.try_wait()?.is_some() && !path.exists() {
-                // A losing child can exit before the winner binds its socket.
-                if InstanceLock::acquire(&dirs.lock()).is_ok() {
-                    bail!("Сервис не запущен");
+            if let Some(status) = child.try_wait()?
+                && status.code() != Some(75)
+            {
+                use std::io::Read;
+                let mut reason = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    stderr.take(8192).read_to_string(&mut reason)?;
                 }
+                bail!("Сервис не запущен. {}", reason.trim());
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -202,7 +206,7 @@ impl Endpoint {
 }
 
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
-    let profile = Profile::open(dirs.clone(), home, env::current_exe()?)?;
+    let profile = Profile::open(super::Mode::Isolated, dirs.clone(), home, env::current_exe()?)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
     let _logs = logging::init(&dirs.logs(), logging::LogBuffer::default())?;
@@ -211,7 +215,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         &tokio::runtime::Handle::current(),
         Notifications::default(),
         Arc::new(|| {}),
-    );
+    )?;
     loop {
         let (mut client, _) = tokio::select! {
             accepted=endpoint.listener.accept()=>accepted?,

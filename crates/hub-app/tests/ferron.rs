@@ -228,6 +228,31 @@ mod service {
         assert_eq!(fs::read_to_string(home.join("keep")).unwrap(), "keep");
     }
     #[test]
+    fn recovery_error_is_not_readiness() {
+        let temp = profile();
+        let home = temp.path();
+        let _stop = Stop(home);
+        let path = home.join("data/agent-hub/topics.tasks.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{broken").unwrap();
+        for mode in ["--service", "--start-service"] {
+            let out = command(home, mode).output().unwrap();
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("восстановить задачи"));
+            assert!(!socket(home).exists());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
+            assert!(
+                hub_app::instance::InstanceLock::acquire(
+                    &home.join("data/agent-hub/agent-hub.lock")
+                )
+                .is_ok()
+            );
+        }
+        fs::write(path, hub_core::tasks::TaskBook::default().encode().unwrap()).unwrap();
+        assert!(pid(command(home, "--start-service").output().unwrap()) > 0);
+        assert!(command(home, "--stop-idle-service").output().unwrap().status.success());
+    }
+    #[test]
     fn refuses_legacy_owner_and_nonisolated_profile() {
         let temp = profile();
         let home = temp.path();

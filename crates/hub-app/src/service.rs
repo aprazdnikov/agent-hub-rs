@@ -8,12 +8,19 @@ use crate::{
     logging::Repaint,
     notifications::Notifications,
     secrets::Keyring,
-    supervisor::{Command, Snapshot, Supervisor, SupervisorSetup},
+    supervisor::{Command, Connector, Snapshot, Supervisor, SupervisorSetup},
 };
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, watch};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Desktop,
+    Isolated,
+}
+
 pub struct Profile {
+    mode: Mode,
     dirs: AppDirs,
     home: PathBuf,
     memory_program: PathBuf,
@@ -34,6 +41,7 @@ pub struct Owner {
 
 impl Profile {
     pub fn open(
+        mode: Mode,
         dirs: AppDirs,
         home: PathBuf,
         memory_program: PathBuf,
@@ -47,6 +55,7 @@ impl Profile {
         let (commands, inbox) = mpsc::channel(32);
         let (snapshot, watched) = watch::channel(Snapshot::default());
         Ok(Self {
+            mode,
             dirs,
             home,
             memory_program,
@@ -73,8 +82,9 @@ impl Profile {
         core: &tokio::runtime::Handle,
         notifications: Notifications,
         repaint: Repaint,
-    ) -> Owner {
+    ) -> std::io::Result<Owner> {
         let Self {
+            mode,
             dirs,
             home,
             memory_program,
@@ -105,6 +115,15 @@ impl Profile {
             commands: commands.clone(),
             snapshot: watched.clone(),
         }));
+        if mode == Mode::Isolated {
+            connector
+                .task_service()
+                .ok_or_else(|| std::io::Error::other("Нет владельца задач"))?
+                .inspect(|_| ())
+                .map_err(|e| {
+                    std::io::Error::other(format!("Не удалось восстановить задачи: {e}"))
+                })?;
+        }
         let supervisor = Supervisor::new(SupervisorSetup {
             connector,
             store: Box::new(store),
@@ -118,7 +137,7 @@ impl Profile {
         let supervisor = core.spawn(supervisor.with_notifications(notifications).run(inbox));
 
         let uploads = Uploads::start(dirs.topics(), lock, core);
-        Owner { automation, uploads, supervisor }
+        Ok(Owner { automation, uploads, supervisor })
     }
 }
 
@@ -215,12 +234,20 @@ mod tests {
             .remember_uploads(&project, id, batch.files())
             .unwrap();
         batch.accept();
-        let open = || Profile::open(dirs.clone(), home.clone(), std::env::current_exe().unwrap());
+        let open = || {
+            Profile::open(
+                Mode::Isolated,
+                dirs.clone(),
+                home.clone(),
+                std::env::current_exe().unwrap(),
+            )
+        };
         COLD_LOADS.set(0);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let profile = open().unwrap();
         let tx = profile.commands.clone();
-        let owner = profile.start(runtime.handle(), Notifications::default(), Arc::new(|| {}));
+        let owner =
+            profile.start(runtime.handle(), Notifications::default(), Arc::new(|| {})).unwrap();
         assert!(matches!(open(), Err(crate::instance::InstanceError::Running)));
         assert_eq!(COLD_LOADS.get(), 1);
         let recovered = TaskBook::decode(&fs::read(path).unwrap()).unwrap();
