@@ -225,3 +225,36 @@ async fn discovery_and_commands_refuse_redirected_profile() {
     fs::rename(&b, &a).unwrap();
     assert!(selected.validate().is_err());
 }
+
+#[tokio::test]
+async fn transient_loss_restores_only_text_for_same_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, _listener) = address(temp.path());
+    let owner = Owner { pid: 1, generation: uuid::Uuid::new_v4() };
+    let (tx, observed) = watch::channel(Some(owner));
+    let mut desktop = Desktop {
+        path,
+        core: tokio::runtime::Handle::current(),
+        observed,
+        current: None,
+        draft: None,
+    };
+    desktop.refresh();
+    let draft = &mut desktop.draft.as_mut().unwrap().1;
+    draft.title = "MyDraft".into();
+    draft.prompt = "OfflineDraft".into();
+    let old = desktop.current.as_ref().unwrap().1.actions.clone();
+    tx.send(None).unwrap();
+    desktop.refresh();
+    assert!(desktop.current.is_none());
+    tx.send(Some(owner)).unwrap();
+    desktop.refresh();
+    assert!(!old.same_channel(&desktop.current.as_ref().unwrap().1.actions));
+    let draft = &desktop.draft.as_ref().unwrap().1;
+    assert_eq!(draft.title, "MyDraft");
+    assert_eq!(draft.prompt, "OfflineDraft");
+    tx.send(Some(Owner { generation: uuid::Uuid::new_v4(), ..owner })).unwrap();
+    desktop.refresh();
+    let draft = &desktop.draft.as_ref().unwrap().1;
+    assert!(draft.title.is_empty() && draft.prompt.is_empty());
+}

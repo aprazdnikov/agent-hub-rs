@@ -9,8 +9,6 @@ use uuid::Uuid;
 pub(super) struct Panel {
     view: watch::Receiver<Option<Dashboard>>,
     actions: mpsc::Sender<Input>,
-    title: String,
-    prompt: String,
     confirm: Option<Vec<Uuid>>,
     notice: Option<String>,
 }
@@ -27,10 +25,11 @@ impl Panel {
             let mut input = Input::Poll;
             let mut error = None;
             loop {
-                let mut result = timeout(Duration::from_secs(20), exchange(&path, owner, &input))
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+                let mut result = tokio::select!{
+                    biased;
+                    ()=tx.closed()=>break,
+                    result=timeout(Duration::from_secs(20),exchange(&path,owner,&input))=>result.ok().and_then(Result::ok),
+                };
                 if let Some(view) = &mut result {
                     if matches!(input, Input::Poll) {
                         view.error.clone_from(&error);
@@ -48,14 +47,7 @@ impl Panel {
                 };
             }
         });
-        Self {
-            view,
-            actions,
-            title: String::new(),
-            prompt: String::new(),
-            confirm: None,
-            notice: None,
-        }
+        Self { view, actions, confirm: None, notice: None }
     }
     fn submit(&mut self, input: Input) {
         self.notice = self
@@ -84,7 +76,7 @@ impl Panel {
             }
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, draft: &mut super::Draft) {
         let rx = self.view.clone();
         let data = rx.borrow();
         let Some(view) = data.as_ref() else {
@@ -128,19 +120,19 @@ impl Panel {
         self.confirm_shutdown(ui, view);
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.title)
+                egui::TextEdit::singleline(&mut draft.title)
                     .hint_text("Название")
                     .desired_width(160.),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut self.prompt)
+                egui::TextEdit::singleline(&mut draft.prompt)
                     .hint_text("Задание")
                     .desired_width(220.),
             );
             if ui.button("Создать").clicked() {
                 self.submit(Input::Create {
-                    title: self.title.clone(),
-                    prompt: self.prompt.clone(),
+                    title: draft.title.clone(),
+                    prompt: draft.prompt.clone(),
                 });
             }
         });

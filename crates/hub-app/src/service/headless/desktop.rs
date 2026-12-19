@@ -103,12 +103,15 @@ impl AccessPanel {
         core.spawn(async move {
             let mut action = Action::Poll;
             loop {
-                let result: Result<Result<Vec<Row>>, _> = timeout(Duration::from_secs(1), async {
+                let result: Result<Result<Vec<Row>>, _> = tokio::select! {
+                    biased;
+                    ()=tx.closed()=>break,
+                    result=timeout(Duration::from_secs(1), async {
                     let mut stream = channel(&path, owner, ADMIN).await?;
                     send(&mut stream, &action).await?;
                     receive(&mut stream, 1 << 20).await
-                })
-                .await;
+                })=>result,
+                };
                 if tx.send(result.ok().and_then(Result::ok)).is_err() {
                     break;
                 }
@@ -120,9 +123,9 @@ impl AccessPanel {
         });
         Self { tasks, rows, actions }
     }
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui, draft: &mut Draft) {
         if let Some(tasks) = &mut self.tasks {
-            tasks.show(ui);
+            tasks.show(ui, draft);
         }
         self.permissions(ui);
     }
@@ -169,12 +172,18 @@ impl AccessPanel {
     }
 }
 
-/// Replace both mailboxes and all drafts, decisions and confirmations as a unit.
+#[derive(Default)]
+struct Draft {
+    title: String,
+    prompt: String,
+}
+/// Only editable text may survive a disconnect to the same pinned owner.
 pub struct Desktop {
     core: tokio::runtime::Handle,
     path: Address,
     observed: watch::Receiver<Option<Owner>>,
     current: Option<(Owner, AccessPanel)>,
+    draft: Option<(Owner, Draft)>,
 }
 impl Desktop {
     pub fn new(core: &tokio::runtime::Handle, path: PathBuf) -> Result<Self> {
@@ -194,13 +203,17 @@ impl Desktop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         });
-        Ok(Self { core: core.clone(), path, observed, current: None })
+        Ok(Self { core: core.clone(), path, observed, current: None, draft: None })
     }
     fn refresh(&mut self) {
         let next = *self.observed.borrow();
         if self.current.as_ref().map(|(owner, _)| *owner) != next {
-            self.current =
-                next.map(|owner| (owner, AccessPanel::new(&self.core, self.path.clone(), owner)));
+            self.current = next.map(|owner| {
+                if self.draft.as_ref().is_none_or(|(previous, _)| *previous != owner) {
+                    self.draft = Some((owner, Draft::default()));
+                }
+                (owner, AccessPanel::new(&self.core, self.path.clone(), owner))
+            });
         }
     }
 }
@@ -215,9 +228,9 @@ impl eframe::App for Desktop {
             ui.label("Тестовый исполнитель fixture работает без сети. Настройки действуют до остановки сервиса.");
             self.refresh();
             ui.ctx().request_repaint_after(Duration::from_millis(250));
-            if let Some((owner,panel))=&mut self.current{
+            if let (Some((owner,panel)),Some((_,draft)))=(&mut self.current,&mut self.draft){
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Agent Hub · isolated {}",owner.pid)));
-                ui.push_id(owner.generation,|ui|panel.show(ui));
+                ui.push_id(owner.generation,|ui|panel.show(ui,draft));
             }else{ui.label("Нет связи с сервисом. После запуска подключение восстановится автоматически.");}
         });
     }
