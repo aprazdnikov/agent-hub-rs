@@ -434,3 +434,72 @@ fn public_agents_requires_project_grant_and_preserves_unknown_cli() {
     assert_eq!(list.agents[1].state, "unknown");
     assert_eq!(methods(&out), ["system.hello", "access.request", "agents.list"]);
 }
+#[test]
+fn review_event_precedes_revoke_reply() {
+    let input = session([
+        line(ACCESS, 16),
+        line(include_str!("../../../protocol/ferron/v1/projects.jsonl"), 2),
+        line(EVENTS, 2),
+        line(EVENTS, 3),
+        line(ACCESS, 18),
+    ]);
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    c.hello().unwrap();
+    let bind: Request<Bind> = serde_json::from_value(line(ACCESS, 15)).unwrap();
+    c.call(bind.params).unwrap();
+    let resolved = c.call(Resolve { root: "/a/demo".into() }).unwrap();
+    c.subscribe(resolved.project_id).unwrap();
+    let revoke: Request<Revoke> = serde_json::from_value(line(ACCESS, 17)).unwrap();
+    assert_eq!(c.call(revoke.params).unwrap().state, AccessState::Revoked);
+    assert!(c.view().is_none());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output).len(), 5);
+}
+
+#[test]
+fn review_conflict_preserves_subscription() {
+    let input = session([
+        line(ACCESS, 16),
+        line(include_str!("../../../protocol/ferron/v1/projects.jsonl"), 2),
+        line(EVENTS, 2),
+        line(include_str!("../../../protocol/ferron/v1/errors.jsonl"), 10),
+        line(EVENTS, 3),
+        line(ACCESS, 18),
+    ]);
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    c.hello().unwrap();
+    let bind: Request<Bind> = serde_json::from_value(line(ACCESS, 15)).unwrap();
+    let op = bind.params.operation_id.clone();
+    c.call(bind.params).unwrap();
+    let resolved = c.call(Resolve { root: "/a/demo".into() }).unwrap();
+    c.subscribe(resolved.project_id).unwrap();
+    let revoke: Request<Revoke> = serde_json::from_value(line(ACCESS, 17)).unwrap();
+    let mut r = revoke.params.clone();
+    r.operation_id = op;
+    assert!(
+        matches!(c.call(r), Err(hub_client::Error::Remote(error)) if error.data.kind==Kind::OperationConflict)
+    );
+    assert!(c.view().is_some());
+    assert!(c.changed().unwrap());
+    assert_eq!(c.view().unwrap().cursor.seq.0, 2);
+    assert_eq!(c.call(revoke.params).unwrap().state, AccessState::Revoked);
+    assert!(c.view().is_none());
+    assert!(c.subscribe(project()).is_err());
+    assert_eq!(methods(&output).len(), 6);
+}
+
+#[test]
+fn revoke_denial_or_eof_clears_the_channel() {
+    for failure in [None, Some(line(include_str!("../../../protocol/ferron/v1/errors.jsonl"), 3))] {
+        let input = session([grant(), line(EVENTS, 2)].into_iter().chain(failure));
+        let mut output = vec![];
+        let mut c = subscribed(&input, &mut output);
+        let revoke: Request<Revoke> = serde_json::from_value(line(ACCESS, 17)).unwrap();
+        assert!(c.call(revoke.params).is_err());
+        assert!(c.view().is_none());
+        assert!(c.subscribe(project()).is_err());
+        assert_eq!(methods(&output).len(), 4);
+    }
+}

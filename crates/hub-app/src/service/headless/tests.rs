@@ -533,3 +533,81 @@ async fn reconnect_and_forget_one_grant_preserves_other_window() {
             .is_object()
     );
 }
+
+#[tokio::test]
+async fn review_collection_repository() {
+    use crate::git::collection;
+    use std::{fs, path::Path};
+    let mut rig = Rig::new();
+    let parent = rig.root.clone();
+    for relative in ["apps/api", "client"] {
+        let cwd = parent.join(relative);
+        fs::create_dir_all(&cwd).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            assert!(
+                crate::git::repository_command(&cwd).args(args).output().unwrap().status.success()
+            );
+        }
+    }
+    rig.create(&parent, "Collection");
+    let task = rig
+        .source
+        .tasks
+        .access(Access::Edit, |book, _| {
+            book.set_agent_worktrees(1, 1)?;
+            book.get(1).cloned()
+        })
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let copy = collection::open(&task, None, &cancel).await.unwrap();
+    for relative in ["apps/api", "client"] {
+        collection::attach(&copy, Path::new(relative), &cancel).await.unwrap();
+    }
+    let mut ids = vec![];
+    let project = rig.source.resolve(parent.to_str().unwrap()).unwrap().project_id;
+    for root in [&parent, &copy] {
+        for relative in ["apps/api", "client"] {
+            rig.root = root.join(relative);
+            let (mut client, g) = rig.grant().await;
+            let response = client.call("projects.resolve", json!({"root":rig.root})).await;
+            assert_eq!(response["result"]["project_id"], g["project_id"]);
+            assert_eq!(g["project_id"], json!(project));
+            let id = response["result"]["repository_id"].as_str().unwrap().to_string();
+            let sub = rig.root.join("src");
+            fs::create_dir(&sub).unwrap();
+            assert_eq!(rig.source.resolve(sub.to_str().unwrap()).unwrap().repository_id, id);
+            ids.push(id);
+        }
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[..2], ids[2..]);
+    assert!(rig.source.resolve(copy.to_str().unwrap()).is_err());
+    assert!(rig.source.resolve(copy.join("apps").to_str().unwrap()).is_err());
+    let (mut client, g) = rig.grant().await;
+    let params = json!({"project_id":g["project_id"]});
+    let listed = client.call("worktrees.list", params.clone()).await;
+    let rows = listed["result"]["worktrees"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (relative, id) in ["apps/api", "client"].iter().zip(&ids) {
+        assert!(rows.iter().any(|r| r["actual_root"] == json!(copy.join(relative))
+            && r["repository_id"] == *id
+            && r["project_id"] == g["project_id"]));
+    }
+    fs::remove_file(rig.root.join(".git")).unwrap();
+    assert!(rig.source.resolve(rig.root.to_str().unwrap()).is_err());
+    assert_eq!(client.call("tasks.list", params).await["error"]["data"]["kind"], "access_denied");
+}
