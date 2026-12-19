@@ -1,4 +1,4 @@
-//! Deterministic isolated executor. No CLI, provider, credentials or filesystem tools.
+//! Isolated executors. The external option runs only the embedded offline script.
 use super::{BoxFuture, Conversation, ExecutionSettings, Executor, Prompt, TopicSession};
 use hub_core::domain::{AgentEvent, Decision, Finished, SessionId, ToolRequest, Usage};
 use std::sync::Arc;
@@ -35,6 +35,112 @@ impl Executor for Fixture {
                     }))
                     .await;
             }
+        })
+    }
+}
+
+pub(crate) fn mode() -> Option<&'static str> {
+    match std::env::var("AGENT_HUB_FIXTURE").as_deref() {
+        Ok("run") => Some("run"),
+        Ok("team") => Some("team"),
+        Ok("permission") => Some("permission"),
+        _ => None,
+    }
+}
+
+pub(crate) struct External {
+    home: std::path::PathBuf,
+    mode: &'static str,
+    turn: std::sync::atomic::AtomicUsize,
+}
+impl External {
+    pub(crate) fn new(home: std::path::PathBuf, mode: &'static str) -> Self {
+        Self { home, mode, turn: std::sync::atomic::AtomicUsize::new(0) }
+    }
+    async fn turn(
+        &self,
+        session: &TopicSession,
+        conversation: &Conversation,
+    ) -> anyhow::Result<String> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        // A fresh profile runs one fixed workflow. Never interpret user text as a role.
+        let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let role = match (self.mode == "team", turn) {
+            (true, 0) => "plan",
+            (true, 1) | (false, 0) => "implement",
+            (true, 2) | (false, 1) => "review",
+            _ => anyhow::bail!("Сценарий уже запущен"),
+        };
+        let mut child = tokio::process::Command::new("/usr/bin/python3")
+            .env_clear()
+            .env("HOME", &self.home)
+            .current_dir(session.cwd.as_path())
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                include_str!("../../tests/fixtures/owner_cli.py"),
+                &std::process::id().to_string(),
+                self.mode,
+                role,
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut output =
+            BufReader::new(child.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout"))?).lines();
+        let mut line = output.next_line().await?;
+        if line.as_deref() == Some("permission") {
+            let answer = conversation
+                .channel
+                .request(ToolRequest {
+                    tool: "fixture".into(),
+                    summary: "Изменить sample.txt".into(),
+                })
+                .await;
+            anyhow::ensure!(answer == Decision::Allowed, "Отказано в изменении sample.txt");
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("stdin"))?
+                .write_all(b"allow\n")
+                .await?;
+            line = output.next_line().await?;
+        }
+        let status = child.wait().await?;
+        anyhow::ensure!(status.success(), "fixture {role}: {status}");
+        line.ok_or_else(|| anyhow::anyhow!("Нет результата fixture"))
+    }
+}
+impl Executor for External {
+    fn run<'a>(
+        &'a self,
+        session: &'a TopicSession,
+        _prompt: Prompt,
+        conversation: Conversation,
+        _settings: Arc<ExecutionSettings>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let result = tokio::select! {
+                ()=conversation.cancel.cancelled()=>return,
+                result=self.turn(session,&conversation)=>result,
+            };
+            let event = match result {
+                Ok(text) => {
+                    let _ = conversation.events.send(AgentEvent::AssistantText(text)).await;
+                    let Some(session) = SessionId::parse("fixture") else { return };
+                    AgentEvent::Finished(Finished {
+                        session,
+                        usage: Usage::Qwen { tokens: None },
+                        background: 0,
+                    })
+                }
+                Err(e) => AgentEvent::Failed(e.to_string()),
+            };
+            let _ = conversation.events.send(event).await;
         })
     }
 }

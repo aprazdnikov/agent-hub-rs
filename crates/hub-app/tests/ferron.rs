@@ -425,3 +425,32 @@ cli="{}"
         child.wait().unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+fn process_scenarios(cases: &[&str]) -> std::io::Result<()> {
+    let result = Command::new("python3")
+        .args([
+            "-I",
+            "-u",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-owner-tests.py"),
+            env!("CARGO_BIN_EXE_agent-hub"),
+        ])
+        .args(cases)
+        .status()?;
+    assert!(result.success(), "{cases:?}: {result}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Xvfb, xdotool, Git and software OpenGL"]
+fn gui_exit_preserves_run() -> std::io::Result<()> {
+    process_scenarios(&["run", "permission", "team"])
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Xvfb, xdotool, Git and software OpenGL"]
+fn service_crash_recovers_once() -> std::io::Result<()> {
+    process_scenarios(&["crash"])
+}

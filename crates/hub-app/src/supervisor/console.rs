@@ -1,10 +1,57 @@
 //! Commands accepted only from the same-executable Desktop on the isolated profile.
 use super::{Connector, Control, Supervisor};
-use crate::local_execution::Answer;
+use crate::local_execution::{Answer, fixture};
+use hub_core::tasks::{
+    ProjectRules,
+    service::Access,
+    team::{Dispatch, Group},
+    workflow::{WorkflowChoice, WorkflowPreset},
+};
+
 use hub_core::domain::BackendKind;
 use hub_telegram::hub::tasks::Request;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+fn external_rules() -> ProjectRules {
+    ProjectRules {
+        revision: 1,
+        workflow: Some(WorkflowChoice::Custom(WorkflowPreset {
+            implementer: BackendKind::Qwen,
+            reviewer: BackendKind::Qwen,
+            command: "/usr/bin/grep -Fx after sample.txt".into(),
+        })),
+        ..ProjectRules::default()
+    }
+}
+
+fn report(run: &hub_core::tasks::Run) -> String {
+    use hub_core::tasks::activity::Step;
+    let history = run
+        .activity
+        .steps()
+        .iter()
+        .map(|step| match step {
+            Step::Stage { label, .. } | Step::Tool { label } => label.clone(),
+            Step::Check { round, .. } => format!("Проверка {round}"),
+            Step::Error { detail } => detail.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" → ");
+    let checks =
+        run.workflow_report.checks.iter().map(|c| c.output.as_str()).collect::<Vec<_>>().join("\n");
+    let text = format!(
+        "Попытка {} · {}\n{}\n{}\n{}\n{}\n{}",
+        run.id,
+        run.state.label(),
+        history,
+        run.diagnostic,
+        checks,
+        run.workflow_report.review,
+        run.diff
+    );
+    hub_core::render::truncate(&text, 8192)
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum Input {
@@ -27,6 +74,8 @@ impl Input {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Dashboard {
     pub tasks: Vec<Row>,
+    pub mode: Option<String>,
+    pub report: Option<String>,
     pub live: Vec<Job>,
     pub auto: bool,
     pub stopped: bool,
@@ -66,8 +115,15 @@ impl<C: Connector> Supervisor<C> {
         let project = self.home.join("repo");
         let errors = local.start_errors();
         let service = self.connector.task_service().ok_or("Нет хранилища")?;
-        let tasks = service.inspect(|book| {
-            book.tasks()
+        let mode = fixture::mode().map(str::to_owned);
+        let (tasks, report) = service.inspect(|book| {
+            let report = mode
+                .as_ref()
+                .and_then(|_| book.tasks().iter().rev().find(|t| t.project == project))
+                .and_then(|t| t.runs.last())
+                .map(report);
+            let tasks = book
+                .tasks()
                 .iter()
                 .rev()
                 .filter(|t| t.project == project)
@@ -97,16 +153,20 @@ impl<C: Connector> Supervisor<C> {
                         status,
                         queued: t.queue.is_some(),
                         attempts: t.runs.len(),
-                        editable: self.fixture_tasks.contains(&t.id),
+                        editable: self.fixture_tasks.contains(&t.id)
+                            && (mode.is_none() || t.runs.is_empty()),
                     }
                 })
-                .collect()
+                .collect();
+            (tasks, report)
         })?;
-        Ok(Dashboard { tasks, live, auto: self.auto_queue, ..Dashboard::default() })
+        Ok(Dashboard { mode, report, tasks, live, auto: self.auto_queue, ..Dashboard::default() })
     }
     fn execute_console(&mut self, input: Input) -> Result<(), String> {
         let project = self.home.join("repo");
         let local = self.local.as_ref().map_err(Clone::clone)?;
+        let team = fixture::mode() == Some("team");
+        let rules_revision = u64::from(fixture::mode().is_some());
         let (target, request) = match input {
             Input::Poll => return Ok(()),
             Input::AutoQueue(enabled) => {
@@ -122,20 +182,48 @@ impl<C: Connector> Supervisor<C> {
                 if !project.exists() {
                     std::fs::create_dir(&project).map_err(|e| e.to_string())?;
                 }
+                if fixture::mode().is_some() {
+                    if project.canonicalize().as_ref().ok() != Some(&project) {
+                        return Err("Проверьте repo".into());
+                    }
+                    let service = self.connector.task_service().ok_or("Нет хранилища")?;
+                    service.access(Access::Edit, |book, _| {
+                        if !book.tasks().is_empty() {
+                            return Err("Для сценария нужен новый профиль".into());
+                        }
+                        if book.rules(&project) == external_rules() {
+                            return Ok(());
+                        }
+                        book.configure_rules(project.clone(), 0, external_rules())
+                    })?;
+                }
                 (
                     None,
                     Request::CreateConfigured {
                         title,
                         prompt,
-                        isolated: Some(false),
+                        isolated: Some(team),
                         repository: None,
                         agent_worktrees: false,
                         options: hub_core::options::OptionsDraft::default(),
                     },
                 )
             }
+            Input::Start { id, revision } if team => (
+                Some(id),
+                Request::StartTeam {
+                    id,
+                    revision,
+                    rules_revision,
+                    dispatch: Dispatch::Manual,
+                    group: Group::North,
+                    handoff: None,
+                    resume: None,
+                },
+            ),
+            Input::Queue { .. } if team => return Err("Запустите команду напрямую".into()),
             Input::Start { id, revision } => {
-                (Some(id), Request::StartChecked { id, revision, next: None, rules_revision: 0 })
+                (Some(id), Request::StartChecked { id, revision, next: None, rules_revision })
             }
             Input::Queue { id, revision } => (
                 Some(id),
@@ -143,8 +231,14 @@ impl<C: Connector> Supervisor<C> {
             ),
             Input::Unqueue { id, revision } => (Some(id), Request::Unqueue { id, revision }),
         };
-        if target.is_some_and(|id| !self.fixture_tasks.contains(&id))
-            || !self.fixture_project(&project)
+        if target.is_some_and(|id| {
+            !self.fixture_tasks.contains(&id)
+                || (fixture::mode().is_some()
+                    && !self.connector.task_service().is_some_and(|s| {
+                        s.inspect(|book| book.get(id).is_ok_and(|t| t.runs.is_empty()))
+                            .unwrap_or(false)
+                    }))
+        }) || !self.fixture_project(&project)
         {
             return Err("Доступны только новые тестовые задачи в repo текущего профиля".into());
         }
@@ -158,7 +252,14 @@ impl<C: Connector> Supervisor<C> {
         project == self.home.join("repo")
             && project.canonicalize().is_ok_and(|p| p == project)
             && self.connector.task_service().is_some_and(|s| {
-                s.inspect(|book| book.rules(project).revision == 0).unwrap_or(false)
+                s.inspect(|book| {
+                    if fixture::mode().is_some() {
+                        book.rules(project) == external_rules()
+                    } else {
+                        book.rules(project).revision == 0
+                    }
+                })
+                .unwrap_or(false)
             })
     }
     pub(super) async fn console(&mut self, input: Input) -> Result<Dashboard, String> {

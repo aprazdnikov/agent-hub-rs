@@ -820,7 +820,10 @@ impl<C: Connector> Supervisor<C> {
             )?;
             let task = snapshot.tasks.first().ok_or("Задача не найдена")?;
             let project = task.project.clone();
-            let draft = self.state.saved.clone().unwrap_or_default();
+            let mut draft = self.state.saved.clone().unwrap_or_default();
+            if self.isolated && crate::local_execution::fixture::mode() == Some("team") {
+                draft.team_alpha = true;
+            }
             let settings = if matches!(request, Request::StartTeam { .. }) {
                 draft.execution(&self.home).map_err(|errors| {
                     errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ")

@@ -112,7 +112,11 @@ impl Panel {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Запуск #{} · {}", job.id, job.status));
                 if let Some(id) = job.interaction {
-                    ui.label("Тестовый результат без изменения файлов");
+                    ui.label(if view.mode.is_some() {
+                        "Изменить sample.txt"
+                    } else {
+                        "Тестовый результат без изменения файлов"
+                    });
                     for (allow, label) in [(true, "Разрешить"), (false, "Отклонить")]
                     {
                         if ui.button(label).clicked() {
@@ -162,12 +166,21 @@ impl Panel {
                         if ui.button("Запустить").clicked() {
                             self.submit(Input::Start { id, revision });
                         }
-                        if ui.button("В очередь").clicked() {
+                        if view.mode.as_deref() != Some("team") && ui.button("В очередь").clicked()
+                        {
                             self.submit(Input::Queue { id, revision });
                         }
                     }
                 });
             }
         });
+        if let Some(mode) = &view.mode {
+            ui.label(format!("CLI · {mode} · один сценарий на профиль"));
+            if let Some(report) = &view.report {
+                egui::ScrollArea::vertical().id_salt("report").max_height(180.).show(ui, |ui| {
+                    ui.monospace(report);
+                });
+            }
+        }
     }
 }

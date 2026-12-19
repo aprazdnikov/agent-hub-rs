@@ -1,0 +1,202 @@
+"""Linux process regressions in a private X server. No interaction with the user's display."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("fixture", Path(__file__).with_name("ferron-fixture.py"))
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+binary = Path(sys.argv[1]).resolve(strict=True)
+
+
+def until(test, what):
+    end = time.monotonic() + 12
+    while time.monotonic() < end:
+        if result := test():
+            return result
+        time.sleep(.05)
+    raise AssertionError("timeout " + what)
+
+
+def x(*args):
+    return sp.check_output(["xdotool", *map(str, args)], timeout=4).strip()
+
+
+def click(a, b):
+    x("mousemove", a, b, "click", 1)
+    time.sleep(.15)
+
+
+def gone(pid):
+    path = Path("/proc", str(pid), "stat")
+    try:
+        return path.read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except FileNotFoundError:
+        return True
+
+
+def run(root, case):
+    home = root / "fixture"
+    mode = "run" if case == "crash" else case
+    fixture.prepare(home, mode)
+    env = fixture.environment(home, mode)
+    book = home / "data/agent-hub/topics.tasks.json"
+
+    def hub(arg):
+        return sp.check_output([binary, arg], env=env, cwd=home, timeout=10).strip()
+
+    def owner():
+        return int(hub("--start-service"))
+
+    def task():
+        return json.loads(book.read_bytes())["tasks"][0]
+
+    def attempt():
+        [run] = task()["runs"]
+        return run
+
+    def open_gui():
+        nonlocal gui
+        gui = sp.Popen([binary], env=env, cwd=home)
+        def window():
+            assert gui.poll() is None
+            result = sp.run(["xdotool", "search", "--onlyvisible", "--name", f"isolated {pid}$"],
+                            capture_output=True, timeout=3)
+            return result.stdout.strip()
+        wid = until(window, "owner identity in Desktop title")
+        assert int(x("getwindowpid", wid.decode())) == gui.pid
+        x("windowsize", wid.decode(), 960, 880, "windowfocus", wid.decode())
+        time.sleep(.85)
+
+    def close_gui():
+        click(680, 24)
+        assert gui.wait(timeout=6) == 0
+
+    def report():
+        # A fresh Desktop must render the same report, not only reopen a window.
+        x("mousemove", 1100, 800)
+        time.sleep(.8)
+        pixels = (root / "Xvfb_screen0").read_bytes()[-1200 * 900 * 4:]
+        return b"".join(pixels[y*4800:y*4800+3800] for y in range(238, 412))
+
+    gui = None
+    pid = owner()
+    try:
+        open_gui()
+        click(70, 137)
+        x("type", "Work")
+        click(250, 137)
+        x("type", "offline")
+        click(438, 139)
+        until(lambda: book.exists() and json.loads(book.read_bytes())["tasks"], "create")
+        time.sleep(.65)
+        click(402 if case == "crash" else 302, 183)
+        started = home / "started"
+        until(lambda: started.exists() and started.stat().st_size, "external CLI")
+        child, folder = started.read_text().strip().split(" ", 1)
+        child = int(child)
+        assert int(Path(f"/proc/{child}/stat").read_text().split()[3]) == pid
+        assert attempt()["state"] == "running" and not task().get("queue")
+        original = attempt()
+        assert original["id"] == 1
+        if case == "crash":
+            os.kill(pid, signal.SIGKILL)
+            until(lambda: gone(pid) and gone(child), "owner and writer stopped")
+            (home / "release").touch()
+            pid = owner()
+            assert attempt()["state"] == "interrupted" and attempt()["diagnostic"]
+            assert not attempt()["result"] and not attempt().get("workflow_report")
+            recovered = book.read_bytes()
+            assert owner() == pid
+            time.sleep(1)
+            close_gui()
+            hub("--stop-idle-service")
+            pid = owner()
+            open_gui()
+            assert not (home / "finished").exists() and not (home / "reviewed").exists()
+            assert Path(folder, "sample.txt").read_bytes() == b"before\n"
+            assert book.read_bytes() == recovered and not task().get("queue")
+            print("crash: no writer, interrupted once, identical book after second cold start")
+            return
+
+        time.sleep(.75)
+        close_gui()
+        assert owner() == pid and not gone(child)
+        assert not (home / "finished").exists()
+        open_gui()
+        assert not gone(child) and attempt()["state"] == "running"
+        if case == "permission":
+            assert not (home / "allowed").exists()
+            click(438, 139)
+            until(lambda: (home / "allowed").exists(), "restored permission")
+        close_gui()
+        (home / "release").touch(exist_ok=False)
+        until(lambda: attempt()["state"] != "running", "run completion without GUI")
+        final = attempt()
+        assert final["state"] == "completed", final
+        assert (final["id"], final["started_at"]) == (original["id"], original["started_at"])
+        assert (home / "finished").exists() and (home / "reviewed").exists()
+        assert gone(child) and Path(folder, "sample.txt").read_text() == "after\n"
+        assert final["activity"] and "sample.txt" in final["diff"]
+        assert "-before\n+after" in final["attempt_diff"]
+        flow = final["workflow_report"]
+        [check] = flow["checks"]
+        assert check["passed"] and "after" in check["output"]
+        assert "fixture review passed" == flow["review"]
+        if mode == "team":
+            team = task()["team"]
+            assert team["plan"] and len(team["reports"]) == 1 and team["attempt"] == 1
+            assert (home / "repo/sample.txt").read_text() == "before\n"
+            assert (home / "planned").exists()
+        open_gui()
+        first = report()
+        assert sum(v > 130 for v in first[::4]) > 1200
+        close_gui()
+        open_gui()
+        assert first == report() and final == attempt() and owner() == pid
+        print(case, "one attempt, history, check, review and diff restored")
+    finally:
+        if gui and gui.poll() is None:
+            gui.terminate()
+            gui.wait(timeout=4)
+        if not gone(pid):
+            try:
+                hub("--stop-idle-service")
+            except sp.SubprocessError:
+                if not gone(pid):
+                    os.kill(pid, signal.SIGKILL)
+                raise
+
+
+def isolated(case):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        r, w = os.pipe()
+        server = sp.Popen(["Xvfb", "-displayfd", str(w), "-nolisten", "tcp", "-screen", "0",
+                           "1200x900x24", "-fbdir", temp], pass_fds=(w,))
+        os.close(w)
+        try:
+            with os.fdopen(r) as display:
+                number = display.readline().strip()
+            assert number.isdecimal()
+            os.environ["DISPLAY"] = ":" + number
+            run(root, case)
+        except Exception:
+            path = root / "fixture/data/agent-hub/topics.tasks.json"
+            if path.exists():
+                print(path.read_text()[:4000], file=sys.stderr)
+            raise
+        finally:
+            server.terminate()
+            server.wait(timeout=4)
+
+
+for scenario in sys.argv[2:]:
+    isolated(scenario)

@@ -304,7 +304,11 @@ impl TelegramConnector {
 impl Connector for TelegramConnector {
     fn local_executor(&self) -> Result<Arc<dyn crate::local_execution::Executor>, String> {
         if self.isolated {
-            return Ok(Arc::new(crate::local_execution::fixture::Fixture));
+            use crate::local_execution::fixture;
+            if let Some(mode) = fixture::mode() {
+                return Ok(Arc::new(fixture::External::new(self.home.clone(), mode)));
+            }
+            return Ok(Arc::new(fixture::Fixture));
         }
         let memory_program = std::env::current_exe().map_err(|e| e.to_string())?;
         Ok(Arc::new(crate::local_execution::CliExecutor { memory_program }))

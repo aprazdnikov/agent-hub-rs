@@ -132,6 +132,7 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("AGENT_HUB_ISOLATED_PROFILE", home)
+        .env("AGENT_HUB_FIXTURE", crate::local_execution::fixture::mode().unwrap_or_default())
         .env("PATH", "/usr/bin:/bin")
         .process_group(0)
         .stdin(Stdio::null())
