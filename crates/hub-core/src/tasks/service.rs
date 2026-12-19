@@ -29,6 +29,7 @@ impl State {
     }
 }
 pub struct TaskService {
+    dispatcher: Mutex<()>,
     on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<State>,
 }
@@ -57,6 +58,7 @@ impl TaskService {
             Ok(book)
         });
         Self {
+            dispatcher: Mutex::new(()),
             on_change: std::sync::OnceLock::new(),
             state: Mutex::new(State { book, storage, leases: BTreeSet::new() }),
         }
@@ -173,6 +175,30 @@ pub struct Pending {
 }
 
 impl TaskService {
+    /// Serialize selection through durable claim across Desktop and Telegram.
+    /// None skips a busy workspace. Never hold the book lock across admission.
+    pub fn dispatch_pending(
+        &self,
+        connected: bool,
+        mut attempt: impl FnMut(&Pending) -> Option<Result<(), String>>,
+    ) -> Result<(), String> {
+        let _guard = match self.dispatcher.try_lock() {
+            Ok(lock) => lock,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("Диспетчер очереди недоступен".into());
+            }
+        };
+        for pending in self.pending_entries(connected) {
+            if let Some(result) = attempt(&pending) {
+                if let Err(error) = result {
+                    self.pause_pending(&pending, &error)?;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
     /// Small FIFO projections let the scheduler skip a busy checkout or topic without
     /// cloning histories or holding the store lock while checking execution capacity.
     pub fn pending_entries(&self, connected: bool) -> Vec<Pending> {

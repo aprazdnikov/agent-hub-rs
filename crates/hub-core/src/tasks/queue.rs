@@ -217,7 +217,7 @@ impl TaskBook {
         self.waiting(connected).min_by_key(|(_, entry)| entry.sequence)
     }
     /// Clears the queue origin of every task bound to a Telegram topic, leaving the queued work
-    /// itself intact so it can run detached. Returns the number of entries unbound.
+    /// intact. User submissions require explicit requeue after access is lost. Returns the number of entries unbound.
     pub fn detach_topic_queue(&mut self, origin: &Origin) -> usize {
         let mut detached = 0;
         for task in &mut self.tasks {
@@ -228,6 +228,12 @@ impl TaskBook {
                     .origin
                     .is_some_and(|bound| bound.chat == origin.chat && bound.thread == origin.thread)
             {
+                if entry.origin.is_some_and(|o| o.user.is_some()) && entry.error.is_none() {
+                    entry.error = Some(
+                        "Тема Telegram удалена. Проверьте задачу и повторно поставьте в очередь."
+                            .into(),
+                    );
+                }
                 entry.origin = None;
                 entry.origin_backend = None;
                 detached += 1;
@@ -261,8 +267,8 @@ mod tests {
         assert_eq!(book.get(gone).unwrap().queue.as_ref().unwrap().origin, None);
         assert_eq!(book.get(other).unwrap().queue.as_ref().unwrap().origin, Some(bound(-100, 8)));
         assert_eq!(book.get(unbound).unwrap().queue.as_ref().unwrap().origin, None);
-        // The detached task stays queued and unchanged apart from its origin.
-        assert_eq!(book.get(gone).unwrap().queue.as_ref().unwrap().error, None);
+        assert!(book.get(gone).unwrap().queue.as_ref().unwrap().error.is_some());
+        assert_eq!(book.next_queued(false).unwrap().0.id, unbound);
         assert!(book.get(other).unwrap().queue.as_ref().is_some());
         // Idempotent: nothing is bound to the topic any more.
         assert_eq!(book.detach_topic_queue(&bound(-100, 7)), 0);

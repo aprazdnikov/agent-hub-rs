@@ -252,3 +252,47 @@ fn reassignment_takes_effect_after_the_current_attempt_and_survives_recovery() {
         assert_eq!(task.runs[1].backend.as_deref(), Some("codex"));
     }
 }
+
+#[test]
+fn desktop_and_telegram_share_one_admission_until_durable_claim() {
+    use hub_core::tasks::service::{Access, TaskService, TaskStorage};
+    struct Store(TaskBook);
+    impl TaskStorage for Store {
+        fn load_tasks(&mut self) -> Result<TaskBook, String> {
+            Ok(self.0.clone())
+        }
+        fn save_tasks(&mut self, book: &TaskBook) -> Result<(), String> {
+            self.0 = book.clone();
+            Ok(())
+        }
+    }
+    let mut book = TaskBook::default();
+    let id = book.create(std::env::temp_dir(), "qwen", "Race", "Run").unwrap();
+    book.enqueue(id, 1, None, false, None).unwrap();
+    let service = TaskService::new(Box::new(Store(book)));
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            service
+                .dispatch_pending(false, |p| {
+                    barrier.wait();
+                    barrier.wait();
+                    Some(service.access(Access::Internal, |book, _| {
+                        book.claim_queue(p.id, p.revision).map(|_| ())
+                    }))
+                })
+                .unwrap()
+        });
+        barrier.wait();
+        let mut duplicate = false;
+        service
+            .dispatch_pending(true, |_| {
+                duplicate = true;
+                Some(Ok(()))
+            })
+            .unwrap();
+        barrier.wait();
+        assert!(!duplicate);
+    });
+    assert!(service.pending(true).is_none());
+}

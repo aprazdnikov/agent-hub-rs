@@ -236,10 +236,19 @@ impl<A: Agents> Hub<A> {
         self.check_workspace(&Workspace::from(task))?;
         let backend =
             hub_core::domain::BackendKind::parse(&task.backend).ok_or("Неизвестный агент")?;
+        // Keep the authorization generation stable through the durable claim.
+        let current = self.settings.borrow();
+        if matches!(request, Request::RunQueued { .. })
+            && let Some(origin) = task.queue.as_ref().and_then(|q| q.origin)
+            && (origin.chat != current.telegram.chat.0
+                || origin.user.is_some_and(|user| !current.telegram.users.contains(UserId(user))))
+        {
+            return Err("Доступ пользователя изменился".into());
+        }
         let mut settings = if matches!(request, Request::StartTeam { .. }) {
-            hub_core::settings::ExecutionSettings::from(self.settings.borrow().as_ref())
+            hub_core::settings::ExecutionSettings::from(current.as_ref())
         } else {
-            self.settings.borrow().task_execution(
+            current.task_execution(
                 task,
                 &book.rules(project),
                 &self.home,
@@ -264,13 +273,13 @@ impl<A: Agents> Hub<A> {
         {
             return;
         }
-        let Some(execution) = self.execution.as_ref() else { return };
-        let Some(pending) = self.tasks.pending_entries(true).into_iter().find(|pending| {
+        let Some(execution) = self.execution.clone() else { return };
+        if let Err(error) = self.tasks.clone().dispatch_pending(true, |pending| {
             let workspace = Workspace::from(pending);
             if !execution.capacity_for(&workspace) || self.check_workspace(&workspace).is_err() {
-                return false;
+                return None;
             }
-            pending.origin.is_none_or(|origin| {
+            if !pending.origin.is_none_or(|origin| {
                 let key = TopicKey {
                     chat: hub_core::domain::ChatId(origin.chat),
                     thread: hub_core::domain::ThreadId(origin.thread),
@@ -285,10 +294,18 @@ impl<A: Agents> Hub<A> {
                                         !live.active && follow.last.as_ref() == Some(&live)
                                     })
                         }))
-            })
-        }) else {
-            return;
-        };
+            }) {
+                return None;
+            }
+            Some(self.launch_pending(pending))
+        }) {
+            tracing::warn!(%error,"cannot pause queued task");
+        }
+    }
+    fn launch_pending(
+        &mut self,
+        pending: &hub_core::tasks::service::Pending,
+    ) -> Result<(), String> {
         let origin = pending.origin.map(|origin| {
             (
                 TopicKey {
@@ -298,52 +315,44 @@ impl<A: Agents> Hub<A> {
                 origin.user.map(UserId),
             )
         });
-        let result = (|| {
-            let session = if let Some((key, user)) = origin {
-                let config = &self.settings.borrow().telegram;
-                if key.chat != config.chat
-                    || user.is_some_and(|user| {
-                        !crate::telegram::allowed(config, Some(key.chat), Some(user))
-                    })
-                {
-                    return Err("Доступ пользователя изменился".to_owned());
-                }
-                if user.is_some()
-                    && !self.follows.saved.contains_key(&key)
-                    && self.follows.saved.len() >= MAX_SUBSCRIPTIONS
-                {
-                    return Err("Достигнут лимит 32 подписок. Освободите тему и повторно поставьте задачу в очередь.".into());
-                }
-                let session = self
-                    .topics
-                    .get(&key)
-                    .filter(|s| s.cwd.as_path() == pending.project)
-                    .ok_or("Тема очереди больше не связана с проектом")?;
-                let backend = self
-                    .tasks
-                    .inspect(|book| book.get(pending.id).map(|t| t.backend.clone()))??;
-                if session.backend.name() != pending.origin_backend.as_deref().unwrap_or(&backend) {
-                    return Err("Агент темы очереди изменился".into());
-                }
-                (session.backend.name() == backend).then(|| session.clone())
-            } else {
-                None
-            };
-            self.shared_task(
-                &pending.project,
-                Request::RunQueued { id: pending.id, revision: pending.revision },
-                session.as_ref(),
-            )?;
-            if let Some((key, Some(user))) = origin {
-                self.shared_command(key, Some(user), &format!("follow {}", pending.id));
+        let session = if let Some((key, user)) = origin {
+            let config = &self.settings.borrow().telegram;
+            if key.chat != config.chat
+                || user.is_some_and(|user| {
+                    !crate::telegram::allowed(config, Some(key.chat), Some(user))
+                })
+            {
+                return Err("Доступ пользователя изменился".to_owned());
             }
-            Ok(())
-        })();
-        if let Err(error) = result
-            && let Err(error) = self.tasks.pause_pending(&pending, &error)
-        {
-            tracing::warn!(%error,"cannot pause queued task");
+            if user.is_some()
+                && !self.follows.saved.contains_key(&key)
+                && self.follows.saved.len() >= MAX_SUBSCRIPTIONS
+            {
+                return Err("Достигнут лимит 32 подписок. Освободите тему и повторно поставьте задачу в очередь.".into());
+            }
+            let session = self
+                .topics
+                .get(&key)
+                .filter(|s| s.cwd.as_path() == pending.project)
+                .ok_or("Тема очереди больше не связана с проектом")?;
+            let backend =
+                self.tasks.inspect(|book| book.get(pending.id).map(|t| t.backend.clone()))??;
+            if session.backend.name() != pending.origin_backend.as_deref().unwrap_or(&backend) {
+                return Err("Агент темы очереди изменился".into());
+            }
+            (session.backend.name() == backend).then(|| session.clone())
+        } else {
+            None
+        };
+        self.shared_task(
+            &pending.project,
+            Request::RunQueued { id: pending.id, revision: pending.revision },
+            session.as_ref(),
+        )?;
+        if let Some((key, Some(user))) = origin {
+            self.shared_command(key, Some(user), &format!("follow {}", pending.id));
         }
+        Ok(())
     }
     pub(in crate::hub) fn shared_stop(&self, key: TopicKey) -> bool {
         self.stop_matching(key, false)

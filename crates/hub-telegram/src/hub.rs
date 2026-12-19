@@ -7501,6 +7501,13 @@ mod tests {
     }
     #[tokio::test]
     async fn queued_telegram_launch_rechecks_sender_and_reattaches_interactions() {
+        check_revocation(false).await;
+    }
+    #[tokio::test]
+    async fn queued_launch_rechecks_user_in_same_topic() {
+        check_revocation(true).await;
+    }
+    async fn check_revocation(user_only: bool) {
         use crate::execution::Control;
         let (mut world, execution, _) = shared_world().await;
         let queued = task_op(
@@ -7534,7 +7541,19 @@ mod tests {
         })
         .await;
         let mut settings = world.settings.borrow().as_ref().clone();
-        settings.telegram.chat = ChatId(-999);
+        if user_only {
+            settings.telegram.users = Draft {
+                token: "1:a".into(),
+                chat: "-100".into(),
+                users: "2".into(),
+                ..Draft::default()
+            }
+            .telegram_settings()
+            .unwrap()
+            .users;
+        } else {
+            settings.telegram.chat = ChatId(-999);
+        }
         world.settings.send_replace(Arc::new(settings));
         execution.stop(execution.snapshot().unwrap().token).unwrap();
         eventually("unauthorized intent paused", || {

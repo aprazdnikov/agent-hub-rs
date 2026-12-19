@@ -738,21 +738,17 @@ impl<C: Connector> Supervisor<C> {
         let Some(service) = self.connector.task_service() else {
             return;
         };
-        let Ok(runtime) = &self.local else { return };
-        let Some(pending) = service
-            .pending_entries(false)
-            .into_iter()
-            .find(|entry| runtime.capacity_for(&hub_telegram::execution::Workspace::from(entry)))
-        else {
-            return;
-        };
-        let request = hub_telegram::hub::tasks::Request::RunQueued {
-            id: pending.id,
-            revision: pending.revision,
-        };
-        if let Err(error) = self.local_request(&pending.project, BackendKind::Codex, request)
-            && let Err(error) = service.pause_pending(&pending, &error)
-        {
+        let Ok(runtime) = self.local.clone() else { return };
+        if let Err(error) = service.dispatch_pending(false, |pending| {
+            if !runtime.capacity_for(&hub_telegram::execution::Workspace::from(pending)) {
+                return None;
+            }
+            let request = hub_telegram::hub::tasks::Request::RunQueued {
+                id: pending.id,
+                revision: pending.revision,
+            };
+            Some(self.local_request(&pending.project, BackendKind::Codex, request).map(|_| ()))
+        }) {
             tracing::warn!(%error,"cannot pause queued task");
         }
     }
@@ -1123,6 +1119,10 @@ impl<C: Connector> Supervisor<C> {
         request: hub_telegram::hub::tasks::Request,
         reply: tokio::sync::oneshot::Sender<Result<hub_telegram::hub::tasks::Snapshot, String>>,
     ) {
+        if matches!(request, hub_telegram::hub::tasks::Request::RunQueued { .. }) {
+            let _ = reply.send(Err("Запуск доступен только диспетчеру очереди".into()));
+            return;
+        }
         if let Some(error) = &self.settings_load_error {
             let _ = reply.send(Err(format!("Не удалось прочитать настройки: {error}. Исправьте и сохраните настройки либо перезапустите приложение после исправления файла.")));
             return;
