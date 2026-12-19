@@ -56,24 +56,41 @@ pub(super) async fn command(
     }
     Ok(view.stopped)
 }
-pub struct AccessPanel {
+pub(super) const IDENTITY: u8 = 6;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    pid: i32,
+    generation: uuid::Uuid,
+}
+async fn connect(path: &std::path::Path, op: u8) -> Result<(UnixStream, Owner)> {
+    let mut stream = UnixStream::connect(path).await?;
+    let pid = peer(&stream)?;
+    stream.write_u8(op).await?;
+    let mut bytes = [0; 16];
+    stream.read_exact(&mut bytes).await?;
+    Ok((stream, Owner { pid, generation: uuid::Uuid::from_bytes(bytes) }))
+}
+async fn channel(path: &std::path::Path, owner: Owner, op: u8) -> Result<UnixStream> {
+    let (stream, current) = connect(path, op).await?;
+    ensure!(current == owner, "Сменился владелец");
+    Ok(stream)
+}
+struct AccessPanel {
     tasks: Option<tasks::Panel>,
     rows: watch::Receiver<Option<Vec<Row>>>,
     actions: mpsc::Sender<Action>,
 }
 impl AccessPanel {
     #[must_use]
-    pub fn new(core: &tokio::runtime::Handle, path: PathBuf, pid: i32) -> Self {
-        let tasks = Some(tasks::Panel::new(core, path.clone(), pid));
+    fn new(core: &tokio::runtime::Handle, path: PathBuf, owner: Owner) -> Self {
+        let tasks = Some(tasks::Panel::new(core, path.clone(), owner));
         let (tx, rows) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
             let mut action = Action::Poll;
             loop {
                 let result: Result<Result<Vec<Row>>, _> = timeout(Duration::from_secs(1), async {
-                    let mut stream = UnixStream::connect(&path).await?;
-                    ensure!(peer(&stream)? == pid, "Сменился владелец");
-                    stream.write_u8(ADMIN).await?;
+                    let mut stream = channel(&path, owner, ADMIN).await?;
                     send(&mut stream, &action).await?;
                     receive(&mut stream, 1 << 20).await
                 })
@@ -138,7 +155,42 @@ impl AccessPanel {
     }
 }
 
-impl eframe::App for AccessPanel {
+/// Replace both mailboxes and all drafts, decisions and confirmations as a unit.
+pub struct Desktop {
+    core: tokio::runtime::Handle,
+    path: PathBuf,
+    observed: watch::Receiver<Option<Owner>>,
+    current: Option<(Owner, AccessPanel)>,
+}
+impl Desktop {
+    #[must_use]
+    pub fn new(core: &tokio::runtime::Handle, path: PathBuf) -> Self {
+        let (tx, observed) = watch::channel(None);
+        let endpoint = path.clone();
+        core.spawn(async move {
+            loop {
+                let next = timeout(Duration::from_secs(2), connect(&endpoint, IDENTITY))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|(_, owner)| owner);
+                if tx.send(next).is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        Self { core: core.clone(), path, observed, current: None }
+    }
+    fn refresh(&mut self) {
+        let next = *self.observed.borrow();
+        if self.current.as_ref().map(|(owner, _)| *owner) != next {
+            self.current =
+                next.map(|owner| (owner, AccessPanel::new(&self.core, self.path.clone(), owner)));
+        }
+    }
+}
+impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
@@ -147,7 +199,12 @@ impl eframe::App for AccessPanel {
                 if ui.button("Закрыть окно").clicked(){ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);}
             });
             ui.label("Тестовый исполнитель fixture работает без сети. Настройки действуют до остановки сервиса.");
-            self.show(ui);
+            self.refresh();
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            if let Some((owner,panel))=&mut self.current{
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Agent Hub · isolated {}",owner.pid)));
+                ui.push_id(owner.generation,|ui|panel.show(ui));
+            }else{ui.label("Нет связи с сервисом. После запуска подключение восстановится автоматически.");}
         });
     }
 }

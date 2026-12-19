@@ -162,7 +162,7 @@ fn isolated_window() -> anyhow::Result<()> {
         Box::new(move |creation| {
             hub_app::gui::configure_theme(&creation.egui_ctx);
             core.spawn(watch_desktop(dirs.window_lock(), creation.egui_ctx.clone()));
-            Ok(Box::new(hub_app::service::AccessPanel::new(&core, dirs.endpoint(), pid)))
+            Ok(Box::new(hub_app::service::Desktop::new(&core, dirs.endpoint())))
         }),
     )
     .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;

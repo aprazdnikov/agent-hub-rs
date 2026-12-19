@@ -1,9 +1,9 @@
 use super::{
-    Dashboard, Duration, Input, PathBuf, SETTINGS, TASKS, UnixStream, mpsc, peer, receive, send,
+    Dashboard, Duration, Input, Owner, PathBuf, SETTINGS, TASKS, channel, mpsc, receive, send,
     timeout, watch,
 };
-use anyhow::{Result, ensure};
-use tokio::io::AsyncWriteExt;
+use anyhow::Result;
+
 use uuid::Uuid;
 
 pub(super) struct Panel {
@@ -14,22 +14,20 @@ pub(super) struct Panel {
     confirm: Option<Vec<Uuid>>,
     notice: Option<String>,
 }
-async fn exchange(path: &std::path::Path, pid: i32, input: &Input) -> Result<Dashboard> {
-    let mut stream = UnixStream::connect(path).await?;
-    ensure!(peer(&stream)? == pid, "Сменился владелец");
-    stream.write_u8(if input.admin() { SETTINGS } else { TASKS }).await?;
+async fn exchange(path: &std::path::Path, owner: Owner, input: &Input) -> Result<Dashboard> {
+    let mut stream = channel(path, owner, if input.admin() { SETTINGS } else { TASKS }).await?;
     send(&mut stream, input).await?;
     receive(&mut stream, 1 << 20).await
 }
 impl Panel {
-    pub(super) fn new(core: &tokio::runtime::Handle, path: PathBuf, pid: i32) -> Self {
+    pub(super) fn new(core: &tokio::runtime::Handle, path: PathBuf, owner: Owner) -> Self {
         let (tx, view) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
             let mut input = Input::Poll;
             let mut error = None;
             loop {
-                let mut result = timeout(Duration::from_secs(20), exchange(&path, pid, &input))
+                let mut result = timeout(Duration::from_secs(20), exchange(&path, owner, &input))
                     .await
                     .ok()
                     .and_then(Result::ok);
@@ -65,6 +63,26 @@ impl Panel {
             .try_send(input)
             .err()
             .map(|_| "Команда не отправлена. Проверьте связь с сервисом.".into());
+    }
+    fn confirm_shutdown(&mut self, ui: &mut egui::Ui, view: &Dashboard) {
+        if let Some(tokens) = self.confirm.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Активных запусков — {}. Прервать их и завершить сервис?",
+                    view.live.len()
+                ));
+                if ui.button("Завершить сервис").clicked() {
+                    self.submit(Input::Shutdown(tokens));
+                    self.confirm = None;
+                }
+                if ui.button("Отмена").clicked() {
+                    self.confirm = None;
+                }
+            });
+            if view.tasks.iter().any(|row| row.queued && row.editable) {
+                ui.label("После остановки очередь останется на паузе только для чтения. Чтобы продолжить позже, закройте окно вместо остановки сервиса.");
+            }
+        }
     }
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
         let rx = self.view.clone();
@@ -107,21 +125,7 @@ impl Panel {
                 }
             });
         }
-        if let Some(tokens) = self.confirm.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "Активных запусков — {}. Прервать их и завершить сервис?",
-                    view.live.len()
-                ));
-                if ui.button("Завершить сервис").clicked() {
-                    self.submit(Input::Shutdown(tokens));
-                    self.confirm = None;
-                }
-                if ui.button("Отмена").clicked() {
-                    self.confirm = None;
-                }
-            });
-        }
+        self.confirm_shutdown(ui, view);
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.title)

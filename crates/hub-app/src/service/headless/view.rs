@@ -145,7 +145,9 @@ impl Source {
                                 } else {
                                     wire::QueueState::Waiting
                                 },
-                                reason: if q.error.is_some() {
+                                reason: if q.error.as_deref() == Some(crate::service::PRIOR_QUEUE) {
+                                    "previous_session".into()
+                                } else if q.error.is_some() {
                                     "paused".into()
                                 } else {
                                     String::new()

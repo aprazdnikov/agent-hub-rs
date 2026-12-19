@@ -1,0 +1,70 @@
+"""Offline storage regression. Arguments are 5bdc1fc, 30b984f and candidate binaries."""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def check(old, base, candidate, root):
+    home = root / "profile"
+    home.mkdir(mode=0o700)
+    repo = home / "repo"
+    repo.mkdir()
+    data = home / "data/agent-hub"
+    data.mkdir(parents=True)
+    path = data / "topics.tasks.json"
+    env = dict(HOME=str(home), AGENT_HUB_ISOLATED_PROFILE=str(home),
+               XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"),
+               PATH="/usr/bin:/bin")
+
+    def cycle(program, accepted=True):
+        def run(option):
+            return subprocess.run([program, option], env=env, cwd=home, timeout=12,
+                                  capture_output=True, text=True)
+        started = run("--start-service")
+        if started.returncode == 0:
+            run("--stop-idle-service").check_returncode()
+        assert (started.returncode == 0) == accepted, started
+        assert not (data / "run/owner.sock").exists()
+
+    origin = dict(chat=-100, thread=0, user=1)
+    message = dict(text="Follow up", rules_revision=0, origin=origin)
+    entry = dict(sequence=1, revision=2, rules_revision=0, next=None,
+                 isolated=False, origin=origin, error=None, chat=True)
+    task = dict(id=1, revision=2, project=str(repo), backend="qwen", title="Board",
+                prompt="Offline", runs=[], messages=[message], queue=entry)
+    book = dict(version=1, next_id=2, tasks=[task])
+    path.write_text(json.dumps(book))
+    cycle(old)
+    cycle(base)
+    original = path.read_bytes()
+    backup = root / "backup"
+    shutil.copytree(home, backup, symlinks=True)
+    cycle(candidate)
+    current = json.loads(path.read_bytes())["tasks"][0]
+    assert current["queue"]["error"] and current["queue"]["origin"] == origin
+    assert not current["runs"] and current["messages"][0]["origin"] == origin
+    cycle(base)
+    cycle(old)
+    print("Both earlier readers accept the paused board record, no attempts")
+    message.update(origin=None, detached_user=True)
+    entry.update(origin=None, error="Detached")
+    path.write_text(json.dumps(book))
+    cycle(candidate)
+    cycle(base)
+    before = path.read_bytes()
+    cycle(old, accepted=False)
+    assert path.read_bytes() == before
+    print("5bdc1fc rejects detached_user from 30b984f without rewriting it")
+    home.rename(root / "retained")
+    shutil.copytree(backup, home, symlinks=True)
+    cycle(old)
+    assert path.read_bytes() == original
+    print("Full offline backup restored at original path, 5bdc1fc reopened unchanged")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        check(*(Path(arg).resolve() for arg in sys.argv[1:]), Path(folder))

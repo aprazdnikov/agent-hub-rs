@@ -1,6 +1,6 @@
 //! Linux test profile only. Owner commands require the same executable and UID.
 mod desktop;
-pub use desktop::AccessPanel;
+pub use desktop::Desktop;
 mod access;
 mod rpc;
 mod view;
@@ -257,6 +257,12 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         let Ok(Ok(op)) = timeout(Duration::from_secs(1), client.read_u8()).await else { continue };
         if op == PING {
             let _ = client.write_u8(PING).await;
+            continue;
+        }
+        if matches!(op, desktop::IDENTITY | desktop::ADMIN | desktop::TASKS | desktop::SETTINGS)
+            && (client.write_all(source.namespace.as_bytes()).await.is_err()
+                || op == desktop::IDENTITY)
+        {
             continue;
         }
         if op == desktop::ADMIN {

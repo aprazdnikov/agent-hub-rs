@@ -95,3 +95,89 @@ async fn owner_keeps_work_across_connections_and_checks_shutdown_tokens() {
     owner.supervisor.await.unwrap();
     assert_eq!(owner.tasks.read().unwrap().get(second.id).unwrap().runs.len(), 1);
 }
+
+#[tokio::test]
+async fn replacement_even_with_same_pid_rejects_stale_commands_on_both_channels() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("owner.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let old =
+        Owner { pid: i32::try_from(std::process::id()).unwrap(), generation: uuid::Uuid::new_v4() };
+    let new = Owner { generation: uuid::Uuid::new_v4(), ..old };
+    for op in [ADMIN, TASKS, SETTINGS] {
+        for expected in [old, new] {
+            let answer = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), op);
+                socket.write_all(new.generation.as_bytes()).await.unwrap();
+                let mut bytes = Vec::new();
+                socket.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            };
+            let request = async {
+                let result = channel(&path, expected, op).await;
+                assert_eq!(result.is_ok(), expected == new);
+                if let Ok(mut stream) = result {
+                    stream.write_u8(42).await.unwrap();
+                }
+            };
+            let (bytes, ()) = tokio::join!(answer, request);
+            assert_eq!(bytes, if expected == old { vec![] } else { vec![42] });
+        }
+    }
+}
+
+#[tokio::test]
+async fn restarted_owner_pauses_inherited_queue_and_runs_new_work() {
+    use crate::service::headless::rpc::Source;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let dirs = AppDirs::isolated(&home);
+    let open = || {
+        let profile = Profile::open(
+            Mode::Isolated,
+            dirs.clone(),
+            home.clone(),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let tx = profile.commands.clone();
+        let watch = profile.watched.clone();
+        let owner = profile
+            .start(&tokio::runtime::Handle::current(), Notifications::default(), Arc::new(|| {}))
+            .unwrap();
+        (tx, watch, owner)
+    };
+    let create = || Input::Create { title: "Work".into(), prompt: "Offline".into() };
+    {
+        let (tx, _, owner) = open();
+        assert!(!call(&tx, Input::AutoQueue(false)).await.auto);
+        let row = call(&tx, create()).await.tasks.remove(0);
+        let queued = call(&tx, Input::Queue { id: row.id, revision: row.revision }).await;
+        assert!(queued.tasks[0].queued);
+        let reconnect = call(&tx, Input::Poll).await;
+        assert!(reconnect.tasks[0].editable && !reconnect.auto);
+        assert!(owner.tasks.pending(false).is_some());
+        assert!(call(&tx, Input::Shutdown(vec![])).await.stopped);
+        owner.supervisor.await.unwrap();
+    }
+    let (tx, watch, owner) = open();
+    let source = Source::new(owner.tasks.clone(), watch);
+    let scope = source.resolve(home.join("repo").to_str().unwrap()).unwrap();
+    let queue = source.view(&scope).unwrap().queue;
+    assert!(matches!(queue[0].state, hub_protocol::QueueState::Paused));
+    assert_eq!(queue[0].reason, "previous_session");
+    assert!(owner.tasks.pending(true).is_none());
+    let row = call(&tx, Input::Poll).await.tasks.remove(0);
+    assert!(!row.editable);
+    assert_eq!(row.status, crate::service::PRIOR_QUEUE);
+    assert!(call(&tx, Input::Start { id: row.id, revision: row.revision }).await.error.is_some());
+    let new = call(&tx, create()).await.tasks.remove(0);
+    assert_eq!(call(&tx, Input::Queue { id: new.id, revision: new.revision }).await.error, None);
+    let active =
+        wait_for(&tx, |v| v.live.iter().any(|job| job.id == new.id && job.interaction.is_some()))
+            .await;
+    assert!(call(&tx, Input::Shutdown(vec![active.live[0].token])).await.stopped);
+    owner.supervisor.await.unwrap();
+    assert!(owner.tasks.read().unwrap().get(row.id).unwrap().runs.is_empty());
+}
