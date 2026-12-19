@@ -126,6 +126,7 @@ impl TaskStorage for FileTopics {
     fn load_tasks(&mut self) -> Result<hub_core::tasks::TaskBook, String> {
         #[cfg(test)]
         COLD_LOADS.set(COLD_LOADS.get() + 1);
+        tracing::info!("opening task storage for cold recovery");
         let _guard = UPLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let book = self.read_tasks()?;
         if self.path.with_extension("tasks.json").is_file()

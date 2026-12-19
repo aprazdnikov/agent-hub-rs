@@ -27,7 +27,7 @@ fn uid() -> io::Result<u32> {
     Ok(fs::metadata("/proc/self")?.uid())
 }
 
-fn isolated() -> Result<(AppDirs, PathBuf)> {
+pub fn isolated() -> Result<(AppDirs, PathBuf)> {
     let home = PathBuf::from(
         env::var_os("AGENT_HUB_ISOLATED_PROFILE")
             .context("Укажите AGENT_HUB_ISOLATED_PROFILE для тестового профиля")?,
@@ -66,7 +66,11 @@ pub fn run_isolated(mode: &str) -> Result<()> {
     runtime.block_on(async {
         match mode {
             "--service" => serve(dirs, home).await,
-            "--start-service" => start(&dirs, &home).await,
+            "--start-service" => {
+                let pid = start(&dirs, &home).await?;
+                println!("{pid}");
+                Ok(())
+            }
             "--stop-idle-service" => {
                 request(&dirs.endpoint(), STOP_IDLE).await?;
                 timeout(WAIT, async {
@@ -122,11 +126,10 @@ async fn request(path: &Path, op: u8) -> Result<i32> {
     .await?
 }
 
-async fn start(dirs: &AppDirs, home: &Path) -> Result<()> {
+pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
     let path = dirs.endpoint();
     if let Ok(pid) = request(&path, PING).await {
-        println!("{pid}");
-        return Ok(());
+        return Ok(pid);
     }
     let mut child = std::process::Command::new(env::current_exe()?)
         .arg("--service")
@@ -147,8 +150,7 @@ async fn start(dirs: &AppDirs, home: &Path) -> Result<()> {
         loop {
             if let Ok(pid) = request(&path, PING).await {
                 let _ = child.try_wait()?;
-                println!("{pid}");
-                return Ok(());
+                return Ok(pid);
             }
             if let Some(status) = child.try_wait()?
                 && status.code() != Some(75)

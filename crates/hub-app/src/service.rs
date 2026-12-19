@@ -288,7 +288,7 @@ mod tests {
 #[cfg(target_os = "linux")]
 mod headless;
 #[cfg(target_os = "linux")]
-pub use headless::run_isolated;
+pub use headless::{isolated, run_isolated, start};
 
 #[cfg(not(target_os = "linux"))]
 pub fn run_isolated(_mode: &str) -> anyhow::Result<()> {

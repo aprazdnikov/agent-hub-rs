@@ -58,6 +58,13 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
+        && let Err(error) = hub_app::service::isolated()
+    {
+        eprintln!("agent-hub: {error:#}");
+        return ExitCode::FAILURE;
+    }
     if command.as_deref().is_some_and(|arg| arg == "--open-desktop") {
         let Some(dirs) = AppDirs::locate() else { return ExitCode::FAILURE };
         return match hub_app::instance::request_desktop(&dirs.window_lock()) {
@@ -99,6 +106,20 @@ fn main() -> ExitCode {
             }
         };
     }
+    start_desktop()
+}
+
+fn start_desktop() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+        return match isolated_window() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("agent-hub: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -115,6 +136,51 @@ fn alert(text: &str) {
         .set_description(text)
         .set_level(rfd::MessageLevel::Error)
         .show();
+}
+
+/// Until the command transport is available this window only monitors the owner.
+#[cfg(target_os = "linux")]
+fn isolated_window() -> anyhow::Result<()> {
+    let (dirs, home) = hub_app::service::isolated()?;
+    let _window = match InstanceLock::acquire(&dirs.window_lock()) {
+        Ok(window) => window,
+        Err(InstanceError::Running) => {
+            return Ok(hub_app::instance::request_desktop(&dirs.window_lock())?);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
+    let core = runtime.handle().clone();
+    let mut options = window_options();
+    options.viewport = options.viewport.with_title(format!("Agent Hub · isolated {pid}"));
+    eframe::run_native(
+        "agent-hub",
+        options,
+        Box::new(move |creation| {
+            hub_app::gui::configure_theme(&creation.egui_ctx);
+            core.spawn(watch_desktop(dirs.window_lock(), creation.egui_ctx.clone()));
+            let app = HubApp::new(AppSetup {
+                autostart: Err("Изолированный профиль".into()),
+                initial_window: Window::Visible,
+                commands: mpsc::channel(1).0,
+                snapshot: watch::channel(Snapshot::default()).1,
+                logs: LogBuffer::default(),
+                tray: None,
+                notification_clicks: std::sync::mpsc::channel().1,
+                home,
+                logs_dir: dirs.logs(),
+                ui_settings: dirs.ui_settings(),
+                updates: watch::channel(UpdateState::Idle).1,
+                update_commands: mpsc::channel(1).0,
+                exit: Arc::new(Mutex::new(Exit::Staying)),
+            });
+            Ok(Box::new(app.with_isolated_owner(pid)))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("окно не открылось: {error}"))?;
+    Ok(())
 }
 
 fn run() -> anyhow::Result<()> {
