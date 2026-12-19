@@ -432,6 +432,10 @@ fn public_agents_requires_project_grant_and_preserves_unknown_cli() {
     assert_eq!(list.agents[0].state, "available");
     assert_eq!(list.agents[1].backend, "future-cli");
     assert_eq!(list.agents[1].state, "unknown");
+    assert!(list.agents[0].authorization.is_none());
+    let fixture = &list.agents[2];
+    assert_eq!(fixture.authorization.as_deref(), Some("not_required"));
+    assert_eq!(fixture.limits.as_ref().unwrap().parallel, 1);
     assert_eq!(methods(&out), ["system.hello", "access.request", "agents.list"]);
 }
 #[test]
