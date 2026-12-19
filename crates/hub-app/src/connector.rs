@@ -259,7 +259,12 @@ impl TelegramConnector {
         let mut storage = FileTopics::new(topics.clone()).with_notifications(notifications);
         storage.defer_cleanup = mode == crate::service::Mode::Isolated;
         let results = Arc::new(crate::results::FileResults::new(&topics));
-        let tasks = Arc::new(hub_core::tasks::service::TaskService::new(Box::new(storage)));
+        let tasks = hub_core::tasks::service::TaskService::new(Box::new(storage));
+        let tasks = Arc::new(if mode == crate::service::Mode::Isolated {
+            tasks.pause_inherited()
+        } else {
+            tasks
+        });
         Self {
             isolated: mode == crate::service::Mode::Isolated,
             reviews: None,

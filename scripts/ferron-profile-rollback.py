@@ -44,11 +44,11 @@ def check(old, base, candidate, root):
     shutil.copytree(home, backup, symlinks=True)
     cycle(candidate)
     current = json.loads(path.read_bytes())["tasks"][0]
-    assert current["queue"]["error"] and current["queue"]["origin"] == origin
+    assert path.read_bytes() == original and current["queue"]["origin"] == origin
     assert not current["runs"] and current["messages"][0]["origin"] == origin
     cycle(base)
     cycle(old)
-    print("Both earlier readers accept the paused board record, no attempts")
+    print("Both earlier readers accept the board record, session pause leaves imported bytes intact")
     message.update(origin=None, detached_user=True)
     entry.update(origin=None, error="Detached")
     path.write_text(json.dumps(book))

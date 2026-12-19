@@ -29,6 +29,7 @@ impl State {
     }
 }
 pub struct TaskService {
+    inherited: BTreeSet<u64>,
     dispatcher: Mutex<()>,
     on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<State>,
@@ -58,10 +59,25 @@ impl TaskService {
             Ok(book)
         });
         Self {
+            inherited: BTreeSet::new(),
             dispatcher: Mutex::new(()),
             on_change: std::sync::OnceLock::new(),
             state: Mutex::new(State { book, storage, leases: BTreeSet::new() }),
         }
+    }
+    /// Freeze pre-existing intents for this owner without rewriting imported data.
+    #[must_use]
+    pub fn pause_inherited(mut self) -> Self {
+        if let Ok(state) = self.state.get_mut()
+            && let Ok(book) = &state.book
+        {
+            self.inherited.extend(book.tasks().iter().filter(|t| t.queue.is_some()).map(|t| t.id));
+        }
+        self
+    }
+    #[must_use]
+    pub fn inherited(&self, id: u64) -> bool {
+        self.inherited.contains(&id)
     }
     /// Read a small projection without cloning run histories or changing the store.
     pub fn inspect<T>(&self, project: impl FnOnce(&TaskBook) -> T) -> Result<T, String> {
@@ -206,7 +222,7 @@ impl TaskService {
         let Ok(book) = &state.book else { return Vec::new() };
         let mut entries: Vec<_> = book
             .waiting(connected)
-            .filter(|(task, _)| !state.busy(Some(&task.project)))
+            .filter(|(task, _)| !self.inherited(task.id) && !state.busy(Some(&task.project)))
             .map(|(task, queue)| {
                 (
                     queue.sequence,

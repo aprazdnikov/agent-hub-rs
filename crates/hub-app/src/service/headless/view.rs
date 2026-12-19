@@ -140,12 +140,12 @@ impl Source {
                             q.sequence,
                             wire::Queued {
                                 task_id: t.id.to_string(),
-                                state: if q.error.is_some() {
+                                state: if self.tasks.inherited(t.id) || q.error.is_some() {
                                     wire::QueueState::Paused
                                 } else {
                                     wire::QueueState::Waiting
                                 },
-                                reason: if q.error.as_deref() == Some(crate::service::PRIOR_QUEUE) {
+                                reason: if self.tasks.inherited(t.id) {
                                     "previous_session".into()
                                 } else if q.error.is_some() {
                                     "paused".into()

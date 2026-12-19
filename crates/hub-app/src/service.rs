@@ -136,26 +136,9 @@ impl Profile {
         let tasks =
             connector.task_service().ok_or_else(|| std::io::Error::other("Нет владельца задач"))?;
         if mode == Mode::Isolated {
-            // The isolated allowlist is scoped to this owner. Freeze old intents
-            // before publishing readiness, preserving existing failure information.
-            tasks
-                .access(hub_core::tasks::service::Access::Internal, |book, _| {
-                    let inherited = book
-                        .tasks()
-                        .iter()
-                        .filter_map(|task| {
-                            let q = task.queue.as_ref()?;
-                            q.error.is_none().then_some((task.id, q.revision))
-                        })
-                        .collect::<Vec<_>>();
-                    for (id, revision) in inherited {
-                        book.pause_queue(id, revision, PRIOR_QUEUE)?;
-                    }
-                    Ok(())
-                })
-                .map_err(|e| {
-                    std::io::Error::other(format!("Не удалось восстановить задачи: {e}"))
-                })?;
+            tasks.inspect(|_| ()).map_err(|e| {
+                std::io::Error::other(format!("Не удалось восстановить задачи: {e}"))
+            })?;
         }
         let supervisor = Supervisor::new(SupervisorSetup {
             connector,

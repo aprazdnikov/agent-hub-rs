@@ -65,7 +65,8 @@ impl<C: Connector> Supervisor<C> {
             .collect();
         let project = self.home.join("repo");
         let errors = local.start_errors();
-        let tasks = self.connector.task_service().ok_or("Нет хранилища")?.inspect(|book| {
+        let service = self.connector.task_service().ok_or("Нет хранилища")?;
+        let tasks = service.inspect(|book| {
             book.tasks()
                 .iter()
                 .rev()
@@ -75,7 +76,13 @@ impl<C: Connector> Supervisor<C> {
                     let status = t
                         .queue
                         .as_ref()
-                        .and_then(|q| q.error.clone())
+                        .and_then(|q| {
+                            if service.inherited(t.id) {
+                                Some(crate::service::PRIOR_QUEUE.to_owned())
+                            } else {
+                                q.error.clone()
+                            }
+                        })
                         .or_else(|| {
                             errors
                                 .iter()
