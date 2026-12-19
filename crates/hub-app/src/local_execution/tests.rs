@@ -687,6 +687,7 @@ async fn stopping_check_does_not_request_a_repair_or_review() {
     let book = service.read().unwrap();
     let run = &book.get(id).unwrap().runs[0];
     assert_eq!(run.state, RunState::Interrupted);
+    assert!(run.result.is_empty());
     assert_eq!(run.workflow_report.checks.len(), 1);
     assert!(!run.workflow_report.checks[0].passed);
     assert_eq!(executor.calls.lock().unwrap().len(), 1);

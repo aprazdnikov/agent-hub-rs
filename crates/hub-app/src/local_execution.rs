@@ -840,6 +840,22 @@ impl Worker {
         output: Output<'_>,
         channel: Arc<Channel>,
     ) -> Result<RunState, String> {
+        hub_agent::cli::with_foreground(
+            self.drive_channel(session, prompt, settings, attempt, output, channel),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn drive_channel(
+        &self,
+        session: &TopicSession,
+        prompt: Prompt,
+        settings: Arc<ExecutionSettings>,
+        attempt: &Attempt,
+        output: Output<'_>,
+        channel: Arc<Channel>,
+    ) -> Result<RunState, String> {
         let (events, mut received) = mpsc::channel(64);
         let conversation = Conversation {
             channel,

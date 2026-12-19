@@ -72,6 +72,42 @@ pub fn drain_foreground(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+tokio::task_local! {
+    static MONITORS: std::cell::RefCell<Vec<String>>;
+}
+
+/// Wait for just this turn's monitors, including on explicit cancellation.
+/// Each monitor binds a unique abstract name before allowing exec. No messages
+/// are exchanged. The kernel releases the name when the monitor exits.
+#[cfg(target_os = "linux")]
+pub async fn with_foreground<F: Future>(future: F) -> std::io::Result<F::Output> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let scope = MONITORS.scope(std::cell::RefCell::default(), future);
+    tokio::pin!(scope);
+    let result = scope.as_mut().await;
+    for name in scope.take_value().unwrap_or_default().into_inner() {
+        let address = SocketAddr::from_abstract_name(name)?;
+        loop {
+            match UnixDatagram::bind_addr(&address) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn with_foreground<F: Future>(future: F) -> std::io::Result<F::Output> {
+    Ok(future.await)
+}
+
 /// Keep the CLI as a direct child and arm SIGKILL before starting the monitor.
 #[cfg(target_os = "linux")]
 pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
@@ -109,6 +145,15 @@ exec "$@""#,
         .arg(owner.to_string())
         .arg(PROFILE.get().map_or(Path::new(""), PathBuf::as_path))
         .arg(kind)
+        .arg(
+            MONITORS
+                .try_with(|tokens| {
+                    let name = uuid::Uuid::new_v4().to_string();
+                    tokens.borrow_mut().push(name.clone());
+                    name
+                })
+                .unwrap_or_default(),
+        )
         .arg(executable);
     Ok(command)
 }
@@ -183,27 +228,30 @@ mod tests {
         let start = || {
             owned_command(Path::new("/bin/sh"))
                 .unwrap()
-                .args(["-c", "sleep 15 & echo $!; wait"])
+                .args(["-c", "timeout 20s sh -c 'echo $$; sleep 15' && true"])
                 .stdout(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap()
         };
-        let mut first = start();
         let mut second = start();
-        let a = worker(&mut first).await;
         let b = worker(&mut second).await;
+        let a = tokio::time::timeout(
+            Duration::from_secs(3),
+            with_foreground(async {
+                let mut first = start();
+                let id = worker(&mut first).await;
+                first.kill().await.unwrap();
+                id
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let alive = |id| {
             std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "))
         };
-        first.kill().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while alive(a) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        assert!(!alive(a));
         assert!(second.try_wait().unwrap().is_none() && alive(b));
         second.kill().await.unwrap();
     }

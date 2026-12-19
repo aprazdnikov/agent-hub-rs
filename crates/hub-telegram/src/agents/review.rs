@@ -236,7 +236,9 @@ fn spawn(mut command: Command, cwd: &Path) -> Result<ReviewProcess, String> {
         .stderr(Stdio::null());
     let mut command = CommandWrap::from(command);
     command.wrap(KillOnDrop);
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    command.wrap(process_wrap::tokio::ProcessSession);
+    #[cfg(all(unix, not(target_os = "linux")))]
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
     #[cfg(windows)]
     command

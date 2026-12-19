@@ -7,11 +7,10 @@
 //!
 //! There is no runtime deadline or retry. Unix cancellation sends SIGTERM to the
 //! process group with up to two seconds for cleanup, then kills any leftovers.
-//! Future drop and shell exit force-stop the group; Windows always terminates
-//! the job object. Unix children
-//! that deliberately detach into a new session/group escape this containment;
-//! commands must stay in the foreground. Abrupt termination of the application
-//! cannot run Unix drop cleanup. Windows jobs also terminate on handle closure.
+//! On Linux the shell has a private session. A monitor also stops nested
+//! groups on shell exit or owner death. Other Unix systems rely on group
+//! cleanup by the live application. Commands must not daemonize or create
+//! another session. Windows jobs terminate on handle closure.
 
 use std::{collections::VecDeque, io, path::Path, process::Stdio, time::Duration};
 
@@ -57,8 +56,12 @@ pub struct ProcessResult {
 /// pipes to close. Dropping this future immediately requests tree
 /// termination; Tokio handles child reaping on a best-effort basis.
 pub async fn run(command: &str, cwd: &Path, cancel: CancellationToken) -> ProcessResult {
-    match shell_command(command, cwd) {
-        Ok(command) => run_program(command, cancel).await,
+    let run = async {
+        let shell = shell_command(command, cwd)?;
+        Ok::<_, io::Error>(run_program(shell, cancel).await)
+    };
+    match hub_agent::cli::with_foreground(run).await.flatten() {
+        Ok(result) => result,
         Err(error) => ProcessResult {
             status: failure("Не удалось запустить действие", &error),
             stdout: String::new(),
@@ -136,7 +139,9 @@ fn spawn_program(mut command: Command) -> io::Result<Box<dyn ChildWrapper>> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut command = CommandWrap::from(command);
     command.wrap(KillOnDrop);
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    command.wrap(process_wrap::tokio::ProcessSession);
+    #[cfg(all(unix, not(target_os = "linux")))]
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
     #[cfg(windows)]
     command

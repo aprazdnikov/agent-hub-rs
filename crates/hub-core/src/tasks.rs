@@ -1228,6 +1228,10 @@ impl TaskBook {
         task.status = TaskStatus::NeedsReview;
         if let Some(last) = task.runs.last_mut() {
             last.state = state;
+            // As in crash recovery, the implementer reply is still provisional.
+            if state == RunState::Interrupted && last.workflow.is_some() {
+                last.result.clear();
+            }
             last.finished_at = Some(now);
             if last.result.is_empty() && last.diagnostic.is_empty() {
                 last.diagnostic = "Запуск завершён без сохранённого текста ответа.".into();

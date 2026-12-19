@@ -46,8 +46,9 @@ def gone(pid):
 
 def run(root, case):
     home = root / "fixture"
-    crash = case in ("crash", "worker", "check")
-    mode = "run" if case in ("crash", "cancel") else case
+    cancel = case.endswith("-cancel")
+    mode = "run" if case in ("crash", "cancel") else case.removesuffix("-cancel")
+    crash = case == "crash" or mode in ("worker", "check", "timeout", "timeout-check")
     outside = root / "sample.txt"
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
@@ -129,26 +130,31 @@ def run(root, case):
             return
         if crash:
             sample = Path(folder, "sample.txt")
-            checking = case == "check"
+            checking = mode in ("check", "timeout-check")
             writers = [child]
             assert (home / f"invocation-implement-{child}").exists()
             if checking:
                 (home / "release").touch(exist_ok=False)
-            if case in ("worker", "check"):
+            if mode != "run":
                 marker = home / ("checking" if checking else "worker")
                 until(lambda: marker.exists() and marker.stat().st_size, marker.name)
                 worker, cwd = marker.read_text().strip().split(" ", 1)
                 assert cwd == folder
                 worker = int(worker)
-                parent = int(Path(f"/proc/{worker}/stat").read_text().split()[3])
+                def parent(node):
+                    return int(Path(f"/proc/{node}/stat").read_text().rsplit(")", 1)[1].split()[1])
+                group = parent(worker)
+                nested = mode.startswith("timeout")
+                leader = parent(group) if nested else group
                 if checking:
-                    assert int(Path(f"/proc/{parent}/stat").read_text().split()[3]) == pid
-                    writers = [parent]
+                    assert parent(leader) == pid
                 else:
-                    assert parent == child
-                assert os.getpgid(worker) == parent == os.getpgid(parent)
-                assert os.getsid(worker) == os.getsid(parent)
-                writers.append(worker)
+                    assert leader == child
+                writers = [leader, group, worker] if nested else [leader, worker]
+                assert os.getpgid(worker) == group == os.getpgid(group)
+                assert os.getpgid(leader) == leader and (group != leader) == nested
+                assert all(os.getsid(node) == leader for node in writers)
+                assert os.getsid(pid) != leader
             poll = select.poll()
             handles = [os.pidfd_open(writer) for writer in writers]
             for handle in handles:
@@ -166,23 +172,39 @@ def run(root, case):
             before = sample.read_bytes()
             assert before == (b"after\n" if checking else b"before\n")
             assert attempt()["state"] == "running"
-            print(case, "owner", pid, "writers", writers)
+            print(case, "owner", pid, "writers (pid, pgid, sid)",
+                  [(node, os.getpgid(node), os.getsid(node)) for node in writers])
             revision = task()["revision"]
-            os.kill(pid, signal.SIGKILL)
-            until(lambda: gone(pid), "owner exit")
             previous_pid = pid
-            pid = owner()
+            if cancel:
+                time.sleep(.8)
+                x("mousemove", 286, 364 if checking else 139, "click", 1)
+                until(lambda: attempt()["state"] == "interrupted", "Desktop cancellation")
+            else:
+                os.kill(pid, signal.SIGKILL)
+                until(lambda: gone(pid), "owner exit")
+                pid = owner()
             exited = {fd for fd, _ in poll.poll(0)}
             intact = sample.read_bytes() == before
             (home / ("check-release" if checking else "release")).touch(exist_ok=False)
-            print("exited at recovery", len(exited), "of", len(handles))
+            print("exited at cancellation" if cancel else "exited at recovery", len(exited), "of", len(handles))
             until(lambda: all(gone(writer) for writer in writers), "old writers after release")
             for handle in handles:
                 os.close(handle)
-            assert pid != previous_pid and task()["revision"] == revision + 1
+            if cancel:
+                assert owner() == previous_pid
+            else:
+                assert pid != previous_pid and task()["revision"] == revision + 1
             assert attempt()["started_at"] == original["started_at"]
-            assert attempt()["state"] == "interrupted" and attempt()["diagnostic"]
-            assert not attempt()["result"] and not attempt().get("workflow_report")
+            assert attempt()["state"] == "interrupted"
+            assert cancel or attempt()["diagnostic"]
+            assert not attempt()["result"]
+            if cancel and checking:
+                report_data = attempt()["workflow_report"]
+                [check] = report_data["checks"]
+                assert not check["passed"] and not report_data["review"]
+            else:
+                assert not attempt().get("workflow_report")
             recovered = book.read_bytes()
             assert intact and sample.read_bytes() == before
             assert not sample.with_name("check-output").exists()

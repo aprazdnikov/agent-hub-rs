@@ -3,13 +3,14 @@ import fcntl
 import os
 import select
 import signal
+import socket
 import sys
 import time
 
-owner, directory, kind, *argv = sys.argv[1:]
+owner, directory, kind, completion, *argv = sys.argv[1:]
 leader = os.getpid()
-if os.getpgrp() != leader:
-    os.setpgid(0, 0)
+if os.getsid(0) != leader:
+    os.setsid()
 session = os.getsid(0)
 if directory:
     lease = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -20,32 +21,51 @@ if os.getppid() != int(owner):
     sys.exit(125)
 
 
-def live_group():
-    # Ignore unreaped zombies, including those adopted by a container init.
-    try:
-        os.killpg(leader, 0)
-    except ProcessLookupError:
-        return False
+def members():
+    # The monitor stays in this private session, pinning its SID even after
+    # the leader is reaped. Nested process groups (e.g. timeout) share it.
     for name in os.listdir("/proc"):
-        if not name.isdecimal():
+        if not name.isdecimal() or int(name) == os.getpid():
             continue
         try:
+            if os.getsid(int(name)) != session:
+                continue
             with open("/proc/" + name + "/stat", "rb") as stat:
                 state, _, group, sid = stat.read().rsplit(b") ", 1)[1].split()[:4]
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-        if int(group) == leader and int(sid) == session and state not in (b"Z", b"X"):
-            return True
-    return False
+        if int(sid) == session and state not in (b"Z", b"X"):
+            yield int(name), int(group)
+
+
+def stop_session():
+    # Re-scan for children forked during this pass. Pin the target first,
+    # then revalidate membership so PID reuse cannot hit a neighbour.
+    while remaining := list(members()):
+        for pid, _ in remaining:
+            try:
+                fd = os.pidfd_open(pid)
+                try:
+                    if os.getsid(pid) == session:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+            except ProcessLookupError:
+                pass
+        time.sleep(.005)
 
 
 def monitor(ready):
     os.setpgid(0, 0)
+    if completion:
+        token = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        token.bind(bytes(1) + completion.encode())
     os.chdir("/")
     for fd in (0, 1, 2):
         os.close(fd)
     # Fail before exec if process observation is unavailable.
     os.listdir("/proc")
+    signal.pidfd_send_signal(direct, 0)
     events = select.poll()
     events.register(parent, select.POLLIN)
     events.register(direct, select.POLLIN)
@@ -54,18 +74,10 @@ def monitor(ready):
     events.poll()
     events.unregister(direct)
     # actions::run owns graceful TERM handling while Hub is alive.
-    while kind == "shell" and not events.poll(0) and live_group():
-        events.poll(20)
-    # A dead leader may still have synchronous children. Keep the shared
-    # lease until even a child racing fork can no longer write.
-    while True:
-        try:
-            os.killpg(leader, signal.SIGKILL)
-        except ProcessLookupError:
-            break
-        if not live_group():
-            break
-        time.sleep(.005)
+    if kind == "shell":
+        while not events.poll(0) and any(group == leader for _, group in members()):
+            events.poll(20)
+    stop_session()
 
 
 read, write = os.pipe()

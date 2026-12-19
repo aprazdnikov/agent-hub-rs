@@ -6,8 +6,11 @@ use std::os::unix::process::ExitStatusExt;
 // After session/prompt the peer only polls the filesystem. Closing stdin
 // or losing the ACP transport cannot stop this write.
 const PEER: &str = r"#!/usr/bin/python3 -I
-import json, os, time
+import json, os, time, subprocess, sys
 from pathlib import Path
+if Path('timeout').exists() and 'worker' not in sys.argv:
+    Path('cli').write_text(str(os.getpid()))
+    sys.exit(subprocess.run(['/usr/bin/timeout', '20s', __file__, 'worker']).returncode)
 for method, result in [
     ('initialize', {'protocolVersion': 1, 'agentInfo': {'name':'offline','version':'0.25.0'}}),
     ('session/new', {'sessionId':'s-1'}),
@@ -44,8 +47,8 @@ async fn owner_death_stops_acp_writer() {
         let _remaining = backend.run(&topic(None), prompt("offline"), inbox, conversation).await;
         panic!("adapter returned before SIGKILL");
     }
-    for nested in [false, true] {
-        crash(nested).await;
+    for mode in ["direct", "nested", "timeout"] {
+        crash(mode).await;
     }
 }
 
@@ -55,12 +58,10 @@ fn parent_group(pid: u32) -> (u32, u32) {
     (fields.next().unwrap().parse().unwrap(), fields.next().unwrap().parse().unwrap())
 }
 
-async fn crash(nested: bool) {
+async fn crash(mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    if nested {
-        fs::write(root.join("nested"), "").unwrap();
-    }
+    fs::write(root.join(mode), "").unwrap();
     let peer = root.join("offline peer");
     fs::write(&peer, PEER).unwrap();
     fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
@@ -85,9 +86,14 @@ async fn crash(nested: bool) {
     assert!(root.join("started").exists());
     let read_pid = |name| fs::read_to_string(root.join(name)).unwrap().parse::<u32>().unwrap();
     let pid = read_pid("pid");
-    let cli = if nested { read_pid("cli") } else { pid };
+    let cli = if mode == "direct" { pid } else { read_pid("cli") };
     assert_eq!(parent_group(cli), (owner.id(), cli));
-    if nested {
+    let parent = parent_group(pid).0;
+    if mode == "timeout" {
+        assert_ne!(parent, cli);
+        assert_eq!(parent_group(parent), (cli, parent));
+        assert_eq!(parent_group(pid), (parent, parent));
+    } else if mode == "nested" {
         assert_eq!(parent_group(pid), (cli, cli));
     }
     owner.kill().unwrap();
@@ -98,7 +104,7 @@ async fn crash(nested: bool) {
     lease.lock().unwrap();
     let alive =
         |id| fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "));
-    let survived = alive(pid) || alive(cli);
+    let survived = alive(pid) || alive(cli) || (mode == "timeout" && alive(parent));
     fs::write(root.join("release"), "").unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fs::read_to_string(file).unwrap(), "before");

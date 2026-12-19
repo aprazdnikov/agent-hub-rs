@@ -14,13 +14,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 fn external_rules() -> ProjectRules {
+    let mode = fixture::mode();
     ProjectRules {
         revision: 1,
         workflow: Some(WorkflowChoice::Custom(WorkflowPreset {
             implementer: BackendKind::Qwen,
             reviewer: BackendKind::Qwen,
-            command: if fixture::mode() == Some("check") {
-                r#"/usr/bin/python3 -I -S -c '
+            command: if matches!(mode, Some("check" | "timeout-check")) {
+                let prefix =
+                    if mode == Some("timeout-check") { "/usr/bin/timeout 20s " } else { "" };
+                format!(
+                    r#"{prefix}/usr/bin/python3 -I -S -c '
 import os, time
 from pathlib import Path
 root = Path.home()
@@ -34,10 +38,10 @@ for _ in range(1500):
 else:
     raise SystemExit(1)
 ' && /usr/bin/grep -Fx after sample.txt"#
+                )
             } else {
-                "/usr/bin/grep -Fx after sample.txt"
-            }
-            .into(),
+                "/usr/bin/grep -Fx after sample.txt".into()
+            },
         })),
         ..ProjectRules::default()
     }

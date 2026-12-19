@@ -42,6 +42,8 @@ impl Executor for Fixture {
 pub(crate) fn mode() -> Option<&'static str> {
     match std::env::var("AGENT_HUB_FIXTURE").as_deref() {
         Ok("run") => Some("run"),
+        Ok("timeout") => Some("timeout"),
+        Ok("timeout-check") => Some("timeout-check"),
         Ok("worker") => Some("worker"),
         Ok("check") => Some("check"),
         Ok("team") => Some("team"),

@@ -6,7 +6,7 @@ import sys
 
 
 def environment(home, mode):
-    assert mode in ("run", "permission", "team", "worker", "check")
+    assert mode in ("run", "permission", "team", "worker", "check", "timeout", "timeout-check")
     return dict(HOME=str(home), AGENT_HUB_ISOLATED_PROFILE=str(home), AGENT_HUB_FIXTURE=mode,
                 XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"),
                 XDG_CACHE_HOME=str(home / "cache"), XDG_RUNTIME_DIR=str(home),

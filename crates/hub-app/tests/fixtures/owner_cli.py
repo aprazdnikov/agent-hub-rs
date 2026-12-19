@@ -30,7 +30,8 @@ def sample(expected, edit=False):
             os.fsync(f.fileno())
 
 
-mark(f"invocation-{role}-{os.getpid()}")
+if mode != "subtask":
+    mark(f"invocation-{role}-{os.getpid()}")
 if role == "plan":
     mark("planned")
     print('{"steps":[{"title":"Edit","instruction":"Update sample.txt","expected_result":"after"}]}')
@@ -40,7 +41,14 @@ elif role == "review":
     print("fixture review passed")
 else:
     sample(b"before\n")
-    mark("started")
+    if mode == "subtask":
+        mark("worker")
+    else:
+        mark("started")
+    if mode == "timeout":
+        import subprocess
+        args = ["/usr/bin/timeout", "20s", *sys.orig_argv[:-2], "subtask", role]
+        sys.exit(subprocess.run(args, check=False).returncode)
     if mode == "worker":
         worker = os.fork()
         if worker:
