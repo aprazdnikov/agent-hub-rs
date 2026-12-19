@@ -117,17 +117,13 @@ pub async fn run_program(command: Command, cancel: CancellationToken) -> Process
     ProcessResult { status, stdout: stdout.text, stderr: stderr.text }
 }
 
-#[cfg_attr(
-    unix,
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "Windows command construction requires SystemRoot and can fail"
-    )
-)]
 fn shell_command(command: &str, cwd: &Path) -> io::Result<Command> {
     #[cfg(unix)]
     let mut command = {
-        let mut shell = Command::new("/bin/sh");
+        #[cfg(target_os = "linux")]
+        let mut shell = hub_agent::cli::owned_shell()?;
+        #[cfg(not(target_os = "linux"))]
+        let mut shell = hub_agent::cli::owned_command(Path::new("/bin/sh"))?;
         shell.args(["-c", command]);
         shell
     };

@@ -56,10 +56,23 @@ pub fn locate(name: &str, configured: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Launch a CLI as the owner's direct child. Both Linux launcher
-/// stages exec in place. Check the original parent *after* arming SIGKILL to
-/// cover death between fork and setpriv. No user data enters the shell program.
-/// Missing setpriv must fail closed, even when the target itself is executable.
+#[cfg(target_os = "linux")]
+static PROFILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Called under the instance lock before recovery. Every foreground monitor
+/// takes a shared flock on this directory before allowing exec.
+#[cfg(target_os = "linux")]
+pub fn drain_foreground(directory: &Path) -> std::io::Result<()> {
+    let path = directory.canonicalize()?;
+    let barrier = std::fs::File::open(&path)?;
+    barrier.lock()?;
+    if PROFILE.get_or_init(|| path.clone()) != &path {
+        return Err(std::io::Error::other("foreground profile changed"));
+    }
+    Ok(())
+}
+
+/// Keep the CLI as a direct child and arm SIGKILL before starting the monitor.
 #[cfg(target_os = "linux")]
 pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
     owned_command_for(cli, std::process::id())
@@ -67,6 +80,16 @@ pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
 
 #[cfg(target_os = "linux")]
 fn owned_command_for(cli: &Path, owner: u32) -> std::io::Result<Command> {
+    foreground(cli, owner, "cli")
+}
+
+#[cfg(target_os = "linux")]
+pub fn owned_shell() -> std::io::Result<Command> {
+    foreground(Path::new("/bin/sh"), std::process::id(), "shell")
+}
+
+#[cfg(target_os = "linux")]
+fn foreground(cli: &Path, owner: u32, kind: &str) -> std::io::Result<Command> {
     // Preserve spawn-time errors for absent programs (including auth probes).
     let executable = which::which(cli)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
@@ -82,6 +105,10 @@ fn owned_command_for(cli: &Path, owner: u32) -> std::io::Result<Command> {
 exec "$@""#,
         ])
         .arg(owner.to_string())
+        .args(["/usr/bin/python3", "-I", "-S", "-c", include_str!("foreground.py")])
+        .arg(owner.to_string())
+        .arg(PROFILE.get().map_or(Path::new(""), PathBuf::as_path))
+        .arg(kind)
         .arg(executable);
     Ok(command)
 }
@@ -141,6 +168,44 @@ mod tests {
             .unwrap();
         assert_eq!(output.status.code(), Some(125));
         assert!(output.stdout.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_one_group_leaves_the_other_running() {
+        async fn worker(child: &mut tokio::process::Child) -> u32 {
+            use tokio::io::AsyncBufReadExt;
+            let mut reader = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            line.trim().parse().unwrap()
+        }
+        let start = || {
+            owned_command(Path::new("/bin/sh"))
+                .unwrap()
+                .args(["-c", "sleep 15 & echo $!; wait"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let mut first = start();
+        let mut second = start();
+        let a = worker(&mut first).await;
+        let b = worker(&mut second).await;
+        let alive = |id| {
+            std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "))
+        };
+        first.kill().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while alive(a) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(second.try_wait().unwrap().is_none() && alive(b));
+        second.kill().await.unwrap();
     }
 
     #[cfg(target_os = "linux")]

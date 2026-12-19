@@ -543,5 +543,5 @@ fn gui_exit_preserves_run() -> std::io::Result<()> {
 #[test]
 #[ignore = "requires Xvfb, xdotool, Git and software OpenGL"]
 fn service_crash_recovers_once() -> std::io::Result<()> {
-    process_scenarios(&["crash"])
+    process_scenarios(&["crash", "worker", "check"])
 }

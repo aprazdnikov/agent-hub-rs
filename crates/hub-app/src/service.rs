@@ -50,6 +50,13 @@ impl Profile {
         memory_program: PathBuf,
     ) -> Result<Self, crate::instance::InstanceError> {
         let lock = Arc::new(InstanceLock::acquire(&dirs.lock())?);
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            let mut path = dirs.lock();
+            path.pop();
+            hub_agent::cli::drain_foreground(&path)
+                .map_err(|error| crate::instance::InstanceError::Io { path, error })?;
+        }
         let secrets: Box<dyn crate::secrets::Secrets> = match mode {
             Mode::Desktop => Box::new(Keyring),
             Mode::Isolated => Box::<crate::secrets::MemorySecrets>::default(),

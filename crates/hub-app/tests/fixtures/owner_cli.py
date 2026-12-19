@@ -41,6 +41,12 @@ elif role == "review":
 else:
     sample(b"before\n")
     mark("started")
+    if mode == "worker":
+        worker = os.fork()
+        if worker:
+            _, status = os.waitpid(worker, 0)
+            sys.exit(os.waitstatus_to_exitcode(status))
+        mark("worker")
     if mode == "permission":
         print("permission", flush=True)
         if input() != "allow":

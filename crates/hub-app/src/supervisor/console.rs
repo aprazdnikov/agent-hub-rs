@@ -19,7 +19,25 @@ fn external_rules() -> ProjectRules {
         workflow: Some(WorkflowChoice::Custom(WorkflowPreset {
             implementer: BackendKind::Qwen,
             reviewer: BackendKind::Qwen,
-            command: "/usr/bin/grep -Fx after sample.txt".into(),
+            command: if fixture::mode() == Some("check") {
+                r#"/usr/bin/python3 -I -S -c '
+import os, time
+from pathlib import Path
+root = Path.home()
+with (root / "checking").open("x") as f:
+    print(os.getpid(), Path.cwd(), file=f)
+for _ in range(1500):
+    if (root / "check-release").is_file():
+        (Path.cwd() / "check-output").touch(exist_ok=False)
+        break
+    time.sleep(.02)
+else:
+    raise SystemExit(1)
+' && /usr/bin/grep -Fx after sample.txt"#
+            } else {
+                "/usr/bin/grep -Fx after sample.txt"
+            }
+            .into(),
         })),
         ..ProjectRules::default()
     }

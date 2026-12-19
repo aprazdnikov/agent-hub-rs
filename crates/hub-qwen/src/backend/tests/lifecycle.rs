@@ -17,6 +17,12 @@ for method, result in [
     assert frame['method'] == method
     if result is not None:
         print(json.dumps(dict(jsonrpc='2.0', id=frame['id'], result=result)), flush=True)
+if Path('nested').exists():
+    Path('cli').write_text(str(os.getpid()))
+    worker = os.fork()
+    if worker:
+        os.waitpid(worker, 0)
+        raise SystemExit
 Path('pid').write_text(str(os.getpid()))
 Path('started').touch(exist_ok=False)
 for _ in range(500):
@@ -31,14 +37,30 @@ for _ in range(500):
 async fn owner_death_stops_acp_writer() {
     if std::env::var_os("HUB_QWEN_TEST_CHILD").is_some() {
         let cwd = std::env::current_dir().unwrap();
+        hub_agent::cli::drain_foreground(&cwd).unwrap();
         let backend = QwenBackend::new(cwd.join("offline peer"), settings(QwenDraft::default()));
         let (conversation, _events) = conversation();
         let (_sender, inbox) = mpsc::channel(1);
         let _remaining = backend.run(&topic(None), prompt("offline"), inbox, conversation).await;
         panic!("adapter returned before SIGKILL");
     }
+    for nested in [false, true] {
+        crash(nested).await;
+    }
+}
+
+fn parent_group(pid: u32) -> (u32, u32) {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let mut fields = stat.rsplit_once(") ").unwrap().1.split_whitespace().skip(1);
+    (fields.next().unwrap().parse().unwrap(), fields.next().unwrap().parse().unwrap())
+}
+
+async fn crash(nested: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    if nested {
+        fs::write(root.join("nested"), "").unwrap();
+    }
     let peer = root.join("offline peer");
     fs::write(&peer, PEER).unwrap();
     fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
@@ -60,20 +82,26 @@ async fn owner_death_stops_acp_writer() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(root.join("started").exists());
+    let read_pid = |name| fs::read_to_string(root.join(name)).unwrap().parse::<u32>().unwrap();
+    let pid = read_pid("pid");
+    let cli = if nested { read_pid("cli") } else { pid };
+    assert_eq!(parent_group(cli), (owner.id(), cli));
+    if nested {
+        assert_eq!(parent_group(pid), (cli, cli));
+    }
     owner.kill().unwrap();
     assert_eq!(owner.wait().unwrap().signal(), Some(9));
-    assert!(root.join("started").exists());
-    let pid = fs::read_to_string(root.join("pid")).unwrap().parse::<u32>().unwrap();
-    fs::write(root.join("release"), "").unwrap();
+    // Take the replacement owner's exclusive barrier immediately, without
+    // waiting for either writer. Release the peer even if it survived.
+    let lease = fs::File::open(root).unwrap();
+    lease.lock().unwrap();
     let alive =
-        || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
-    for _ in 0..100 {
-        if !alive() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+        |id| fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "));
+    let survived = alive(pid) || alive(cli);
+    fs::write(root.join("release"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fs::read_to_string(file).unwrap(), "before");
     assert!(!root.join("finished").exists());
-    assert!(!alive());
+    assert!(!survived);
 }

@@ -1260,6 +1260,10 @@ impl TaskBook {
                 && run.state == RunState::Running
             {
                 run.state = RunState::Interrupted;
+                // The implementer reply is provisional until checks and review finish.
+                if run.workflow.is_some() {
+                    run.result.clear();
+                }
                 if run.diagnostic.is_empty() {
                     run.diagnostic="Приложение остановилось до сохранения конечного состояния. Проверьте прежние эффекты перед продолжением.".into();
                 }

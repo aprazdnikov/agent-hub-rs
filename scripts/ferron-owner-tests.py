@@ -1,8 +1,10 @@
 """Linux process regressions in a private X server. No interaction with the user's display."""
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess as sp
 import sys
@@ -44,6 +46,7 @@ def gone(pid):
 
 def run(root, case):
     home = root / "fixture"
+    crash = case in ("crash", "worker", "check")
     mode = "run" if case in ("crash", "cancel") else case
     outside = root / "sample.txt"
     outside.write_bytes(b"untouched")
@@ -102,7 +105,7 @@ def run(root, case):
         click(438, 139)
         until(lambda: book.exists() and json.loads(book.read_bytes())["tasks"], "create")
         time.sleep(.65)
-        click(402 if case == "crash" else 302, 183)
+        click(402 if crash else 302, 183)
         started = home / "started"
         until(lambda: started.exists() and started.stat().st_size, "external CLI")
         child, folder = started.read_text().strip().split(" ", 1)
@@ -111,7 +114,6 @@ def run(root, case):
         assert attempt()["state"] == "running" and not task().get("queue")
         assert invocations() == (["implement", "plan"] if mode == "team" else ["implement"])
         original = attempt()
-        revision = task()["revision"]
         assert original["id"] == 1
         if case == "cancel":
             time.sleep(.8)
@@ -125,35 +127,76 @@ def run(root, case):
             close_gui()
             print("cancel: writer stopped, same owner, one interrupted attempt")
             return
-        if case == "crash":
+        if crash:
+            sample = Path(folder, "sample.txt")
+            checking = case == "check"
+            writers = [child]
+            assert (home / f"invocation-implement-{child}").exists()
+            if checking:
+                (home / "release").touch(exist_ok=False)
+            if case in ("worker", "check"):
+                marker = home / ("checking" if checking else "worker")
+                until(lambda: marker.exists() and marker.stat().st_size, marker.name)
+                worker, cwd = marker.read_text().strip().split(" ", 1)
+                assert cwd == folder
+                worker = int(worker)
+                parent = int(Path(f"/proc/{worker}/stat").read_text().split()[3])
+                if checking:
+                    assert int(Path(f"/proc/{parent}/stat").read_text().split()[3]) == pid
+                    writers = [parent]
+                else:
+                    assert parent == child
+                assert os.getpgid(worker) == parent == os.getpgid(parent)
+                assert os.getsid(worker) == os.getsid(parent)
+                writers.append(worker)
+            poll = select.poll()
+            handles = [os.pidfd_open(writer) for writer in writers]
+            for handle in handles:
+                poll.register(handle, select.POLLIN)
+            assert not poll.poll(0)
+            directory = os.open(book.parent, os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("missing foreground lease")
+            finally:
+                os.close(directory)
+            before = sample.read_bytes()
+            assert before == (b"after\n" if checking else b"before\n")
+            assert attempt()["state"] == "running"
+            print(case, "owner", pid, "writers", writers)
+            revision = task()["revision"]
             os.kill(pid, signal.SIGKILL)
             until(lambda: gone(pid), "owner exit")
             previous_pid = pid
             pid = owner()
+            exited = {fd for fd, _ in poll.poll(0)}
+            intact = sample.read_bytes() == before
+            (home / ("check-release" if checking else "release")).touch(exist_ok=False)
+            print("exited at recovery", len(exited), "of", len(handles))
+            until(lambda: all(gone(writer) for writer in writers), "old writers after release")
+            for handle in handles:
+                os.close(handle)
             assert pid != previous_pid and task()["revision"] == revision + 1
             assert attempt()["started_at"] == original["started_at"]
             assert attempt()["state"] == "interrupted" and attempt()["diagnostic"]
             assert not attempt()["result"] and not attempt().get("workflow_report")
             recovered = book.read_bytes()
-            sample = Path(folder, "sample.txt")
-            stopped = gone(child)
-            assert sample.read_bytes() == b"before\n"
-            (home / "release").touch(exist_ok=False)
-            until(lambda: gone(child), "old writer exit after release")
-            print("recovered", attempt()["state"], "writer alive at recovery", not stopped,
-                  "after release", sample.read_bytes(), "finished", (home / "finished").exists(),
-                  "invocations", invocations())
-            assert sample.read_bytes() == b"before\n" and not (home / "finished").exists()
-            assert stopped and owner() == pid
+            assert intact and sample.read_bytes() == before
+            assert not sample.with_name("check-output").exists()
+            assert exited == set(handles) and owner() == pid
             close_gui()
             hub("--stop-idle-service")
             pid = owner()
             open_gui()
-            assert not (home / "finished").exists() and not (home / "reviewed").exists()
-            assert Path(folder, "sample.txt").read_bytes() == b"before\n"
+            assert (home / "finished").exists() == checking
+            assert not (home / "reviewed").exists() and not sample.with_name("check-output").exists()
+            assert sample.read_bytes() == before
             assert book.read_bytes() == recovered and not task().get("queue")
             assert invocations() == ["implement"] and outside.read_bytes() == b"untouched"
-            print("crash: no writer, interrupted once, identical book after second cold start")
+            print(case, "no writer, interrupted once, identical book after second cold start")
             return
 
         time.sleep(.75)
