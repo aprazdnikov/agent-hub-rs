@@ -73,6 +73,14 @@ async fn mini_app_board_link_queues_once_in_the_desktop_task_book() {
 async fn review_mini_revoked() {
     check_board_queue(true).await;
 }
+fn verify_offline_queue(world: &World) {
+    let saved = world.tasks.read().unwrap().encode().unwrap();
+    let reopened = hub_core::tasks::TaskBook::decode(&saved).unwrap();
+    assert!(reopened.next_queued(false).is_none());
+    let origin = reopened.next_queued(true).unwrap().1.origin.unwrap();
+    assert_eq!(origin.user, Some(1));
+    assert!(origin.board_only());
+}
 async fn check_board_queue(revoke: bool) {
     use crate::mini_http::{PanelLinks, serve, tests::init_data};
     use reqwest::StatusCode;
@@ -152,12 +160,7 @@ async fn check_board_queue(revoke: bool) {
             })
             .unwrap();
     }
-    let saved = world.tasks.read().unwrap().encode().unwrap();
-    let reopened = hub_core::tasks::TaskBook::decode(&saved).unwrap();
-    assert!(reopened.next_queued(false).is_none());
-    let origin = reopened.next_queued(true).unwrap().1.origin.unwrap();
-    assert_eq!(origin.user, Some(1));
-    assert!(origin.board_only());
+    verify_offline_queue(&world);
     world.restart().await;
     drop(lease);
     if revoke {
