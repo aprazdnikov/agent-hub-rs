@@ -45,9 +45,14 @@ def gone(pid):
 def run(root, case):
     home = root / "fixture"
     mode = "run" if case == "crash" else case
+    outside = root / "sample.txt"
+    outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
     book = home / "data/agent-hub/topics.tasks.json"
+
+    def invocations():
+        return sorted(p.name.split("-")[1] for p in home.glob("invocation-*"))
 
     def hub(arg):
         return sp.check_output([binary, arg], env=env, cwd=home, timeout=10).strip()
@@ -104,13 +109,18 @@ def run(root, case):
         child = int(child)
         assert int(Path(f"/proc/{child}/stat").read_text().split()[3]) == pid
         assert attempt()["state"] == "running" and not task().get("queue")
+        assert invocations() == (["implement", "plan"] if mode == "team" else ["implement"])
         original = attempt()
+        revision = task()["revision"]
         assert original["id"] == 1
         if case == "crash":
             os.kill(pid, signal.SIGKILL)
             until(lambda: gone(pid) and gone(child), "owner and writer stopped")
             (home / "release").touch()
+            previous_pid = pid
             pid = owner()
+            assert pid != previous_pid and task()["revision"] == revision + 1
+            assert attempt()["started_at"] == original["started_at"]
             assert attempt()["state"] == "interrupted" and attempt()["diagnostic"]
             assert not attempt()["result"] and not attempt().get("workflow_report")
             recovered = book.read_bytes()
@@ -123,6 +133,7 @@ def run(root, case):
             assert not (home / "finished").exists() and not (home / "reviewed").exists()
             assert Path(folder, "sample.txt").read_bytes() == b"before\n"
             assert book.read_bytes() == recovered and not task().get("queue")
+            assert invocations() == ["implement"] and outside.read_bytes() == b"untouched"
             print("crash: no writer, interrupted once, identical book after second cold start")
             return
 
@@ -145,6 +156,13 @@ def run(root, case):
         assert (home / "finished").exists() and (home / "reviewed").exists()
         assert gone(child) and Path(folder, "sample.txt").read_text() == "after\n"
         assert final["activity"] and "sample.txt" in final["diff"]
+        def stages(run):
+            return [step.get("label") for step in run.get("activity", []) if "label" in step]
+        assert stages(final)[:len(stages(original))] == stages(original)
+        assert invocations() == (["implement", "plan", "review"] if mode == "team"
+                                 else ["implement", "review"])
+        assert outside.read_bytes() == b"untouched"
+        assert sp.check_output(["git", "diff", "--name-only"], cwd=folder, env=env) == b"sample.txt\n"
         assert "-before\n+after" in final["attempt_diff"]
         flow = final["workflow_report"]
         [check] = flow["checks"]

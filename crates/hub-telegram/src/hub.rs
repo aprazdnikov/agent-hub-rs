@@ -2190,6 +2190,7 @@ impl<A: Agents> Hub<A> {
 mod tests {
     mod board;
     mod deleted_queue;
+    mod owner_lifecycle;
     mod subscriptions;
 
     use std::collections::{HashSet, VecDeque};

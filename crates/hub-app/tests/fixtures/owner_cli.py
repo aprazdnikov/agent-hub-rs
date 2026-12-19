@@ -35,6 +35,7 @@ def sample(expected, edit=False):
             os.fsync(f.fileno())
 
 
+mark(f"invocation-{role}-{os.getpid()}")
 if role == "plan":
     mark("planned")
     print('{"steps":[{"title":"Edit","instruction":"Update sample.txt","expected_result":"after"}]}')
