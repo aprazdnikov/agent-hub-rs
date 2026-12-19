@@ -90,14 +90,20 @@ async fn channel(path: &Address, owner: Owner, op: u8) -> Result<UnixStream> {
     Ok(stream)
 }
 struct AccessPanel {
+    session: uuid::Uuid,
     tasks: Option<tasks::Panel>,
     rows: watch::Receiver<Option<Vec<Row>>>,
     actions: mpsc::Sender<Action>,
 }
 impl AccessPanel {
     #[must_use]
-    fn new(core: &tokio::runtime::Handle, path: Address, owner: Owner) -> Self {
-        let tasks = Some(tasks::Panel::new(core, path.clone(), owner));
+    fn new(
+        core: &tokio::runtime::Handle,
+        path: Address,
+        owner: Owner,
+        mut connection: watch::Receiver<Option<Owner>>,
+    ) -> Self {
+        let tasks = Some(tasks::Panel::new(core, path.clone(), owner, connection.clone()));
         let (tx, rows) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
@@ -105,6 +111,7 @@ impl AccessPanel {
             loop {
                 let result: Result<Result<Vec<Row>>, _> = tokio::select! {
                     biased;
+                    _ = connection.changed()=>break,
                     ()=tx.closed()=>break,
                     result=timeout(Duration::from_secs(1), async {
                     let mut stream = channel(&path, owner, ADMIN).await?;
@@ -116,12 +123,14 @@ impl AccessPanel {
                     break;
                 }
                 action = tokio::select! {
-                next=rx.recv()=>if let Some(next)=next{next}else{break},
+                biased;
+                    _ = connection.changed()=>break,
+                    next=rx.recv()=>if let Some(next)=next{next}else{break},
                 ()=tokio::time::sleep(Duration::from_millis(300))=>Action::Poll,
                 };
             }
         });
-        Self { tasks, rows, actions }
+        Self { session: uuid::Uuid::new_v4(), tasks, rows, actions }
     }
     fn show(&mut self, ui: &mut egui::Ui, draft: &mut Draft) {
         if let Some(tasks) = &mut self.tasks {
@@ -185,6 +194,16 @@ pub struct Desktop {
     current: Option<(Owner, AccessPanel)>,
     draft: Option<(Owner, Draft)>,
 }
+// Every watch version denotes a transition, even if a slow reader misses None.
+fn publish_owner(tx: &watch::Sender<Option<Owner>>, next: Option<Owner>) {
+    tx.send_if_modified(|previous| {
+        if *previous == next {
+            return false;
+        }
+        *previous = next;
+        true
+    });
+}
 impl Desktop {
     pub fn new(core: &tokio::runtime::Handle, path: PathBuf) -> Result<Self> {
         let path = Address::pin(path)?;
@@ -197,7 +216,8 @@ impl Desktop {
                     .ok()
                     .and_then(Result::ok)
                     .map(|(_, owner)| owner);
-                if tx.send(next).is_err() {
+                publish_owner(&tx, next);
+                if tx.is_closed() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -206,13 +226,19 @@ impl Desktop {
         Ok(Self { core: core.clone(), path, observed, current: None, draft: None })
     }
     fn refresh(&mut self) {
-        let next = *self.observed.borrow();
-        if self.current.as_ref().map(|(owner, _)| *owner) != next {
+        let (next, changed) = {
+            let value = self.observed.borrow_and_update();
+            (*value, value.has_changed())
+        };
+        if changed || self.current.as_ref().map(|(owner, _)| *owner) != next {
             self.current = next.map(|owner| {
                 if self.draft.as_ref().is_none_or(|(previous, _)| *previous != owner) {
                     self.draft = Some((owner, Draft::default()));
                 }
-                (owner, AccessPanel::new(&self.core, self.path.clone(), owner))
+                (
+                    owner,
+                    AccessPanel::new(&self.core, self.path.clone(), owner, self.observed.clone()),
+                )
             });
         }
     }
@@ -230,7 +256,7 @@ impl eframe::App for Desktop {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
             if let (Some((owner,panel)),Some((_,draft)))=(&mut self.current,&mut self.draft){
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Agent Hub · isolated {}",owner.pid)));
-                ui.push_id(owner.generation,|ui|panel.show(ui,draft));
+                ui.push_id(panel.session,|ui|panel.show(ui,draft));
             }else{ui.label("Нет связи с сервисом. После запуска подключение восстановится автоматически.");}
         });
     }
@@ -239,7 +265,7 @@ impl eframe::App for Desktop {
 fn desktop_consent_clicks_target_only_displayed_request() {
     let (tx, rows) = watch::channel(None);
     let (actions, mut rx) = mpsc::channel(1);
-    let panel = AccessPanel { tasks: None, rows, actions };
+    let panel = AccessPanel { session: uuid::Uuid::new_v4(), tasks: None, rows, actions };
     let ctx = egui::Context::default();
     let draw = |events| {
         let mut out =

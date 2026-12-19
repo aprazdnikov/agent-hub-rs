@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 pub(super) struct Panel {
     view: watch::Receiver<Option<Dashboard>>,
-    actions: mpsc::Sender<Input>,
-    confirm: Option<Vec<Uuid>>,
+    pub(super) actions: mpsc::Sender<Input>,
+    pub(super) confirm: Option<Vec<Uuid>>,
     notice: Option<String>,
 }
 async fn exchange(path: &Address, owner: Owner, input: &Input) -> Result<Dashboard> {
@@ -18,7 +18,12 @@ async fn exchange(path: &Address, owner: Owner, input: &Input) -> Result<Dashboa
     receive(&mut stream, 1 << 20).await
 }
 impl Panel {
-    pub(super) fn new(core: &tokio::runtime::Handle, path: Address, owner: Owner) -> Self {
+    pub(super) fn new(
+        core: &tokio::runtime::Handle,
+        path: Address,
+        owner: Owner,
+        mut connection: watch::Receiver<Option<Owner>>,
+    ) -> Self {
         let (tx, view) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
@@ -27,6 +32,7 @@ impl Panel {
             loop {
                 let mut result = tokio::select!{
                     biased;
+                    _ = connection.changed()=>break,
                     ()=tx.closed()=>break,
                     result=timeout(Duration::from_secs(20),exchange(&path,owner,&input))=>result.ok().and_then(Result::ok),
                 };
@@ -42,6 +48,8 @@ impl Panel {
                     break;
                 }
                 input = tokio::select! {
+                    biased;
+                    _ = connection.changed()=>break,
                     next=rx.recv()=>if let Some(next)=next{next}else{break},
                     ()=tokio::time::sleep(Duration::from_millis(450))=>Input::Poll,
                 };

@@ -227,6 +227,53 @@ async fn discovery_and_commands_refuse_redirected_profile() {
 }
 
 #[tokio::test]
+async fn disconnect_between_frames_closes_both_workers_and_forgets_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, _listener) = address(temp.path());
+    let owner = Owner { pid: 1, generation: uuid::Uuid::new_v4() };
+    let (tx, observed) = watch::channel(Some(owner));
+    let mut desktop = Desktop {
+        path,
+        core: tokio::runtime::Handle::current(),
+        observed,
+        current: None,
+        draft: None,
+    };
+    desktop.refresh();
+    let draft = &mut desktop.draft.as_mut().unwrap().1;
+    draft.title = "MyDraft".into();
+    draft.prompt = "OfflineDraft".into();
+    let panel = &mut desktop.current.as_mut().unwrap().1;
+    let access = panel.actions.clone();
+    let tasks = panel.tasks.as_mut().unwrap();
+    tasks.confirm = Some(vec![uuid::Uuid::new_v4()]);
+    let commands = tasks.actions.clone();
+    publish_owner(&tx, Some(owner));
+    desktop.refresh();
+    let panel = &desktop.current.as_ref().unwrap().1;
+    assert!(access.same_channel(&panel.actions));
+    assert!(panel.tasks.as_ref().unwrap().confirm.is_some());
+
+    publish_owner(&tx, None);
+    publish_owner(&tx, Some(owner));
+    timeout(Duration::from_secs(1), async {
+        access.closed().await;
+        commands.closed().await;
+    })
+    .await
+    .unwrap();
+    desktop.refresh();
+    let panel = &desktop.current.as_ref().unwrap().1;
+    assert!(!access.same_channel(&panel.actions));
+    let tasks = panel.tasks.as_ref().unwrap();
+    assert!(!commands.same_channel(&tasks.actions));
+    assert!(tasks.confirm.is_none());
+    let draft = &desktop.draft.as_ref().unwrap().1;
+    assert_eq!(draft.title, "MyDraft");
+    assert_eq!(draft.prompt, "OfflineDraft");
+}
+
+#[tokio::test]
 async fn transient_loss_restores_only_text_for_same_generation() {
     let temp = tempfile::tempdir().unwrap();
     let (path, _listener) = address(temp.path());
