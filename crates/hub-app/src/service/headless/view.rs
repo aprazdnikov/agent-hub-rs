@@ -116,6 +116,15 @@ impl Source {
             .filter(|j| j.active && j.project == root)
         {
             let task_id = job.id.to_string();
+            // The supervisor can still show the previous attempt after a book commit.
+            // A preflight without a durable number is valid until a running row exists.
+            let running = view
+                .results
+                .iter()
+                .find(|r| r.task_id == task_id && r.state == wire::RunState::Running);
+            if job.run != running.map(|r| r.run.get()) {
+                continue;
+            }
             let run_token = wire::RunToken(job.token.to_string());
             if !view.tasks.iter().any(|t| t.task_id == task_id)
                 || view.active.iter().any(|j| j.run_token == run_token)

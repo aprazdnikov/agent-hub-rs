@@ -286,6 +286,45 @@ async fn live_projection_keeps_deadline_queue_and_attempt_without_secrets() {
     assert_eq!(event["params"]["active"].as_array().unwrap().len(), 1);
     assert_eq!(event["params"]["pending"][0]["deadline"], deadline.to_string());
     assert!(!event.to_string().contains("SECRET"));
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            book.finish(1, 1, hub_core::tasks::RunState::Completed, jiff::Timestamp::now())
+        })
+        .unwrap();
+    let finished = client.next().await;
+    assert_eq!(finished["params"]["results"][0]["state"], "completed");
+    assert_eq!(finished["params"]["active"], json!([]));
+    assert_eq!(finished["params"]["pending"], json!([]));
+    // Resubscription must apply exactly the same filter as an event.
+    let again = client.call("events.subscribe", p.clone()).await;
+    assert_eq!(again["result"]["pending"], json!([]));
+    rig.snapshot_tx.send_modify(|s| {
+        let live = s.local_jobs.last_mut().unwrap();
+        live.run = None;
+        live.token = uuid::Uuid::new_v4();
+        live.interaction = None;
+    });
+    let preflight = client.next().await;
+    assert_eq!(preflight["params"]["active"].as_array().unwrap().len(), 1);
+    assert_eq!(preflight["params"]["active"][0]["run"], Value::Null);
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            let revision = book.get(1)?.revision;
+            book.begin(
+                1,
+                revision,
+                Some("next"),
+                jiff::Timestamp::now(),
+                &hub_core::settings::AgentRoles::default(),
+            )
+        })
+        .unwrap();
+    rig.snapshot_tx.send_modify(|s| s.local_jobs.last_mut().unwrap().run = Some(1));
+    let next = client.next().await;
+    assert_eq!(next["params"]["results"][1]["state"], "running");
+    assert_eq!(next["params"]["active"], json!([]));
     let agents = client.call("agents.list", p).await;
     assert_eq!(agents["result"]["agents"][0]["state"], "available");
     assert!(!agents.to_string().contains("SECRET"));
