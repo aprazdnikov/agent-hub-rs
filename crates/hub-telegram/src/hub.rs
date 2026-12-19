@@ -367,7 +367,6 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
     if execution.is_none() {
         let _ = tasks.recover();
     }
-    let deleted = tasks.pending_cleanup();
     let hub = Hub {
         review_chat,
         reviews,
@@ -378,6 +377,7 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
         follows: tasks::shared::Followers::new(subscriptions),
         boards: tasks::board::Boards::default(),
         task_deliveries: tasks::Deliveries::default(),
+        deleted: tasks.pending_cleanup(),
         tasks,
         task_runs: HashMap::new(),
         git_runner,
@@ -424,7 +424,6 @@ pub fn spawn<A: Agents>(setup: HubSetup<A>) -> HubHandle {
         shutdown: None,
         snapshotting: HashSet::new(),
         deleting: HashMap::new(),
-        deleted,
         alive_verified: HashMap::new(),
         sync_probe_pacing,
         sync_alive_ttl,
