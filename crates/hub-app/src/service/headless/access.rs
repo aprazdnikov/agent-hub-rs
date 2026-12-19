@@ -42,8 +42,8 @@ struct Grant {
     state: State,
     binding: String,
     resolved: Resolved,
-    directory: File,
-    selected: File,
+    pins: Option<(File, File)>,
+    delivered: bool,
     checkout: Option<(std::path::PathBuf, hub_memory::worktree::Proof)>,
     expires: Instant,
     deadline: String,
@@ -61,9 +61,12 @@ impl Grant {
             self.state = State::Expired;
         }
         if matches!(self.state, State::Granted | State::Pending)
-            && (!same(&self.directory, &self.row.root)
-                || !same(&self.selected, &self.resolved.actual_root)
-                || self.checkout.as_ref().is_some_and(|(path, proof)| proof.check(path).is_err()))
+            && (self.pins.as_ref().is_none_or(|(root, chosen)| {
+                !same(root, &self.row.root) || !same(chosen, &self.resolved.actual_root)
+            }) || self
+                .checkout
+                .as_ref()
+                .is_some_and(|(path, proof)| proof.check(path).is_err()))
         {
             self.state = State::Revoked;
         }
@@ -84,9 +87,69 @@ impl Grant {
 pub(super) struct Registry {
     desktop: Option<Instant>,
     grants: Vec<Grant>,
+    closed: std::collections::VecDeque<Grant>,
 }
 pub(super) type Shared = Arc<Mutex<Registry>>;
+// Authentication is checked before querying this index. The binding
+// uniquely identifies its immutable root and project.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect<'a> {
+    Request(Uuid, &'a str),
+    Bind(&'a str),
+    Revoke(&'a str),
+}
 impl Registry {
+    fn all(&self) -> impl Iterator<Item = &Grant> {
+        self.grants.iter().chain(&self.closed)
+    }
+    fn operation(
+        &self,
+        project: &wire::ProjectId,
+        id: &wire::OperationId,
+        effect: Effect<'_>,
+    ) -> Result<Option<&Grant>> {
+        for g in self.all().filter(|g| g.resolved.project_id == *project) {
+            let existing = if &g.operation == id {
+                Effect::Request(g.channel, &g.resolved.actual_root)
+            } else if g.revocation.as_ref() == Some(id) {
+                Effect::Revoke(&g.binding)
+            } else if g.binds.contains(id) {
+                Effect::Bind(&g.binding)
+            } else {
+                continue;
+            };
+            return if existing == effect { Ok(Some(g)) } else { Err(Kind::OperationConflict) };
+        }
+        Ok(None)
+    }
+    // Closed requests keep bounded replay history, never a project handle
+    // or a slot in the active consent list.
+    fn retire(&mut self) {
+        for mut g in
+            self.grants.extract_if(.., |g| !matches!(g.state, State::Granted | State::Pending))
+        {
+            g.pins = None;
+            g.checkout = None;
+            self.closed.push_back(g);
+        }
+        while self.closed.len() > 256 {
+            self.closed.pop_front();
+        }
+    }
+    fn refresh(&mut self) {
+        for g in &mut self.grants {
+            g.refresh();
+        }
+        self.retire();
+    }
+    fn detach(&mut self, channel: Uuid) {
+        for g in &mut self.grants {
+            if g.channel == channel && !g.delivered {
+                g.state = State::Revoked;
+            }
+        }
+        self.retire();
+    }
     pub fn manage(&mut self, action: &Action) -> Vec<Row> {
         self.desktop = Some(Instant::now());
         let mut rows = vec![];
@@ -109,6 +172,7 @@ impl Registry {
                 rows.push(g.row.clone());
             }
         }
+        self.retire();
         rows
     }
 }
@@ -122,29 +186,37 @@ pub(super) struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Ok(mut r) = self.registry.lock() {
-            r.grants.retain(|g| {
-                g.channel != self.channel || g.state == State::Granted || g.revocation.is_some()
-            });
+            r.detach(self.channel);
         }
     }
 }
 impl Session {
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
-        if q.actions != ["tasks.read"] {
-            return Err(Kind::Unsupported);
-        }
+        let resolved = source.resolve(&q.root)?;
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
-        if r.grants.iter().any(|g| {
-            g.binds.contains(&q.operation_id) || g.revocation.as_ref() == Some(&q.operation_id)
-        }) {
-            return Err(Kind::OperationConflict);
-        }
-        if let Some(g) = r.grants.iter_mut().find(|g| g.operation == q.operation_id) {
-            if g.channel != self.channel || g.resolved.actual_root != q.root {
+        r.refresh();
+        if let Some(previous) = r.operation(
+            &resolved.project_id,
+            &q.operation_id,
+            Effect::Request(self.channel, &q.root),
+        )? {
+            if q.actions != ["tasks.read"] {
                 return Err(Kind::OperationConflict);
             }
-            g.refresh();
-            return Ok(g.reply());
+            if previous.state == State::Granted && self.id.as_ref() != Some(&previous.row.id) {
+                return Err(Kind::AccessDenied);
+            }
+            let reply = previous.reply();
+            let request_id = previous.row.id.clone();
+            if let Some(g) = r.grants.iter_mut().find(|g| g.row.id == request_id) {
+                g.delivered = g.state == State::Granted;
+            } else if self.id.as_ref() == Some(&request_id) {
+                self.id = None;
+            }
+            return Ok(reply);
+        }
+        if q.actions != ["tasks.read"] {
+            return Err(Kind::Unsupported);
         }
         if self.id.is_some() {
             return Err(Kind::Busy);
@@ -152,13 +224,9 @@ impl Session {
         if r.desktop.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             return Ok(json!({"request_id":fresh(),"state":"desktop_required","actions":[]}));
         }
-        r.grants.retain(|g| {
-            matches!(g.state, State::Granted | State::Pending) || Instant::now() < g.expires
-        });
         if r.grants.len() >= 64 {
             return Err(Kind::Busy);
         }
-        let resolved = source.resolve(&q.root)?;
         let ttl = Duration::from_secs(120);
         let g = Grant {
             checkout: source.checkout(&resolved)?,
@@ -170,8 +238,11 @@ impl Session {
                 selected: q.root.clone(),
                 granted: false,
             },
-            directory: File::open(&resolved.canonical_root).map_err(|_| Kind::WrongProject)?,
-            selected: File::open(&q.root).map_err(|_| Kind::WrongProject)?,
+            delivered: false,
+            pins: Some((
+                File::open(&resolved.canonical_root).map_err(|_| Kind::WrongProject)?,
+                File::open(&q.root).map_err(|_| Kind::WrongProject)?,
+            )),
             channel: self.channel,
             operation: q.operation_id,
             binds: vec![],
@@ -190,81 +261,101 @@ impl Session {
         r.grants.push(g);
         Ok(reply)
     }
-    pub fn access(&mut self, name: &str, p: Value, source: &Source) -> Result<Value> {
-        if name == "access.request" {
-            return self.request(parse(p)?, source);
-        }
+    fn bind(&mut self, q: wire::Bind) -> Result<Value> {
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
-        let denied = Kind::AccessDenied;
-        if name == "access.bind" {
-            let q: wire::Bind = parse(p)?;
-            let g = r
-                .grants
-                .iter_mut()
-                .find(|g| {
-                    g.binding == q.binding_id
-                        && g.row.client == self.client
-                        && g.row.executable == self.executable
-                        && g.resolved.actual_root == q.root
-                })
-                .ok_or(denied)?;
-            g.refresh();
-            if g.state != State::Granted || self.id.as_ref().is_some_and(|id| *id != g.row.id) {
-                return Err(denied);
-            }
-            if g.operation == q.operation_id {
-                return Err(Kind::OperationConflict);
-            }
-            if !g.binds.contains(&q.operation_id) {
-                if g.binds.len() == 1024 {
-                    return Err(Kind::Busy);
-                }
-                g.binds.push(q.operation_id);
-            }
-            self.id = Some(g.row.id.clone());
-            return Ok(g.reply());
+        r.refresh();
+        let g = r
+            .grants
+            .iter()
+            .find(|g| {
+                g.binding == q.binding_id
+                    && g.row.client == self.client
+                    && g.row.executable == self.executable
+                    && g.resolved.actual_root == q.root
+                    && g.state == State::Granted
+                    && g.delivered
+            })
+            .ok_or(Kind::AccessDenied)?;
+        if self.id.as_ref().is_some_and(|id| *id != g.row.id) {
+            return Err(Kind::AccessDenied);
         }
-        let g = match name {
+        let replay = r
+            .operation(&g.resolved.project_id, &q.operation_id, Effect::Bind(&q.binding_id))?
+            .is_some();
+        let g =
+            r.grants.iter_mut().find(|g| g.binding == q.binding_id).ok_or(Kind::AccessDenied)?;
+        if !replay {
+            if g.binds.len() >= 1024 {
+                return Err(Kind::Busy);
+            }
+            g.binds.push(q.operation_id);
+        }
+        self.id = Some(g.row.id.clone());
+        Ok(g.reply())
+    }
+    fn revoke(&mut self, q: wire::Revoke) -> Result<Value> {
+        let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
+        r.refresh();
+        let g = r
+            .all()
+            .find(|g| {
+                g.binding == q.binding_id
+                    && g.resolved.project_id == q.project_id
+                    && g.row.client == self.client
+                    && g.row.executable == self.executable
+            })
+            .ok_or(Kind::AccessDenied)?;
+        if g.revocation.as_ref() != Some(&q.operation_id)
+            && (g.state != State::Granted || self.id.as_ref() != Some(&g.row.id))
+        {
+            return Err(Kind::AccessDenied);
+        }
+        if let Some(previous) =
+            r.operation(&q.project_id, &q.operation_id, Effect::Revoke(&q.binding_id))?
+        {
+            return Ok(previous.reply());
+        }
+        let g =
+            r.grants.iter_mut().find(|g| g.binding == q.binding_id).ok_or(Kind::AccessDenied)?;
+        g.revocation = Some(q.operation_id);
+        g.state = State::Revoked;
+        self.id = None;
+        let reply = g.reply();
+        r.retire();
+        Ok(reply)
+    }
+    pub fn access(&mut self, name: &str, p: Value, source: &Source) -> Result<Value> {
+        match name {
+            "access.request" => self.request(parse(p)?, source),
+            "access.bind" => {
+                let result = parse(p).and_then(|q| self.bind(q));
+                if result.is_err() {
+                    self.id = None;
+                    self.registry.lock().map_err(|_| Kind::Unavailable)?.detach(self.channel);
+                }
+                result
+            }
+            "access.revoke" => self.revoke(parse(p)?),
             "access.status" => {
                 let q: wire::AccessStatus = parse(p)?;
-                r.grants
-                    .iter_mut()
-                    .find(|g| Some(&g.row.id) == self.id.as_ref() && g.row.id == q.request_id)
-                    .ok_or(denied)?
-            }
-            "access.revoke" => {
-                let q: wire::Revoke = parse(p)?;
-                let g = r
-                    .grants
-                    .iter_mut()
-                    .find(|g| {
-                        g.binding == q.binding_id
-                            && g.resolved.project_id == q.project_id
-                            && g.row.client == self.client
-                            && g.row.executable == self.executable
-                    })
-                    .ok_or(denied)?;
-                if g.revocation.as_ref() == Some(&q.operation_id) {
+                if self.id.as_ref() != Some(&q.request_id) {
+                    return Err(Kind::AccessDenied);
+                }
+                let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
+                r.refresh();
+                if let Some(g) = r.grants.iter_mut().find(|g| g.row.id == q.request_id) {
+                    g.delivered = g.state == State::Granted;
                     return Ok(g.reply());
                 }
-                if self.id.as_ref() != Some(&g.row.id) {
-                    return Err(denied);
-                }
-                if g.operation == q.operation_id || g.binds.contains(&q.operation_id) {
-                    return Err(Kind::OperationConflict);
-                }
-                g.revocation = Some(q.operation_id);
-                g.state = State::Revoked;
-                g
+                self.id = None;
+                r.closed
+                    .iter()
+                    .find(|g| g.row.id == q.request_id)
+                    .map(Grant::reply)
+                    .ok_or(Kind::AccessDenied)
             }
-            _ => return Err(Kind::Unsupported),
-        };
-        g.refresh();
-        let reply = g.reply();
-        if !matches!(g.state, State::Pending | State::Granted) {
-            self.id = None;
+            _ => Err(Kind::Unsupported),
         }
-        Ok(reply)
     }
     pub fn authorized(&self) -> Result<Resolved> {
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
@@ -274,7 +365,7 @@ impl Session {
             .find(|g| Some(&g.row.id) == self.id.as_ref())
             .ok_or(Kind::AccessDenied)?;
         g.refresh();
-        if g.state != State::Granted {
+        if g.state != State::Granted || !g.delivered {
             return Err(Kind::AccessDenied);
         }
         Ok(g.resolved.clone())

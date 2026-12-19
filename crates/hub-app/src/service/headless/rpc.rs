@@ -77,10 +77,11 @@ impl Connection {
             return Ok(json!({"ok":true}));
         }
         if method.starts_with("access.") {
-            if method == "access.revoke" {
+            let result = self.session.access(method, p, &self.source);
+            if self.session.id.is_none() {
                 self.subscription = None;
             }
-            return self.session.access(method, p, &self.source);
+            return result;
         }
         let scope = self.session.authorized()?;
         match method {

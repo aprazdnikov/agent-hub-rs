@@ -14,7 +14,7 @@ use tokio::{
 };
 
 struct Rig {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     root: PathBuf,
     other: PathBuf,
     source: Source,
@@ -37,7 +37,7 @@ impl Rig {
         });
         let registry = Shared::default();
         registry.lock().unwrap().manage(&Action::Poll);
-        Self { root, other, source: Source::new(tasks, rx), registry, _temp: temp, snapshot_tx: tx }
+        Self { root, other, source: Source::new(tasks, rx), registry, temp, snapshot_tx: tx }
     }
     fn create(&self, root: &std::path::Path, title: &str) {
         self.source
@@ -46,7 +46,11 @@ impl Rig {
             .unwrap();
     }
     async fn connect(&self, name: &str) -> Client {
-        let (a, b) = UnixStream::pair().unwrap();
+        let socket = self.temp.path().join("ferron.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let a = UnixStream::connect(&socket).await.unwrap();
+        let (b, _) = listener.accept().await.unwrap();
+        std::fs::remove_file(socket).unwrap();
         tokio::spawn(serve(b, self.registry.clone(), self.source.clone()));
         let mut client = Client(BufReader::new(a));
         let reply = client
@@ -94,8 +98,26 @@ impl Client {
 #[tokio::test]
 async fn subscribe_no_gap() {
     let rig = Rig::new();
-    let (mut c, g) = rig.grant().await;
+    let (_old, g) = rig.grant().await;
+    let mut c = rig.connect("ferron").await;
+    let op = fresh();
+    let rebound = c
+        .call(
+            "access.bind",
+            json!({"root":rig.root,"operation_id":op,"binding_id":g["binding_id"]}),
+        )
+        .await;
+    assert_eq!(rebound["result"]["state"], "granted");
     let first = c.call("events.subscribe", json!({"project_id":g["project_id"]})).await;
+    let r = c
+        .call(
+            "access.revoke",
+            json!({"project_id":g["project_id"],"operation_id":op,"binding_id":g["binding_id"]}),
+        )
+        .await;
+    assert_eq!(r["error"]["data"]["kind"], "operation_conflict");
+    let remaining = c.call("access.status", json!({"request_id":g["request_id"]})).await;
+    assert_eq!(remaining["result"]["state"], "granted");
     rig.create(&rig.root, "Live");
     let event = c.next().await;
     assert_eq!(event["method"], "events.changed");
@@ -362,5 +384,152 @@ async fn subfolder_and_parent_share_repository_until_replacement() {
     assert_ne!(
         c.call("projects.resolve", json!({"root":rig.root})).await["result"]["repository_id"],
         root["result"]["repository_id"]
+    );
+}
+
+#[tokio::test]
+async fn session_limit_after_revoke() {
+    let rig = Rig::new();
+    let (mut original, first) = rig.grant().await;
+    let op = fresh();
+    let receipt = original.call("access.revoke", revoke(&first, &op)).await;
+    assert_eq!(receipt["result"]["state"], "revoked");
+    for _ in 0..64 {
+        let (mut c, g) = rig.grant().await;
+        let r = c.call("access.revoke", revoke(&g, &fresh())).await;
+        assert_eq!(r["result"]["state"], "revoked");
+    }
+    let mut c = rig.connect("ferron").await;
+    assert!(rig.registry.lock().unwrap().manage(&Action::Poll).is_empty());
+    assert_eq!(c.call("access.revoke", revoke(&first, &op)).await, receipt);
+    let response = c
+        .call(
+            "access.request",
+            json!({"root":rig.root,"actions":["tasks.read"],"operation_id":fresh()}),
+        )
+        .await;
+    assert_eq!(response["result"]["state"], "pending");
+}
+
+fn binding(root: &std::path::Path, g: &Value, op: &str) -> Value {
+    json!({"root":root,"binding_id":g["binding_id"],"operation_id":op})
+}
+fn revoke(g: &Value, op: &str) -> Value {
+    json!({"project_id":g["project_id"],"binding_id":g["binding_id"],"operation_id":op})
+}
+#[tokio::test]
+async fn operation_scope_covers_both_grants_but_not_other_projects() {
+    let mut rig = Rig::new();
+    let (_one, a) = rig.grant().await;
+    let (mut second, b) = rig.grant().await;
+    let bind_id = fresh();
+    let revoke_id = fresh();
+    let mut first = rig.connect("ferron").await;
+    let mut next = rig.connect("ferron").await;
+    for _ in 0..2 {
+        assert_eq!(
+            first.call("access.bind", binding(&rig.root, &a, &bind_id)).await["result"]["state"],
+            "granted"
+        );
+    }
+    assert_eq!(
+        next.call("access.bind", binding(&rig.root, &b, &bind_id)).await["error"]["data"]["kind"],
+        "operation_conflict"
+    );
+    let done = first.call("access.revoke", revoke(&a, &revoke_id)).await;
+    assert_eq!(done["result"]["state"], "revoked");
+    drop(first);
+    assert_eq!(next.call("access.revoke", revoke(&a, &revoke_id)).await, done);
+    assert_eq!(
+        second.call("access.revoke", revoke(&b, &revoke_id)).await["error"]["data"]["kind"],
+        "operation_conflict"
+    );
+    assert_eq!(
+        second.call("access.status", json!({"request_id":b["request_id"]})).await["result"]["state"],
+        "granted"
+    );
+    rig.root = rig.other.clone();
+    let (_other, g) = rig.grant().await;
+    assert_eq!(
+        next.call("access.bind", binding(&rig.root, &g, &bind_id)).await["result"]["state"],
+        "granted"
+    );
+    assert_eq!(
+        next.call("access.revoke", revoke(&g, &revoke_id)).await["result"]["state"],
+        "revoked"
+    );
+}
+#[tokio::test]
+async fn failed_bind_detaches_only_this_channel() {
+    let rig = Rig::new();
+    let (mut c, g) = rig.grant().await;
+    let p = json!({"project_id":g["project_id"]});
+    c.call("events.subscribe", p.clone()).await;
+    assert_eq!(
+        c.call("access.bind", binding(&rig.other, &g, &fresh())).await["error"]["data"]["kind"],
+        "access_denied"
+    );
+    rig.create(&rig.root, "A");
+    assert_eq!(c.call("tasks.list", p).await["error"]["data"]["kind"], "access_denied");
+    let mut other = rig.connect("ferron").await;
+    assert_eq!(
+        other.call("access.bind", binding(&rig.root, &g, &fresh())).await["result"]["state"],
+        "granted"
+    );
+    rig.request(&mut c).await;
+}
+#[tokio::test]
+async fn request_id_is_project_scoped_and_unclaimed_grants_are_released() {
+    let rig = Rig::new();
+    rig.create(&rig.root, "A");
+    let child = rig.root.join("src");
+    std::fs::create_dir(&child).unwrap();
+    let mut c = rig.connect("ferron").await;
+    let op = fresh();
+    let q =
+        |path: &std::path::Path| json!({"root":path,"operation_id":op,"actions":["tasks.read"]});
+    let pending = c.call("access.request", q(&rig.root)).await;
+    assert_eq!(pending, c.call("access.request", q(&rig.root)).await);
+    assert_eq!(
+        c.call("access.request", q(&child)).await["error"]["data"]["kind"],
+        "operation_conflict"
+    );
+    let mut other = rig.connect("ferron").await;
+    assert_eq!(other.call("access.request", q(&rig.other)).await["result"]["state"], "pending");
+    let id = pending["result"]["request_id"].as_str().unwrap().to_string();
+    rig.registry.lock().unwrap().manage(&Action::Approve(id));
+    drop(c);
+    drop(other);
+    timeout(Duration::from_secs(2), async {
+        while !rig.registry.lock().unwrap().manage(&Action::Poll).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_and_forget_one_grant_preserves_other_window() {
+    let rig = Rig::new();
+    let (original, a) = rig.grant().await;
+    let (mut independent, b) = rig.grant().await;
+    drop(original);
+    let mut new = rig.connect("ferron").await;
+    let bind = binding(&rig.root, &a, &fresh());
+    assert_eq!(new.call("access.bind", bind.clone()).await["result"]["state"], "granted");
+    let revoke_op = fresh();
+    let receipt = new.call("access.revoke", revoke(&a, &revoke_op)).await;
+    assert_eq!(receipt["result"]["state"], "revoked");
+    drop(new);
+    let mut retry = rig.connect("ferron").await;
+    assert_eq!(retry.call("access.revoke", revoke(&a, &revoke_op)).await, receipt);
+    assert_eq!(retry.call("access.bind", bind).await["error"]["data"]["kind"], "access_denied");
+    let rows = rig.registry.lock().unwrap().manage(&Action::Poll);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, b["request_id"]);
+    assert!(
+        independent.call("tasks.list", json!({"project_id":b["project_id"]})).await["result"]
+            .is_object()
     );
 }
