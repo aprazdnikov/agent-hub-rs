@@ -52,7 +52,7 @@ fn main() -> ExitCode {
             "{}",
             serde_json::json!({
                 "app_version":env!("CARGO_PKG_VERSION"),
-                "ipc_versions":[],
+                "ipc_versions":if cfg!(target_os="linux"){vec!["1.0"]}else{vec![]},
                 "features":features
             })
         );
