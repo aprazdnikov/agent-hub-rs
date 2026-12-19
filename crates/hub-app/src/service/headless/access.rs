@@ -22,6 +22,7 @@ pub(super) struct Row {
     pub client: String,
     pub executable: String,
     pub root: String,
+    pub selected: String,
     pub granted: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -157,17 +158,7 @@ impl Session {
         if r.grants.len() >= 64 {
             return Err(Kind::Busy);
         }
-        let mut resolved = source.resolve(&q.root)?;
-        if let Some(g) = r
-            .grants
-            .iter()
-            .find(|g| g.row.root == resolved.canonical_root && same(&g.directory, &g.row.root))
-        {
-            resolved.project_id = g.resolved.project_id.clone();
-            if g.resolved.actual_root == q.root {
-                resolved.repository_id.clone_from(&g.resolved.repository_id);
-            }
-        }
+        let resolved = source.resolve(&q.root)?;
         let ttl = Duration::from_secs(120);
         let g = Grant {
             checkout: source.checkout(&resolved)?,
@@ -176,6 +167,7 @@ impl Session {
                 client: self.client.clone(),
                 executable: self.executable.clone(),
                 root: resolved.canonical_root.clone(),
+                selected: q.root.clone(),
                 granted: false,
             },
             directory: File::open(&resolved.canonical_root).map_err(|_| Kind::WrongProject)?,

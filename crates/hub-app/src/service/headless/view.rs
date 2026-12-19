@@ -1,11 +1,42 @@
-use super::{access::fresh, rpc::Source};
+use super::rpc::Source;
 use crate::{gui::ferron::Target, local_execution};
 use hub_core::tasks::{self, Task};
 use hub_protocol::{self as wire, Counter, Cursor, Kind, ProjectId, Resolved, View};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::MetadataExt;
 use std::{num::NonZeroU32, path::Path};
 type Result<T> = std::result::Result<T, Kind>;
 
 impl Source {
+    // Per-owner namespace, independent of grant order or lifetime. Pin the
+    // physical object as well as the spelling so a replacement gets a new ID.
+    fn identity(&self, domain: &str, path: &Path) -> Result<String> {
+        let metadata = path.metadata().map_err(|_| Kind::WrongProject)?;
+        let mut hash = Sha256::new();
+        hash.update(self.namespace.as_bytes());
+        hash.update(domain);
+        hash.update(metadata.dev().to_le_bytes());
+        hash.update(metadata.ino().to_le_bytes());
+        hash.update(format!("{:?}", metadata.created().ok()));
+        hash.update(path.as_os_str().as_encoded_bytes());
+        let bytes: [u8; 32] = hash.finalize().into();
+        let (prefix, _) = bytes.split_first_chunk::<16>().ok_or(Kind::Unavailable)?;
+        Ok(uuid::Uuid::from_bytes(*prefix).to_string())
+    }
+    fn repository(&self, project: &Path, selected: &Path) -> Result<String> {
+        // Only called after validation of both worktree registration links.
+        let original = selected
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|v| v == ".agent-hub-worktrees"))
+            .and_then(Path::parent)
+            .unwrap_or(selected);
+        let repository = original
+            .ancestors()
+            .take_while(|p| p.starts_with(project))
+            .find(|p| p.join(".git").exists())
+            .unwrap_or(project);
+        self.identity("repository", repository)
+    }
     pub fn resolve(&self, root: &str) -> Result<Resolved> {
         let path = Path::new(root);
         if root.len() > 4096
@@ -43,10 +74,10 @@ impl Source {
                     return Err(Kind::WrongProject);
                 }
                 Ok(Resolved {
-                    project_id: ProjectId(fresh()),
+                    project_id: ProjectId(self.identity("project", project)?),
                     canonical_root: project.to_str().ok_or(Kind::WrongProject)?.to_owned(),
                     actual_root: root.into(),
-                    repository_id: fresh(),
+                    repository_id: self.repository(project, path)?,
                     confirmed: true,
                 })
             })
@@ -63,7 +94,9 @@ impl Source {
                     .filter_map(|t| {
                         let actual_root =
                             Target::task(t).folder().ok()?.into_os_string().into_string().ok()?;
-                        Some(Resolved { actual_root, ..scope.clone() })
+                        let repository_id =
+                            self.repository(&t.project, Path::new(&actual_root)).ok()?;
+                        Some(Resolved { actual_root, repository_id, ..scope.clone() })
                     })
                     .collect()
             })

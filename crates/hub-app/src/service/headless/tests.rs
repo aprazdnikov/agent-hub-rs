@@ -228,6 +228,15 @@ async fn registered_worktree_and_subfolder_require_live_parent() {
         client.call("worktrees.list", p.clone()).await["result"]["worktrees"][0]["actual_root"],
         json!(copy)
     );
+    let listed = client.call("worktrees.list", p.clone()).await;
+    let id = &result["result"]["repository_id"];
+    assert_eq!(&listed["result"]["worktrees"][0]["repository_id"], id);
+    rig.root = parent;
+    let (mut original, _) = rig.grant().await;
+    assert_eq!(
+        &original.call("projects.resolve", json!({"root":rig.root})).await["result"]["repository_id"],
+        id
+    );
     fs::remove_file(admin.join("gitdir")).unwrap();
     assert_eq!(client.call("tasks.list", p).await["error"]["data"]["kind"], "access_denied");
 }
@@ -328,4 +337,30 @@ async fn live_projection_keeps_deadline_queue_and_attempt_without_secrets() {
     let agents = client.call("agents.list", p).await;
     assert_eq!(agents["result"]["agents"][0]["state"], "available");
     assert!(!agents.to_string().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn subfolder_and_parent_share_repository_until_replacement() {
+    let mut rig = Rig::new();
+    rig.create(&rig.root, "A");
+    let (mut original, a) = rig.grant().await;
+    let parent = rig.root.clone();
+    let root = original.call("projects.resolve", json!({"root":parent})).await;
+    rig.root = parent.join("src");
+    std::fs::create_dir(&rig.root).unwrap();
+    for _ in 0..2 {
+        let (mut c, g) = rig.grant().await;
+        assert_eq!(a["project_id"], g["project_id"]);
+        let r = c.call("projects.resolve", json!({"root":rig.root})).await;
+        assert_eq!(r["result"]["repository_id"], root["result"]["repository_id"]);
+    }
+    std::fs::rename(&parent, parent.with_file_name("old")).unwrap();
+    std::fs::create_dir_all(&rig.root).unwrap();
+    assert!(original.call("projects.list", json!({})).await["error"].is_object());
+    let (mut c, g) = rig.grant().await;
+    assert_ne!(g["project_id"], a["project_id"]);
+    assert_ne!(
+        c.call("projects.resolve", json!({"root":rig.root})).await["result"]["repository_id"],
+        root["result"]["repository_id"]
+    );
 }

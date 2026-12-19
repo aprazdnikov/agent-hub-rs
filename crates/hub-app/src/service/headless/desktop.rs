@@ -76,6 +76,10 @@ impl AccessPanel {
             for row in rows {
                 ui.push_id(&row.id, |ui| {
                     ui.group(|ui| {
+                        let kind =
+                            if row.granted { "Разрешение" } else { "Запрос" };
+                        ui.label(format!("{kind} {}", row.id));
+                        ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
                         ui.label(format!("Только чтение задач проекта {:?}", row.root));
                         ui.horizontal(|ui| {
@@ -118,10 +122,16 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             client: "ferron".into(),
             executable: "/bin/test".into(),
             root: "/tmp/A".into(),
+            selected: "/tmp/A/src".into(),
             granted: label == "Отозвать доступ",
         }]))
         .unwrap();
-        draw(vec![]);
+        let frame = draw(vec![]);
+        for expected in ["/tmp/A/src", r#""/tmp/A""#, "req"] {
+            assert!(frame.shapes.iter().any(
+                |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(expected))
+            ));
+        }
         let point = draw(vec![])
             .shapes
             .iter()

@@ -17,6 +17,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(super) struct Source {
     pub tasks: Arc<TaskService>,
+    pub namespace: Uuid,
     pub snapshot: watch::Receiver<Snapshot>,
     pub commits: watch::Receiver<()>,
 }
@@ -26,7 +27,7 @@ impl Source {
         assert!(tasks.observe_commits(move || {
             tx.send_replace(());
         }));
-        Self { tasks, snapshot, commits }
+        Self { tasks, snapshot, commits, namespace: Uuid::new_v4() }
     }
 }
 pub(super) fn parse<T: DeserializeOwned>(p: Value) -> Result<T, Kind> {
