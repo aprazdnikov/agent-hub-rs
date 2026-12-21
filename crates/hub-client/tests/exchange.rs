@@ -507,3 +507,40 @@ fn revoke_denial_or_eof_clears_the_channel() {
         assert_eq!(methods(&output).len(), 4);
     }
 }
+
+#[test]
+fn write_contract_and_recovered_receipt() {
+    const WRITE: &str = include_str!("../../../protocol/ferron/v1/write.jsonl");
+    let mut frames = vec![line(WRITE, 2), line(ACCESS, 12), grant(), line(EVENTS, 2)];
+    frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+    frames.extend((4..=20).step_by(2).map(|i| line(WRITE, i)));
+    let mut input = vec![];
+    for (i, mut frame) in frames.into_iter().enumerate() {
+        frame["id"] = json!((i + 1).to_string());
+        write(&mut input, &frame).unwrap();
+    }
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    assert_eq!(c.hello_write().unwrap().version, "1.1");
+    let mut access = request();
+    access.actions.truncate(2);
+    c.call(access).unwrap();
+    c.call(status()).unwrap();
+    c.subscribe(project()).unwrap();
+    macro_rules! invoke {
+        ($ty:ty,$n:literal) => {
+            c.call(serde_json::from_value::<$ty>(line(WRITE, $n)["params"].clone()).unwrap())
+                .unwrap()
+        };
+    }
+    invoke!(Create, 3);
+    invoke!(Edit, 5);
+    invoke!(Preview, 7);
+    let started = invoke!(Start, 9);
+    invoke!(Preview, 11);
+    invoke!(Retry, 13);
+    invoke!(Preview, 15);
+    invoke!(Resume, 17);
+    let saved = invoke!(OperationGet, 19);
+    assert_eq!(saved.active.unwrap().run_token, started.active.unwrap().run_token);
+}
