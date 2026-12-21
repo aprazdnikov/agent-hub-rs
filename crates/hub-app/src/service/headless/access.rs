@@ -220,6 +220,19 @@ impl Row {
     }
 }
 impl Session {
+    pub fn checkout_pin(&self) -> Result<File> {
+        self.check(Right::Write)()?;
+        let registry = self.registry.lock().map_err(|_| Kind::Unavailable)?;
+        let (_, selected) = registry
+            .grants
+            .iter()
+            .find(|g| {
+                Some(&g.row.id) == self.id.as_ref() && g.delivered && g.state == State::Granted
+            })
+            .and_then(|g| g.pins.as_ref())
+            .ok_or(Kind::AccessDenied)?;
+        selected.try_clone().map_err(|_| Kind::Unavailable)
+    }
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
         let interactions = q.actions.last().is_some_and(|a| a == "interactions");

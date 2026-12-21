@@ -51,39 +51,70 @@ impl Subscription {
     }
 }
 struct Connection {
+    context: bool,
     session: Session,
     source: Source,
     subscription: Option<Subscription>,
 }
 impl Connection {
+    fn hello(&mut self, p: Value) -> Result<Value, Kind> {
+        let q: wire::Hello = parse(p)?;
+        let mut version = q.negotiate()?;
+        if version == "1.2" && crate::local_execution::fixture::mode().is_some() {
+            let mut legacy = q.clone();
+            legacy.max_version = "1.1".into();
+            version = legacy.negotiate()?;
+        }
+        if self.source.writer.is_none() && version != "1.0" {
+            let mut legacy = q.clone();
+            legacy.max_version = "1.0".into();
+            version = legacy.negotiate()?;
+        }
+        self.session.extended = version != "1.0";
+        self.context = version == "1.2";
+        let mut capabilities = if self.session.extended {
+            vec!["tasks.read", "tasks.write", "messages", "interactions"]
+        } else {
+            vec!["tasks.read"]
+        };
+        if self.context {
+            capabilities.push("context");
+        }
+        if q.client.trim().is_empty()
+            || q.client.len() > 80
+            || q.client.chars().any(char::is_control)
+        {
+            return Err(Kind::AccessDenied);
+        }
+        self.session.client = q.client;
+        Ok(
+            json!({"version":version,"app_version":env!("CARGO_PKG_VERSION"),"capabilities":capabilities,"limits":{"frame_bytes":wire::MAX,"prompt_bytes":16384,"title_bytes":256}}),
+        )
+    }
+    async fn preview_context(
+        &self,
+        method: &str,
+        scope: wire::Resolved,
+        p: Value,
+    ) -> Result<Value, Kind> {
+        if !self.context {
+            return Err(Kind::Unsupported);
+        }
+        let root = self.session.checkout_pin()?;
+        let source = self.source.clone();
+        let only_rules = method == "projects.rules";
+        tokio::task::spawn_blocking(move || {
+            super::context::read(&source, &scope, &root, p, only_rules)
+        })
+        .await
+        .map_err(|_| Kind::Unavailable)?
+    }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
             if method != "system.hello" {
                 return Err(Kind::AccessDenied);
             }
-            let q: wire::Hello = parse(p)?;
-            let mut version = q.negotiate()?;
-            if self.source.writer.is_none() && version == "1.1" {
-                let mut legacy = q.clone();
-                legacy.max_version = "1.0".into();
-                version = legacy.negotiate()?;
-            }
-            self.session.extended = version == "1.1";
-            let capabilities = if self.session.extended {
-                vec!["tasks.read", "tasks.write", "messages", "interactions"]
-            } else {
-                vec!["tasks.read"]
-            };
-            if q.client.trim().is_empty()
-                || q.client.len() > 80
-                || q.client.chars().any(char::is_control)
-            {
-                return Err(Kind::AccessDenied);
-            }
-            self.session.client = q.client;
-            return Ok(
-                json!({"version":version,"app_version":env!("CARGO_PKG_VERSION"),"capabilities":capabilities,"limits":{"frame_bytes":wire::MAX,"prompt_bytes":16384,"title_bytes":256}}),
-            );
+            return self.hello(p);
         }
         if method == "system.health" {
             return Ok(json!({"ok":true}));
@@ -110,6 +141,21 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
+        let contextual =
+            ["sources", "target", "context", "agent", "rules", "actual_root", "repository_id"]
+                .iter()
+                .any(|key| p.get(key).is_some());
+        if method == "projects.rules"
+            || (method == "tasks.preview" && (contextual || p.get("options").is_some()))
+        {
+            return self.preview_context(method, scope, p).await;
+        }
+        if contextual {
+            return Err(Kind::Unsupported);
+        }
+        if p.get("preview_id").and_then(Value::as_str).is_some_and(|s| s.starts_with("context:")) {
+            return Err(Kind::StaleResult);
+        }
         match method {
             "approvals.list" => {
                 if !self.session.extended {
@@ -270,7 +316,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         channel: Uuid::new_v4(),
         id: None,
     };
-    let mut c = Connection { session, source, subscription: None };
+    let mut c = Connection { context: false, session, source, subscription: None };
     let (input, mut out) = stream.into_split();
     let mut input = BufReader::new(input);
     let mut frame = vec![];

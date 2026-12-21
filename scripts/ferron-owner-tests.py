@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False):
+def write_session(root, home, decisions=False, context=False):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -76,8 +76,10 @@ def write_session(root, home, decisions=False):
             return response["result"]
 
     rpc.last_event = None
-    hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version="1.1"))
-    assert hello["version"] == "1.1" and "tasks.write" in hello["capabilities"]
+    version = "1.2" if context else "1.1"
+    hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
+    assert ("context" in hello["capabilities"]) == context
+    assert hello["version"] == version and "tasks.write" in hello["capabilities"]
     actions = ["tasks.read", "tasks.write"]
     if decisions:
         assert "interactions" in hello["capabilities"]
@@ -263,11 +265,49 @@ def exercise_panel(panel, rpc, project):
     return operation
 
 
+def exercise_context(root, home, book):
+    import hashlib
+    import uuid
+    rpc, project = write_session(root, home, context=True)
+    repo = home / "repo"
+    scope = dict(project_id=project)
+    resolved = rpc("projects.resolve", dict(root=str(repo)))
+    prompt = "Исправь обработку нуля. Сохрани сигнатуру функции."
+    saved = rpc("tasks.create", dict(**scope, operation_id=str(uuid.uuid4()), title="Preview", prompt=prompt))
+    examples = Path(__file__).resolve().parents[1] / "protocol/ferron/v1/context.jsonl"
+    frames = list(map(json.loads, examples.read_text().splitlines()))
+    query = frames[2]["params"]
+    query.update(**scope, task_id=saved["task"]["task_id"], expected_revision=saved["task"]["revision"])
+    query["target"]["repository_id"] = resolved["repository_id"]
+
+    def capture():
+        return book.read_bytes(), {p.relative_to(repo): p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+
+    before = capture()
+    rules = rpc("projects.rules", scope)
+    plan = rpc("tasks.preview", query)
+    assert plan["context"]["rules"] == rules
+    assert plan["prompt"] == frames[3]["result"]["prompt"]
+    data = plan["prompt"].encode()
+    assert len(data) == plan["context"]["prompt_bytes"]
+    assert hashlib.sha256(data).hexdigest() == plan["context"]["prompt_sha256"]
+    assert "preview_only" in plan["context"]["warnings"] and plan["allowed_actions"] == []
+    for method in ["tasks.start", "queue.enqueue"]:
+        rpc(method, dict(**scope, operation_id=str(uuid.uuid4()), task_id=query["task_id"],
+                         expected_revision=query["expected_revision"], rules_revision=rules["rules_revision"],
+                         preview_id=plan["preview_id"]), expected="stale_result")
+    view = rpc("events.subscribe", scope)
+    assert not any(view[k] for k in ("active", "queue", "results", "pending"))
+    assert capture() == before and not list(home.glob("invocation-*"))
+    print("IPC 1.2 context", len(query["sources"]), "sources", len(data), "bytes")
+    print("preview_only, start and enqueue rejected, no run, task book, files and Git unchanged")
+
+
 def run(root, case):
     global binary
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -277,7 +317,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03"):
+    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -333,6 +373,10 @@ def run(root, case):
             panel = Panel(stand)
             panel.wait("ready")
         open_gui()
+        if case == "context":
+            exercise_context(root, home, book)
+            close_gui()
+            return
         if case == "g03":
             rpc, project = write_session(root, home, decisions=True)
             operation = exercise_panel(panel, rpc, project)

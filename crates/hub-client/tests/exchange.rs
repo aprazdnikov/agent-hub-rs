@@ -719,3 +719,49 @@ fn interactions_without_task_write_read_group_and_recover_receipt() {
         .unwrap();
     assert_eq!(receipt.operation_id, found.operation_id);
 }
+
+#[test]
+fn context_negotiation_and_typed_preview() {
+    use hub_protocol::context::{ContextPreview, RulesQuery};
+    let examples = include_str!("../../../protocol/ferron/v1/context.jsonl");
+    for version in ["1.0", "1.1", "1.2"] {
+        let mut hello = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
+        hello["result"]["version"] = json!(version);
+        if version == "1.2" {
+            hello["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "context"]);
+        }
+        let mut frames = vec![
+            hello,
+            line(ACCESS, 12),
+            grant(),
+            line(EVENTS, 2),
+            line(examples, 2),
+            line(examples, 4),
+        ];
+        frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+        let mut input = vec![];
+        for (i, mut frame) in frames.into_iter().enumerate() {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut input, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut client = client(&input, &mut output);
+        assert_eq!(client.hello_context().unwrap().version, version);
+        let query: ContextPreview =
+            serde_json::from_value(line(examples, 3)["params"].clone()).unwrap();
+        if version != "1.2" {
+            assert!(client.call(query).is_err());
+            assert_eq!(methods(&output), ["system.hello"]);
+            continue;
+        }
+        let mut access = request();
+        access.actions.truncate(2);
+        client.call(access).unwrap();
+        client.call(status()).unwrap();
+        client.subscribe(project()).unwrap();
+        let rules = client.call(RulesQuery { project_id: project() }).unwrap();
+        assert_eq!(rules.rules_revision.0, 0);
+        let response = client.call(query).unwrap();
+        assert_eq!(response.context.sources.len(), 5);
+    }
+}

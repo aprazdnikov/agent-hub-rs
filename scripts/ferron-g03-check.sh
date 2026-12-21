@@ -2,7 +2,12 @@
 # Mount the unpacked delivery and system dependencies only. No user home or checkout.
 set -euo pipefail
 package=$(cd "$(dirname "$0")/.." && pwd -P)
-test -x "$package/agent-hub-g03"
+case "${1:-g03}" in
+    context) binary=agent-hub ;;
+    g03) binary=agent-hub-g03 ;;
+    *) exit 2 ;;
+esac
+test -x "$package/$binary"
 deps=()
 path=/usr/bin:/bin
 libs=
@@ -18,4 +23,4 @@ exec bwrap --die-with-parent --unshare-net --unshare-pid --clearenv \
     --ro-bind "$package" /delivery --chdir /delivery "${deps[@]}" \
     --setenv HOME /tmp --setenv LANG C.UTF-8 --setenv PATH "$path" \
     --setenv LD_LIBRARY_PATH "$libs" \
-    /usr/bin/python3 -I -u scripts/ferron-owner-tests.py /delivery/agent-hub-g03 g03
+    /usr/bin/python3 -I -u scripts/ferron-owner-tests.py "/delivery/$binary" "${1:-g03}"

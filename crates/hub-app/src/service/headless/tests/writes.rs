@@ -1,3 +1,4 @@
+mod context;
 use super::*;
 use crate::{
     dirs::AppDirs,

@@ -2,6 +2,7 @@
 mod desktop;
 pub use desktop::Desktop;
 mod access;
+mod context;
 #[cfg(feature = "g03")]
 mod g03;
 mod rpc;

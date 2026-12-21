@@ -35,14 +35,17 @@ for path in sorted(root.glob("*.jsonl")):
                 raise ValueError(path)
             method = obj["method"]
             pending = obj["id"]
-            validate(index["methods"][method]["request"], obj)
+            spec = index["methods"][method]
+            if method == "tasks.preview" and "sources" in obj["params"]:
+                spec = spec["context"]
+            validate(spec["request"], obj)
         else:
             if path.name != "errors.jsonl" and pending != obj["id"]:
                 raise ValueError(path)
             if "error" in obj:
                 validate(index["error"], obj)
             else:
-                validate(index["methods"][method]["response"], obj)
+                validate(spec["response"], obj)
                 seen.add(method)
             pending = None
     if pending or not path.read_bytes().endswith(b"\n"):

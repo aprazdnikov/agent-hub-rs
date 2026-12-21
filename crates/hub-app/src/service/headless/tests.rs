@@ -62,7 +62,13 @@ impl Rig {
             .await;
         assert_eq!(
             reply["result"]["version"],
-            if self.source.writer.is_some() && max != "1.0" { "1.1" } else { "1.0" }
+            if self.source.writer.is_none() || max == "1.0" {
+                "1.0"
+            } else if max == "1.1" {
+                "1.1"
+            } else {
+                "1.2"
+            }
         );
         client
     }

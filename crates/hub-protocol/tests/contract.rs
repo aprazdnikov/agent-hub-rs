@@ -241,3 +241,61 @@ fn capacity_examples_and_legacy_queue() {
         serde_json::from_str(r#"{"task_id":"6","state":"waiting","reason":""}"#).unwrap();
     assert!(old.occupied_by.is_none());
 }
+
+#[test]
+fn context_example_validation_and_correlations() {
+    use hub_protocol::context::{ContextPlan, ContextPreview, Source};
+    let mut frames = include_str!("../../../protocol/ferron/v1/context.jsonl").lines().skip(2);
+    let request: Request<ContextPreview> = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let reply: Reply<ContextPlan> = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let query = request.params;
+    let plan = reply.result;
+    query.check(&plan).unwrap();
+    for item in &query.sources {
+        item.validate().unwrap();
+    }
+    let bad: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../protocol/ferron/drafts/h04.1/invalid.json"))
+            .unwrap();
+    for case in bad {
+        let mut item = serde_json::to_value(
+            &query.sources[usize::try_from(case["index"].as_u64().unwrap()).unwrap()],
+        )
+        .unwrap();
+        let fields = item.as_object_mut().unwrap();
+        if let Some(keys) = case["remove"].as_array() {
+            for key in keys {
+                fields.remove(key.as_str().unwrap());
+            }
+        }
+        if let Some(patch) = case["set"].as_object() {
+            fields.extend(patch.clone());
+        }
+        if let Ok(source) = serde_json::from_value::<Source>(item) {
+            assert!(source.validate().is_err(), "{case}");
+        }
+    }
+    for field in ["project_id", "task_id", "revision", "rules_revision", "prompt"] {
+        let mut altered = serde_json::to_value(&plan).unwrap();
+        altered[field] = serde_json::json!("99");
+        assert!(query.check(&serde_json::from_value(altered).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn context_escaped_frame_limit() {
+    let mut body = serde_json::json!({"command":"\"".repeat(100)});
+    let count = serde_json::to_vec(&body).unwrap().len();
+    body["stack"] = serde_json::json!("");
+    let overhead = serde_json::to_vec(&body).unwrap().len();
+    assert!(overhead > count);
+    body["stack"] = serde_json::json!("a".repeat(MAX - overhead));
+    let mut bytes = vec![];
+    write(&mut bytes, &body).unwrap();
+    assert_eq!(bytes.len(), MAX + 1);
+    assert_eq!(read::<serde_json::Value>(&mut bytes.as_slice()).unwrap(), body);
+    body["stack"] = serde_json::json!("a".repeat(MAX - overhead + 1));
+    let mut out = vec![];
+    assert!(write(&mut out, &body).is_err());
+    assert!(out.is_empty());
+}
