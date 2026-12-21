@@ -81,6 +81,9 @@ impl<C: Connector> Supervisor<C> {
                     {
                         return Err(refusal(channel.prior(id)));
                     }
+                    if let Some(error) = call.decision_error {
+                        return Err(error);
+                    }
                     if t.revision != revision.0 {
                         return Err(Kind::StaleRevision);
                     }

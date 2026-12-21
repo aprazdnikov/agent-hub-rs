@@ -299,6 +299,9 @@ pub struct Question {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Pending {
+    /// A non-actionable notification. No partial tool or question data is exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_error: Option<Kind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Counter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

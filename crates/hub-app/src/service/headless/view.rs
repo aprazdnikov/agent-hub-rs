@@ -297,6 +297,7 @@ impl Source {
                 view.pending.push(request);
             }
         }
+        bound_pending(&mut view)?;
         Ok(view)
     }
 }
@@ -403,6 +404,7 @@ fn pending(
         ),
     };
     let mut request = wire::Pending {
+        details_error: None,
         revision: None,
         initiator: None,
         cwd: None,
@@ -448,4 +450,61 @@ fn pending(
         }
     }
     request
+}
+
+// Reserve the longest escaped request ID, JSON-RPC envelope, epoch and u64
+// sequence. The event envelope is shorter. Measure the actual escaped UTF-8.
+const VIEW_LIMIT: usize = wire::MAX - 6 * wire::MAX_ID_BYTES - 256;
+fn bound_pending(view: &mut View) -> Result<()> {
+    if view.pending.is_empty() {
+        return Ok(());
+    }
+    let size =
+        |value: &View| serde_json::to_vec(value).map(|v| v.len()).map_err(|_| Kind::Unavailable);
+    if size(view)? <= VIEW_LIMIT {
+        return Ok(());
+    }
+    // Keep the remaining requests actionable, dropping the largest first.
+    let mut ranked = view
+        .pending
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            serde_json::to_vec(item).map(|data| (data.len(), index)).map_err(|_| Kind::Unavailable)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ranked.sort_unstable();
+    for (_, index) in ranked.into_iter().rev() {
+        let item = view.pending.get_mut(index).ok_or(Kind::Unavailable)?;
+        item.details_error = Some(Kind::LimitExceeded);
+        item.text = "limit_exceeded".into();
+        item.questions.clear();
+        item.command = None;
+        item.tool = None;
+        item.cwd = None;
+        item.initiator = None;
+        item.revision = None;
+        if size(view)? <= VIEW_LIMIT {
+            return Ok(());
+        }
+    }
+    Err(Kind::LimitExceeded)
+}
+
+#[cfg(test)]
+#[test]
+fn aggregate_frame_boundary_preserves_smaller_request() {
+    let mut view:View=serde_json::from_value(serde_json::json!({"project_id":"p","cursor":{"epoch":"","seq":"0"},"tasks":[],"active":[],"queue":[],"results":[],"pending":[]})).unwrap();
+    let item:wire::Pending=serde_json::from_value(serde_json::json!({"task_id":"1","run_token":"a","request_id":"q","kind":"approval","text":"Тест","command":"a".repeat(100),"deadline":"2026-01-01T00:00:00Z"})).unwrap();
+    view.pending.push(item.clone());
+    view.pending.push(wire::Pending { request_id: "b".into(), ..item });
+    let extra = VIEW_LIMIT - serde_json::to_vec(&view).unwrap().len();
+    view.pending[1].command.as_mut().unwrap().push_str(&"x".repeat(extra));
+    bound_pending(&mut view).unwrap();
+    assert!(view.pending.iter().all(|v| v.details_error.is_none()));
+    view.pending[1].command.as_mut().unwrap().push('x');
+    bound_pending(&mut view).unwrap();
+    assert!(view.pending[0].command.is_some());
+    assert_eq!(view.pending[1].details_error, Some(Kind::LimitExceeded));
+    assert!(view.pending[1].command.is_none());
 }

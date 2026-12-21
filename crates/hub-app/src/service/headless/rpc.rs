@@ -178,15 +178,33 @@ impl Connection {
         };
         let check = self.session.check(right);
         check()?;
-        if self.subscription.is_none() {
-            return Err(Kind::Unavailable);
-        }
+        let subscription = self.subscription.as_ref().ok_or(Kind::Unavailable)?;
+        let decision_error = if matches!(method, "approvals.respond" | "questions.respond") {
+            let request = p["request_id"].as_str().ok_or(Kind::Unsupported)?;
+            let previous = subscription.last["pending"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["request_id"] == request));
+            let view = self.project_view(&scope)?;
+            let current = view.pending.iter().find(|item| item.request_id == request);
+            if previous.is_some_and(|item| item["details_error"].is_string())
+                || current.is_some_and(|item| item.details_error.is_some())
+            {
+                Some(Kind::LimitExceeded)
+            } else if previous.is_none() && current.is_none() {
+                Some(Kind::Unavailable)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
         let call = crate::supervisor::writes::Call {
             snapshot: self.source.snapshot.clone(),
             check: Arc::new(check),
             grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
+            decision_error,
             interactions,
             write,
             messages: self.session.check(Right::Messages)().is_ok(),

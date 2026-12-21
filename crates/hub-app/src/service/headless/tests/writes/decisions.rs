@@ -246,3 +246,46 @@ async fn explicit_denial_is_final() {
     assert!(serde_json::to_string(book.get(1).unwrap()).unwrap().contains("fixture: denied"));
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn oversized_group_is_not_actionable_and_keeps_subscription() {
+    for mode in ["9k", "12k", "escaped"] {
+        let mut rig = Rig::new();
+        let owner = rig.open_writer();
+        std::fs::write(rig.root.join(".fixture-questions"), mode).unwrap();
+        let (mut client, mut params, request) = launch(&rig).await;
+        let project = json!({"project_id":params["project_id"]});
+        let snapshot = client.ok("events.subscribe", project.clone()).await;
+        assert_eq!(snapshot["pending"][0], request);
+        println!("{mode}: {} bytes", snapshot.to_string().len());
+        params.as_object_mut().unwrap().remove("allow");
+        params["answer"] = json!(["one", "two", "three"]);
+        if mode == "9k" {
+            let groups = request["questions"].as_array().unwrap();
+            assert_eq!(groups.len(), 3);
+            for group in groups {
+                let options = group["options"].as_array().unwrap();
+                assert_eq!(options.len(), 32);
+                assert!(options.iter().all(|o| o["description"] == "я".repeat(9 * 512)));
+            }
+            client.ok("questions.respond", params).await;
+        } else {
+            assert_eq!(request["details_error"], "limit_exceeded");
+            assert!(request.get("questions").is_none());
+            params["expected_revision"] = snapshot["tasks"][0]["revision"].clone();
+            client.error("questions.respond", params, "limit_exceeded").await;
+            assert_eq!(pending(&mut client, &project["project_id"]).await, request);
+            rig.desktop_create().await;
+            let event = client.next().await;
+            assert_eq!(event["method"], "events.changed");
+            assert_eq!(event["params"]["tasks"].as_array().unwrap().len(), 2);
+            let (mut writer, _) = rig.writer().await;
+            writer.ok("tasks.stop",json!({"project_id":project["project_id"],"task_id":"1","run_token":request["run_token"],"operation_id":fresh(),"expected_revision":snapshot["tasks"][0]["revision"]})).await;
+        }
+        idle(&rig).await;
+        assert!(
+            client.ok("events.subscribe", project).await["pending"].as_array().unwrap().is_empty()
+        );
+        rig.stop(owner).await;
+    }
+}

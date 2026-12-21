@@ -31,6 +31,8 @@ impl Executor for Fixture {
                         )
                     })
                     .collect();
+                #[cfg(test)]
+                let questions = large_questions(session.cwd.as_path()).unwrap_or(questions);
                 match conversation.channel.ask(questions).await {
                     QuestionsOutcome::Answered(_) => "fixture: answered",
                     QuestionsOutcome::Denied(_) => "fixture: denied",
@@ -188,4 +190,31 @@ impl Executor for External {
             let _ = conversation.events.send(event).await;
         })
     }
+}
+
+#[cfg(test)]
+fn large_questions(root: &std::path::Path) -> Option<Vec<hub_core::domain::Question>> {
+    use hub_core::domain::{Question, QuestionOption, Selection};
+    let description = match std::fs::read_to_string(root.join(".fixture-questions")).ok()?.as_str()
+    {
+        "9k" => "я".repeat(9 * 512),
+        "12k" => "a".repeat(12 * 1024),
+        "escaped" => "\"".repeat(6 * 1024),
+        _ => return None,
+    };
+    Some(
+        (0..3)
+            .filter_map(|index| {
+                Question::new(
+                    format!("Вопрос {index}?"),
+                    "Группа".into(),
+                    vec![
+                        QuestionOption { label: "Да".into(), description: description.clone() };
+                        32
+                    ],
+                    Selection::Single,
+                )
+            })
+            .collect(),
+    )
 }

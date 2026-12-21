@@ -35,6 +35,7 @@ pub struct Call {
     pub(crate) grant: String,
     pub(crate) messages: bool,
     pub(crate) interactions: bool,
+    pub(crate) decision_error: Option<Kind>,
     pub(crate) write: bool,
     pub(crate) reply: oneshot::Sender<Result<Answer>>,
 }
