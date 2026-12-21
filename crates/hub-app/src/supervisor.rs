@@ -522,8 +522,8 @@ impl<C: Connector> Supervisor<C> {
         self
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn test_control(&self) -> Option<Arc<dyn crate::local_execution::Control>> {
+    #[cfg(all(any(test, feature = "g03"), target_os = "linux"))]
+    pub(crate) fn fixture_control(&self) -> Option<Arc<dyn crate::local_execution::Control>> {
         self.local.as_ref().ok().map(|r| r.clone() as Arc<dyn crate::local_execution::Control>)
     }
     pub(crate) fn without_integrations(mut self) -> Self {

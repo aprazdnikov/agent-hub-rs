@@ -19,7 +19,8 @@ pub mod sender;
 mod session;
 pub mod snapshots;
 pub mod telegram;
-#[cfg(test)]
+#[cfg(any(test, feature = "g03"))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod testing;
 pub mod texts;
 pub mod transcription;

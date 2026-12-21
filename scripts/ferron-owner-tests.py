@@ -52,7 +52,7 @@ def write_session(root, home, decisions=False):
     conn.connect(str(home / "data/agent-hub/run/ferron.sock"))
     stream = conn.makefile("rb")
 
-    def rpc(method, params, drop=False):
+    def rpc(method, params, drop=False, race=False):
         key = str(uuid.uuid4())
         frame = dict(jsonrpc="2.0", method=method, id=key, params=params)
         conn.sendall(json.dumps(frame).encode() + b"\n")
@@ -64,7 +64,11 @@ def write_session(root, home, decisions=False):
             response = json.loads(stream.readline())
             if response.get("method") == "events.changed":
                 continue
-            assert response.get("id") == key and "result" in response, response
+            assert response.get("id") == key, response
+            if race and "error" in response:
+                assert response["error"]["data"]["kind"] == "already_resolved", response
+                return None
+            assert "result" in response, response
             return response["result"]
 
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version="1.1"))
@@ -114,11 +118,123 @@ def lose_ack(root, home, marker="committed"):
     return start
 
 
+class Panel:
+    def __init__(self, process):
+        self.process = process
+        self.buffer = []
+
+    def send(self, line):
+        self.process.stdin.write((line + "\n").encode())
+
+    def wait(self, name, match=lambda event: True):
+        end = time.monotonic() + 12
+        while True:
+            for index, event in enumerate(self.buffer):
+                if event["event"] == name and match(event):
+                    return self.buffer.pop(index)
+            stream = self.process.stdout
+            assert select.select([stream], [], [], max(0, end - time.monotonic()))[0], (name, self.buffer)
+            raw = stream.readline()
+            assert raw, "fixture stopped"
+            if raw.startswith(b"G03 "):
+                event = json.loads(raw[4:])
+                assert event["event"] != "error", event
+                if name == "status" or event["event"] != "status":
+                    self.buffer.append(event)
+                if event["event"] != "status":
+                    print(raw.decode().strip())
+
+    def occupied(self, count):
+        def check():
+            self.send("status")
+            live = self.wait("status")["live"]
+            return (live,) if len(live) == count and all(slot["pending"] for slot in live) else None
+        live, = until(check, "occupied slots")
+        print("occupied", [slot["task"] for slot in live])
+        return live
+
+
+def exercise_panel(panel, rpc, project):
+    import uuid
+    scope = dict(project_id=project)
+
+    def enqueue():
+        saved = rpc("tasks.create", dict(**scope, operation_id=str(uuid.uuid4()), title="G03", prompt="Offline"))
+        task = saved["task"]["task_id"]
+        target = dict(**scope, task_id=task, expected_revision=saved["task"]["revision"])
+        plan = rpc("tasks.preview", dict(**target, action="queue.enqueue"))
+        rpc("queue.enqueue", dict(**target, operation_id=str(uuid.uuid4()),
+                                  preview_id=plan["preview_id"], rules_revision=plan["rules_revision"]))
+        return task
+
+    def snapshot():
+        return rpc("events.subscribe", scope)
+
+    def waiting(task):
+        time.sleep(.45)
+        view = snapshot()
+        assert [row["task_id"] for row in view["queue"]] == [task], view
+        assert not any(row["task_id"] == task for row in view["results"])
+        print("waiting", view["queue"])
+
+    def card(task):
+        request = until(lambda: next((row for row in snapshot()["pending"] if row["task_id"] == task), None), "request")
+        panel.send("follow " + task)
+        button = "te:a:" + uuid.UUID(request["request_id"]).hex
+        message = panel.wait("card", lambda event: button in event["buttons"])
+        return request, message["id"], f'press {message["id"]} {button}'
+
+    panel.send("fill 5")
+    panel.occupied(5)
+    first = enqueue()
+    waiting(first)
+    panel.send("release")
+    req, message, press = card(first)
+    panel.occupied(5)
+    second = enqueue()
+    waiting(second)
+    panel.send("release")
+    panel.occupied(4)
+    panel.send("fill 1")
+    panel.occupied(5)
+    waiting(second)
+    panel.send(press)
+    assert panel.wait("callback")["text"] == "Ответ принят"
+    panel.wait("closed", lambda event: event["id"] == message)
+    until(lambda: not any(row["request_id"] == req["request_id"] for row in snapshot()["pending"]), "IPC closure")
+    panel.send(press)
+    assert panel.wait("callback")["text"] != "Ответ принят"
+    req, message, press = card(second)
+    operation = str(uuid.uuid4())
+    body = dict(**scope, operation_id=operation, task_id=second, request_id=req["request_id"],
+                run_token=req["run_token"], expected_revision=req["revision"], allow=False)
+    assert rpc("approvals.respond", body) == rpc("approvals.respond", body)
+    panel.wait("closed", lambda event: event["id"] == message)
+    panel.send(press)
+    assert panel.wait("callback")["text"] != "Ответ принят"
+    until(lambda: not snapshot()["active"], "IPC idle")
+    third = enqueue()
+    req, message, press = card(third)
+    body = dict(**scope, operation_id=str(uuid.uuid4()), task_id=third, request_id=req["request_id"],
+                run_token=req["run_token"], expected_revision=req["revision"], allow=False)
+    panel.send(press)
+    accepted = rpc("approvals.respond", body, race=True) is not None
+    telegram = panel.wait("callback")["text"] == "Ответ принят"
+    assert telegram != accepted
+    print("race", req["request_id"], "telegram", telegram, "ipc", accepted)
+    panel.wait("closed", lambda event: event["id"] == message)
+    until(lambda: not snapshot()["active"] and not snapshot()["pending"], "race closed")
+    for _ in range(4):
+        panel.send("release")
+    panel.occupied(0)
+    return operation
+
+
 def run(root, case):
     global binary
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -128,7 +244,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case in ("scope", "hidden-stop", "archive-rollback", "decisions"):
+    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -173,9 +289,34 @@ def run(root, case):
         return b"".join(pixels[y*4800:y*4800+3800] for y in range(238, 412))
 
     gui = None
-    pid = owner()
+    if case == "g03":
+        stand = sp.Popen([binary, "--service"], env=dict(env, AGENT_HUB_G03="console"),
+                         cwd=home, stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0)
+        pid = stand.pid
+    else:
+        pid = owner()
     try:
+        if case == "g03":
+            panel = Panel(stand)
+            panel.wait("ready")
         open_gui()
+        if case == "g03":
+            rpc, project = write_session(root, home, decisions=True)
+            operation = exercise_panel(panel, rpc, project)
+            close_gui()
+            hub("--stop-idle-service")
+            assert stand.wait(timeout=10) == 0
+            original = book.read_bytes()
+            pid = owner()
+            open_gui()
+            rpc, project = write_session(root, home, decisions=True)
+            view = rpc("events.subscribe", dict(project_id=project))
+            assert not view["pending"] and not view["active"] and not view["queue"]
+            assert len(view["results"]) == 3 and book.read_bytes() == original
+            assert rpc("operations.get", dict(project_id=project, operation_id=operation))["operation_id"] == operation
+            print("restart: three attempts, no request reissued, decision receipt recovered")
+            close_gui()
+            return
         if case == "decisions":
             import uuid
             rpc, project = write_session(root, home, decisions=True)

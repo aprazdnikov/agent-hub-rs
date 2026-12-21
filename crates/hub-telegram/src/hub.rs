@@ -54,6 +54,8 @@ use crate::transfer::{
 };
 
 mod deletion;
+#[cfg(feature = "g03")]
+pub mod g03;
 pub mod tasks;
 pub use deletion::{DEFAULT_SYNC_ALIVE_TTL, DEFAULT_SYNC_PROBE_PACING, DeletionDone, SyncDone};
 

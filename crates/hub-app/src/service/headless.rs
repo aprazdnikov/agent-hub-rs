@@ -2,6 +2,8 @@
 mod desktop;
 pub use desktop::Desktop;
 mod access;
+#[cfg(feature = "g03")]
+mod g03;
 mod rpc;
 mod view;
 use super::{AppDirs, Command, Notifications, Profile};
@@ -238,6 +240,10 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         Notifications::default(),
         Arc::new(|| {}),
     )?;
+    #[cfg(feature = "g03")]
+    if env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console")) {
+        g03::attach(&repo, &owner)?;
+    }
     let mut source = rpc::Source::new(owner.tasks.clone(), watched);
     source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();

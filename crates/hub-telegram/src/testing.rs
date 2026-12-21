@@ -66,16 +66,16 @@ pub(crate) struct FakeMessenger {
 impl FakeMessenger {
     /// Queue a result for the next creation; unscripted topics get unique IDs from 10000.
     pub fn topic_result(&self, result: Result<ThreadId, SendError>) {
-        self.topics.lock().unwrap().push_back(result);
+        self.topics.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(result);
     }
 
     /// Hold the next creation, while still recording its attempt immediately.
     pub fn hold_topic(&self, release: oneshot::Receiver<()>) {
-        *self.topic_delay.lock().unwrap() = Some(release);
+        *self.topic_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(release);
     }
 
     pub fn topic_attempts(&self) -> Vec<(ChatId, String)> {
-        self.topic_attempts.lock().unwrap().clone()
+        self.topic_attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Outcomes of the next sends, in order; afterwards every send succeeds.
@@ -84,7 +84,7 @@ impl FakeMessenger {
     }
 
     pub(crate) fn send_result(&self, result: Result<(), SendError>) {
-        self.sends.lock().unwrap().push_back(result);
+        self.sends.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(result);
     }
 
     /// Outcomes of the next edits, in order; afterwards every edit succeeds. A failed edit
@@ -94,35 +94,35 @@ impl FakeMessenger {
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
-        self.calls.lock().unwrap().clone()
+        self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     pub(crate) fn send_attempts(&self) -> Vec<Outgoing> {
-        self.send_attempts.lock().unwrap().clone()
+        self.send_attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     pub(crate) fn card_attempts(&self) -> Vec<Outgoing> {
-        self.card_attempts.lock().unwrap().clone()
+        self.card_attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Hold the next probe until the test explicitly releases it; the attempt is recorded
     /// immediately, so a caller can tell the walk reached the probe.
     pub(crate) fn delay_next_probe(&self) -> oneshot::Sender<()> {
         let (release, wait) = oneshot::channel();
-        *self.probe_delay.lock().unwrap() = Some(wait);
+        *self.probe_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wait);
         release
     }
 
     /// Hold the next edit until the test explicitly releases it.
     pub(crate) fn delay_next_edit(&self) -> oneshot::Sender<()> {
         let (release, wait) = oneshot::channel();
-        *self.edit_delay.lock().unwrap() = Some(wait);
+        *self.edit_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wait);
         release
     }
 
     pub fn delay_next_send(&self) -> oneshot::Sender<()> {
         let (release, wait) = oneshot::channel();
-        *self.send_delay.lock().unwrap() = Some(wait);
+        *self.send_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wait);
         release
     }
 
@@ -148,21 +148,32 @@ impl FakeMessenger {
     }
 
     fn record(&self, call: Call) {
-        self.calls.lock().unwrap().push(call);
+        self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(call);
     }
 }
 
 impl Messenger for FakeMessenger {
     fn delete_topic(&self, key: TopicKey) -> BoxFuture<'_, Result<(), SendError>> {
         self.record(Call::DeleteTopic(key));
-        let result = self.deletion.lock().unwrap().take().unwrap_or(Ok(()));
+        let result = self
+            .deletion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or(Ok(()));
         Box::pin(async { result })
     }
 
     fn probe_topic(&self, key: TopicKey) -> BoxFuture<'_, Result<bool, SendError>> {
         self.record(Call::ProbeTopic(key));
-        let result = self.probes.lock().unwrap().take().unwrap_or(Ok(true));
-        let delay = self.probe_delay.lock().unwrap().take();
+        let result = self
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or(Ok(true));
+        let delay =
+            self.probe_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         Box::pin(async move {
             if let Some(delay) = delay {
                 let _ = delay.await;
@@ -176,9 +187,14 @@ impl Messenger for FakeMessenger {
         chat: ChatId,
         name: String,
     ) -> BoxFuture<'_, Result<ThreadId, SendError>> {
-        self.topic_attempts.lock().unwrap().push((chat, name.clone()));
-        let scripted = self.topics.lock().unwrap().pop_front();
-        let delay = self.topic_delay.lock().unwrap().take();
+        self.topic_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((chat, name.clone()));
+        let scripted =
+            self.topics.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front();
+        let delay =
+            self.topic_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         Box::pin(async move {
             if let Some(delay) = delay {
                 let _ = delay.await;
@@ -197,9 +213,18 @@ impl Messenger for FakeMessenger {
         message: MessageId,
         card: Outgoing,
     ) -> BoxFuture<'_, Result<(), SendError>> {
-        self.card_attempts.lock().unwrap().push(card.clone());
-        let scripted = self.edits.lock().unwrap().pop_front().unwrap_or(Ok(()));
-        let delay = self.edit_delay.lock().unwrap().take();
+        self.card_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(card.clone());
+        let scripted = self
+            .edits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Ok(()));
+        let delay =
+            self.edit_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         Box::pin(async move {
             if let Some(delay) = delay {
                 let _ = delay.await;
@@ -212,9 +237,18 @@ impl Messenger for FakeMessenger {
         target: Target,
         message: Outgoing,
     ) -> BoxFuture<'_, Result<MessageId, SendError>> {
-        self.send_attempts.lock().unwrap().push(message.clone());
-        let scripted = self.sends.lock().unwrap().pop_front().unwrap_or(Ok(()));
-        let delay = self.send_delay.lock().unwrap().take();
+        self.send_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(message.clone());
+        let scripted = self
+            .sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Ok(()));
+        let delay =
+            self.send_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         Box::pin(async move {
             if let Some(delay) = delay {
                 let _ = delay.await;
@@ -234,8 +268,14 @@ impl Messenger for FakeMessenger {
         text: String,
         format: Format,
     ) -> BoxFuture<'_, Result<(), SendError>> {
-        let scripted = self.edits.lock().unwrap().pop_front().unwrap_or(Ok(()));
-        let delay = self.edit_delay.lock().unwrap().take();
+        let scripted = self
+            .edits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Ok(()));
+        let delay =
+            self.edit_delay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         Box::pin(async move {
             if let Some(delay) = delay {
                 let _ = delay.await;
@@ -362,7 +402,7 @@ mod tests {
         use std::time::Duration;
         let messenger = FakeMessenger::default();
         let key = TopicKey { chat: ChatId(-100), thread: ThreadId(42) };
-        *messenger.probes.lock().unwrap() =
+        *messenger.probes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Err(SendError::RetryAfter(Duration::from_secs(3))));
         let outcomes = [messenger.probe_topic(key).await, messenger.probe_topic(key).await];
         assert_eq!(outcomes, [Err(SendError::RetryAfter(Duration::from_secs(3))), Ok(true)]);
@@ -409,8 +449,14 @@ impl crate::results::ResultStore for MemoryResults {
         let result = if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             Err("диск полон".to_owned())
         } else {
-            self.records.lock().unwrap().insert(pending.result().key(), pending.result().clone());
-            self.journal.lock().unwrap().enqueue(pending, self.now())
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(pending.result().key(), pending.result().clone());
+            self.journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .enqueue(pending, self.now())
         };
         Box::pin(std::future::ready(result))
     }
@@ -418,7 +464,12 @@ impl crate::results::ResultStore for MemoryResults {
         &self,
         key: hub_core::domain::TopicKey,
     ) -> BoxFuture<'static, Result<Option<hub_core::results::SavedResult>, String>> {
-        let record = self.records.lock().unwrap().get(&key).cloned();
+        let record = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
         Box::pin(std::future::ready(Ok(record)))
     }
     fn pending(
@@ -428,7 +479,11 @@ impl crate::results::ResultStore for MemoryResults {
         let result = if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             Err("диск полон".to_owned())
         } else {
-            Ok(self.journal.lock().unwrap().snapshot(chat))
+            Ok(self
+                .journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(chat))
         };
         Box::pin(std::future::ready(result))
     }
@@ -439,7 +494,10 @@ impl crate::results::ResultStore for MemoryResults {
         let result = if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             Err("диск полон".to_owned())
         } else {
-            self.journal.lock().unwrap().update(&change, self.now())
+            self.journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update(&change, self.now())
         };
         Box::pin(std::future::ready(result))
     }
