@@ -16,6 +16,8 @@ pub enum Kind {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interaction {
+    pub cwd: Option<PathBuf>,
+    pub initiator: Option<String>,
     pub deadline: jiff::Timestamp,
     pub id: Uuid,
     pub kind: Kind,

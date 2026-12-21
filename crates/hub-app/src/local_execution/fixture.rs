@@ -9,21 +9,43 @@ impl Executor for Fixture {
     }
     fn run<'a>(
         &'a self,
-        _session: &'a TopicSession,
+        session: &'a TopicSession,
         _prompt: Prompt,
         conversation: Conversation,
         _settings: Arc<ExecutionSettings>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let answer = conversation
-                .channel
-                .request(ToolRequest {
-                    tool: "fixture".into(),
-                    summary: "Подтвердить тестовый результат без изменения файлов".into(),
-                })
-                .await;
-            let text =
-                if answer == Decision::Allowed { "fixture: allowed" } else { "fixture: denied" };
+            let text = if session.cwd.as_path().join(".fixture-questions").exists() {
+                use hub_core::domain::{Question, QuestionOption, QuestionsOutcome, Selection};
+                let questions = [("Profile?", Selection::Single), ("Names?", Selection::Multiple)]
+                    .into_iter()
+                    .filter_map(|(text, selection)| {
+                        Question::new(
+                            text.into(),
+                            "Fixture".into(),
+                            vec![QuestionOption {
+                                label: "Debug".into(),
+                                description: "Local".into(),
+                            }],
+                            selection,
+                        )
+                    })
+                    .collect();
+                match conversation.channel.ask(questions).await {
+                    QuestionsOutcome::Answered(_) => "fixture: answered",
+                    QuestionsOutcome::Denied(_) => "fixture: denied",
+                }
+            } else {
+                let answer = conversation
+                    .channel
+                    .request(ToolRequest {
+                        tool: "fixture".into(),
+                        summary: "Подтвердить тестовый результат без изменения файлов".into(),
+                    })
+                    .await;
+
+                if answer == Decision::Allowed { "fixture: allowed" } else { "fixture: denied" }
+            };
             let _ = conversation.events.send(AgentEvent::AssistantText(text.into())).await;
             if let Some(session) = SessionId::parse("fixture") {
                 let _ = conversation

@@ -96,6 +96,8 @@ fn job(id: u64, project: &str, kind: Kind) -> Live {
         active: true,
         status: "Ожидает решения".into(),
         interaction: Some(Interaction {
+            cwd: None,
+            initiator: None,
             deadline: jiff::Timestamp::now(),
             id: Uuid::new_v4(),
             kind,

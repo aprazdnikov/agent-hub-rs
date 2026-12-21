@@ -34,6 +34,8 @@ pub struct Call {
     pub(crate) check: Guard,
     pub(crate) grant: String,
     pub(crate) messages: bool,
+    pub(crate) interactions: bool,
+    pub(crate) write: bool,
     pub(crate) reply: oneshot::Sender<Result<Answer>>,
 }
 pub(crate) enum Answer {
@@ -141,6 +143,7 @@ fn operation_digest(method: &str, p: &Value) -> Result<String> {
         hash.replace_range(..2, "q:");
     }
     match method {
+        "approvals.respond" | "questions.respond" => hash.replace_range(..2, "i:"),
         "tasks.stop" => hash.replace_range(..2, "s:"),
         "tasks.archive" if p.get("archived") == Some(&Value::Bool(true)) => {
             hash.replace_range(..2, "a:");
@@ -308,7 +311,10 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             }
         }
         if let Some(old) = old {
-            if old.key.digest.starts_with("m:") && !call.messages {
+            if (old.key.digest.starts_with("i:") && !call.interactions)
+                || (!old.key.digest.starts_with("i:") && !call.write)
+                || (old.key.digest.starts_with("m:") && !call.messages)
+            {
                 return Err(Kind::AccessDenied);
             }
             if method != "operations.get" && hash != old.key.digest {
@@ -356,6 +362,9 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        if matches!(method, "approvals.respond" | "questions.respond") {
+            return self.decide(call, &book, key.ok_or(Kind::Unsupported)?);
+        }
         if matches!(method, "tasks.stop" | "tasks.archive") {
             return self.control_call(call, &book, key.ok_or(Kind::Unsupported)?);
         }

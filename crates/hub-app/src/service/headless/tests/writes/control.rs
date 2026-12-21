@@ -1,6 +1,6 @@
 use super::*;
 
-async fn idle(rig: &Rig) {
+pub(super) async fn idle(rig: &Rig) {
     timeout(Duration::from_secs(5), async {
         while !rig.dashboard().await.live.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;

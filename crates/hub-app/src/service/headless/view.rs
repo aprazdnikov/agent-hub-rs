@@ -135,7 +135,7 @@ impl Source {
     }
     #[cfg(test)]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
-        self.project_view(scope, false, false)
+        self.project_view(scope, false, false, false)
     }
     pub fn task_detail(
         &self,
@@ -209,7 +209,13 @@ impl Source {
         }
         result
     }
-    pub fn project_view(&self, scope: &Resolved, write: bool, messages: bool) -> Result<View> {
+    pub fn project_view(
+        &self,
+        scope: &Resolved,
+        write: bool,
+        messages: bool,
+        details: bool,
+    ) -> Result<View> {
         let mut view = View {
             project_id: scope.project_id.clone(),
             cursor: Cursor { epoch: String::new(), seq: Counter(0) },
@@ -222,6 +228,7 @@ impl Source {
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
         let jobs = self.live_jobs(root);
+        let mut agents = std::collections::HashMap::new();
         self.tasks
             .inspect_project(root, |book, busy| {
                 let mut queue = vec![];
@@ -231,6 +238,9 @@ impl Source {
                         self.card(book, t, &physical, write, messages, &jobs),
                         busy,
                     ));
+                    if details {
+                        agents.insert(t.id, t.backend.clone());
+                    }
                     append_attempts(&mut view, t);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         queue.push((
@@ -283,26 +293,8 @@ impl Source {
             if let Some(i) = &job.interaction
                 && i.deadline > jiff::Timestamp::now()
             {
-                let (kind, text) = match &i.kind {
-                    local_execution::Kind::Permission(t) => {
-                        (wire::Decision::Approval, t.summary.clone())
-                    }
-                    local_execution::Kind::Questions(q) => (
-                        wire::Decision::Question,
-                        q.iter()
-                            .map(hub_core::domain::Question::text)
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    ),
-                };
-                view.pending.push(wire::Pending {
-                    task_id,
-                    run_token,
-                    request_id: i.id.to_string(),
-                    kind,
-                    text: text.chars().take(4096).collect(),
-                    deadline: i.deadline.to_string(),
-                });
+                let request = pending(i, task_id, run_token, agents.remove(&job.id), root, &view);
+                view.pending.push(request);
             }
         }
         Ok(view)
@@ -392,4 +384,67 @@ impl Source {
                 .map_err(|_| Kind::WrongProject)?;
         Ok(Some((copy.into(), proof)))
     }
+}
+
+fn pending(
+    i: &local_execution::Interaction,
+    task_id: String,
+    run_token: wire::RunToken,
+    agent: Option<String>,
+    root: &Path,
+    view: &View,
+) -> wire::Pending {
+    let (kind, text) = match &i.kind {
+        local_execution::Kind::Permission(t) => (wire::Decision::Approval, t.summary.clone()),
+        local_execution::Kind::Questions(q) => (
+            wire::Decision::Question,
+            q.iter().map(hub_core::domain::Question::text).collect::<Vec<_>>().join("\n"),
+        ),
+    };
+    let mut request = wire::Pending {
+        revision: None,
+        initiator: None,
+        cwd: None,
+        tool: None,
+        command: None,
+        questions: vec![],
+        task_id,
+        run_token,
+        request_id: i.id.to_string(),
+        kind,
+        text: text.chars().take(4096).collect(),
+        deadline: i.deadline.to_string(),
+    };
+    if let Some(agent) = agent {
+        request.revision =
+            view.tasks.iter().find(|t| t.task_id == request.task_id).map(|t| t.revision);
+        request.initiator = i.initiator.clone().or(Some(agent));
+        request.cwd = Some(i.cwd.as_deref().unwrap_or(root).display().to_string());
+        match &i.kind {
+            local_execution::Kind::Permission(t) => {
+                request.tool = Some(t.tool.clone());
+                request.command = Some(t.summary.clone());
+            }
+            local_execution::Kind::Questions(q) => {
+                request.questions = q
+                    .iter()
+                    .map(|x| wire::Question {
+                        header: x.header().into(),
+                        text: x.text().into(),
+                        options: x
+                            .options()
+                            .iter()
+                            .map(|o| wire::Choice {
+                                label: o.label.clone(),
+                                description: o.description.clone(),
+                            })
+                            .collect(),
+                        multiple: x.selection() == hub_core::domain::Selection::Multiple,
+                        free_input: true,
+                    })
+                    .collect();
+            }
+        }
+    }
+    request
 }

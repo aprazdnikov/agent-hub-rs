@@ -36,6 +36,8 @@ pub struct Profile {
 }
 
 pub struct Owner {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) control: Option<Arc<dyn crate::local_execution::Control>>,
     pub tasks: Arc<hub_core::tasks::service::TaskService>,
     pub automation: automation::Handle,
     pub uploads: Uploads,
@@ -159,10 +161,19 @@ impl Profile {
         let supervisor = supervisor.with_notifications(notifications);
         let supervisor =
             if mode == Mode::Isolated { supervisor.without_integrations() } else { supervisor };
+        #[cfg(all(test, target_os = "linux"))]
+        let control = supervisor.test_control();
         let supervisor = core.spawn(supervisor.run(inbox));
 
         let uploads = Uploads::start(dirs.topics(), lock)?;
-        Ok(Owner { tasks, automation, uploads, supervisor })
+        Ok(Owner {
+            #[cfg(all(test, target_os = "linux"))]
+            control,
+            tasks,
+            automation,
+            uploads,
+            supervisor,
+        })
     }
 }
 

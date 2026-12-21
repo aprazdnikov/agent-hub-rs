@@ -1,4 +1,4 @@
-use super::access::{Session, Shared, fresh};
+use super::access::{Right, Session, Shared, fresh};
 use crate::supervisor::{AgentState, Snapshot};
 use anyhow::{Result, ensure};
 use hub_core::tasks::service::TaskService;
@@ -70,7 +70,7 @@ impl Connection {
             }
             self.session.extended = version == "1.1";
             let capabilities = if self.session.extended {
-                vec!["tasks.read", "tasks.write", "messages"]
+                vec!["tasks.read", "tasks.write", "messages", "interactions"]
             } else {
                 vec!["tasks.read"]
             };
@@ -111,11 +111,22 @@ impl Connection {
         let id = q.project_id;
         scope.project_id.check(&id)?;
         match method {
-            "tasks.stop" | "tasks.archive" | "tasks.create" | "tasks.edit" | "tasks.preview"
-            | "tasks.start" | "tasks.retry" | "queue.enqueue" | "queue.dequeue"
-            | "queue.resume" | "messages.list" | "messages.enqueue" | "messages.edit"
-            | "messages.move" | "messages.remove" | "messages.resume" | "tasks.resume"
-            | "operations.get" => self.write(scope, method, p).await,
+            "approvals.list" => {
+                if !self.session.extended {
+                    return Err(Kind::Unsupported);
+                }
+                self.session.check(Right::Interactions)()?;
+                let mut pending = self.project_view(&scope)?.pending;
+                pending.retain(|p| p.kind == wire::Decision::Approval);
+                Ok(json!(wire::ApprovalsReply { project_id: id, pending }))
+            }
+            "approvals.respond" | "questions.respond" | "tasks.stop" | "tasks.archive"
+            | "tasks.create" | "tasks.edit" | "tasks.preview" | "tasks.start" | "tasks.retry"
+            | "queue.enqueue" | "queue.dequeue" | "queue.resume" | "messages.list"
+            | "messages.enqueue" | "messages.edit" | "messages.move" | "messages.remove"
+            | "messages.resume" | "tasks.resume" | "operations.get" => {
+                self.write(scope, method, p).await
+            }
             "agents.list" => {
                 let agents = agent_list(&self.source.snapshot.borrow());
                 Ok(json!({"project_id":id,"agents":agents}))
@@ -127,8 +138,8 @@ impl Connection {
             "queue.list" => Ok(json!({"project_id":id,"queue":self.project_view(&scope)?.queue})),
             "tasks.get" => {
                 let q: wire::GetTask = parse(p)?;
-                let write = self.session.extended && self.session.write_check(false)().is_ok();
-                let messages = write && self.session.write_check(true)().is_ok();
+                let write = self.session.extended && self.session.check(Right::Write)().is_ok();
+                let messages = write && self.session.check(Right::Messages)().is_ok();
                 self.source.task_detail(&scope, &q.task_id, write, messages)
             }
             "events.subscribe" => {
@@ -154,7 +165,18 @@ impl Connection {
                 && p.get("action")
                     .and_then(Value::as_str)
                     .is_some_and(|s| s.starts_with("messages.")));
-        let check = self.session.write_check(messages);
+        let write = self.session.check(Right::Write)().is_ok();
+        let interactions = self.session.check(Right::Interactions)().is_ok();
+        let right = if matches!(method, "approvals.respond" | "questions.respond")
+            || (method == "operations.get" && !write)
+        {
+            Right::Interactions
+        } else if messages {
+            Right::Messages
+        } else {
+            Right::Write
+        };
+        let check = self.session.check(right);
         check()?;
         if self.subscription.is_none() {
             return Err(Kind::Unavailable);
@@ -165,7 +187,9 @@ impl Connection {
             snapshot: self.source.snapshot.clone(),
             check: Arc::new(check),
             grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
-            messages: self.session.write_check(true)().is_ok(),
+            interactions,
+            write,
+            messages: self.session.check(Right::Messages)().is_ok(),
             scope,
             nonce: self.source.namespace,
             method: method.to_owned(),
@@ -182,8 +206,9 @@ impl Connection {
     fn project_view(&self, scope: &wire::Resolved) -> Result<wire::View, Kind> {
         self.source.project_view(
             scope,
-            self.session.extended && self.session.write_check(false)().is_ok(),
-            self.session.extended && self.session.write_check(true)().is_ok(),
+            self.session.extended && self.session.check(Right::Write)().is_ok(),
+            self.session.extended && self.session.check(Right::Messages)().is_ok(),
+            self.session.extended && self.session.check(Right::Interactions)().is_ok(),
         )
     }
     fn changed(&mut self) -> Result<Option<Value>, Kind> {

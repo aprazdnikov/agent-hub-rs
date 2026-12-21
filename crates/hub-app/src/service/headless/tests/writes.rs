@@ -699,3 +699,4 @@ async fn resubscribe_after_unknown_with_unread_completion() {
 mod pending;
 
 mod control;
+mod decisions;

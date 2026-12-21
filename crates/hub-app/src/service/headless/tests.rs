@@ -305,6 +305,8 @@ async fn live_projection_keeps_deadline_queue_and_attempt_without_secrets() {
         active: true,
         status: "SECRET".into(),
         interaction: Some(Interaction {
+            cwd: None,
+            initiator: None,
             deadline,
             id: uuid::Uuid::new_v4(),
             kind: Kind::Questions(vec![]),

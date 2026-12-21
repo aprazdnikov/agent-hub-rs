@@ -19,7 +19,16 @@ struct Pending {
     deadline: tokio::time::Instant,
     reply: oneshot::Sender<Answer>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Closed,
+    Resolved,
+    Expired,
+    Invalid,
+}
+
 pub struct Channel {
+    terminal: Arc<Mutex<std::collections::VecDeque<(Uuid, Refusal)>>>,
     pub(super) worktree_workspace: OnceLock<PathBuf>,
     pub(super) files: OnceLock<Arc<super::files::FileTarget>>,
     step: Option<(Group, String)>,
@@ -32,6 +41,7 @@ pub struct Channel {
 impl Channel {
     pub fn new(timeout: Duration, cancel: CancellationToken) -> Self {
         Self {
+            terminal: Arc::default(),
             files: OnceLock::new(),
             worktree_workspace: OnceLock::new(),
             step: None,
@@ -60,6 +70,7 @@ impl Channel {
         Ok(Self {
             files,
             worktree_workspace: OnceLock::new(),
+            terminal: self.terminal.clone(),
             step: Some((group, label)),
             queue: self.queue.clone(),
             pending: self.pending.clone(),
@@ -84,31 +95,66 @@ impl Channel {
         self.view.send_replace(None);
     }
     pub fn respond(&self, id: Uuid, answer: Answer) -> Result<(), String> {
-        let mut pending = self.pending.lock().map_err(|_| "Запрос недоступен")?;
-        let current = pending
-            .as_ref()
-            .filter(|p| p.interaction.id == id)
-            .ok_or("Запрос уже завершён или относится к другому запуску")?;
-        if self.cancel.is_cancelled() {
-            return Err("Запуск остановлен".into());
+        let reply = self.claim(id, &answer, false).map_err(|why| match why {
+            Refusal::Closed => "Запуск остановлен",
+            Refusal::Expired => "Время ответа истекло. Действие не разрешено.",
+            Refusal::Resolved => "Запрос уже завершён или относится к другому запуску",
+            Refusal::Invalid => "Заполните ответ на каждый вопрос (до 16 КиБ).",
+        })?;
+        reply.send(answer).map_err(|_| "Запрос уже завершён".into())
+    }
+    fn remember(&self, id: Uuid, outcome: Refusal) {
+        if let Ok(mut ids) = self.terminal.lock() {
+            if ids.len() == 256 {
+                ids.pop_front();
+            }
+            ids.push_back((id, outcome));
         }
-        if tokio::time::Instant::now() >= current.deadline {
+    }
+    pub(crate) fn prior(&self, id: Uuid) -> Refusal {
+        if let Ok(ids) = self.terminal.lock()
+            && let Some((_, outcome)) = ids.iter().find(|(k, _)| *k == id)
+        {
+            *outcome
+        } else if self.cancel.is_cancelled() {
+            Refusal::Closed
+        } else {
+            Refusal::Resolved
+        }
+    }
+    /// Taking the sender under one mutex is the decision point for every transport.
+    pub(crate) fn claim(
+        &self,
+        id: Uuid,
+        answer: &Answer,
+        permission_only: bool,
+    ) -> Result<oneshot::Sender<Answer>, Refusal> {
+        let mut pending = self.pending.lock().map_err(|_| Refusal::Closed)?;
+        let current =
+            pending.as_ref().filter(|p| p.interaction.id == id).ok_or_else(|| self.prior(id))?;
+        if self.cancel.is_cancelled() || current.reply.is_closed() {
+            return Err(Refusal::Closed);
+        }
+        if tokio::time::Instant::now() >= current.deadline
+            || jiff::Timestamp::now() >= current.interaction.deadline
+        {
+            self.remember(id, Refusal::Expired);
             pending.take();
             self.view.send_replace(None);
-            return Err("Время ответа истекло. Действие не разрешено.".into());
+            return Err(Refusal::Expired);
         }
-        match (&current.interaction.kind, &answer) {
-            (_, Answer::Deny) | (Kind::Permission(_), Answer::Allow) => {}
+        match (&current.interaction.kind, answer) {
+            (Kind::Permission(_), Answer::Allow | Answer::Deny) => {}
+            (Kind::Questions(_), Answer::Deny) if !permission_only => {}
             (Kind::Questions(questions), Answer::Text(texts))
                 if questions.len() == texts.len()
                     && texts.iter().all(|text| !text.trim().is_empty() && text.len() <= 16384) => {}
-            _ => return Err("Заполните ответ на каждый вопрос (до 16 КиБ).".into()),
+            _ => return Err(Refusal::Invalid),
         }
-        let Some(current) = pending.take() else {
-            return Err("Запрос завершён".into());
-        };
+        let current = pending.take().ok_or(Refusal::Resolved)?;
+        self.remember(id, Refusal::Resolved);
         self.view.send_replace(None);
-        current.reply.send(answer).map_err(|_| "Запрос уже завершён".into())
+        Ok(current.reply)
     }
     async fn wait(&self, kind: Kind) -> Answer {
         // A queued request gets its full timeout once the user can see it.
@@ -119,6 +165,9 @@ impl Channel {
         };
         let id = Uuid::new_v4();
         let (reply, answer) = oneshot::channel();
+        // Resolve the display path while the worker still owns its directory pin.
+        // Never use this projection to reopen the workspace for execution.
+        let cwd = self.files.get().and_then(|f| f.cwd.as_path().canonicalize().ok());
         let deadline = tokio::time::Instant::now() + self.timeout;
         {
             let Ok(mut pending) = self.pending.lock() else { return Answer::Deny };
@@ -126,6 +175,8 @@ impl Channel {
                 return Answer::Deny;
             }
             let interaction = Interaction {
+                cwd,
+                initiator: self.step.as_ref().map(|(_, label)| label.clone()),
                 deadline: jiff::Timestamp::now()
                     .checked_add(self.timeout)
                     .unwrap_or(jiff::Timestamp::MAX),
@@ -149,6 +200,9 @@ impl Channel {
         if let Ok(mut pending) = self.pending.lock()
             && pending.as_ref().is_some_and(|p| p.interaction.id == id)
         {
+            if !self.cancel.is_cancelled() && tokio::time::Instant::now() >= deadline {
+                self.remember(id, Refusal::Expired);
+            }
             pending.take();
             self.view.send_replace(None);
         }

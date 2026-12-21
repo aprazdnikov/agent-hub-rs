@@ -1705,6 +1705,8 @@ mod tests {
             active: true,
             status: "Ожидает ответа".into(),
             interaction: Some(Interaction {
+                cwd: None,
+                initiator: None,
                 deadline: jiff::Timestamp::now(),
                 id: Uuid::new_v4(),
                 kind: Kind::Questions(vec![

@@ -346,6 +346,8 @@ mod tests {
             active: true,
             status: String::new(),
             interaction: Some(Interaction {
+                cwd: None,
+                initiator: None,
                 deadline: jiff::Timestamp::now(),
                 id: Uuid::new_v4(),
                 kind: Kind::Questions(vec![]),
@@ -355,6 +357,8 @@ mod tests {
             token: Uuid::new_v4(),
             id: 2,
             interaction: Some(Interaction {
+                cwd: None,
+                initiator: None,
                 deadline: jiff::Timestamp::now(),
                 id: Uuid::new_v4(),
                 kind: Kind::Permission(ToolRequest {

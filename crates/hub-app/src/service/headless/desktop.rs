@@ -159,10 +159,13 @@ impl AccessPanel {
                         ui.label(format!("{kind} {}", row.id));
                         ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
+                        if row.interactions {
+                            ui.strong("Доступ к решениям по запросам инструментов и ответам на вопросы агентов");
+                        }
                         ui.label(if row.messages {format!("Чтение, изменение, запуск и следующие сообщения задач проекта {:?}",row.root)} else if row.write {
                             format!("Чтение, изменение и запуск задач проекта {:?}", row.root)
                         } else {
-                            format!("Только чтение задач проекта {:?}", row.root)
+                            format!("Чтение задач проекта {:?}", row.root)
                         });
                         ui.horizontal(|ui| {
                             if row.granted {
@@ -174,7 +177,7 @@ impl AccessPanel {
                                     let _ = self.actions.try_send(Action::Deny(row.id.clone()));
                                 }
                                 if ui
-                                    .button(if row.write {
+                                    .button(if row.interactions { "Разрешить доступ и ответы" } else if row.write {
                                         "Разрешить изменение и запуск"
                                     } else {
                                         "Разрешить чтение"
@@ -294,6 +297,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             selected: "/tmp/A/src".into(),
             write: false,
             messages: false,
+            interactions: false,
             granted: label == "Отозвать доступ",
         }]))
         .unwrap();

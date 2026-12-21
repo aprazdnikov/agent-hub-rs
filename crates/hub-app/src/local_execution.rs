@@ -11,7 +11,9 @@ mod team;
 mod workflow;
 pub use activity::Activity;
 pub(crate) use activity::Turn;
-use channel::Channel;
+pub(crate) use channel::Channel;
+#[cfg(target_os = "linux")]
+pub(crate) use channel::Refusal;
 pub use channel::{Answer, Interaction, Kind};
 use futures::future::BoxFuture;
 use hub_agent::conversation::{Conversation, Limits};
@@ -349,7 +351,7 @@ impl Runtime {
         })?;
         freeze_task_settings(Arc::make_mut(&mut settings), &task, &session, team.is_some())?;
         let cancel = CancellationToken::new();
-        let channel = Arc::new(Channel::new(settings.timeouts.approval, cancel.clone()));
+        let channel = Arc::new(Channel::new(approval_timeout(project, &settings), cancel.clone()));
         self.retain_completed();
         let (activity_tx, _) = watch::channel(activity);
         self.view.send_replace(Some(Live {
@@ -1064,4 +1066,14 @@ fn check_target(task: &Task, project: &Path, queued: bool) -> Result<(), String>
         return Err("Сначала снимите задачу с очереди.".into());
     }
     Ok(())
+}
+
+fn approval_timeout(project: &Path, settings: &ExecutionSettings) -> Duration {
+    #[cfg(not(test))]
+    let _ = project;
+    #[cfg(test)]
+    if project.join(".fixture-short-deadline").exists() {
+        return Duration::from_secs(2);
+    }
+    settings.timeouts.approval
 }

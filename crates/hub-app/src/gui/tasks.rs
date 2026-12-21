@@ -1335,6 +1335,8 @@ mod tests {
             active: true,
             status: String::new(),
             interaction: Some(Interaction {
+                cwd: None,
+                initiator: None,
                 deadline: jiff::Timestamp::now(),
                 id: uuid::Uuid::new_v4(),
                 kind: Kind::Permission(hub_core::domain::ToolRequest {
@@ -5166,6 +5168,8 @@ mod tests {
                 active: true,
                 status: "Ожидает решения".into(),
                 interaction: Some(crate::local_execution::Interaction {
+                    cwd: None,
+                    initiator: None,
                     deadline: jiff::Timestamp::now(),
                     id: uuid::Uuid::new_v4(),
                     kind: crate::local_execution::Kind::Permission(hub_core::domain::ToolRequest {
