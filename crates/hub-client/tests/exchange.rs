@@ -677,3 +677,45 @@ fn typed_control_receipts_and_decision_contract() {
     let approvals: Request<Approvals> = serde_json::from_value(line(CONTROL, 7)).unwrap();
     assert!(matches!(c.call(approvals.params), Err(Error::Protocol(Kind::Unsupported))));
 }
+
+#[test]
+fn interactions_without_task_write_read_group_and_recover_receipt() {
+    const CONTROL: &str = include_str!("../../../protocol/ferron/v1/control.jsonl");
+    let mut welcome = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
+    welcome["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "interactions"]);
+    let mut granted = grant();
+    granted["result"]["actions"] = json!(["tasks.read", "interactions"]);
+    let mut input = vec![];
+    for (index, mut value) in [
+        welcome,
+        line(ACCESS, 12),
+        granted,
+        line(CONTROL, 10),
+        line(CONTROL, 8),
+        line(CONTROL, 12),
+        line(CONTROL, 12),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        value["id"] = json!((index + 1).to_string());
+        write(&mut input, &value).unwrap();
+    }
+    let mut output = vec![];
+    let mut client = client(&input, &mut output);
+    client.hello_write().unwrap();
+    let mut req = request();
+    req.actions = vec!["tasks.read".into(), "interactions".into()];
+    client.call(req).unwrap();
+    client.call(status()).unwrap();
+    client.subscribe(project()).unwrap();
+    assert_eq!(client.view().unwrap().pending[0].questions.len(), 2);
+    let list = client.call(Approvals { project_id: project() }).unwrap();
+    assert_eq!(list.pending[0].tool.as_deref(), Some("execute"));
+    let group: Request<Answer> = serde_json::from_value(line(CONTROL, 11)).unwrap();
+    let receipt = client.call(group.params).unwrap();
+    let found = client
+        .call(OperationGet { project_id: project(), operation_id: receipt.operation_id.clone() })
+        .unwrap();
+    assert_eq!(receipt.operation_id, found.operation_id);
+}
