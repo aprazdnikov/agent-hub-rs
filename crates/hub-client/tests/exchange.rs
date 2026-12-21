@@ -660,3 +660,20 @@ fn message_page_correlation_and_edit_preview_index() {
         }
     }
 }
+
+#[test]
+fn typed_control_receipts_and_decision_contract() {
+    const CONTROL: &str = include_str!("../../../protocol/ferron/v1/control.jsonl");
+    let input =
+        session([grant(), line(EVENTS, 2), line(CONTROL, 2), line(CONTROL, 4), line(CONTROL, 6)]);
+    let mut out = vec![];
+    let mut c = subscribed(&input, &mut out);
+    let stop: Request<Stop> = serde_json::from_value(line(CONTROL, 1)).unwrap();
+    assert!(c.call(stop.params).unwrap().active.is_none());
+    for i in [3, 5] {
+        let change: Request<Archive> = serde_json::from_value(line(CONTROL, i)).unwrap();
+        assert_eq!(c.call(change.params).unwrap().task.archived, i == 3);
+    }
+    let approvals: Request<Approvals> = serde_json::from_value(line(CONTROL, 7)).unwrap();
+    assert!(matches!(c.call(approvals.params), Err(Error::Protocol(Kind::Unsupported))));
+}
