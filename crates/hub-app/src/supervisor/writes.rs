@@ -19,6 +19,21 @@ use sha2::{Digest, Sha256};
 use std::{os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::sync::{oneshot, watch};
 
+pub(crate) fn wait_for(
+    task: &Task,
+    book: &TaskBook,
+    physical: &str,
+    jobs: &[crate::local_execution::Live],
+    slots_full: bool,
+) -> (Option<&'static str>, Option<String>) {
+    let workspace = hub_telegram::execution::Workspace::from(task);
+    if let Some(job) = jobs.iter().find(|j| j.active && !workspace.can_start([&j.workspace])) {
+        let visible = job.project == task.project && book.created_here(physical, job.id);
+        return (Some("workspace_busy"), visible.then(|| job.id.to_string()));
+    }
+    (slots_full.then_some("slots_full"), None)
+}
+
 mod control;
 mod pending;
 pub(crate) use control::archivable;
@@ -478,27 +493,25 @@ impl<C: Connector> Supervisor<C> {
             q.instructions,
             prompt
         ]));
-        let occupied = self
+        let (jobs, full) = self
             .local
             .as_ref()
             .map_err(|_| Kind::Unavailable)?
-            .snapshots()
-            .into_iter()
-            .find(|j| j.active && j.project == root)
-            .map(|j| j.id);
-        let visible_owner =
-            occupied.filter(|id| book.created_here(physical, *id)).map(|id| id.to_string());
+            .admission_snapshot()
+            .map_err(|_| Kind::Unavailable)?;
+        let (wait, visible_owner) =
+            crate::supervisor::writes::wait_for(task, book, physical, &jobs, full);
         if method == "tasks.preview" {
             if let StepAction::Next(next) = step {
                 self.local_request(&root, BackendKind::Qwen, Request::Preview { id, next })
                     .map_err(|_| Kind::Unavailable)?;
             }
-            let allowed = if occupied.is_some() { vec![] } else { vec![format!("tasks.{kind}")] };
+            let allowed = if wait.is_some() { vec![] } else { vec![format!("tasks.{kind}")] };
             return Ok(Answer::Plan(
                 json!({"project_id":project,"task_id":q.task_id,"revision":q.expected_revision,
                 "rules_revision":rules.revision.to_string(),"preview_id":preview,"prompt":prompt,"agent":"fixture",
                 "model":if task.options.model.is_empty(){"scripted"}else{&task.options.model},"policy":if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
-                "provider":null,"base":"workspace","allowed_actions":allowed,"wait_reason":occupied.as_ref().map(|_|"workspace_busy"),
+                "provider":null,"base":"workspace","allowed_actions":allowed,"wait_reason":wait,
                 "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
             ));
         }
@@ -509,7 +522,7 @@ impl<C: Connector> Supervisor<C> {
         if start.preview_id != preview {
             return Err(Kind::StaleResult);
         }
-        if occupied.is_some() {
+        if wait.is_some() {
             return Err(Kind::Busy);
         }
         let request = if kind == "start" {

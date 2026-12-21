@@ -1,6 +1,6 @@
 use super::{
-    Answer, Call, Connector, Control, Key, Kind, ProjectRules, Request, Result, Supervisor, Task,
-    TaskBook, Value, digest, fixture, json, parse, scope_key, wire,
+    Answer, Call, Connector, Key, Kind, ProjectRules, Request, Result, Supervisor, Task, TaskBook,
+    Value, digest, fixture, json, parse, scope_key, wire,
 };
 use hub_core::tasks::{MAX_ATTEMPTS, MAX_PROMPT, TaskStatus, messages::Change};
 use hub_telegram::hub::tasks::manage::apply_pending;
@@ -233,19 +233,20 @@ impl<C: Connector> Supervisor<C> {
                 prompt
             ]));
             if preview {
-                let occupied = self
+                let (jobs, full) = self
                     .local
                     .as_ref()
                     .map_err(|_| Kind::Unavailable)?
-                    .snapshots()
-                    .into_iter()
-                    .find(|j| j.active && j.project == root);
+                    .admission_snapshot()
+                    .map_err(|_| Kind::Unavailable)?;
+                let (wait, visible_owner) =
+                    crate::supervisor::writes::wait_for(task, book, physical, &jobs, full);
                 return Ok(Answer::Plan(
                     json!({"project_id":project,"task_id":task_id,"revision":revision.to_string(),
                 "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":"fixture",
                 "model":if task.options.model.is_empty(){"scripted"}else{&task.options.model},"policy":if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
-                "provider":null,"base":"workspace","allowed_actions":[method],"wait_reason":occupied.as_ref().map(|_|"workspace_busy"),
-                "occupied_by":occupied.filter(|j|book.created_here(physical,j.id)).map(|j|j.id.to_string()),"last_run":task.runs.last().map(|r|r.id)}),
+                "provider":null,"base":"workspace","allowed_actions":[method],"wait_reason":wait,
+                "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
                 ));
             }
             if parse::<wire::Counter>(p.get("rules_revision").ok_or(Kind::Unsupported)?)?.0

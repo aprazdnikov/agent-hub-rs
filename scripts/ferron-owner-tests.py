@@ -52,7 +52,7 @@ def write_session(root, home, decisions=False):
     conn.connect(str(home / "data/agent-hub/run/ferron.sock"))
     stream = conn.makefile("rb")
 
-    def rpc(method, params, drop=False, race=False):
+    def rpc(method, params, drop=False, race=False, expected=None):
         key = str(uuid.uuid4())
         frame = dict(jsonrpc="2.0", method=method, id=key, params=params)
         conn.sendall(json.dumps(frame).encode() + b"\n")
@@ -63,14 +63,19 @@ def write_session(root, home, decisions=False):
         while True:
             response = json.loads(stream.readline())
             if response.get("method") == "events.changed":
+                rpc.last_event = response["params"]
                 continue
             assert response.get("id") == key, response
+            if expected:
+                assert response["error"]["data"]["kind"] == expected, response
+                return
             if race and "error" in response:
                 assert response["error"]["data"]["kind"] == "already_resolved", response
                 return None
             assert "result" in response, response
             return response["result"]
 
+    rpc.last_event = None
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version="1.1"))
     assert hello["version"] == "1.1" and "tasks.write" in hello["capabilities"]
     actions = ["tasks.read", "tasks.write"]
@@ -158,23 +163,48 @@ def exercise_panel(panel, rpc, project):
     import uuid
     scope = dict(project_id=project)
 
-    def enqueue():
+    def enqueue(reason, owner=None, stale=False):
         saved = rpc("tasks.create", dict(**scope, operation_id=str(uuid.uuid4()), title="G03", prompt="Offline"))
         task = saved["task"]["task_id"]
         target = dict(**scope, task_id=task, expected_revision=saved["task"]["revision"])
+        direct = rpc("tasks.preview", target)
+        if stale:
+            assert direct["allowed_actions"] == ["tasks.start"] and not direct["wait_reason"]
+            panel.send("fill 1")
+            panel.occupied(5)
+            old = dict(**target, operation_id=str(uuid.uuid4()),
+                       preview_id=direct["preview_id"], rules_revision=direct["rules_revision"])
+            rpc("tasks.start", old, expected="busy")
+            rpc("operations.get", dict(**scope, operation_id=old["operation_id"]), expected="outcome_unknown")
+            direct = rpc("tasks.preview", target)
+            print("old plan rejected without receipt")
         plan = rpc("tasks.preview", dict(**target, action="queue.enqueue"))
-        rpc("queue.enqueue", dict(**target, operation_id=str(uuid.uuid4()),
-                                  preview_id=plan["preview_id"], rules_revision=plan["rules_revision"]))
+        for item in [direct, plan]:
+            assert item["wait_reason"] == reason and item["occupied_by"] == owner, item
+        assert direct["allowed_actions"] == [] and plan["allowed_actions"] == ["queue.enqueue"]
+        command = dict(**target, operation_id=str(uuid.uuid4()),
+                       preview_id=plan["preview_id"], rules_revision=plan["rules_revision"])
+        assert rpc("queue.enqueue", command) == rpc("queue.enqueue", command)
         return task
 
     def snapshot():
         return rpc("events.subscribe", scope)
 
-    def waiting(task):
-        time.sleep(.45)
+    def waiting(task, reason, owner=None):
+        def changed():
+            rpc("queue.list", scope)
+            event = rpc.last_event
+            if event and any(q["task_id"] == task and q["reason"] == reason
+                             for q in event["queue"]):
+                return event
+        event = until(changed, "queue subscription")
         view = snapshot()
+        assert event["queue"] == view["queue"]
         assert [row["task_id"] for row in view["queue"]] == [task], view
         assert not any(row["task_id"] == task for row in view["results"])
+        row = view["queue"][0]
+        assert row["state"] == "waiting" and row["reason"] == reason and row.get("occupied_by") == owner, row
+        assert rpc("queue.list", scope)["queue"] == view["queue"] == snapshot()["queue"]
         print("waiting", view["queue"])
 
     def card(task):
@@ -186,18 +216,19 @@ def exercise_panel(panel, rpc, project):
 
     panel.send("fill 5")
     panel.occupied(5)
-    first = enqueue()
-    waiting(first)
+    first = enqueue("slots_full")
+    waiting(first, "slots_full")
     panel.send("release")
     req, message, press = card(first)
     panel.occupied(5)
-    second = enqueue()
-    waiting(second)
+    second = enqueue("workspace_busy", first)
+    waiting(second, "workspace_busy", first)
     panel.send("release")
     panel.occupied(4)
+    waiting(second, "workspace_busy", first)
     panel.send("fill 1")
     panel.occupied(5)
-    waiting(second)
+    waiting(second, "workspace_busy", first)
     panel.send(press)
     assert panel.wait("callback")["text"] == "Ответ принят"
     panel.wait("closed", lambda event: event["id"] == message)
@@ -213,7 +244,9 @@ def exercise_panel(panel, rpc, project):
     panel.send(press)
     assert panel.wait("callback")["text"] != "Ответ принят"
     until(lambda: not snapshot()["active"], "IPC idle")
-    third = enqueue()
+    third = enqueue("slots_full", stale=True)
+    waiting(third, "slots_full")
+    panel.send("release")
     req, message, press = card(third)
     body = dict(**scope, operation_id=str(uuid.uuid4()), task_id=third, request_id=req["request_id"],
                 run_token=req["run_token"], expected_revision=req["revision"], allow=False)

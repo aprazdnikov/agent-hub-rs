@@ -139,6 +139,7 @@ pub struct Snapshot {
     pub bot: BotStatus,
     pub local: Option<crate::local_execution::Live>,
     pub local_jobs: Vec<crate::local_execution::Live>,
+    pub slots_full: bool,
     pub start_errors: Vec<crate::local_execution::StartError>,
     pub task_activity: HashMap<uuid::Uuid, crate::local_execution::Activity>,
     pub chat_access: Option<hub_telegram::telegram::ChatAccess>,
@@ -162,6 +163,7 @@ impl Default for Snapshot {
             bot: BotStatus::Unconfigured,
             local: None,
             local_jobs: Vec::new(),
+            slots_full: false,
             start_errors: Vec::new(),
             task_activity: HashMap::new(),
             chat_access: None,
@@ -633,13 +635,20 @@ impl<C: Connector> Supervisor<C> {
                 if Instant::now() >= self.task_index_next {
                     self.refresh_task_index();
                 }
-                let local = self.local.as_ref().ok().and_then(|local| local.snapshot());
-                let jobs = self.local.as_ref().map(|r| r.snapshots()).unwrap_or_default();
+                let (jobs, slots_full) = self
+                    .local
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.admission_snapshot().ok())
+                    .unwrap_or_default();
+                let local =
+                    jobs.iter().max_by_key(|v| (v.active, v.interaction.is_some())).cloned();
                 let start_errors =
                     self.local.as_ref().map(|r| r.start_errors()).unwrap_or_default();
                 let activity = self.local.as_ref().map(|r| r.activities()).unwrap_or_default();
                 if local != self.state.local
                     || jobs != self.state.local_jobs
+                    || slots_full != self.state.slots_full
                     || start_errors != self.state.start_errors
                     || activity != self.state.task_activity
                 {
@@ -649,6 +658,7 @@ impl<C: Connector> Supervisor<C> {
                         self.state.task_index.as_deref().unwrap_or_default(),
                     );
                     self.state.local_jobs = jobs;
+                    self.state.slots_full = slots_full;
                     self.state.start_errors = start_errors;
                     self.state.local = local;
                     self.state.task_activity = activity;

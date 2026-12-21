@@ -227,7 +227,12 @@ impl Source {
         };
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
-        let jobs = self.live_jobs(root);
+        let (all_jobs, full) = {
+            let state = self.snapshot.borrow();
+            (state.local_jobs.clone(), state.slots_full)
+        };
+        let jobs: Vec<_> =
+            all_jobs.iter().filter(|j| j.active && j.project == root).cloned().collect();
         let mut agents = std::collections::HashMap::new();
         self.tasks
             .inspect_project(root, |book, busy| {
@@ -243,22 +248,23 @@ impl Source {
                     }
                     append_attempts(&mut view, t);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
+                        let (state, reason, occupied_by) = if self.tasks.inherited(t.id) {
+                            (wire::QueueState::Paused, "previous_session", None)
+                        } else if q.error.is_some() {
+                            (wire::QueueState::Paused, "paused", None)
+                        } else {
+                            let (wait, owner) = crate::supervisor::writes::wait_for(
+                                t, book, &physical, &all_jobs, full,
+                            );
+                            (wire::QueueState::Waiting, wait.unwrap_or_default(), owner)
+                        };
                         queue.push((
                             q.sequence,
                             wire::Queued {
                                 task_id: t.id.to_string(),
-                                state: if self.tasks.inherited(t.id) || q.error.is_some() {
-                                    wire::QueueState::Paused
-                                } else {
-                                    wire::QueueState::Waiting
-                                },
-                                reason: if self.tasks.inherited(t.id) {
-                                    "previous_session".into()
-                                } else if q.error.is_some() {
-                                    "paused".into()
-                                } else {
-                                    String::new()
-                                },
+                                state,
+                                reason: reason.into(),
+                                occupied_by,
                             },
                         ));
                     }

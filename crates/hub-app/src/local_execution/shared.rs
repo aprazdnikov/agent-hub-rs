@@ -36,6 +36,12 @@ pub struct SharedRuntime {
     lanes: Arc<Lanes>,
 }
 impl SharedRuntime {
+    /// Capture preflight, checkout conflicts and single-task capacity under the dispatch lock.
+    pub(crate) fn admission_snapshot(&self) -> Result<(Vec<Live>, bool), String> {
+        self.access(|lanes| {
+            (lanes.iter().filter_map(Runtime::snapshot).collect(), !task_slot_available(lanes))
+        })
+    }
     #[cfg(target_os = "linux")]
     pub(crate) fn decision_target(
         &self,

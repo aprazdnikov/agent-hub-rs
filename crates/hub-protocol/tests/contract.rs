@@ -220,3 +220,24 @@ fn ready_and_receipt_permissions_cover_decisions() {
         serde_json::json!(["tasks.read", "tasks.write", "messages"])
     );
 }
+
+#[test]
+fn capacity_examples_and_legacy_queue() {
+    let mut data = include_bytes!("../../../protocol/ferron/v1/capacity.jsonl").as_slice();
+    for (reason, owner) in [("slots_full", None), ("workspace_busy", Some("6"))] {
+        for queued in [false, true] {
+            let _: Request<Preview> = read(&mut data).unwrap();
+            let reply: Reply<Plan> = read(&mut data).unwrap();
+            assert_eq!(reply.result.wait_reason.as_deref(), Some(reason));
+            assert_eq!(reply.result.occupied_by.as_deref(), owner);
+            assert_eq!(reply.result.allowed_actions.unwrap().is_empty(), !queued);
+        }
+        let _: Request<Queue> = read(&mut data).unwrap();
+        let reply: Reply<QueueReply> = read(&mut data).unwrap();
+        assert_eq!(reply.result.queue[0].reason, reason);
+        assert_eq!(reply.result.queue[0].occupied_by.as_deref(), owner);
+    }
+    let old: Queued =
+        serde_json::from_str(r#"{"task_id":"6","state":"waiting","reason":""}"#).unwrap();
+    assert!(old.occupied_by.is_none());
+}

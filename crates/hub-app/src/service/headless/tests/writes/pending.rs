@@ -600,3 +600,57 @@ async fn lease_after_message_plan_keeps_read_and_replay() {
     drop(held);
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn capacity_events_without_task_writes() {
+    use hub_telegram::execution::{Live, Workspace};
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    rig.source.snapshot = rig.snapshot_tx.subscribe();
+    let (mut client, grant) = rig.writer().await;
+    let project = &grant["project_id"];
+    let scope = json!({"project_id":project});
+    for title in ["Owner", "Waiting"] {
+        client.ok("tasks.create",json!({"project_id":project,"operation_id":fresh(),"title":title,"prompt":"Offline"})).await;
+    }
+    let body =
+        planned(&mut client, &json!({"project_id":project,"task_id":"2"}), "queue.enqueue", None)
+            .await;
+    client.ok("queue.enqueue", body).await;
+    let view = client.ok("events.subscribe", scope.clone()).await;
+    let original = rig.source.tasks.read().unwrap();
+    let job = Live {
+        token: uuid::Uuid::new_v4(),
+        project: rig.root.clone(),
+        workspace: Workspace::for_task(&rig.root, 1, false),
+        id: 1,
+        run: None,
+        active: true,
+        status: String::new(),
+        interaction: None,
+    };
+    for (full, id, reason, visible) in [
+        (true, 0, "slots_full", None),
+        (true, 1, "workspace_busy", Some("1")),
+        (false, 99, "workspace_busy", None),
+        (false, 0, "", None),
+    ] {
+        rig.snapshot_tx.send_modify(|s| {
+            s.slots_full = full;
+            s.local_jobs = if id == 0 { vec![] } else { vec![Live { id, ..job.clone() }] };
+        });
+        let event = client.next().await;
+        let params = &event["params"];
+        assert_eq!(params["tasks"][1]["revision"], view["tasks"][1]["revision"]);
+        let row = &params["queue"][0];
+        assert_eq!(row["state"], "waiting");
+        assert_eq!(row["reason"], reason);
+        assert_eq!(row["occupied_by"], json!(visible));
+        for method in ["queue.list", "events.subscribe"] {
+            assert_eq!(client.ok(method, scope.clone()).await["queue"], params["queue"]);
+        }
+    }
+    assert_eq!(rig.source.tasks.read().unwrap(), original);
+    rig.stop(owner).await;
+}
