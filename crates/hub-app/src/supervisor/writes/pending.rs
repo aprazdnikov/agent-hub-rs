@@ -5,6 +5,15 @@ use super::{
 use hub_core::tasks::{MAX_ATTEMPTS, MAX_PROMPT, TaskStatus, messages::Change};
 use hub_telegram::hub::tasks::manage::apply_pending;
 
+fn edit_index(method: &str, p: &Value, task: &Task) -> Result<Option<usize>> {
+    if method != "messages.edit" {
+        return Ok(None);
+    }
+    let index = parse::<usize>(p.get("index").ok_or(Kind::Unsupported)?)?;
+    task.messages.get(index).ok_or(Kind::Unsupported)?;
+    Ok(Some(index))
+}
+
 fn paused(t: &Task, inherited: bool) -> bool {
     !t.active()
         && (inherited || t.queue.as_ref().map_or(!t.messages.is_empty(), |q| q.error.is_some()))
@@ -191,13 +200,7 @@ impl<C: Connector> Supervisor<C> {
         if !actions.iter().any(|a| a == method) {
             return Err(Kind::Busy);
         }
-        let index = if method == "messages.edit" {
-            let index = parse::<usize>(p.get("index").ok_or(Kind::Unsupported)?)?;
-            task.messages.get(index).ok_or(Kind::Unsupported)?;
-            Some(index)
-        } else {
-            None
-        };
+        let index = edit_index(method, p, task)?;
         let next = match method {
             "queue.resume" => task.queued_step().map(str::to_owned),
             "messages.resume" => task.messages.first().map(|m| m.text.clone()),

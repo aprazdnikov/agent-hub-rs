@@ -640,15 +640,20 @@ fn schema<M: Method>() -> serde_json::Value {
         "response": schemars::schema_for!(Reply<M::Output>),
         "capability": M::CAPABILITY
     });
-    if M::NAME == "operations.get" {
-        method["capability_any_of"] = serde_json::json!(["tasks.write", "interactions"]);
-        method["receipt_grants"] = serde_json::json!({
-          "tasks.*":["tasks.read","tasks.write"],
-          "queue.*":["tasks.read","tasks.write"],
-          "messages.*":["tasks.read","tasks.write","messages"],
-          "approvals.respond":["tasks.read","interactions"],
-          "questions.respond":["tasks.read","interactions"]
-        });
+    if M::NAME == "operations.get"
+        && let Some(map) = method.as_object_mut()
+    {
+        map.insert("capability_any_of".into(), serde_json::json!(["tasks.write", "interactions"]));
+        map.insert(
+            "receipt_grants".into(),
+            serde_json::json!({
+              "tasks.*":["tasks.read","tasks.write"],
+              "queue.*":["tasks.read","tasks.write"],
+              "messages.*":["tasks.read","tasks.write","messages"],
+              "approvals.respond":["tasks.read","interactions"],
+              "questions.respond":["tasks.read","interactions"]
+            }),
+        );
     }
     method
 }

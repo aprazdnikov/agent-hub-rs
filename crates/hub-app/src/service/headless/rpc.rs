@@ -180,13 +180,16 @@ impl Connection {
         check()?;
         let subscription = self.subscription.as_ref().ok_or(Kind::Unavailable)?;
         let decision_error = if matches!(method, "approvals.respond" | "questions.respond") {
-            let request = p["request_id"].as_str().ok_or(Kind::Unsupported)?;
-            let previous = subscription.last["pending"]
-                .as_array()
-                .and_then(|items| items.iter().find(|item| item["request_id"] == request));
+            let request = p.get("request_id").and_then(Value::as_str).ok_or(Kind::Unsupported)?;
+            let previous =
+                subscription.last.get("pending").and_then(Value::as_array).and_then(|items| {
+                    items.iter().find(|item| {
+                        item.get("request_id").and_then(Value::as_str) == Some(request)
+                    })
+                });
             let view = self.project_view(&scope)?;
             let current = view.pending.iter().find(|item| item.request_id == request);
-            if previous.is_some_and(|item| item["details_error"].is_string())
+            if previous.is_some_and(|item| item.get("details_error").is_some_and(Value::is_string))
                 || current.is_some_and(|item| item.details_error.is_some())
             {
                 Some(Kind::LimitExceeded)

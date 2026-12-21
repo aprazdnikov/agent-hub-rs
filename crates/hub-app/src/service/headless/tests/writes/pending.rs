@@ -575,7 +575,7 @@ async fn blocked(rig: &Rig, client: &mut Client, method: &str, body: &Value) {
             "outcome_unknown",
         )
         .await;
-    assert!(rig.source.tasks.read().unwrap() == before);
+    assert_eq!(rig.source.tasks.read().unwrap(), before);
     drop(lease);
 }
 #[tokio::test]
