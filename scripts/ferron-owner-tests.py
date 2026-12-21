@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home):
+def write_session(root, home, decisions=False):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -69,8 +69,12 @@ def write_session(root, home):
 
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version="1.1"))
     assert hello["version"] == "1.1" and "tasks.write" in hello["capabilities"]
+    actions = ["tasks.read", "tasks.write"]
+    if decisions:
+        assert "interactions" in hello["capabilities"]
+        actions += ["messages", "interactions"]
     request = rpc("access.request", dict(root=str(home / "repo"), operation_id=str(uuid.uuid4()),
-                                         actions=["tasks.read", "tasks.write"]))
+                                         actions=actions))
     assert request["state"] == "pending", request
     time.sleep(.8)
     # The report changes the vertical position. Locate the paired horizontal
@@ -89,6 +93,7 @@ def write_session(root, home):
     time.sleep(.5)
     grant = rpc("access.status", dict(request_id=request["request_id"]))
     assert grant["state"] == "granted" and "tasks.write" in grant["actions"], grant
+    assert grant["actions"] == actions
     project = grant["project_id"]
     rpc("events.subscribe", dict(project_id=project))
     return rpc, project
@@ -113,7 +118,7 @@ def run(root, case):
     global binary
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -123,7 +128,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case in ("scope", "hidden-stop", "archive-rollback"):
+    if case in ("scope", "hidden-stop", "archive-rollback", "decisions"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -171,6 +176,54 @@ def run(root, case):
     pid = owner()
     try:
         open_gui()
+        if case == "decisions":
+            import uuid
+            rpc, project = write_session(root, home, decisions=True)
+            scope = dict(project_id=project)
+
+            def command(method, **params):
+                body = dict(**scope, operation_id=str(uuid.uuid4()), **params)
+                receipt = rpc(method, body)
+                assert receipt == rpc(method, body)
+                return receipt
+
+            def launch(number, queued):
+                saved = command("tasks.create", title="Offline", prompt="Test")
+                assert saved["task"]["task_id"] == number
+                target = dict(task_id=number, expected_revision=saved["task"]["revision"])
+                action = dict(action="queue.enqueue") if queued else {}
+                plan = rpc("tasks.preview", dict(**scope, **target, **action))
+                command("queue.enqueue" if queued else "tasks.start", **target,
+                        preview_id=plan["preview_id"], rules_revision=plan["rules_revision"])
+
+            def prompt(number):
+                return until(lambda: next((row for row in rpc("events.subscribe", scope)["pending"]
+                                           if row["task_id"] == number), None), "interaction")
+
+            def decide(request, method, **body):
+                receipt = command(method, task_id=request["task_id"], run_token=request["run_token"],
+                                  expected_revision=request["revision"], request_id=request["request_id"],
+                                  **body)
+                print(json.dumps([request, receipt], ensure_ascii=False))
+
+            launch("1", False)
+            permission = prompt("1")
+            assert permission["cwd"] == str(home / "repo"), permission
+            assert rpc("approvals.list", scope)["pending"] == [permission]
+            (home / "repo/.fixture-questions").touch()
+            launch("2", True)
+            queue = rpc("queue.list", scope)
+            assert queue["queue"][0]["task_id"] == "2"
+            print(json.dumps(queue))
+            decide(permission, "approvals.respond", allow=True)
+            questions = prompt("2")
+            assert questions["cwd"] == str(home / "repo"), questions
+            assert len(questions["questions"]) == 2
+            decide(questions, "questions.respond", answer=["Debug", "Sample"])
+            until(lambda: not rpc("events.subscribe", scope)["active"], "end")
+            assert len(rpc("events.subscribe", scope)["results"]) == 2
+            close_gui()
+            return
         if case == "archive-rollback":
             import uuid
             candidate = binary
