@@ -3144,7 +3144,16 @@ mod tests {
     #[test]
     fn pasting_text_and_an_image_into_a_new_task_keeps_both() {
         let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
         let mut view = TasksView { page: Page::New, local_mode: Some(true), ..Default::default() };
+        let lock = crate::instance::InstanceLock::acquire(&store.path().join("lock")).unwrap();
+        view.set_upload_store(
+            crate::service::Uploads::start(
+                store.path().join("topics.json"),
+                std::sync::Arc::new(lock),
+            )
+            .unwrap(),
+        );
         view.local_project.choose(project.path());
         let snapshot = Snapshot::default();
         let ctx = egui::Context::default();
