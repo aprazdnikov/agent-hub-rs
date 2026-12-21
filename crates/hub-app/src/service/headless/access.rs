@@ -24,6 +24,7 @@ pub(super) struct Row {
     pub root: String,
     pub selected: String,
     pub granted: bool,
+    pub write: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Action {
@@ -77,7 +78,7 @@ impl Grant {
                 json!({"request_id": self.row.id, "state":self.state, "actions":[], "deadline":self.deadline})
             }
             State::Granted => {
-                json!({"request_id": self.row.id, "state":self.state, "actions":["tasks.read"],"project_id":self.resolved.project_id,"binding_id":self.binding})
+                json!({"request_id": self.row.id, "state":self.state, "actions":if self.row.write {vec!["tasks.read","tasks.write"]}else{vec!["tasks.read"]},"project_id":self.resolved.project_id,"binding_id":self.binding})
             }
             _ => json!({"request_id": self.row.id, "state":self.state, "actions":[]}),
         }
@@ -181,6 +182,7 @@ pub(super) struct Session {
     pub client: String,
     pub executable: String,
     pub channel: Uuid,
+    pub extended: bool,
     pub id: Option<String>,
 }
 impl Drop for Session {
@@ -193,6 +195,7 @@ impl Drop for Session {
 impl Session {
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
+        let write = q.actions == ["tasks.read", "tasks.write"];
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
         r.refresh();
         if let Some(previous) = r.operation(
@@ -200,7 +203,7 @@ impl Session {
             &q.operation_id,
             Effect::Request(self.channel, &q.root),
         )? {
-            if q.actions != ["tasks.read"] {
+            if previous.row.write != write || (!write && q.actions != ["tasks.read"]) {
                 return Err(Kind::OperationConflict);
             }
             if previous.state == State::Granted && self.id.as_ref() != Some(&previous.row.id) {
@@ -215,7 +218,16 @@ impl Session {
             }
             return Ok(reply);
         }
-        if q.actions != ["tasks.read"] {
+        if write {
+            if !self.extended {
+                return Err(Kind::Unsupported);
+            }
+            if resolved.canonical_root != q.root
+                || source.writer.as_ref().is_none_or(|(path, _)| path != Path::new(&q.root))
+            {
+                return Err(Kind::WrongProject);
+            }
+        } else if q.actions != ["tasks.read"] {
             return Err(Kind::Unsupported);
         }
         if self.id.is_some() {
@@ -237,6 +249,7 @@ impl Session {
                 root: resolved.canonical_root.clone(),
                 selected: q.root.clone(),
                 granted: false,
+                write,
             },
             delivered: false,
             pins: Some((
@@ -268,7 +281,8 @@ impl Session {
             .grants
             .iter()
             .find(|g| {
-                g.binding == q.binding_id
+                (!g.row.write || self.extended)
+                    && g.binding == q.binding_id
                     && g.row.client == self.client
                     && g.row.executable == self.executable
                     && g.resolved.actual_root == q.root
@@ -299,7 +313,8 @@ impl Session {
         let g = r
             .all()
             .find(|g| {
-                g.binding == q.binding_id
+                (!g.row.write || self.extended)
+                    && g.binding == q.binding_id
                     && g.resolved.project_id == q.project_id
                     && g.row.client == self.client
                     && g.row.executable == self.executable
@@ -355,6 +370,24 @@ impl Session {
                     .ok_or(Kind::AccessDenied)
             }
             _ => Err(Kind::Unsupported),
+        }
+    }
+    pub fn write_check(&self) -> impl Fn() -> Result<()> + Send + use<> {
+        let grants = self.registry.clone();
+        let id = self.id.clone();
+        move || {
+            let mut r = grants.lock().map_err(|_| Kind::Unavailable)?;
+            r.refresh();
+            if r.grants.iter().any(|g| {
+                Some(&g.row.id) == id.as_ref()
+                    && g.row.write
+                    && g.delivered
+                    && g.state == State::Granted
+            }) {
+                Ok(())
+            } else {
+                Err(Kind::AccessDenied)
+            }
         }
     }
     pub fn authorized(&self) -> Result<Resolved> {

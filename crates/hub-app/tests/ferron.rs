@@ -548,6 +548,7 @@ fn service_crash_recovers_once() -> std::io::Result<()> {
         "worker",
         "check",
         "timeout",
+        "before-cli",
         "timeout-check",
         "timeout-cancel",
         "timeout-check-cancel",

@@ -164,6 +164,13 @@ impl TaskService {
         let state = self.state.lock().map_err(|_| "Сервис задач недоступен")?;
         state.book.as_ref().map(project).map_err(Clone::clone)
     }
+    pub fn operation(
+        &self,
+        project: &str,
+        id: &str,
+    ) -> Result<Option<super::operations::Entry>, String> {
+        self.inspect(|book| book.operation(project, id).cloned())
+    }
     pub fn read(&self) -> Result<TaskBook, String> {
         self.state
             .lock()

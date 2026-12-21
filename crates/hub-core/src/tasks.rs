@@ -5,6 +5,7 @@ use crate::settings::AgentRoles;
 pub mod activity;
 pub mod git;
 pub mod messages;
+pub mod operations;
 pub mod queue;
 pub mod repository;
 pub mod team;
@@ -586,10 +587,18 @@ pub struct TaskBook {
     tasks: Vec<Task>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     project_rules: Vec<ProjectRuleEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    operations: Vec<operations::Entry>,
 }
 impl Default for TaskBook {
     fn default() -> Self {
-        Self { version: 1, next_id: 1, tasks: Vec::new(), project_rules: Vec::new() }
+        Self {
+            version: 1,
+            next_id: 1,
+            tasks: Vec::new(),
+            project_rules: Vec::new(),
+            operations: Vec::new(),
+        }
     }
 }
 fn text(value: &str, max: usize) -> bool {
@@ -706,6 +715,7 @@ impl TaskBook {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.validate_operations()?;
         let mut ids = std::collections::BTreeSet::new();
         let mut running = 0;
         let mut directories = std::collections::BTreeSet::new();

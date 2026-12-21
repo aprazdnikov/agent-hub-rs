@@ -222,6 +222,7 @@ async fn read_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> 
 }
 
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
+    let repo = home.join("repo");
     let profile = Profile::open(super::Mode::Isolated, dirs.clone(), home, env::current_exe()?)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
@@ -237,7 +238,8 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         Notifications::default(),
         Arc::new(|| {}),
     )?;
-    let source = rpc::Source::new(owner.tasks.clone(), watched);
+    let mut source = rpc::Source::new(owner.tasks.clone(), watched);
+    source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();
     identity.extend(selected);
     loop {

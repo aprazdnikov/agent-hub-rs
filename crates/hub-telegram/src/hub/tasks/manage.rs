@@ -36,6 +36,24 @@ pub fn manage(
         Ok(Snapshot { tasks, rules: book.rules(project), git_busy: busy })
     })
 }
+/// Apply an isolated, in-place draft inside the owner's receipt transaction.
+pub fn apply_draft(book: &mut TaskBook, project: &Path, request: Request) -> Result<Task, String> {
+    if !matches!(
+        &request,
+        Request::CreateConfigured {
+            isolated: Some(false),
+            repository: None,
+            agent_worktrees: false,
+            ..
+        } | Request::EditPrompt { .. }
+            | Request::SetOptions { .. }
+    ) {
+        return Err("Ожидалось изменение черновика".into());
+    }
+    apply(book, project, BackendKind::Qwen, request, Repositories::Project)?
+        .pop()
+        .ok_or_else(|| "Нет задачи".into())
+}
 enum Repositories {
     Project,
     Single(PathBuf),

@@ -13,7 +13,7 @@ use hub_telegram::hub::tasks::Request;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-fn external_rules() -> ProjectRules {
+pub(super) fn external_rules() -> ProjectRules {
     let mode = fixture::mode();
     ProjectRules {
         revision: 1,

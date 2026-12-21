@@ -42,6 +42,7 @@ impl Executor for Fixture {
 pub(crate) fn mode() -> Option<&'static str> {
     match std::env::var("AGENT_HUB_FIXTURE").as_deref() {
         Ok("run") => Some("run"),
+        Ok("before-cli") => Some("before-cli"),
         Ok("timeout") => Some("timeout"),
         Ok("timeout-check") => Some("timeout-check"),
         Ok("worker") => Some("worker"),
@@ -76,6 +77,15 @@ impl External {
             (true, 2) | (false, 1) => "review",
             _ => anyhow::bail!("Сценарий уже запущен"),
         };
+        if self.mode == "before-cli" && role == "implement" {
+            std::fs::File::create_new(self.home.join("committed"))?;
+            tokio::time::timeout(std::time::Duration::from_secs(90), async {
+                while !self.home.join("launch").is_file() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+        }
         let mut child = hub_agent::cli::owned_command(std::path::Path::new("/usr/bin/python3"))?
             .env_clear()
             .env("HOME", &self.home)

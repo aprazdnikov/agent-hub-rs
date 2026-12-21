@@ -30,7 +30,11 @@ pub const RETRY_MAX: Duration = Duration::from_mins(5);
 const OUTBOX_REFRESH: Duration = Duration::from_secs(5);
 
 pub mod console;
+#[cfg(target_os = "linux")]
+pub mod writes;
 pub enum Command {
+    #[cfg(target_os = "linux")]
+    Ferron(Box<writes::Call>),
     Console(console::Input, oneshot::Sender<Result<console::Dashboard, String>>),
     RefreshTaskIndex,
     LocalStop(uuid::Uuid),
@@ -682,6 +686,8 @@ impl<C: Connector> Supervisor<C> {
                 let _ = reply.send(result);
                 return running;
             }
+            #[cfg(target_os = "linux")]
+            Event::Command(Some(Command::Ferron(call))) => self.ferron(*call),
             Event::Command(Some(_)) if self.isolated => {}
             Event::Command(Some(command)) => {
                 if matches!(command, Command::Start | Command::Stop) {
@@ -968,6 +974,8 @@ impl<C: Connector> Supervisor<C> {
             }
             Command::ResetTopic(key) => tell(self.mailbox(), HubMessage::Reset(key)).await,
             // Shutdown commands are handled by apply_event before dispatch.
+            #[cfg(target_os = "linux")]
+            Command::Ferron(_) => {}
             Command::Console(..) | Command::QuitIfIdle(_) | Command::Quit(_) => {}
         }
     }

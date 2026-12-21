@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub(super) struct Source {
+    pub writer: Option<(std::path::PathBuf, tokio::sync::mpsc::Sender<crate::supervisor::Command>)>,
     pub tasks: Arc<TaskService>,
     pub namespace: Uuid,
     pub snapshot: watch::Receiver<Snapshot>,
@@ -27,7 +28,7 @@ impl Source {
         assert!(tasks.observe_commits(move || {
             tx.send_replace(());
         }));
-        Self { tasks, snapshot, commits, namespace: Uuid::new_v4() }
+        Self { writer: None, tasks, snapshot, commits, namespace: Uuid::new_v4() }
     }
 }
 pub(super) fn parse<T: DeserializeOwned>(p: Value) -> Result<T, Kind> {
@@ -55,13 +56,24 @@ struct Connection {
     subscription: Option<Subscription>,
 }
 impl Connection {
-    fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
+    async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
             if method != "system.hello" {
                 return Err(Kind::AccessDenied);
             }
             let q: wire::Hello = parse(p)?;
-            let version = q.negotiate()?;
+            let mut version = q.negotiate()?;
+            if self.source.writer.is_none() && version == "1.1" {
+                let mut legacy = q.clone();
+                legacy.max_version = "1.0".into();
+                version = legacy.negotiate()?;
+            }
+            self.session.extended = version == "1.1";
+            let capabilities = if self.session.extended {
+                vec!["tasks.read", "tasks.write"]
+            } else {
+                vec!["tasks.read"]
+            };
             if q.client.trim().is_empty()
                 || q.client.len() > 80
                 || q.client.chars().any(char::is_control)
@@ -70,7 +82,7 @@ impl Connection {
             }
             self.session.client = q.client;
             return Ok(
-                json!({"version":version,"app_version":env!("CARGO_PKG_VERSION"),"capabilities":["tasks.read"],"limits":{"frame_bytes":wire::MAX,"prompt_bytes":16384,"title_bytes":256}}),
+                json!({"version":version,"app_version":env!("CARGO_PKG_VERSION"),"capabilities":capabilities,"limits":{"frame_bytes":wire::MAX,"prompt_bytes":16384,"title_bytes":256}}),
             );
         }
         if method == "system.health" {
@@ -99,6 +111,8 @@ impl Connection {
         let id = q.project_id;
         scope.project_id.check(&id)?;
         match method {
+            "tasks.create" | "tasks.edit" | "tasks.preview" | "tasks.start" | "tasks.retry"
+            | "tasks.resume" | "operations.get" => self.write(scope, method, p).await,
             "agents.list" => {
                 let agents = agent_list(&self.source.snapshot.borrow());
                 Ok(json!({"project_id":id,"agents":agents}))
@@ -106,13 +120,12 @@ impl Connection {
             "worktrees.list" => {
                 Ok(json!({"project_id":id,"worktrees":self.source.worktrees(&scope)?}))
             }
-            "tasks.list" => Ok(json!({"project_id":id,"tasks":self.source.view(&scope)?.tasks})),
-            "queue.list" => Ok(json!({"project_id":id,"queue":self.source.view(&scope)?.queue})),
+            "tasks.list" => Ok(json!({"project_id":id,"tasks":self.project_view(&scope)?.tasks})),
+            "queue.list" => Ok(json!({"project_id":id,"queue":self.project_view(&scope)?.queue})),
             "tasks.get" => {
                 let q: wire::GetTask = parse(p)?;
                 let task = self
-                    .source
-                    .view(&scope)?
+                    .project_view(&scope)?
                     .tasks
                     .into_iter()
                     .find(|t| t.task_id == q.task_id)
@@ -126,18 +139,60 @@ impl Connection {
                 self.source.snapshot.borrow_and_update();
                 let mut sub = Subscription { last: Value::Null, epoch: fresh(), seq: 0 };
                 let view =
-                    sub.advance(json!(self.source.view(&scope)?)).ok_or(Kind::Unavailable)?;
+                    sub.advance(json!(self.project_view(&scope)?)).ok_or(Kind::Unavailable)?;
                 self.subscription = Some(sub);
                 Ok(view)
             }
             _ => Err(Kind::Unsupported),
         }
     }
+    async fn write(&self, scope: wire::Resolved, method: &str, p: Value) -> Result<Value, Kind> {
+        if !self.session.extended {
+            return Err(Kind::Unsupported);
+        }
+        let check = self.session.write_check();
+        check()?;
+        if self.subscription.is_none() {
+            return Err(Kind::Unavailable);
+        }
+        let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let call = crate::supervisor::writes::Call {
+            check: Box::new(check),
+            scope,
+            nonce: self.source.namespace,
+            method: method.to_owned(),
+            params: p,
+            reply,
+        };
+        tx.try_send(crate::supervisor::Command::Ferron(Box::new(call))).map_err(|_| Kind::Busy)?;
+        let answer = timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| Kind::OutcomeUnknown)?
+            .map_err(|_| Kind::OutcomeUnknown)??;
+        answer.resolve(&self.source.tasks, self.source.commits.clone()).await
+    }
+    fn project_view(&self, scope: &wire::Resolved) -> Result<wire::View, Kind> {
+        let mut view = self.source.view(scope)?;
+        if self.session.extended && self.session.write_check()().is_ok() {
+            crate::supervisor::writes::actions(
+                &mut view,
+                &self.source.tasks,
+                std::path::Path::new(&scope.canonical_root),
+            )?;
+        }
+        Ok(view)
+    }
     fn changed(&mut self) -> Result<Option<Value>, Kind> {
-        let Some(sub) = &mut self.subscription else { return Ok(None) };
+        if self.subscription.is_none() {
+            return Ok(None);
+        }
         let scope = self.session.authorized()?;
-        Ok(sub
-            .advance(json!(self.source.view(&scope)?))
+        let view = json!(self.project_view(&scope)?);
+        Ok(self
+            .subscription
+            .as_mut()
+            .and_then(|sub| sub.advance(view))
             .map(|params| json!({"jsonrpc":"2.0","method":"events.changed","params":params})))
     }
 }
@@ -158,8 +213,14 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
     .into_os_string()
     .into_string()
     .map_err(|_| anyhow::anyhow!("peer"))?;
-    let session =
-        Session { registry, client: String::new(), executable, channel: Uuid::new_v4(), id: None };
+    let session = Session {
+        registry,
+        extended: false,
+        client: String::new(),
+        executable,
+        channel: Uuid::new_v4(),
+        id: None,
+    };
     let mut c = Connection { session, source, subscription: None };
     let (input, mut out) = stream.into_split();
     let mut input = BufReader::new(input);
@@ -182,7 +243,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
                 let q: Request<Value> = wire::read(&mut frame.as_slice())?;
                 frame.clear();
                 ensure!(q.id.len() <= 256 && q.params.is_object(), "request");
-                match c.call(&q.method, q.params) {
+                match c.call(&q.method, q.params).await {
                     Ok(result) => {
                         if !q.method.starts_with("system.")
                             && !q.method.starts_with("access.")

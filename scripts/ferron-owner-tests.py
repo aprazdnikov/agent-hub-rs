@@ -44,6 +44,68 @@ def gone(pid):
         return True
 
 
+def write_session(root, home):
+    import socket
+    import uuid
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(6)
+    conn.connect(str(home / "data/agent-hub/run/ferron.sock"))
+    stream = conn.makefile("rb")
+
+    def rpc(method, params, drop=False):
+        key = str(uuid.uuid4())
+        frame = dict(jsonrpc="2.0", method=method, id=key, params=params)
+        conn.sendall(json.dumps(frame).encode() + b"\n")
+        if drop:
+            stream.close()
+            conn.close()
+            return
+        while True:
+            response = json.loads(stream.readline())
+            if response.get("method") == "events.changed":
+                continue
+            assert response.get("id") == key and "result" in response, response
+            return response["result"]
+
+    hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version="1.1"))
+    assert hello["version"] == "1.1" and "tasks.write" in hello["capabilities"]
+    request = rpc("access.request", dict(root=str(home / "repo"), operation_id=str(uuid.uuid4()),
+                                         actions=["tasks.read", "tasks.write"]))
+    assert request["state"] == "pending", request
+    time.sleep(.8)
+    # The report changes the vertical position. Locate the paired horizontal
+    # edges of the wide grant button on the private Xvfb display.
+    pixels = (root / "Xvfb_screen0").read_bytes()[-1200 * 900 * 4:]
+    edges = set()
+    for y in range(200, 870):
+        row = pixels[y*4800:(y+1)*4800]
+        if row[480:1080] == row[600:604] * 150 and row[:4] != row[600:604]:
+            edges.add(y)
+    [top] = [y for y in edges if y + 31 in edges]
+    click(180, top + 16)
+    time.sleep(.5)
+    grant = rpc("access.status", dict(request_id=request["request_id"]))
+    assert grant["state"] == "granted" and "tasks.write" in grant["actions"], grant
+    project = grant["project_id"]
+    rpc("events.subscribe", dict(project_id=project))
+    return rpc, project
+
+
+def lose_ack(root, home):
+    import uuid
+    rpc, project = write_session(root, home)
+    created = rpc("tasks.create", dict(project_id=project, operation_id=str(uuid.uuid4()),
+                                       title="Work", prompt="Offline"))
+    task = created["task"]
+    params = dict(project_id=project, task_id=task["task_id"], expected_revision=task["revision"])
+    plan = rpc("tasks.preview", params)
+    start = dict(**params, operation_id=str(uuid.uuid4()), preview_id=plan["preview_id"],
+                 rules_revision=plan["rules_revision"])
+    rpc("tasks.start", start, drop=True)
+    until(lambda: (home / "committed").exists(), "saved attempt before CLI")
+    return start
+
+
 def run(root, case):
     home = root / "fixture"
     cancel = case.endswith("-cancel")
@@ -99,6 +161,35 @@ def run(root, case):
     pid = owner()
     try:
         open_gui()
+        if case == "before-cli":
+            start = lose_ack(root, home)
+            assert attempt()["state"] == "running" and not invocations()
+            original = attempt()
+            old = pid
+            os.kill(old, signal.SIGKILL)
+            until(lambda: gone(old), "owner exit")
+            pid = owner()
+            assert old != pid
+            gui.kill()
+            gui.wait(timeout=5)
+            open_gui()
+            assert attempt()["state"] == "interrupted" and not attempt()["result"]
+            recovered = book.read_bytes()
+            rpc, project = write_session(root, home)
+            assert start["project_id"] != project
+            start["project_id"] = project
+            lookup = dict(project_id=project, operation_id=start["operation_id"])
+            receipt = rpc("operations.get", lookup)
+            assert receipt["active"]["run"] == original["id"] == 1
+            assert rpc("tasks.start", start) == receipt
+            (home / "launch").touch()
+            time.sleep(.5)
+            assert not invocations() and not (home / "started").exists()
+            assert book.read_bytes() == recovered
+            assert (home / "repo/sample.txt").read_bytes() == b"before\n"
+            print("before-cli interrupted once, receipt restored, no execution after replay")
+            close_gui()
+            return
         click(70, 137)
         x("type", "Work")
         click(250, 137)

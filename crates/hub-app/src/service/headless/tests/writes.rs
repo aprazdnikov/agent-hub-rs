@@ -1,0 +1,253 @@
+use super::*;
+use crate::{
+    dirs::AppDirs,
+    notifications::Notifications,
+    service::{Mode, Owner, Profile},
+    supervisor::{Command, console::Input},
+};
+
+impl Client {
+    async fn rpc(&mut self, method: &str, p: Value) -> Value {
+        let mut frame = self.call(method, p).await;
+        while frame["method"] == "events.changed" {
+            frame = self.next().await;
+        }
+        frame
+    }
+    async fn ok(&mut self, method: &str, p: Value) -> Value {
+        let frame = self.rpc(method, p).await;
+        assert!(frame.get("result").is_some(), "{method} {frame}");
+        frame["result"].clone()
+    }
+    async fn error(&mut self, method: &str, p: Value, kind: &str) {
+        let frame = self.rpc(method, p).await;
+        assert_eq!(frame["error"]["data"]["kind"], kind, "{method} {frame}");
+    }
+}
+impl Rig {
+    fn open_writer(&mut self) -> Owner {
+        let home = self.temp.path().canonicalize().unwrap();
+        self.root = home.join("repo");
+        std::fs::create_dir_all(&self.root).unwrap();
+        let profile = Profile::open(
+            Mode::Isolated,
+            AppDirs::isolated(&home),
+            home,
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let tx = profile.commands.clone();
+        let watch = profile.watched.clone();
+        let owner = profile
+            .start(&tokio::runtime::Handle::current(), Notifications::default(), Arc::new(|| {}))
+            .unwrap();
+        self.source = Source::new(owner.tasks.clone(), watch);
+        self.source.writer = Some((self.root.clone(), tx));
+        self.registry = Shared::default();
+        owner
+    }
+    async fn writer(&self) -> (Client, Value) {
+        let mut c = self.connect("ferron").await;
+        self.registry.lock().unwrap().manage(&Action::Poll);
+        let request=c.ok("access.request",json!({"root":self.root,"actions":["tasks.read","tasks.write"],"operation_id":fresh()})).await;
+        self.registry
+            .lock()
+            .unwrap()
+            .manage(&Action::Approve(request["request_id"].as_str().unwrap().into()));
+        let g = c.ok("access.status", json!({"request_id":request["request_id"]})).await;
+        assert_eq!(g["actions"], json!(["tasks.read", "tasks.write"]));
+        c.ok("events.subscribe", json!({"project_id":g["project_id"]})).await;
+        (c, g)
+    }
+    async fn finish(&self) {
+        let tx = &self.source.writer.as_ref().unwrap().1;
+        timeout(Duration::from_secs(5), async {
+            let mut answered = false;
+            loop {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                tx.send(Command::Console(Input::Poll, reply)).await.unwrap();
+                let d = rx.await.unwrap().unwrap();
+                if d.live.is_empty() && answered {
+                    return;
+                }
+                if let Some(job) = d.live.first()
+                    && let Some(id) = job.interaction
+                    && !answered
+                {
+                    let (reply, rx) = tokio::sync::oneshot::channel();
+                    tx.send(Command::Console(
+                        Input::Answer { token: job.token, id, allow: true },
+                        reply,
+                    ))
+                    .await
+                    .unwrap();
+                    assert!(rx.await.unwrap().unwrap().error.is_none());
+                    answered = true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    async fn stop(&self, owner: Owner) {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.source.writer.as_ref().unwrap().1.send(Command::Quit(reply)).await.unwrap();
+        rx.await.unwrap();
+        owner.supervisor.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn same_id_different_body_operation_conflict_and_revoke() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let project = &g["project_id"];
+    let mut p =
+        json!({"project_id":project,"title":"Edit","prompt":"First","operation_id":fresh()});
+    let receipt = c.ok("tasks.create", p.clone()).await;
+    p["prompt"] = json!("Second");
+    c.error("tasks.create", p.clone(), "operation_conflict").await;
+    c.error("tasks.edit", p.clone(), "operation_conflict").await;
+    c.error(
+        "operations.get",
+        json!({"project_id":project,"operation_id":fresh()}),
+        "outcome_unknown",
+    )
+    .await;
+    let lookup = json!({"project_id":project,"operation_id":p["operation_id"]});
+    assert_eq!(c.ok("operations.get", lookup.clone()).await, receipt);
+    let (mut ro, _) = rig.grant().await;
+    ro.ok("events.subscribe", json!({"project_id":project})).await;
+    ro.error("operations.get", lookup.clone(), "access_denied").await;
+    ro.error("tasks.create", p, "access_denied").await;
+    let mut bad = lookup.clone();
+    bad["project_id"] = json!("different");
+    c.error("operations.get", bad, "wrong_project").await;
+    rig.registry.lock().unwrap().manage(&Action::Revoke(g["request_id"].as_str().unwrap().into()));
+    let response = c.rpc("operations.get", lookup).await;
+    assert!(response.is_null() || response["error"]["data"]["kind"] == "access_denied");
+    assert_eq!(rig.source.tasks.read().unwrap().tasks().len(), 1);
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn lost_ack_same_operation() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let project = &g["project_id"];
+    let create =
+        json!({"project_id":project,"title":"Edit","prompt":"First","operation_id":fresh()});
+    let receipt = c.ok("tasks.create", create.clone()).await;
+    let mut edit = json!({"project_id":project,"task_id":"1","expected_revision":receipt["task"]["revision"],"operation_id":fresh(),"prompt":"Second"});
+    let updated = c.ok("tasks.edit", edit.clone()).await;
+    assert_eq!(c.ok("tasks.edit", edit.clone()).await, updated);
+    edit["operation_id"] = json!(fresh());
+    c.error("tasks.edit", edit.clone(), "stale_revision").await;
+    edit["expected_revision"] = updated["task"]["revision"].clone();
+    edit.as_object_mut().unwrap().remove("prompt");
+    edit["options"] = json!({"model":"offline"});
+    let options = c.ok("tasks.edit", edit).await;
+    let mut q =
+        json!({"project_id":project,"task_id":"1","expected_revision":options["task"]["revision"]});
+    let plan = c.ok("tasks.preview", q.clone()).await;
+    assert!(plan["prompt"].as_str().unwrap().contains("Second"));
+    let mut launch = q.clone();
+    launch["operation_id"] = json!(fresh());
+    launch["rules_revision"] = json!("11");
+    launch["preview_id"] = json!("bad");
+    c.error("tasks.start", launch.clone(), "stale_rules").await;
+    launch["rules_revision"] = plan["rules_revision"].clone();
+    c.error("tasks.start", launch.clone(), "stale_result").await;
+    launch["preview_id"] = plan["preview_id"].clone();
+    let frame = json!({"jsonrpc":"2.0","id":"lost","method":"tasks.start","params":launch});
+    c.0.get_mut().write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+    drop(c);
+    rig.finish().await;
+    let (mut c, _) = rig.writer().await;
+    let started = c.ok("tasks.start", launch.clone()).await;
+    assert_eq!(started["active"]["run"], 1);
+    assert_eq!(c.ok("tasks.create", create).await, receipt);
+    drop(c);
+    rig.stop(owner).await;
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let project = &g["project_id"];
+    assert_ne!(&started["project_id"], project);
+    launch["project_id"] = project.clone();
+    let restored = c.ok("tasks.start", launch.clone()).await;
+    assert_eq!(restored["active"], started["active"]);
+    assert_eq!(
+        c.ok("operations.get", json!({"project_id":project,"operation_id":launch["operation_id"]}))
+            .await,
+        restored
+    );
+    for (name, run) in [("retry", 2), ("resume", 3)] {
+        let task = c.ok("tasks.get", json!({"project_id":project,"task_id":"1"})).await;
+        q = json!({"project_id":project,"task_id":"1","expected_revision":task["task"]["revision"],"action":name});
+        if name == "retry" {
+            q["run"] = json!(99);
+            c.error("tasks.preview", q.clone(), "stale_run").await;
+            q["run"] = json!(1);
+        } else {
+            q["instructions"] = json!("Continue");
+        }
+        let plan = c.ok("tasks.preview", q.clone()).await;
+        q.as_object_mut().unwrap().remove("action");
+        q["rules_revision"] = plan["rules_revision"].clone();
+        q["preview_id"] = plan["preview_id"].clone();
+        q["operation_id"] = json!(fresh());
+        let reply = c.ok(&format!("tasks.{name}"), q.clone()).await;
+        assert_eq!(reply["active"]["run"], run);
+        rig.finish().await;
+    }
+    let book = rig.source.tasks.read().unwrap();
+    let runs = &book.get(1).unwrap().runs;
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[1].retry_of, Some(1));
+    assert_eq!(runs[2].step, "Continue");
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn outcome_unknown_after_eviction_never_recreates_task() {
+    use hub_core::tasks::operations::Key;
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, g) = rig.writer().await;
+    let project = &g["project_id"];
+    let mut p =
+        json!({"project_id":project,"operation_id":fresh(),"title":"Draft","prompt":"First"});
+    client.ok("tasks.create", p.clone()).await;
+    rig.source
+        .tasks
+        .edit_project(&rig.root, |book| {
+            for _ in 0..256 {
+                let key = Key {
+                    project: "a".repeat(64),
+                    digest: "b".repeat(64),
+                    id: uuid::Uuid::new_v4().to_string(),
+                };
+                book.record_operation(key, 1, false, None)?;
+            }
+            Ok::<(), String>(())
+        })
+        .unwrap()
+        .unwrap();
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":project,"operation_id":p["operation_id"]}),
+            "outcome_unknown",
+        )
+        .await;
+    client.error("tasks.create", p.clone(), "outcome_unknown").await;
+    p["prompt"] = json!("Changed");
+    client.error("tasks.create", p, "operation_conflict").await;
+    let book = rig.source.tasks.read().unwrap();
+    assert_eq!(book.tasks().len(), 1);
+    assert!(book.get(1).unwrap().runs.is_empty());
+    rig.stop(owner).await;
+}

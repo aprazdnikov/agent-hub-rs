@@ -1,3 +1,4 @@
+mod writes;
 use super::{
     access::{Action, Shared, fresh},
     rpc::{Source, serve},
@@ -56,7 +57,10 @@ impl Rig {
         let reply = client
             .call("system.hello", json!({"client":name,"min_version":"1.0","max_version":"1.5"}))
             .await;
-        assert_eq!(reply["result"]["version"], "1.0");
+        assert_eq!(
+            reply["result"]["version"],
+            if self.source.writer.is_some() { "1.1" } else { "1.0" }
+        );
         client
     }
     async fn request(&self, c: &mut Client) -> String {

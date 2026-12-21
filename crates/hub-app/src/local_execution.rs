@@ -135,6 +135,11 @@ impl Drop for Job {
         self.task.abort();
     }
 }
+// Scoped only over the synchronous dispatcher admission. No implicit
+// inheritance by spawned jobs. The durable token identifies the worker.
+tokio::task_local! {
+    pub(crate) static IPC_START: hub_core::tasks::operations::Key;
+}
 pub struct Runtime {
     start_errors: watch::Sender<Vec<StartError>>,
     service: Arc<TaskService>,
@@ -292,12 +297,7 @@ impl Runtime {
         let mut activity = Activity::prepare_team(assignment, task, &settings)?;
         activity.git_only = matches!(action, Action::Prepare(_));
         let team = activity.team.clone();
-        if task.project != project {
-            return Err("Задача относится к другому проекту".into());
-        }
-        if !queued && task.queue.is_some() {
-            return Err("Сначала снимите задачу с очереди.".into());
-        }
+        check_target(task, project, queued)?;
         let backend = BackendKind::parse(&task.backend).ok_or("Неизвестный агент задачи")?;
         let session = TopicSession::fresh(
             backend,
@@ -307,7 +307,7 @@ impl Runtime {
         workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
         let lease = self.service.reserve_project(project)?;
-        let roles = settings.roles;
+        let token = Uuid::new_v4();
         let task = self.service.access(Access::Internal, |book, _| {
             if book.get(id)?.revision != revision || book.rules(project).revision != rules_revision
             {
@@ -323,20 +323,23 @@ impl Runtime {
                     book.prepare_git(id, revision, branch)?;
                 }
                 Action::Start(next) => {
+                    let mut probe = book.clone();
                     begin_step(
-                        &mut book.clone(),
+                        &mut probe,
                         task,
                         next,
                         Timestamp::now(),
-                        roles,
+                        settings.roles,
                         team.as_deref(),
                     )?;
                 }
             }
+            if let Ok(key) = IPC_START.try_with(Clone::clone) {
+                book.record_operation(key, id, false, Some(token.to_string()))?;
+            }
             Ok(book.get(id)?.clone())
         })?;
         freeze_task_settings(Arc::make_mut(&mut settings), &task, &session, team.is_some())?;
-        let token = Uuid::new_v4();
         let cancel = CancellationToken::new();
         let channel = Arc::new(Channel::new(settings.timeouts.approval, cancel.clone()));
         self.retain_completed();
@@ -591,6 +594,7 @@ impl Worker {
             let roles = settings.roles;
             let now = Timestamp::now();
             let run = begin_step(book, task, &next, now, roles, self.team.as_deref())?;
+            book.link_operation(&self.office.token.to_string(), task.id, run)?;
             book.record_options(
                 task.id,
                 run,
@@ -999,3 +1003,13 @@ impl Worker {
 }
 #[cfg(test)]
 mod tests;
+
+fn check_target(task: &Task, project: &Path, queued: bool) -> Result<(), String> {
+    if task.project != project {
+        return Err("Задача относится к другому проекту".into());
+    }
+    if !queued && task.queue.is_some() {
+        return Err("Сначала снимите задачу с очереди.".into());
+    }
+    Ok(())
+}

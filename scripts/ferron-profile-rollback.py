@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 
-def check(old, base, candidate, root):
+def check(old, base, candidate, root, previous=None):
     home = root / "profile"
     home.mkdir(mode=0o700)
     repo = home / "repo"
@@ -49,6 +49,22 @@ def check(old, base, candidate, root):
     cycle(base)
     cycle(old)
     print("Both earlier readers accept the board record, session pause leaves imported bytes intact")
+    if previous:
+        cycle(previous)
+        book["operations"] = [dict(key=dict(project="a"*64, digest="b"*64,
+                                   id="00000000-0000-4000-8000-000000000001"),
+                                   task=1, created=True, effect=None)]
+        path.write_text(json.dumps(book))
+        extended = path.read_bytes()
+        cycle(candidate)
+        cycle(previous, accepted=False)
+        assert path.read_bytes() == extended
+        home.rename(root / "extended")
+        shutil.copytree(backup, home, symlinks=True)
+        cycle(previous)
+        assert path.read_bytes() == original
+        del book["operations"]
+        print("2252ba8 rejects spent keys without rewriting them and reopens the full backup")
     message.update(origin=None, detached_user=True)
     entry.update(origin=None, error="Detached")
     path.write_text(json.dumps(book))
@@ -67,4 +83,5 @@ def check(old, base, candidate, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
-        check(*(Path(arg).resolve() for arg in sys.argv[1:]), Path(folder))
+        check(*(Path(arg).resolve() for arg in sys.argv[1:4]), Path(folder),
+              Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None)
