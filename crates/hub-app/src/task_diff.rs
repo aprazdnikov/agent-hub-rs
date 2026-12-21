@@ -95,6 +95,25 @@ async fn git_line(cwd: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(bytes).ok()?.strip_suffix('\n').map(|s| s.trim_end_matches('\r').to_owned())
 }
 
+// Do not turn a descriptor-backed checkout back into the replaceable path
+// printed by Git. Scratch commands and their alternate object store need
+// the same lifetime and physical identity as the main diff.
+fn pinned(cwd: &Path) -> bool {
+    cfg!(target_os = "linux") && cwd.starts_with(format!("/proc/{}/fd", std::process::id()))
+}
+async fn scratch_paths(cwd: &Path) -> Option<(String, String)> {
+    if pinned(cwd) {
+        let objects = cwd.join(".git/objects");
+        if !objects.is_dir() {
+            return None;
+        }
+        return Some((cwd.to_str()?.into(), objects.to_str()?.into()));
+    }
+    let root = git_line(cwd, &["rev-parse", "--show-toplevel"]).await?;
+    let objects =
+        git_line(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "objects"]).await?;
+    Some((root, objects))
+}
 struct StartTree {
     id: String,
     objects: Option<TempDir>,
@@ -128,10 +147,7 @@ impl StartTree {
         if patch.is_empty() {
             return Some(Self { id: head.to_owned(), objects: None });
         }
-        let root = git_line(cwd, &["rev-parse", "--show-toplevel"]).await?;
-        let original =
-            git_line(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "objects"])
-                .await?;
+        let (root, original) = scratch_paths(cwd).await?;
         if original.contains(['\r', '\n']) {
             return None;
         }
@@ -360,10 +376,31 @@ async fn new_files(
         list(attempt, NEW_FILES, prefix, names.iter());
         return;
     };
+    // A blocking preview can outlive cancellation of the async attempt.
+    #[cfg(target_os = "linux")]
+    let keep_directory = if pinned(cwd) {
+        let Ok(file) = std::fs::File::open(cwd) else {
+            return;
+        };
+        Some(file)
+    } else {
+        None
+    };
     let cwd = cwd.to_owned();
     let prefix = prefix.to_owned();
     let remaining = 48_000usize.saturating_sub(attempt.len());
     let result = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let keep = keep_directory;
+        #[cfg(target_os = "linux")]
+        let cwd = keep.as_ref().map_or(cwd, |file| {
+            use std::os::fd::AsRawFd;
+            std::path::PathBuf::from(format!(
+                "/proc/{}/fd/{}/.",
+                std::process::id(),
+                file.as_raw_fd()
+            ))
+        });
         let deleted: BTreeSet<_> = deleted.split(|b| *b == 0).collect();
         let mut patches = String::new();
         let mut skipped = Vec::new();
@@ -553,6 +590,38 @@ mod tests {
         assert!(diff.all.contains("  client app/new.txt"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pinned_dirty_diff_does_not_follow_replacement() {
+        use std::{fs, os::fd::AsRawFd};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("repo");
+        let saved = home.path().join("saved");
+        fs::create_dir(&root).unwrap();
+        run(&root, &["init", "-q"]).await;
+        fs::write(root.join("tracked"), "base\n").unwrap();
+        run(&root, &["add", "."]).await;
+        run(&root, &["commit", "-qm", "base"]).await;
+        fs::write(root.join("tracked"), "dirty\n").unwrap();
+        let file = fs::File::open(&root).unwrap();
+        let path = format!("/proc/{}/fd/{}/.", std::process::id(), file.as_raw_fd());
+        let cwd = std::path::Path::new(&path);
+        let base = baseline(cwd).await.unwrap();
+        fs::rename(&root, &saved).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("tracked"), "foreign\n").unwrap();
+        fs::write(saved.join("tracked"), "changed\n").unwrap();
+        fs::write(saved.join("new"), "added\n").unwrap();
+        let diff = capture(cwd, Some(&base), "").await;
+        assert!(
+            diff.attempt.contains("-dirty")
+                && diff.attempt.contains("+changed")
+                && diff.attempt.contains("+added"),
+            "{}",
+            diff.attempt
+        );
+        assert!(!diff.all.contains("foreign") && !diff.attempt.contains("foreign"));
+    }
     #[tokio::test]
     async fn includes_committed_staged_and_untracked_changes_since_start() {
         let dir = tempfile::tempdir().unwrap();

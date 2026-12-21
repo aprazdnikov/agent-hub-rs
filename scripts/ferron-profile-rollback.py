@@ -1,4 +1,4 @@
-"""Offline rollback. Pass 5bdc1fc, 30b984f, candidate and optionally 2252ba8 and a46152b."""
+"""Offline rollback. Pass 5bdc1fc, 30b984f, candidate and optionally 2252ba8, a46152b and abaf47a."""
 import json
 import shutil
 import subprocess
@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 
-def check(old, base, candidate, root, previous=None, h03=None):
+def check(old, base, candidate, root, previous=None, h03=None, r3=None):
     home = root / "profile"
     home.mkdir(mode=0o700)
     repo = home / "repo"
@@ -79,6 +79,28 @@ def check(old, base, candidate, root, previous=None, h03=None):
         assert path.read_bytes() == original
         del book["desktop_projects"]
         print("a46152b rejects desktop bindings without rewriting them and reopens the full backup")
+    if r3:
+        effect = dict(title="Board", revision=1, status="planned", token=None, run=None)
+        book["operations"] = [dict(key=dict(project="a"*64, digest="b"*64,
+                                   id="00000000-0000-4000-8000-000000000001"),
+                                   task=1, created=False, effect=effect)]
+        path.write_text(json.dumps(book))
+        legacy = path.read_bytes()
+        cycle(r3)
+        cycle(candidate)
+        assert path.read_bytes() == legacy
+        effect["attempts_exhausted"] = True
+        path.write_text(json.dumps(book))
+        extended = path.read_bytes()
+        cycle(candidate)
+        cycle(r3, accepted=False)
+        assert path.read_bytes() == extended
+        home.rename(root / "exhausted")
+        shutil.copytree(backup, home, symlinks=True)
+        cycle(r3)
+        assert path.read_bytes() == original
+        del book["operations"]
+        print("Legacy receipts unchanged, abaf47a rejects exhausted effects and reopens the backup")
     message.update(origin=None, detached_user=True)
     entry.update(origin=None, error="Detached")
     path.write_text(json.dumps(book))
@@ -99,4 +121,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(*(Path(arg).resolve() for arg in sys.argv[1:4]), Path(folder),
               Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None,
-              Path(sys.argv[5]).resolve() if len(sys.argv) > 5 else None)
+              Path(sys.argv[5]).resolve() if len(sys.argv) > 5 else None,
+              Path(sys.argv[6]).resolve() if len(sys.argv) > 6 else None)

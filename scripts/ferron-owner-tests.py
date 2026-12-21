@@ -94,7 +94,7 @@ def write_session(root, home):
     return rpc, project
 
 
-def lose_ack(root, home):
+def lose_ack(root, home, marker="committed"):
     import uuid
     rpc, project = write_session(root, home)
     created = rpc("tasks.create", dict(project_id=project, operation_id=str(uuid.uuid4()),
@@ -105,7 +105,7 @@ def lose_ack(root, home):
     start = dict(**params, operation_id=str(uuid.uuid4()), preview_id=plan["preview_id"],
                  rules_revision=plan["rules_revision"])
     rpc("tasks.start", start, drop=True)
-    until(lambda: (home / "committed").exists(), "saved attempt before CLI")
+    until(lambda: (home / marker).exists(), marker)
     return start
 
 
@@ -113,6 +113,10 @@ def run(root, case):
     home = root / "fixture"
     cancel = case.endswith("-cancel")
     mode = "run" if case in ("crash", "cancel", "scope") else case.removesuffix("-cancel")
+    if case in ("swap-committed", "swap-started"):
+        mode = "before-cli"
+    if case == "swap-check":
+        mode = "check"
     crash = case == "crash" or mode in ("worker", "check", "timeout", "timeout-check")
     outside = root / "sample.txt"
     outside.write_bytes(b"untouched")
@@ -196,6 +200,50 @@ def run(root, case):
             assert receipt["task"]["title"] == "Private"
             assert book.read_bytes() == original
             print("scope replacement hidden live and after restart, original receipt restored")
+            close_gui()
+            return
+        if case in ("swap-committed", "swap-started", "swap-check"):
+            import shutil
+            checking = case == "swap-check"
+            start = lose_ack(root, home, "started" if checking else "committed")
+            repo = home / "repo"
+            saved = home / "original"
+            late = case != "swap-committed"
+            if checking:
+                (home / "release").touch()
+                until(lambda: (home / "checking").exists(), "workflow in A")
+            elif late:
+                (home / "launch").touch()
+                until(lambda: (home / "started").exists(), "CLI running in A")
+            repo.rename(saved)
+            shutil.copytree(saved, repo)
+            (repo / "sample.txt").write_bytes(b"before\n")
+            (repo / "foreign.txt").write_text("only-project-B\n")
+            if not late:
+                (home / "launch").touch()
+            (home / ("check-release" if checking else "release")).touch()
+            until(lambda: attempt()["state"] != "running", "lost physical project")
+            print(case, attempt()["state"], invocations(), "foreign diff",
+                  "only-project-B" in str(attempt()), "B", (repo / "sample.txt").read_text().strip())
+            assert (repo / "sample.txt").read_bytes() == b"before\n"
+            assert "only-project-B" not in str(attempt())
+            assert not (repo / "check-output").exists()
+            if checking:
+                assert (saved / "check-output").exists()
+            assert attempt()["state"] == "interrupted"
+            assert invocations() == (["implement"] if late else [])
+            close_gui()
+            hub("--stop-idle-service")
+            repo.rename(home / "replacement")
+            saved.rename(repo)
+            pid = owner()
+            open_gui()
+            rpc, project = write_session(root, home)
+            start["project_id"] = project
+            receipt = rpc("operations.get", dict(project_id=project, operation_id=start["operation_id"]))
+            assert rpc("tasks.start", start) == receipt
+            assert receipt["active"]["run"] == 1 and attempt()["state"] == "interrupted"
+            assert invocations() == (["implement"] if late else [])
             close_gui()
             return
         if case == "before-cli":

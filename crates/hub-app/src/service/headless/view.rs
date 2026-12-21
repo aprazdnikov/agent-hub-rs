@@ -241,13 +241,11 @@ impl Source {
     }
 }
 fn append(view: &mut View, t: &Task, writable: bool) {
-    let mut allowed_actions = vec![];
-    if writable {
-        allowed_actions.push("tasks.edit".into());
-        if t.runs.len() < tasks::MAX_ATTEMPTS {
-            allowed_actions.push("tasks.preview".into());
-        }
-    }
+    let allowed_actions = if writable {
+        crate::supervisor::writes::draft_actions(t.runs.len() >= tasks::MAX_ATTEMPTS)
+    } else {
+        vec![]
+    };
     let status = match t.status {
         tasks::TaskStatus::Planned => wire::TaskStatus::Planned,
         tasks::TaskStatus::NeedsReview => wire::TaskStatus::NeedsReview,

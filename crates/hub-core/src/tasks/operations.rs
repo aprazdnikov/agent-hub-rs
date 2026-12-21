@@ -22,6 +22,9 @@ pub struct Effect {
     pub status: TaskStatus,
     pub token: Option<String>,
     pub run: Option<u32>,
+    // Earlier draft receipts always advertised preview, even at the limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attempts_exhausted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +116,7 @@ impl TaskBook {
             status: current.status,
             token,
             run: None,
+            attempts_exhausted: current.runs.len() >= super::MAX_ATTEMPTS,
         };
         let entry = Entry { key, task, created, effect: Some(effect) };
         if let Some(old) = self.operations.iter_mut().rev().nth(REPLIES - 1) {
@@ -192,4 +196,13 @@ mod tests {
             Some(1)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_effect_preserves_preview_and_encoding() {
+    let old = serde_json::json!({"title":"Draft","revision":66,"status":"needs_review","token":null,"run":null});
+    let effect: Effect = serde_json::from_value(old.clone()).unwrap();
+    assert!(!effect.attempts_exhausted);
+    assert_eq!(serde_json::to_value(effect).unwrap(), old);
 }

@@ -86,6 +86,16 @@ impl External {
             })
             .await?;
         }
+        #[cfg(target_os = "linux")]
+        if self.mode != "team" {
+            use std::os::unix::fs::MetadataExt;
+            let pinned = session.cwd.as_path().metadata()?;
+            let current = self.home.join("repo").metadata()?;
+            anyhow::ensure!(
+                (pinned.dev(), pinned.ino()) == (current.dev(), current.ino()),
+                "Каталог проекта был заменён"
+            );
+        }
         let mut child = hub_agent::cli::owned_command(std::path::Path::new("/usr/bin/python3"))?
             .env_clear()
             .env("HOME", &self.home)

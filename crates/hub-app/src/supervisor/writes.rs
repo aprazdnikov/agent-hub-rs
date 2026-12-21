@@ -63,6 +63,13 @@ impl Answer {
     }
 }
 
+pub(crate) fn draft_actions(exhausted: bool) -> Vec<String> {
+    let mut actions = vec!["tasks.edit".into()];
+    if !exhausted {
+        actions.push("tasks.preview".into());
+    }
+    actions
+}
 fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option<Value>> {
     let effect = entry.effect.as_ref().ok_or(Kind::OutcomeUnknown)?;
     if effect.token.is_some() && effect.run.is_none() {
@@ -74,7 +81,7 @@ fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option<Value>> {
             "task_id":id,"run_token":token,"run":effect.run,"role":"agent"
         })
     });
-    let allowed = if active.is_none() { vec!["tasks.edit", "tasks.preview"] } else { vec![] };
+    let allowed = if active.is_none() { draft_actions(effect.attempts_exhausted) } else { vec![] };
     Ok(Some(json!({"project_id":project,"operation_id":entry.key.id,
         "task":{"task_id":id,"revision":effect.revision.to_string(),"title":effect.title,
                 "status":effect.status,"archived":false,"allowed_actions":allowed},"active":active})))
@@ -97,7 +104,10 @@ fn digest(value: &Value) -> String {
 
 pub(crate) fn scope_key(root: &Path) -> Result<String> {
     let stat = root.metadata().map_err(|_| Kind::WrongProject)?;
-    Ok(digest(&json!([root, stat.dev(), stat.ino(), format!("{:?}", stat.created().ok())])))
+    Ok(metadata_key(root, &stat))
+}
+pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
+    digest(&json!([root, stat.dev(), stat.ino(), format!("{:?}", stat.created().ok())]))
 }
 
 pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> {
@@ -340,7 +350,9 @@ impl<C: Connector> Supervisor<C> {
             .snapshots()
             .into_iter()
             .find(|j| j.active && j.project == root)
-            .map(|j| j.id.to_string());
+            .map(|j| j.id);
+        let visible_owner =
+            occupied.filter(|id| book.created_here(physical, *id)).map(|id| id.to_string());
         if method == "tasks.preview" {
             if let StepAction::Next(next) = step {
                 self.local_request(&root, BackendKind::Qwen, Request::Preview { id, next })
@@ -352,7 +364,7 @@ impl<C: Connector> Supervisor<C> {
                 "rules_revision":rules.revision.to_string(),"preview_id":preview,"prompt":prompt,"agent":"fixture",
                 "model":if task.options.model.is_empty(){"scripted"}else{&task.options.model},"policy":if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
                 "provider":null,"base":"workspace","allowed_actions":allowed,"wait_reason":occupied.as_ref().map(|_|"workspace_busy"),
-                "occupied_by":occupied,"last_run":task.runs.last().map(|r|r.id)}),
+                "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
             ));
         }
         let start: wire::Start = parse(p)?;

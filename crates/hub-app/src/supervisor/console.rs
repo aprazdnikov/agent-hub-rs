@@ -131,7 +131,7 @@ impl<C: Connector> Supervisor<C> {
     }
     fn dashboard(&self) -> Result<Dashboard, String> {
         let local = self.local.as_ref().map_err(Clone::clone)?;
-        let live = local
+        let mut live: Vec<Job> = local
             .snapshots()
             .into_iter()
             .filter(|j| j.active)
@@ -147,6 +147,7 @@ impl<C: Connector> Supervisor<C> {
         let service = self.connector.task_service().ok_or("Нет хранилища")?;
         let mode = fixture::mode().map(str::to_owned);
         let (tasks, report) = service.inspect(|book| {
+            live.retain(|job| self.matches_fixture(book, job.id));
             let report = mode
                 .as_ref()
                 .and_then(|_| {

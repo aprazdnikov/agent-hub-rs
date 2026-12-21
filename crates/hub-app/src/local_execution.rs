@@ -4,6 +4,8 @@ mod channel;
 mod files;
 pub(crate) mod fixture;
 mod handoff;
+#[cfg(target_os = "linux")]
+mod pin;
 mod shared;
 mod team;
 mod workflow;
@@ -454,6 +456,8 @@ enum Output<'a> {
     Review,
 }
 struct Attempt {
+    #[cfg(target_os = "linux")]
+    workspace: Option<pin::Workspace>,
     service: Arc<TaskService>,
     activity: watch::Sender<Activity>,
     id: u64,
@@ -461,6 +465,14 @@ struct Attempt {
     finished: bool,
 }
 impl Attempt {
+    fn check_workspace(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(workspace) = &self.workspace {
+            workspace.check()?;
+        }
+        Ok(())
+    }
+
     fn save_activity(&self, book: &mut hub_core::tasks::TaskBook) -> Result<(), String> {
         book.record_activity(self.id, self.run, &self.activity.borrow().history())
     }
@@ -571,24 +583,13 @@ impl Worker {
                 return Err(error);
             }
         }
-        let mut session = session;
-        if task.isolated {
-            self.status("Проверка отдельного worktree…");
-            let cwd = if task.agent_worktrees {
-                self.status("Подготовка рабочей области репозиториев…");
-                let workspace = crate::git::collection::open(task, policy, &self.cancel).await?;
-                self.channel
-                    .worktree_workspace
-                    .set(workspace.clone())
-                    .map_err(|_| "Повторная привязка рабочей области задачи.")?;
-                workspace
-            } else if verify_preparation {
-                task.execution_dir()
-            } else {
-                crate::git::worktree(task, &self.cancel).await?
-            };
-            session.cwd = AbsolutePath::new(cwd).ok_or("Нужен абсолютный путь worktree")?;
-        }
+        let session = self.prepare_session(task, session, policy, verify_preparation).await?;
+        #[cfg(target_os = "linux")]
+        let (session, workspace) = {
+            let mut session = session;
+            let workspace = pin::Workspace::bind(&self.service, task, &mut session)?;
+            (session, workspace)
+        };
         if self.cancel.is_cancelled() {
             return Err("Запуск остановлен до начала работы агента.".into());
         }
@@ -626,6 +627,8 @@ impl Worker {
             }
         });
         let mut attempt = Attempt {
+            #[cfg(target_os = "linux")]
+            workspace,
             service: self.service.clone(),
             activity: self.activity.clone(),
             id: task.id,
@@ -653,6 +656,33 @@ impl Worker {
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 
+    async fn prepare_session(
+        &self,
+        task: &Task,
+        session: TopicSession,
+        policy: Option<hub_core::tasks::git::GitPolicy>,
+        verify_preparation: bool,
+    ) -> Result<TopicSession, String> {
+        let mut session = session;
+        if task.isolated {
+            self.status("Проверка отдельного worktree…");
+            let cwd = if task.agent_worktrees {
+                self.status("Подготовка рабочей области репозиториев…");
+                let workspace = crate::git::collection::open(task, policy, &self.cancel).await?;
+                self.channel
+                    .worktree_workspace
+                    .set(workspace.clone())
+                    .map_err(|_| "Повторная привязка рабочей области задачи.")?;
+                workspace
+            } else if verify_preparation {
+                task.execution_dir()
+            } else {
+                crate::git::worktree(task, &self.cancel).await?
+            };
+            session.cwd = AbsolutePath::new(cwd).ok_or("Нужен абсолютный путь worktree")?;
+        }
+        Ok(session)
+    }
     async fn run_preparation(&self, task: &Task, verify_only: bool) -> Result<String, String> {
         self.git
             .run(
@@ -754,6 +784,7 @@ impl Worker {
         } else {
             None
         };
+        attempt.check_workspace()?;
         let mut baseline = self.attempt_baseline(cwd).await;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
@@ -790,6 +821,7 @@ impl Worker {
             }
             state
         };
+        attempt.check_workspace()?;
         self.status("Сохранение результата…");
         let diff = crate::task_diff::capture_for_task(cwd, &baseline).await;
         if let Err(error) = self.service.access(Access::Internal, |book, _| {
@@ -798,6 +830,7 @@ impl Worker {
             tracing::warn!(%error, "Не удалось сохранить изменения запуска");
         }
         let checkpoint = self.service.access(Access::Internal, |book, _| {
+            attempt.check_workspace()?;
             attempt.finish(book, state)?;
             let task = book.get(attempt.id)?;
             let run = task.runs.last().ok_or("У задачи нет запусков")?;
@@ -850,11 +883,14 @@ impl Worker {
         output: Output<'_>,
         channel: Arc<Channel>,
     ) -> Result<RunState, String> {
-        hub_agent::cli::with_foreground(
+        attempt.check_workspace()?;
+        let result = hub_agent::cli::with_foreground(
             self.drive_channel(session, prompt, settings, attempt, output, channel),
         )
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        attempt.check_workspace()?;
+        result
     }
 
     async fn drive_channel(

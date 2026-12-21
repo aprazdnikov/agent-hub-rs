@@ -35,7 +35,9 @@ impl Worker {
             self.activity.send_modify(|activity| activity.check(&status, round));
             self.display_status(&status);
             self.service.access(Access::Internal, |book, _| attempt.save_activity(book))?;
+            attempt.check_workspace()?;
             let checked = actions::run(&flow.preset.command, cwd, self.cancel.clone()).await;
+            attempt.check_workspace()?;
             self.activity.send_modify(super::Activity::end_stage);
             let passed = checked.status == ProcessStatus::Completed(Some(0));
             let repairable =
@@ -103,6 +105,7 @@ impl Worker {
         attempt: &Attempt,
         log: &str,
     ) -> Result<RunState, String> {
+        attempt.check_workspace()?;
         let diff = crate::task_diff::capture_for_task(session.cwd.as_path(), baseline).await;
         let implementation = self.service.access(Access::Internal, |book, _| {
             book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))?;

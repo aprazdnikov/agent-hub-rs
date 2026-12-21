@@ -472,3 +472,114 @@ async fn unbound_legacy_task_is_not_adopted() {
     assert_eq!(before, rig.source.tasks.read().unwrap());
     rig.stop(owner).await;
 }
+
+impl Rig {
+    async fn dashboard(&self) -> crate::supervisor::console::Dashboard {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.source
+            .writer
+            .as_ref()
+            .unwrap()
+            .1
+            .send(Command::Console(Input::Poll, reply))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap()
+    }
+}
+async fn draft_plan(c: &mut Client, id: &Value) -> Value {
+    let created = c
+        .ok(
+            "tasks.create",
+            json!({"project_id":id,"operation_id":fresh(),"title":"Draft","prompt":"First"}),
+        )
+        .await;
+    c.ok("tasks.preview",json!({"project_id":id,"task_id":created["task"]["task_id"],"expected_revision":created["task"]["revision"]})).await
+}
+#[tokio::test]
+async fn occupied_by_never_crosses_physical_projects() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let id = &g["project_id"];
+    let plan = draft_plan(&mut c, id).await;
+    c.ok("tasks.start",json!({"project_id":id,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    timeout(Duration::from_secs(3), async {
+        while !rig.dashboard().await.live.iter().any(|j| j.interaction.is_some()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let same = draft_plan(&mut c, id).await;
+    assert_eq!(same["occupied_by"], "1");
+    assert_eq!(same["allowed_actions"], json!([]));
+    let old = rig.root.with_extension("old");
+    std::fs::rename(&rig.root, &old).unwrap();
+    std::fs::create_dir(&rig.root).unwrap();
+    let (mut b, g) = rig.writer().await;
+    let id = &g["project_id"];
+    let view = b.ok("events.subscribe", json!({"project_id":id})).await;
+    assert_eq!(view["pending"], json!([]));
+    assert_eq!(view["active"], json!([]));
+    let other = draft_plan(&mut b, id).await;
+    assert!(other["occupied_by"].is_null(), "{other}");
+    assert!(rig.dashboard().await.live.is_empty());
+    std::fs::remove_dir(&rig.root).unwrap();
+    std::fs::rename(old, &rig.root).unwrap();
+    rig.finish().await;
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn edit_receipt_freezes_exhausted_actions() {
+    use hub_core::{settings::AgentRoles, tasks::RunState};
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let id = &g["project_id"];
+    let first = fresh();
+    let original = c
+        .ok(
+            "tasks.create",
+            json!({"project_id":id,"operation_id":first,"title":"Test","prompt":"Draft"}),
+        )
+        .await;
+    rig.source
+        .tasks
+        .access(Access::Edit, |book, _| {
+            for n in 0..32 {
+                let run = book.begin(
+                    1,
+                    book.get(1)?.revision,
+                    (n > 0).then_some("Step"),
+                    jiff::Timestamp::now(),
+                    &AgentRoles::default(),
+                )?;
+                book.finish(1, run, RunState::Completed, jiff::Timestamp::now())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let op = fresh();
+    let mut edit = json!({"project_id":id,"task_id":"1","operation_id":op,"expected_revision":"65","options":{"model":"offline"}});
+    let receipt = c.ok("tasks.edit", edit.clone()).await;
+    let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
+    assert_eq!(card["task"]["revision"], "66");
+    assert_eq!(receipt["task"], card["task"]);
+    assert_eq!(receipt["task"]["allowed_actions"], json!(["tasks.edit"]));
+    assert_eq!(receipt, c.ok("operations.get", json!({"project_id":id,"operation_id":op})).await);
+    rig.stop(owner).await;
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let id = &g["project_id"];
+    edit["project_id"] = id.clone();
+    assert_eq!(c.ok("tasks.edit", edit).await["task"], receipt["task"]);
+    for (key, saved) in [(first, original), (op, receipt)] {
+        assert_eq!(
+            c.ok("operations.get", json!({"project_id":id,"operation_id":key})).await["task"],
+            saved["task"]
+        );
+    }
+    rig.stop(owner).await;
+}
