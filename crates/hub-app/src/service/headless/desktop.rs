@@ -159,7 +159,7 @@ impl AccessPanel {
                         ui.label(format!("{kind} {}", row.id));
                         ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
-                        ui.label(if row.write {
+                        ui.label(if row.messages {format!("Чтение, изменение, запуск и следующие сообщения задач проекта {:?}",row.root)} else if row.write {
                             format!("Чтение, изменение и запуск задач проекта {:?}", row.root)
                         } else {
                             format!("Только чтение задач проекта {:?}", row.root)
@@ -293,6 +293,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             root: "/tmp/A".into(),
             selected: "/tmp/A/src".into(),
             write: false,
+            messages: false,
             granted: label == "Отозвать доступ",
         }]))
         .unwrap();

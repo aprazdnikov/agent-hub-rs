@@ -25,6 +25,8 @@ pub(super) struct Row {
     pub selected: String,
     pub granted: bool,
     pub write: bool,
+    #[serde(default)]
+    pub messages: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Action {
@@ -78,7 +80,7 @@ impl Grant {
                 json!({"request_id": self.row.id, "state":self.state, "actions":[], "deadline":self.deadline})
             }
             State::Granted => {
-                json!({"request_id": self.row.id, "state":self.state, "actions":if self.row.write {vec!["tasks.read","tasks.write"]}else{vec!["tasks.read"]},"project_id":self.resolved.project_id,"binding_id":self.binding})
+                json!({"request_id": self.row.id, "state":self.state, "actions":if self.row.messages {vec!["tasks.read","tasks.write","messages"]} else if self.row.write {vec!["tasks.read","tasks.write"]}else{vec!["tasks.read"]},"project_id":self.resolved.project_id,"binding_id":self.binding})
             }
             _ => json!({"request_id": self.row.id, "state":self.state, "actions":[]}),
         }
@@ -195,7 +197,8 @@ impl Drop for Session {
 impl Session {
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
-        let write = q.actions == ["tasks.read", "tasks.write"];
+        let messages = q.actions == ["tasks.read", "tasks.write", "messages"];
+        let write = messages || q.actions == ["tasks.read", "tasks.write"];
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
         r.refresh();
         if let Some(previous) = r.operation(
@@ -203,7 +206,10 @@ impl Session {
             &q.operation_id,
             Effect::Request(self.channel, &q.root),
         )? {
-            if previous.row.write != write || (!write && q.actions != ["tasks.read"]) {
+            if previous.row.messages != messages
+                || previous.row.write != write
+                || (!write && q.actions != ["tasks.read"])
+            {
                 return Err(Kind::OperationConflict);
             }
             if previous.state == State::Granted && self.id.as_ref() != Some(&previous.row.id) {
@@ -250,6 +256,7 @@ impl Session {
                 selected: q.root.clone(),
                 granted: false,
                 write,
+                messages,
             },
             delivered: false,
             pins: Some((
@@ -372,7 +379,7 @@ impl Session {
             _ => Err(Kind::Unsupported),
         }
     }
-    pub fn write_check(&self) -> impl Fn() -> Result<()> + Send + use<> {
+    pub fn write_check(&self, messages: bool) -> impl Fn() -> Result<()> + Send + Sync + use<> {
         let grants = self.registry.clone();
         let id = self.id.clone();
         move || {
@@ -380,6 +387,7 @@ impl Session {
             r.refresh();
             if r.grants.iter().any(|g| {
                 Some(&g.row.id) == id.as_ref()
+                    && (!messages || g.row.messages)
                     && g.row.write
                     && g.delivered
                     && g.state == State::Granted

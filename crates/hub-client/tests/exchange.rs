@@ -577,3 +577,44 @@ fn resubscribe_drains_only_previous_project_events() {
         }
     }
 }
+
+#[test]
+fn typed_pending_commands_and_editable_detail() {
+    const EX: &str = include_str!("../../../protocol/ferron/v1/queue-write.jsonl");
+    let mut welcome = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
+    let actions = json!(["tasks.read", "tasks.write", "messages"]);
+    welcome["result"]["capabilities"] = actions.clone();
+    let mut grant = grant();
+    grant["result"]["actions"] = actions.clone();
+    let mut input = vec![];
+    for (i, mut frame) in [welcome, grant, line(EVENTS, 2)]
+        .into_iter()
+        .chain((2..=20).step_by(2).map(|i| line(EX, i)))
+        .enumerate()
+    {
+        frame["id"] = json!((i + 1).to_string());
+        write(&mut input, &frame).unwrap();
+    }
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    c.hello_write().unwrap();
+    let mut req = request();
+    req.actions = serde_json::from_value(actions).unwrap();
+    c.call(req).unwrap();
+    c.subscribe(project()).unwrap();
+    macro_rules! invoke {
+        ($ty:ty,$n:literal) => {
+            c.call(serde_json::from_value::<$ty>(line(EX, $n)["params"].clone()).unwrap()).unwrap()
+        };
+    }
+    assert_eq!(invoke!(GetTask, 1).prompt.as_deref(), Some("First"));
+    invoke!(QueueEnqueue, 3);
+    invoke!(QueueDequeue, 5);
+    invoke!(QueueResume, 7);
+    assert_eq!(invoke!(MessagesList, 9).messages, ["Next"]);
+    invoke!(MessagesEnqueue, 11);
+    invoke!(MessagesEdit, 13);
+    invoke!(MessagesMove, 15);
+    invoke!(MessagesRemove, 17);
+    invoke!(MessagesResume, 19);
+}

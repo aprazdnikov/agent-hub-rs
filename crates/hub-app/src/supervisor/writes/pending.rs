@@ -1,0 +1,293 @@
+use super::{
+    Answer, Call, Connector, Control, Key, Kind, ProjectRules, Request, Result, Supervisor, Task,
+    TaskBook, Value, digest, fixture, json, parse, scope_key, wire,
+};
+use hub_core::tasks::{MAX_ATTEMPTS, MAX_PROMPT, TaskStatus, messages::Change};
+use hub_telegram::hub::tasks::manage::apply_pending;
+
+fn paused(t: &Task, inherited: bool) -> bool {
+    !t.active()
+        && (inherited || t.queue.as_ref().map_or(!t.messages.is_empty(), |q| q.error.is_some()))
+}
+
+pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<String> {
+    let mut actions = vec![];
+    if fixture::mode().is_some()
+        || t.isolated
+        || t.repository.is_some()
+        || t.agent_worktrees
+        || t.archived
+        || matches!(t.status, TaskStatus::Accepted | TaskStatus::Deferred)
+    {
+        return actions;
+    }
+    let room = t.runs.len() + t.messages.len() < MAX_ATTEMPTS;
+    if let Some(q) = &t.queue
+        && !q.chat
+    {
+        if q.origin.is_none() && (!q.claimed() || inherited) {
+            actions.push("queue.dequeue".into());
+            if paused(t, inherited) && room {
+                actions.push("queue.resume".into());
+            }
+        }
+        return actions;
+    }
+    if !t.active() && t.messages.is_empty() && room {
+        actions.push("queue.enqueue".into());
+    }
+    if messages && !t.runs.is_empty() {
+        actions.push("messages.list".into());
+        if t.queue.as_ref().is_some_and(hub_core::tasks::queue::Entry::claimed) && !inherited {
+            return actions;
+        }
+        if room {
+            actions.push("messages.enqueue".into());
+        }
+        if !t.messages.is_empty() {
+            actions.extend(["messages.edit".into(), "messages.remove".into()]);
+            if t.messages.len() > 1 {
+                actions.push("messages.move".into());
+            }
+            if paused(t, inherited) {
+                actions.push("messages.resume".into());
+            }
+        }
+    }
+    actions
+}
+
+fn verify_shape(method: &str, p: &Value) -> Result<()> {
+    match method {
+        "queue.enqueue" => {
+            parse::<wire::QueueEnqueue>(p)?;
+        }
+        "queue.dequeue" => {
+            parse::<wire::QueueDequeue>(p)?;
+        }
+        "queue.resume" => {
+            parse::<wire::QueueResume>(p)?;
+        }
+        "messages.enqueue" => {
+            parse::<wire::MessagesEnqueue>(p)?;
+        }
+        "messages.edit" => {
+            parse::<wire::MessagesEdit>(p)?;
+        }
+        "messages.remove" => {
+            parse::<wire::MessagesRemove>(p)?;
+        }
+        "messages.move" => {
+            parse::<wire::MessagesMove>(p)?;
+        }
+        "messages.resume" => {
+            parse::<wire::MessagesResume>(p)?;
+        }
+        _ => return Err(Kind::Unsupported),
+    }
+    Ok(())
+}
+
+impl<C: Connector> Supervisor<C> {
+    pub(super) fn pending_call(
+        &mut self,
+        call: &Call,
+        book: &TaskBook,
+        key: Option<Key>,
+        physical: &str,
+        method: &str,
+    ) -> Result<Answer> {
+        let p = &call.params;
+        let root = self.home.join("repo");
+        let project = call.scope.project_id.clone();
+        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
+        let task_id = parse::<String>(p.get("task_id").ok_or(Kind::Unsupported)?)?;
+        let id = task_id.parse().map_err(|_| Kind::WrongProject)?;
+        let task = book.get(id).map_err(|_| Kind::WrongProject)?;
+        if task.project != root || !book.created_here(physical, id) || id.to_string() != task_id {
+            return Err(Kind::WrongProject);
+        }
+        let rules = book.rules(&root);
+        let inherited = service.inherited(id);
+        let actions = pending_actions(task, inherited, call.messages);
+        if call.method == "messages.list" {
+            parse::<wire::MessagesList>(p)?;
+            if !actions.iter().any(|a| a == method) {
+                return Err(Kind::Unsupported);
+            }
+            return Ok(Answer::Plan(
+                json!({"project_id":project,"task_id":task_id,"revision":task.revision.to_string(),
+            "rules_revision":rules.revision.to_string(),"paused":paused(task,inherited),
+            "messages":task.messages.iter().map(|m|&m.text).collect::<Vec<_>>(),
+            "allowed_actions":actions.iter().filter(|a|a.starts_with("messages.")).collect::<Vec<_>>()}),
+            ));
+        }
+        let preview = call.method == "tasks.preview";
+        if !preview {
+            verify_shape(method, p)?;
+        }
+        let revision =
+            parse::<wire::Counter>(p.get("expected_revision").ok_or(Kind::Unsupported)?)?.0;
+        if revision != task.revision {
+            return Err(Kind::StaleRevision);
+        }
+        if method.ends_with(".enqueue") && task.runs.len() + task.messages.len() >= MAX_ATTEMPTS {
+            return Err(Kind::LimitExceeded);
+        }
+        if !actions.iter().any(|a| a == method) {
+            return Err(Kind::Busy);
+        }
+        let next = match method {
+            "queue.resume" => task.queued_step().map(str::to_owned),
+            "messages.resume" => task.messages.first().map(|m| m.text.clone()),
+            _ => parse::<Option<String>>(p.get("instructions").unwrap_or(&Value::Null))?,
+        };
+        if next.as_ref().is_some_and(|s| s.len() > MAX_PROMPT) {
+            return Err(Kind::LimitExceeded);
+        }
+        if matches!(
+            method,
+            "queue.enqueue"
+                | "queue.resume"
+                | "messages.enqueue"
+                | "messages.edit"
+                | "messages.resume"
+        ) {
+            let prompt =
+                task.preview_with_rules(next.as_deref(), &rules).map_err(|_| Kind::Unsupported)?;
+            let plan = digest(&json!([
+                call.nonce,
+                project,
+                physical,
+                id,
+                revision,
+                method,
+                rules,
+                task.options,
+                next,
+                prompt
+            ]));
+            if preview {
+                let occupied = self
+                    .local
+                    .as_ref()
+                    .map_err(|_| Kind::Unavailable)?
+                    .snapshots()
+                    .into_iter()
+                    .find(|j| j.active && j.project == root);
+                return Ok(Answer::Plan(
+                    json!({"project_id":project,"task_id":task_id,"revision":revision.to_string(),
+                "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":"fixture",
+                "model":if task.options.model.is_empty(){"scripted"}else{&task.options.model},"policy":if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
+                "provider":null,"base":"workspace","allowed_actions":[method],"wait_reason":occupied.as_ref().map(|_|"workspace_busy"),
+                "occupied_by":occupied.filter(|j|book.created_here(physical,j.id)).map(|j|j.id.to_string()),"last_run":task.runs.last().map(|r|r.id)}),
+                ));
+            }
+            if parse::<wire::Counter>(p.get("rules_revision").ok_or(Kind::Unsupported)?)?.0
+                != rules.revision
+            {
+                return Err(Kind::StaleRules);
+            }
+            if p.get("preview_id").and_then(Value::as_str) != Some(plan.as_str()) {
+                return Err(Kind::StaleResult);
+            }
+        } else if preview {
+            return Err(Kind::Unsupported);
+        }
+        self.save_pending(call, task, method, next, &rules, key.ok_or(Kind::Unsupported)?)
+    }
+    fn save_pending(
+        &mut self,
+        call: &Call,
+        task: &Task,
+        method: &str,
+        next: Option<String>,
+        rules: &ProjectRules,
+        key: Key,
+    ) -> Result<Answer> {
+        let id = task.id;
+        let revision = task.revision;
+        let root = &task.project;
+        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
+        let inherited = service.inherited(id);
+        let physical = key.project.clone();
+        let p = &call.params;
+        let check = call.check.clone();
+        let grant = hub_core::tasks::service::PendingGrant {
+            task: id,
+            author: call.grant.clone(),
+            valid: std::sync::Arc::new(move || check().is_ok()),
+            replace: method.starts_with("queue.")
+                || method.ends_with(".resume")
+                || task.messages.is_empty(),
+            clear: method == "queue.dequeue"
+                || (method == "messages.remove" && task.messages.len() == 1),
+        };
+        (call.check)()?;
+        let entry = service
+            .edit_pending(root, grant, |b| {
+                if !b.created_here(&physical, id) || scope_key(root)? != physical {
+                    return Err(Kind::WrongProject);
+                }
+                if b.rules(root) != *rules {
+                    return Err(Kind::StaleRules);
+                }
+                let current = b.get(id).map_err(|_| Kind::WrongProject)?;
+                if current != task {
+                    return Err(Kind::StaleRevision);
+                }
+                let mut apply = |r| apply_pending(b, root, r).map_err(|_| Kind::Unsupported);
+                match method {
+                    "queue.dequeue" => apply(Request::Unqueue { id, revision })?,
+                    "queue.enqueue" | "queue.resume" => {
+                        let revision = if method == "queue.resume" {
+                            apply(Request::Unqueue { id, revision })?;
+                            revision.checked_add(1).ok_or(Kind::LimitExceeded)?
+                        } else {
+                            revision
+                        };
+                        apply(Request::Queue {
+                            id,
+                            revision,
+                            isolated: false,
+                            next,
+                            origin: None,
+                        })?;
+                    }
+                    _ => {
+                        let index =
+                            |field: &str| parse::<usize>(p.get(field).ok_or(Kind::Unsupported)?);
+                        let change = match method {
+                            "messages.enqueue" => Change::Add {
+                                text: next.ok_or(Kind::Unsupported)?,
+                                rules_revision: rules.revision,
+                                origin: None,
+                            },
+                            "messages.edit" => Change::Edit {
+                                index: index("index")?,
+                                text: next.ok_or(Kind::Unsupported)?,
+                            },
+                            "messages.move" => {
+                                Change::Move { from: index("index")?, to: index("to")? }
+                            }
+                            "messages.remove" => Change::Remove(index("index")?),
+                            "messages.resume" => {
+                                if inherited && task.chat_scheduled() {
+                                    b.pause_queue(id, revision, "previous_session")
+                                        .map_err(|_| Kind::Busy)?;
+                                }
+                                Change::Resume { rules_revision: rules.revision }
+                            }
+                            _ => return Err(Kind::Unsupported),
+                        };
+                        apply_pending(b, root, Request::Messages { id, revision, change })
+                            .map_err(|_| Kind::Unsupported)?;
+                    }
+                }
+                b.record_operation(key, id, false, None).map_err(|_| Kind::OperationConflict)
+            })
+            .map_err(|_| Kind::OutcomeUnknown)??;
+        self.fixture_tasks.insert(id);
+        Ok(Answer::Saved(call.scope.project_id.clone(), entry))
+    }
+}

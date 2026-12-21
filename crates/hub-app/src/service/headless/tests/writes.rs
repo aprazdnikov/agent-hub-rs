@@ -361,7 +361,10 @@ async fn desktop_actions_match_dispatch_after_restart() {
         let (mut c, g) = rig.writer().await;
         let id = &g["project_id"];
         let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
-        assert_eq!(card["task"]["allowed_actions"], json!(["tasks.edit", "tasks.preview"]));
+        assert_eq!(
+            card["task"]["allowed_actions"],
+            json!(["tasks.edit", "tasks.preview", "queue.enqueue"])
+        );
         let p = json!({"project_id":id,"task_id":"1","expected_revision":card["task"]["revision"]});
         c.ok("tasks.preview", p.clone()).await;
         let (mut ro, _) = rig.grant().await;
@@ -649,9 +652,9 @@ async fn resubscribe_after_unknown_with_unread_completion() {
     }
     q["operation_id"] = json!(fresh());
     let started = c.ok("tasks.start", q.clone()).await;
-    let (a, b) = UnixStream::pair().unwrap();
-    tokio::spawn(serve(b, rig.registry.clone(), rig.source.clone()));
-    let stream = a.into_std().unwrap();
+    let (reader, server) = UnixStream::pair().unwrap();
+    tokio::spawn(serve(server, rig.registry.clone(), rig.source.clone()));
+    let stream = reader.into_std().unwrap();
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let bind = binding(&rig.root, &g, &fresh());
@@ -692,3 +695,5 @@ async fn resubscribe_after_unknown_with_unread_completion() {
     client.await.unwrap();
     rig.stop(owner).await;
 }
+
+mod pending;

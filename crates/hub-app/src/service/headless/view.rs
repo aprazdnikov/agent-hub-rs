@@ -135,9 +135,59 @@ impl Source {
     }
     #[cfg(test)]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
-        self.project_view(scope, false)
+        self.project_view(scope, false, false)
     }
-    pub fn project_view(&self, scope: &Resolved, write: bool) -> Result<View> {
+    pub fn task_detail(
+        &self,
+        scope: &Resolved,
+        id: &str,
+        write: bool,
+        messages: bool,
+    ) -> Result<serde_json::Value> {
+        let root = Path::new(&scope.canonical_root);
+        let physical = scope_key(root)?;
+        let number = id.parse().map_err(|_| Kind::WrongProject)?;
+        self.tasks
+            .inspect(|book| {
+                let task = book.get(number).map_err(|_| Kind::WrongProject)?;
+                if task.id.to_string() != id || task.project != root || !self.visible(book, task) {
+                    return Err(Kind::WrongProject);
+                }
+                let card = self.card(book, task, &physical, write, messages);
+                let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
+                let reply = serde_json::json!(wire::GetTaskReply {
+                    project_id: scope.project_id.clone(),
+                    task: card,
+                    prompt: editable.then(|| task.prompt.clone()),
+                    options: editable.then(|| wire::TaskOptions {
+                        model: Some(task.options.model.clone()),
+                        mode: Some(task.options.mode.clone()),
+                        effort: Some(task.options.effort.clone())
+                    }),
+                });
+                Ok(reply)
+            })
+            .map_err(|_| Kind::Unavailable)?
+    }
+    fn card(
+        &self,
+        book: &tasks::TaskBook,
+        t: &Task,
+        physical: &str,
+        write: bool,
+        messages: bool,
+    ) -> wire::Card {
+        let mut result = card(t, write && eligible(book, t, physical).is_ok());
+        if write && book.created_here(physical, t.id) {
+            result.allowed_actions.extend(crate::supervisor::writes::pending_actions(
+                t,
+                self.tasks.inherited(t.id),
+                messages,
+            ));
+        }
+        result
+    }
+    pub fn project_view(&self, scope: &Resolved, write: bool, messages: bool) -> Result<View> {
         let mut view = View {
             project_id: scope.project_id.clone(),
             cursor: Cursor { epoch: String::new(), seq: Counter(0) },
@@ -154,8 +204,9 @@ impl Source {
                 let mut queue = vec![];
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
-                    append(&mut view, t, write && eligible(book, t, &physical).is_ok());
-                    if let Some(q) = &t.queue {
+                    view.tasks.push(self.card(book, t, &physical, write, messages));
+                    append_attempts(&mut view, t);
+                    if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         queue.push((
                             q.sequence,
                             wire::Queued {
@@ -240,7 +291,7 @@ impl Source {
         Ok(view)
     }
 }
-fn append(view: &mut View, t: &Task, writable: bool) {
+fn card(t: &Task, writable: bool) -> wire::Card {
     let allowed_actions = if writable {
         crate::supervisor::writes::draft_actions(t.runs.len() >= tasks::MAX_ATTEMPTS)
     } else {
@@ -252,14 +303,16 @@ fn append(view: &mut View, t: &Task, writable: bool) {
         tasks::TaskStatus::Accepted => wire::TaskStatus::Accepted,
         tasks::TaskStatus::Deferred => wire::TaskStatus::Deferred,
     };
-    view.tasks.push(wire::Card {
+    wire::Card {
         task_id: t.id.to_string(),
         title: t.title.clone(),
         status,
         revision: Counter(t.revision),
         archived: t.archived,
         allowed_actions,
-    });
+    }
+}
+fn append_attempts(view: &mut View, t: &Task) {
     for r in &t.runs {
         let state = match r.state {
             tasks::RunState::Running => wire::RunState::Running,

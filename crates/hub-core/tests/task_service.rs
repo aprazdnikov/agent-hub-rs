@@ -119,4 +119,44 @@ mod tests {
         assert!(service.read().is_err());
         assert!(store.book.lock().unwrap().tasks().is_empty());
     }
+
+    #[test]
+    fn switching_dispatchers_rechecks_author_and_skips_blocked_checkout() {
+        use hub_core::tasks::service::PendingGrant;
+        let service = TaskService::new(Box::new(Store::default()));
+        let root = std::env::temp_dir();
+        for n in 1..=6 {
+            let path = root.join(if n <= 2 { "busy" } else { "free" });
+            let id = service
+                .access(Access::Edit, |b, _| b.create(path.clone(), "qwen", "Edit", "Task"))
+                .unwrap();
+            let grant = PendingGrant {
+                task: id,
+                author: format!("writer-{id}"),
+                valid: Arc::new(move || n != 1),
+                replace: true,
+                clear: false,
+            };
+            service
+                .edit_pending(&path, grant, |b| b.enqueue(id, 1, None, false, None))
+                .unwrap()
+                .unwrap();
+        }
+        for connected in [true, false] {
+            let mut seen = vec![];
+            service
+                .dispatch_pending(connected, |p| {
+                    seen.push(p.id);
+                    if p.id == 2 {
+                        return None;
+                    }
+                    Some(service.access(Access::Internal, |b, _| b.claim_queue(p.id, p.revision)))
+                })
+                .unwrap();
+            assert_eq!(seen, if connected { vec![2, 3] } else { vec![2, 4] });
+        }
+        let book = service.read().unwrap();
+        assert!(book.get(1).unwrap().queue.as_ref().unwrap().error.is_some());
+        assert_eq!(service.pending_entries(true).len(), 3);
+    }
 }

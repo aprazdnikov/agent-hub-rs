@@ -60,6 +60,17 @@ fn manage_inner(
     })
 }
 /// Apply an isolated, in-place draft inside the owner's receipt transaction.
+pub fn apply_pending(book: &mut TaskBook, project: &Path, request: Request) -> Result<(), String> {
+    if !matches!(
+        request,
+        Request::Messages { .. }
+            | Request::Queue { origin: None, isolated: false, .. }
+            | Request::Unqueue { .. }
+    ) {
+        return Err("Ожидалось изменение очереди".into());
+    }
+    apply(book, project, BackendKind::Qwen, request, Repositories::Project).map(|_| ())
+}
 pub fn apply_draft(book: &mut TaskBook, project: &Path, request: Request) -> Result<Task, String> {
     if !matches!(
         &request,

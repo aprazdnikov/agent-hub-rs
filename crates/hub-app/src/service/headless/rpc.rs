@@ -70,7 +70,7 @@ impl Connection {
             }
             self.session.extended = version == "1.1";
             let capabilities = if self.session.extended {
-                vec!["tasks.read", "tasks.write"]
+                vec!["tasks.read", "tasks.write", "messages"]
             } else {
                 vec!["tasks.read"]
             };
@@ -112,7 +112,11 @@ impl Connection {
         scope.project_id.check(&id)?;
         match method {
             "tasks.create" | "tasks.edit" | "tasks.preview" | "tasks.start" | "tasks.retry"
-            | "tasks.resume" | "operations.get" => self.write(scope, method, p).await,
+            | "queue.enqueue" | "queue.dequeue" | "queue.resume" | "messages.list"
+            | "messages.enqueue" | "messages.edit" | "messages.move" | "messages.remove"
+            | "messages.resume" | "tasks.resume" | "operations.get" => {
+                self.write(scope, method, p).await
+            }
             "agents.list" => {
                 let agents = agent_list(&self.source.snapshot.borrow());
                 Ok(json!({"project_id":id,"agents":agents}))
@@ -124,13 +128,9 @@ impl Connection {
             "queue.list" => Ok(json!({"project_id":id,"queue":self.project_view(&scope)?.queue})),
             "tasks.get" => {
                 let q: wire::GetTask = parse(p)?;
-                let task = self
-                    .project_view(&scope)?
-                    .tasks
-                    .into_iter()
-                    .find(|t| t.task_id == q.task_id)
-                    .ok_or(Kind::WrongProject)?;
-                Ok(json!({"project_id":id,"task":task}))
+                let write = self.session.extended && self.session.write_check(false)().is_ok();
+                let messages = write && self.session.write_check(true)().is_ok();
+                self.source.task_detail(&scope, &q.task_id, write, messages)
             }
             "events.subscribe" => {
                 // Arm both watches before reading. A concurrent commit either appears
@@ -150,7 +150,12 @@ impl Connection {
         if !self.session.extended {
             return Err(Kind::Unsupported);
         }
-        let check = self.session.write_check();
+        let messages = method.starts_with("messages.")
+            || (method == "tasks.preview"
+                && p.get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("messages.")));
+        let check = self.session.write_check(messages);
         check()?;
         if self.subscription.is_none() {
             return Err(Kind::Unavailable);
@@ -158,7 +163,9 @@ impl Connection {
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
         let call = crate::supervisor::writes::Call {
-            check: Box::new(check),
+            check: Arc::new(check),
+            grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
+            messages: self.session.write_check(true)().is_ok(),
             scope,
             nonce: self.source.namespace,
             method: method.to_owned(),
@@ -173,8 +180,11 @@ impl Connection {
         answer.resolve(&self.source.tasks, self.source.commits.clone()).await
     }
     fn project_view(&self, scope: &wire::Resolved) -> Result<wire::View, Kind> {
-        self.source
-            .project_view(scope, self.session.extended && self.session.write_check()().is_ok())
+        self.source.project_view(
+            scope,
+            self.session.extended && self.session.write_check(false)().is_ok(),
+            self.session.extended && self.session.write_check(true)().is_ok(),
+        )
     }
     fn changed(&mut self) -> Result<Option<Value>, Kind> {
         if self.subscription.is_none() {

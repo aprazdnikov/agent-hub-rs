@@ -3,7 +3,7 @@ use super::TaskBook;
 use crate::domain::TopicKey;
 use std::collections::HashSet;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -26,6 +26,7 @@ pub enum Access {
     Internal,
 }
 struct State {
+    guards: BTreeMap<u64, Checks>,
     book: Result<TaskBook, String>,
     storage: Box<dyn TaskStorage>,
     leases: BTreeSet<Option<PathBuf>>,
@@ -37,9 +38,18 @@ impl State {
             .any(|lease| lease.is_none() || project.is_none() || lease.as_deref() == project)
     }
 }
+type Checks = BTreeMap<String, Arc<dyn Fn() -> bool + Send + Sync>>;
+/// Grants are owner-local. On cold start inherited intents require explicit consent.
+pub struct PendingGrant {
+    pub task: u64,
+    pub author: String,
+    pub valid: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub replace: bool,
+    pub clear: bool,
+}
 pub struct TaskService {
     pending_cleanup: Mutex<HashSet<TopicKey>>,
-    inherited: BTreeSet<u64>,
+    inherited: Mutex<BTreeSet<u64>>,
     dispatcher: Mutex<()>,
     on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<State>,
@@ -81,10 +91,15 @@ impl TaskService {
         });
         Self {
             pending_cleanup: Mutex::new(pending),
-            inherited: BTreeSet::new(),
-            dispatcher: Mutex::new(()),
+            inherited: Mutex::default(),
+            dispatcher: Mutex::default(),
             on_change: std::sync::OnceLock::new(),
-            state: Mutex::new(State { book, storage, leases: BTreeSet::new() }),
+            state: Mutex::new(State {
+                guards: BTreeMap::new(),
+                book,
+                storage,
+                leases: BTreeSet::new(),
+            }),
         }
     }
     /// The owner outlives Telegram connections. Keep confirmed deletions
@@ -151,13 +166,16 @@ impl TaskService {
         if let Ok(state) = self.state.get_mut()
             && let Ok(book) = &state.book
         {
-            self.inherited.extend(book.tasks().iter().filter(|t| t.queue.is_some()).map(|t| t.id));
+            self.inherited
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(book.tasks().iter().filter(|t| t.queue.is_some()).map(|t| t.id));
         }
         self
     }
     #[must_use]
     pub fn inherited(&self, id: u64) -> bool {
-        self.inherited.contains(&id)
+        self.inherited.lock().map_or(true, |set| set.contains(&id))
     }
     /// Read a small projection without cloning run histories or changing the store.
     pub fn inspect<T>(&self, project: impl FnOnce(&TaskBook) -> T) -> Result<T, String> {
@@ -198,7 +216,7 @@ impl TaskService {
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.access_scope(None, access, operation)?
+        self.access_scope(None, access, None, operation)?
     }
     pub fn access_project<T>(
         &self,
@@ -206,7 +224,7 @@ impl TaskService {
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.access_scope(Some(project), access, operation)?
+        self.access_scope(Some(project), access, None, operation)?
     }
     /// Keep a typed action refusal separate from persistence failure. A refused
     /// operation never commits its working copy, even if it mutated it first.
@@ -215,12 +233,13 @@ impl TaskService {
         project: &Path,
         operation: impl FnOnce(&mut TaskBook) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
-        self.access_scope(Some(project), Access::Edit, |book, _busy| operation(book))
+        self.access_scope(Some(project), Access::Edit, None, |book, _busy| operation(book))
     }
     fn access_scope<T, E>(
         &self,
         project: Option<&Path>,
         access: Access,
+        grant: Option<PendingGrant>,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
         let mut state =
@@ -251,6 +270,23 @@ impl TaskService {
             }
             return Err(error);
         }
+        // Do not carry consent (or a past revocation) into a different
+        // request when Desktop removes or consumes the last queued item.
+        state.guards.retain(|id, _| {
+            book.get(*id).is_ok_and(|t| t.queue.is_some() || !t.messages.is_empty())
+        });
+        if let Some(grant) = grant {
+            if grant.replace || grant.clear {
+                state.guards.remove(&grant.task);
+                self.inherited
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&grant.task);
+            }
+            if !grant.clear {
+                state.guards.entry(grant.task).or_default().insert(grant.author, grant.valid);
+            }
+        }
         state.book = Ok(book);
         if let Some(wake) = self.on_change.get() {
             wake();
@@ -278,6 +314,16 @@ pub struct Pending {
 }
 
 impl TaskService {
+    /// Serialize changing a deferred intent and its grants with both dispatchers.
+    pub fn edit_pending<T, E>(
+        &self,
+        project: &Path,
+        grant: PendingGrant,
+        edit: impl FnOnce(&mut TaskBook) -> Result<T, E>,
+    ) -> Result<Result<T, E>, String> {
+        let _dispatch = self.dispatcher.lock().map_err(|_| "Диспетчер очереди недоступен")?;
+        self.access_scope(Some(project), Access::Edit, Some(grant), |book, _| edit(book))
+    }
     /// Serialize selection through durable claim across Desktop and Telegram.
     /// None skips a busy workspace. Never hold the book lock across admission.
     pub fn dispatch_pending(
@@ -285,7 +331,7 @@ impl TaskService {
         connected: bool,
         mut attempt: impl FnMut(&Pending) -> Option<Result<(), String>>,
     ) -> Result<(), String> {
-        let _guard = match self.dispatcher.try_lock() {
+        let _dispatch = match self.dispatcher.try_lock() {
             Ok(lock) => lock,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
             Err(std::sync::TryLockError::Poisoned(_)) => {
@@ -293,6 +339,17 @@ impl TaskService {
             }
         };
         for pending in self.pending_entries(connected) {
+            let checks = self
+                .state
+                .lock()
+                .map_err(|_| "Сервис задач недоступен")?
+                .guards
+                .get(&pending.id)
+                .cloned();
+            if checks.is_some_and(|checks| checks.values().any(|valid| !valid())) {
+                self.pause_pending(&pending, "Доступ автора очереди отозван. Проверьте очередь.")?;
+                continue;
+            }
             if let Some(result) = attempt(&pending) {
                 if let Err(error) = result {
                     self.pause_pending(&pending, &error)?;

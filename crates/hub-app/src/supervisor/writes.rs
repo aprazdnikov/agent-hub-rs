@@ -19,13 +19,18 @@ use sha2::{Digest, Sha256};
 use std::{os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::sync::{oneshot, watch};
 
+mod pending;
+pub(crate) use pending::pending_actions;
+pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
 pub struct Call {
     pub(crate) nonce: uuid::Uuid,
     pub(crate) scope: wire::Resolved,
     pub(crate) method: String,
     pub(crate) params: Value,
-    pub(crate) check: Box<dyn Fn() -> Result<()> + Send>,
+    pub(crate) check: Guard,
+    pub(crate) grant: String,
+    pub(crate) messages: bool,
     pub(crate) reply: oneshot::Sender<Result<Answer>>,
 }
 pub(crate) enum Answer {
@@ -81,7 +86,11 @@ fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option<Value>> {
             "task_id":id,"run_token":token,"run":effect.run,"role":"agent"
         })
     });
-    let allowed = if active.is_none() { draft_actions(effect.attempts_exhausted) } else { vec![] };
+    let allowed = if active.is_none() && !entry.key.digest.contains(':') {
+        draft_actions(effect.attempts_exhausted)
+    } else {
+        vec![]
+    };
     Ok(Some(json!({"project_id":project,"operation_id":entry.key.id,
         "task":{"task_id":id,"revision":effect.revision.to_string(),"title":effect.title,
                 "status":effect.status,"archived":false,"allowed_actions":allowed},"active":active})))
@@ -102,6 +111,21 @@ fn digest(value: &Value) -> String {
     )
 }
 
+fn operation_digest(method: &str, p: &Value) -> Result<String> {
+    let mut body = p.clone();
+    body.as_object_mut().ok_or(Kind::Unsupported)?.remove("project_id");
+    body.sort_all_objects();
+    let mut hash = digest(&json!([method, body]));
+    // Fixed-width domain tags allow replay to enforce the original
+    // permission even after eviction, without changing book layout.
+    if method.starts_with("messages.") {
+        hash.replace_range(..2, "m:");
+    }
+    if method.starts_with("queue.") {
+        hash.replace_range(..2, "q:");
+    }
+    Ok(hash)
+}
 pub(crate) fn scope_key(root: &Path) -> Result<String> {
     let stat = root.metadata().map_err(|_| Kind::WrongProject)?;
     Ok(metadata_key(root, &stat))
@@ -114,7 +138,7 @@ pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> 
     if !book.created_here(physical, t.id) {
         return Err(Kind::WrongProject);
     }
-    if t.archived || t.queue.is_some() || t.active() {
+    if t.archived || t.queue.is_some() || t.active() || !t.messages.is_empty() {
         return Err(Kind::Busy);
     }
     let mode = fixture::mode();
@@ -231,16 +255,16 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         let physical = scope_key(&root)?;
-        let key = if method == "tasks.preview" {
+        let key = if matches!(method, "tasks.preview" | "messages.list") {
             None
         } else {
             let op: wire::OperationGet = parse(p)?;
             let id = op.operation_id.0.to_string();
-            let mut body = p.clone();
-            body.as_object_mut().ok_or(Kind::Unsupported)?.remove("project_id");
-            body.sort_all_objects();
-            let hash = digest(&json!([method, body]));
+            let hash = operation_digest(method, p)?;
             if let Some(old) = book.operation(&physical, &id) {
+                if old.key.digest.starts_with("m:") && !call.messages {
+                    return Err(Kind::AccessDenied);
+                }
                 if method != "operations.get" && hash != old.key.digest {
                     return Err(Kind::OperationConflict);
                 }
@@ -270,6 +294,17 @@ impl<C: Connector> Supervisor<C> {
         };
         if rules != expected && !(create && rules == ProjectRules::default()) {
             return Err(Kind::StaleRules);
+        }
+        let action = if method == "tasks.preview" {
+            p.get("action").and_then(Value::as_str).unwrap_or("")
+        } else {
+            method
+        };
+        if action.starts_with("queue.") || action.starts_with("messages.") {
+            if external.is_some() {
+                return Err(Kind::Unsupported);
+            }
+            return self.pending_call(call, &book, key, &physical, action);
         }
         if create || method == "tasks.edit" {
             let request = draft(method, p)?;
