@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
 
+pub const MAX_ID_BYTES: usize = 256;
 pub const MAX: usize = 1 << 20;
 pub fn read<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
     let mut bytes = Vec::new();
@@ -385,6 +386,8 @@ pub struct Resume {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Preview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
     pub project_id: ProjectId,
     pub task_id: String,
     pub expected_revision: Counter,
@@ -703,6 +706,10 @@ pub struct WorktreesReply {
 impl Response for WorktreesReply {}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MessagesReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     pub project_id: ProjectId,
     pub task_id: String,
     pub revision: Counter,
@@ -712,6 +719,21 @@ pub struct MessagesReply {
     pub allowed_actions: Vec<String>,
 }
 impl Response for MessagesReply {}
+impl MessagesList {
+    fn verify_page(&self, r: &MessagesReply) -> Result<(), Kind> {
+        correlate(self.task_id == r.task_id, Kind::WrongProject)?;
+        correlate(self.expected_revision.is_none_or(|v| v.0 == r.revision.0), Kind::StaleRevision)?;
+        let offset = self.offset.unwrap_or_default();
+        let end = offset.checked_add(r.messages.len()).ok_or(Kind::LimitExceeded)?;
+        correlate(
+            r.offset.unwrap_or_default() == offset
+                && end <= 32
+                && r.messages.len() <= self.limit.unwrap_or(32)
+                && r.next_offset.is_none_or(|next| next == end && next > offset && next < 32),
+            Kind::Unavailable,
+        )
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueEnqueue {
@@ -744,6 +766,12 @@ pub struct QueueResume {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessagesList {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<Counter>,
     pub project_id: ProjectId,
     pub task_id: String,
 }
@@ -803,7 +831,7 @@ methods! {
 QueueEnqueue => Receipt, "queue.enqueue", "tasks.write", project_id => |q:&QueueEnqueue,r:&Receipt| r.verify(&q.operation_id,Some(&q.task_id),None);
 QueueDequeue => Receipt, "queue.dequeue", "tasks.write", project_id => |q:&QueueDequeue,r:&Receipt| r.verify(&q.operation_id,Some(&q.task_id),None);
 QueueResume => Receipt, "queue.resume", "tasks.write", project_id => |q:&QueueResume,r:&Receipt| r.verify(&q.operation_id,Some(&q.task_id),None);
-MessagesList => MessagesReply, "messages.list", "messages", project_id => |q:&MessagesList,r:&MessagesReply| correlate(q.task_id==r.task_id,Kind::WrongProject);
+MessagesList => MessagesReply, "messages.list", "messages", project_id => |q:&MessagesList,r:&MessagesReply| q.verify_page(r);
 MessagesEnqueue => Receipt, "messages.enqueue", "messages", project_id => |q:&MessagesEnqueue,r:&Receipt| r.verify(&q.operation_id,Some(&q.task_id),None);
 MessagesEdit => Receipt, "messages.edit", "messages", project_id => |q:&MessagesEdit,r:&Receipt| r.verify(&q.operation_id,Some(&q.task_id),None);
 MessagesMove => Receipt, "messages.move", "messages", project_id => |q:&MessagesMove,r:&Receipt| r.verify(&q.operation_id,Some(&q.task_id),None);

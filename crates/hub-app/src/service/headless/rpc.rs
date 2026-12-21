@@ -245,7 +245,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
                 ensure!(frame.last() == Some(&b'\n'), "frame");
                 let q: Request<Value> = wire::read(&mut frame.as_slice())?;
                 frame.clear();
-                ensure!(q.id.len() <= 256 && q.params.is_object(), "request");
+                ensure!(q.id.len() <= wire::MAX_ID_BYTES && q.params.is_object(), "request");
                 match c.call(&q.method, q.params).await {
                     Ok(result) => {
                         if !q.method.starts_with("system.")

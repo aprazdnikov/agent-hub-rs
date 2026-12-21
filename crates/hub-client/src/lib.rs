@@ -97,6 +97,37 @@ impl<R: BufRead, W: Write> Client<R, W> {
         self.view = Some(view);
         Ok(())
     }
+    /// Read all pages at one revision. After `StaleRevision`, subscribe again
+    /// and restart from the beginning. Never expose a partial list on error.
+    pub fn messages_all(
+        &mut self,
+        project_id: ProjectId,
+        task_id: String,
+    ) -> Result<hub_protocol::MessagesReply> {
+        let mut query = hub_protocol::MessagesList {
+            project_id,
+            task_id,
+            offset: None,
+            limit: None,
+            expected_revision: None,
+        };
+        let mut all = self.call(query.clone())?;
+        query.expected_revision = Some(all.revision);
+        while let Some(next) = all.next_offset {
+            query.offset = Some(next);
+            let page = self.call(query.clone())?;
+            if page.rules_revision.0 != all.rules_revision.0
+                || page.paused != all.paused
+                || page.allowed_actions != all.allowed_actions
+            {
+                self.view = None;
+                return Err(Kind::StaleRevision.into());
+            }
+            all.messages.extend(page.messages);
+            all.next_offset = page.next_offset;
+        }
+        Ok(all)
+    }
     fn install(&mut self, mut view: View) {
         view.restrict_actions();
         self.view = Some(view);

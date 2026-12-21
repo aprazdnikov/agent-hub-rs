@@ -153,7 +153,7 @@ impl Source {
                 if task.id.to_string() != id || task.project != root || !self.visible(book, task) {
                     return Err(Kind::WrongProject);
                 }
-                let card = self.card(book, task, &physical, write, messages);
+                let card = self.card(book, task, &physical, write, messages, &self.live_jobs(root));
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
                 let reply = serde_json::json!(wire::GetTaskReply {
                     project_id: scope.project_id.clone(),
@@ -169,6 +169,15 @@ impl Source {
             })
             .map_err(|_| Kind::Unavailable)?
     }
+    fn live_jobs(&self, root: &Path) -> Vec<local_execution::Live> {
+        let live = self.snapshot.borrow();
+        live.local_jobs
+            .iter()
+            .chain(live.local.iter())
+            .filter(|j| j.active && j.project == root)
+            .cloned()
+            .collect()
+    }
     fn card(
         &self,
         book: &tasks::TaskBook,
@@ -176,7 +185,13 @@ impl Source {
         physical: &str,
         write: bool,
         messages: bool,
+        jobs: &[local_execution::Live],
     ) -> wire::Card {
+        // Only preflight has no durable attempt. Running tasks keep the
+        // message actions derived from their current book revision.
+        if !t.active() && jobs.iter().any(|j| j.id == t.id && j.run.is_none()) {
+            return card(t, false);
+        }
         let mut result = card(t, write && eligible(book, t, physical).is_ok());
         if write && book.created_here(physical, t.id) {
             result.allowed_actions.extend(crate::supervisor::writes::pending_actions(
@@ -199,12 +214,13 @@ impl Source {
         };
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
+        let jobs = self.live_jobs(root);
         self.tasks
             .inspect(|book| {
                 let mut queue = vec![];
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
-                    view.tasks.push(self.card(book, t, &physical, write, messages));
+                    view.tasks.push(self.card(book, t, &physical, write, messages, &jobs));
                     append_attempts(&mut view, t);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         queue.push((
@@ -231,13 +247,7 @@ impl Source {
                 view.queue = queue.into_iter().map(|(_, q)| q).collect();
             })
             .map_err(|_| Kind::Unavailable)?;
-        let live = self.snapshot.borrow();
-        for job in live
-            .local_jobs
-            .iter()
-            .chain(live.local.iter())
-            .filter(|j| j.active && j.project == root)
-        {
+        for job in &jobs {
             let task_id = job.id.to_string();
             // The supervisor can still show the previous attempt after a book commit.
             // A preflight without a durable number is valid until a running row exists.
@@ -253,9 +263,6 @@ impl Source {
                 || view.active.iter().any(|j| j.run_token == run_token)
             {
                 continue;
-            }
-            if let Some(card) = view.tasks.iter_mut().find(|t| t.task_id == task_id) {
-                card.allowed_actions.clear();
             }
             view.active.push(wire::Active {
                 task_id: task_id.clone(),

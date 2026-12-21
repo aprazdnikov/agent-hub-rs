@@ -2173,9 +2173,40 @@
       "capability": "messages",
       "request": {
         "$defs": {
+          "Counter": {
+            "description": "Decimal u64",
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          },
           "MessagesList": {
             "additionalProperties": false,
             "properties": {
+              "expected_revision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Counter"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limit": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "project_id": {
                 "$ref": "#/$defs/ProjectId"
               },
@@ -2243,6 +2274,22 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "next_offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "paused": {
                 "type": "boolean"
@@ -5642,6 +5689,14 @@
               },
               "expected_revision": {
                 "$ref": "#/$defs/Counter"
+              },
+              "index": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "instructions": {
                 "type": [

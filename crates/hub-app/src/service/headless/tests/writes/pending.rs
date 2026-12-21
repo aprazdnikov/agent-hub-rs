@@ -31,6 +31,9 @@ async fn planned(c: &mut Client, task: &Value, method: &str, text: Option<&str>)
     if let Some(s) = text {
         q["instructions"] = json!(s);
     }
+    if method == "messages.edit" {
+        q["index"] = json!(1);
+    }
     let mut preview = q.clone();
     preview["action"] = json!(method);
     let plan = c.ok("tasks.preview", preview).await;
@@ -131,11 +134,14 @@ async fn messages_are_separate_ordered_and_recover_with_new_consent() {
             "access_denied",
         )
         .await;
-    let mut q = planned(&mut c, &t, "messages.edit", Some("updated")).await;
-    q["index"] = json!(1);
-    let edited = c.ok("messages.edit", q).await;
+    let q = planned(&mut c, &t, "messages.edit", Some("updated")).await;
+    verify_edit_binding(&mut c, &t, &q).await;
+    let edited = c.ok("messages.edit", q.clone()).await;
+    assert_eq!(edited, c.ok("messages.edit", q.clone()).await);
+    let stale = planned(&mut c, &t, "messages.edit", Some("wrong")).await;
     let mut mv = json!({"project_id":project,"task_id":"1","expected_revision":edited["task"]["revision"],"operation_id":fresh(),"index":1,"to":0});
     let moved = c.ok("messages.move", mv.clone()).await;
+    c.error("messages.edit", stale, "stale_revision").await;
     mv["to"] = json!(1);
     c.error("messages.move", mv, "operation_conflict").await;
     c.ok("messages.remove",json!({"project_id":project,"task_id":"1","expected_revision":moved["task"]["revision"],"operation_id":fresh(),"index":1})).await;
@@ -214,5 +220,210 @@ async fn busy_checkout_keeps_only_the_second_task_waiting() {
     client.ok("queue.enqueue", q).await;
     let book = rig.source.tasks.read().unwrap();
     assert!(book.tasks().iter().all(|task| task.runs.len() == 1 && task.queue.is_none()));
+    rig.stop(owner).await;
+}
+
+async fn verify_edit_binding(client: &mut Client, task: &Value, edit: &Value) {
+    let before = client.ok("messages.list", task.clone()).await;
+    let mut preview = json!({"project_id":task["project_id"],"task_id":"1","action":"messages.edit","instructions":edit["instructions"],"expected_revision":edit["expected_revision"],"index":0});
+    let first = client.ok("tasks.preview", preview.clone()).await;
+    assert_ne!(first["preview_id"], edit["preview_id"]);
+    preview["index"] = json!(99);
+    client.error("tasks.preview", preview.clone(), "unsupported").await;
+    preview.as_object_mut().unwrap().remove("index");
+    client.error("tasks.preview", preview, "unsupported").await;
+    let mut wrong = edit.clone();
+    wrong["preview_id"] = first["preview_id"].clone();
+    client.error("messages.edit", wrong, "stale_result").await;
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":task["project_id"],"operation_id":edit["operation_id"]}),
+            "outcome_unknown",
+        )
+        .await;
+    assert_eq!(before, client.ok("messages.list", task.clone()).await);
+}
+
+#[tokio::test]
+async fn active_actions_match_events_lists_and_details() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.chat_writer().await;
+    let project = &grant["project_id"];
+    let task = json!({"project_id":project,"task_id":"1"});
+    let plan = draft_plan(&mut client, project).await;
+    client.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    let (mut reader, _) = rig.writer().await;
+    let (mut observer, _) = rig.chat_writer().await;
+    let scope = json!({"project_id":project});
+    let snapshot = timeout(Duration::from_secs(4), async {
+        loop {
+            let view = observer.ok("events.subscribe", scope.clone()).await;
+            if view["pending"][0]["task_id"] == "1" {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut card = snapshot["tasks"][0].clone();
+    assert_eq!(card["allowed_actions"], json!(["messages.list", "messages.enqueue"]));
+    for n in 0..=2 {
+        if n > 0 {
+            let launch = planned(&mut client, &task, "messages.enqueue", Some("next")).await;
+            let saved = client.ok("messages.enqueue", launch).await;
+            loop {
+                let event = observer.next().await;
+                assert_eq!(event["method"], "events.changed");
+                card = event["params"]["tasks"][0].clone();
+                if card["revision"] == saved["task"]["revision"] {
+                    break;
+                }
+            }
+        }
+        assert_eq!(observer.ok("tasks.list", scope.clone()).await["tasks"][0], card);
+        assert_eq!(observer.ok("tasks.get", task.clone()).await["task"], card);
+        assert_eq!(
+            observer.ok("messages.list", task.clone()).await["allowed_actions"],
+            card["allowed_actions"]
+        );
+        assert_eq!(
+            reader.ok("tasks.get", task.clone()).await["task"]["allowed_actions"],
+            json!([])
+        );
+        assert_eq!(
+            reader.ok("tasks.list", scope.clone()).await["tasks"][0]["allowed_actions"],
+            json!([])
+        );
+    }
+    assert!(card["allowed_actions"].as_array().unwrap().contains(&json!("messages.move")));
+    rig.registry
+        .lock()
+        .unwrap()
+        .manage(&Action::Revoke(grant["request_id"].as_str().unwrap().into()));
+    let response = client.rpc("tasks.get", task).await;
+    assert!(response.is_null() || response["error"]["data"]["kind"] == "access_denied");
+    rig.auto(false).await;
+    rig.finish().await;
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn preflight_hides_actions_and_editable_fields() {
+    use hub_telegram::execution::{Live, Workspace};
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.desktop_create().await;
+    rig.source.snapshot = rig.snapshot_tx.subscribe();
+    rig.snapshot_tx.send_modify(|s| {
+        s.local_jobs = vec![Live {
+            token: uuid::Uuid::new_v4(),
+            project: rig.root.clone(),
+            workspace: Workspace::for_task(&rig.root, 1, false),
+            id: 1,
+            run: None,
+            active: true,
+            status: String::new(),
+            interaction: None,
+        }];
+    });
+    let (mut client, grant) = rig.chat_writer().await;
+    let detail =
+        client.ok("tasks.get", json!({"project_id":grant["project_id"],"task_id":"1"})).await;
+    assert!(detail.get("prompt").is_none());
+    assert_eq!(detail["task"]["allowed_actions"], json!([]));
+    let view = client.ok("events.subscribe", json!({"project_id":grant["project_id"]})).await;
+    assert_eq!(view["tasks"][0], detail["task"]);
+    rig.stop(owner).await;
+}
+
+async fn read_all_bound(rig: &Rig, grant: &Value) -> Vec<String> {
+    use hub_protocol::Bind;
+    let path = rig.temp.path().join("pages.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let bind = binding(&rig.root, grant, &fresh());
+    let reader = tokio::task::spawn_blocking(move || {
+        let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let mut client =
+            hub_client::Client::new(std::io::BufReader::new(stream.try_clone().unwrap()), stream);
+        client.hello_write().unwrap();
+        let id =
+            client.call(serde_json::from_value::<Bind>(bind).unwrap()).unwrap().project_id.unwrap();
+        client.subscribe(id.clone()).unwrap();
+        let all = client.messages_all(id, "1".into()).unwrap();
+        assert_eq!(all.next_offset, None);
+        client.call(hub_protocol::Health {}).unwrap();
+        all.messages
+    });
+    let (stream, _) = listener.accept().await.unwrap();
+    tokio::spawn(serve(stream, rig.registry.clone(), rig.source.clone()));
+    let result = reader.await.unwrap();
+    std::fs::remove_file(rig.temp.path().join("pages.sock")).unwrap();
+    result
+}
+
+#[tokio::test]
+async fn escaped_message_pages_are_bounded_and_revision_pinned() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    let (mut client, grant) = rig.chat_writer().await;
+    let project = &grant["project_id"];
+    let task = json!({"project_id":project,"task_id":"1"});
+    let plan = draft_plan(&mut client, project).await;
+    client.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    let mut expected = Vec::new();
+    for i in 0..11 {
+        let text = format!("{i:02}я{}", "\u{1}".repeat(16380));
+        assert_eq!(text.len(), 16384);
+        let q = planned(&mut client, &task, "messages.enqueue", Some(&text)).await;
+        client.ok("messages.enqueue", q).await;
+        expected.push(text);
+        if i == 9 {
+            let ten = client.ok("messages.list", task.clone()).await;
+            assert_eq!(ten["messages"], json!(expected));
+            assert!(ten.get("next_offset").is_none());
+        }
+    }
+    let first = client.ok("messages.list", task.clone()).await;
+    assert_eq!(first["next_offset"], 10);
+    let response = json!({"jsonrpc":"2.0","id":"\0".repeat(256),"result":first});
+    hub_protocol::write(&mut std::io::sink(), &response).unwrap();
+    let mut page = task.clone();
+    page["offset"] = first["next_offset"].clone();
+    client.error("messages.list", page.clone(), "stale_revision").await;
+    page["expected_revision"] = first["revision"].clone();
+    let last = client.ok("messages.list", page.clone()).await;
+    assert_eq!(last["offset"], 10);
+    assert_eq!(last["messages"][0], expected.last().unwrap().as_str());
+    assert_eq!(read_all_bound(&rig, &grant).await, expected);
+    let mut bad = task.clone();
+    bad["limit"] = json!(0);
+    client.error("messages.list", bad, "unsupported").await;
+    let replacement = "\u{2}".repeat(16_384);
+    let mut edit = planned(&mut client, &task, "messages.edit", Some(&replacement)).await;
+    edit["index"] = json!(10);
+    client.error("messages.edit", edit.clone(), "stale_result").await;
+    let preview=client.ok("tasks.preview",json!({"project_id":project,"task_id":"1","action":"messages.edit","instructions":replacement,"index":10,"expected_revision":first["revision"]})).await;
+    edit["preview_id"] = preview["preview_id"].clone();
+    client.ok("messages.edit", edit).await;
+    client.error("messages.list", page, "stale_revision").await;
+    expected.pop();
+    expected.push(replacement);
+    assert_eq!(read_all_bound(&rig, &grant).await, expected);
+    rig.finish().await;
+    rig.stop(owner).await;
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    let (mut restored, grant) = rig.chat_writer().await;
+    assert_eq!(read_all_bound(&rig, &grant).await, expected);
+    let task = json!({"project_id":grant["project_id"],"task_id":"1"});
+    let resume = planned(&mut restored, &task, "messages.resume", None).await;
+    restored.ok("messages.resume", resume).await;
+    assert_eq!(read_all_bound(&rig, &grant).await, expected);
+    assert_eq!(restored.ok("messages.list", task).await["paused"], false);
     rig.stop(owner).await;
 }

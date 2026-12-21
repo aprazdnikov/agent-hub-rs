@@ -88,6 +88,58 @@ fn verify_shape(method: &str, p: &Value) -> Result<()> {
     Ok(())
 }
 
+fn message_page(
+    query: wire::MessagesList,
+    task: &Task,
+    rules: u64,
+    inherited: bool,
+    actions: Vec<String>,
+) -> Result<Answer> {
+    let offset = query.offset.unwrap_or_default();
+    let limit = query.limit.unwrap_or(MAX_ATTEMPTS);
+    if query.expected_revision.is_some_and(|r| r.0 != task.revision)
+        || (offset != 0 && query.expected_revision.is_none())
+    {
+        return Err(Kind::StaleRevision);
+    }
+    if !actions.iter().any(|a| a == "messages.list")
+        || !(1..=MAX_ATTEMPTS).contains(&limit)
+        || offset > task.messages.len()
+    {
+        return Err(Kind::Unsupported);
+    }
+    let mut page = wire::MessagesReply {
+        project_id: query.project_id,
+        task_id: query.task_id,
+        revision: wire::Counter(task.revision),
+        rules_revision: wire::Counter(rules),
+        paused: paused(task, inherited),
+        allowed_actions: actions.into_iter().filter(|a| a.starts_with("messages.")).collect(),
+        offset: Some(offset),
+        next_offset: Some(MAX_ATTEMPTS),
+        messages: vec![],
+    };
+    // Budget the complete envelope, including worst-case JSON escaping
+    // of the request id and the largest possible continuation offset.
+    let envelope =
+        wire::Reply { jsonrpc: wire::Rpc::V2, id: "\0".repeat(wire::MAX_ID_BYTES), result: &page };
+    let mut bytes = serde_json::to_vec(&envelope).map_err(|_| Kind::Unavailable)?.len();
+    for message in task.messages.iter().skip(offset).take(limit) {
+        bytes += usize::from(!page.messages.is_empty())
+            + serde_json::to_vec(&message.text).map_err(|_| Kind::Unavailable)?.len();
+        if bytes > wire::MAX {
+            break;
+        }
+        page.messages.push(message.text.clone());
+    }
+    let end = offset + page.messages.len();
+    if end == offset && end < task.messages.len() {
+        return Err(Kind::LimitExceeded);
+    }
+    page.next_offset = (end < task.messages.len()).then_some(end);
+    Ok(Answer::Plan(json!(page)))
+}
+
 impl<C: Connector> Supervisor<C> {
     pub(super) fn pending_call(
         &mut self,
@@ -111,16 +163,7 @@ impl<C: Connector> Supervisor<C> {
         let inherited = service.inherited(id);
         let actions = pending_actions(task, inherited, call.messages);
         if call.method == "messages.list" {
-            parse::<wire::MessagesList>(p)?;
-            if !actions.iter().any(|a| a == method) {
-                return Err(Kind::Unsupported);
-            }
-            return Ok(Answer::Plan(
-                json!({"project_id":project,"task_id":task_id,"revision":task.revision.to_string(),
-            "rules_revision":rules.revision.to_string(),"paused":paused(task,inherited),
-            "messages":task.messages.iter().map(|m|&m.text).collect::<Vec<_>>(),
-            "allowed_actions":actions.iter().filter(|a|a.starts_with("messages.")).collect::<Vec<_>>()}),
-            ));
+            return message_page(parse(p)?, task, rules.revision, inherited, actions);
         }
         let preview = call.method == "tasks.preview";
         if !preview {
@@ -137,6 +180,13 @@ impl<C: Connector> Supervisor<C> {
         if !actions.iter().any(|a| a == method) {
             return Err(Kind::Busy);
         }
+        let index = if method == "messages.edit" {
+            let index = parse::<usize>(p.get("index").ok_or(Kind::Unsupported)?)?;
+            task.messages.get(index).ok_or(Kind::Unsupported)?;
+            Some(index)
+        } else {
+            None
+        };
         let next = match method {
             "queue.resume" => task.queued_step().map(str::to_owned),
             "messages.resume" => task.messages.first().map(|m| m.text.clone()),
@@ -162,6 +212,7 @@ impl<C: Connector> Supervisor<C> {
                 id,
                 revision,
                 method,
+                index,
                 rules,
                 task.options,
                 next,

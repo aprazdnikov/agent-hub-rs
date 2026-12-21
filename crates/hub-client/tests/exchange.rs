@@ -618,3 +618,45 @@ fn typed_pending_commands_and_editable_detail() {
     invoke!(MessagesRemove, 17);
     invoke!(MessagesResume, 19);
 }
+
+#[test]
+fn message_page_correlation_and_edit_preview_index() {
+    const PAGES: &str = include_str!("../../../protocol/ferron/v1/message-pages.jsonl");
+    let preview: Request<Preview> = serde_json::from_value(line(PAGES, 5)).unwrap();
+    assert_eq!(preview.params.index, Some(1));
+    for field in ["ok", "revision", "offset", "next_offset"] {
+        let mut welcome = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
+        let actions = json!(["tasks.read", "tasks.write", "messages"]);
+        welcome["result"]["capabilities"] = actions.clone();
+        let mut grant = grant();
+        grant["result"]["actions"] = actions.clone();
+        let mut second = line(PAGES, 4);
+        match field {
+            "revision" => second["result"][field] = json!("6"),
+            "offset" => second["result"][field] = json!(0),
+            "next_offset" => second["result"][field] = json!(1),
+            _ => {}
+        }
+        let mut input = vec![];
+        for (i, mut frame) in
+            [welcome, grant, line(EVENTS, 2), line(PAGES, 2), second].into_iter().enumerate()
+        {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut input, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello_write().unwrap();
+        let mut req = request();
+        req.actions = serde_json::from_value(actions).unwrap();
+        c.call(req).unwrap();
+        c.subscribe(project()).unwrap();
+        let result = c.messages_all(project(), "1".into());
+        if field == "ok" {
+            assert_eq!(result.unwrap().messages, ["First", "Second"]);
+        } else {
+            assert!(result.is_err());
+            assert!(c.view().is_none());
+        }
+    }
+}
