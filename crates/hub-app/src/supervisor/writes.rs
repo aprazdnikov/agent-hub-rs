@@ -95,52 +95,56 @@ fn digest(value: &Value) -> String {
     )
 }
 
-fn scope_key(root: &Path) -> Result<String> {
+pub(crate) fn scope_key(root: &Path) -> Result<String> {
     let stat = root.metadata().map_err(|_| Kind::WrongProject)?;
     Ok(digest(&json!([root, stat.dev(), stat.ino(), format!("{:?}", stat.created().ok())])))
 }
 
-fn current<'a>(book: &'a TaskBook, root: &Path, id: u64, rev: u64) -> Result<&'a Task> {
-    let t = book.get(id).map_err(|_| Kind::WrongProject)?;
-    if t.project != root {
+pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> {
+    if !book.created_here(physical, t.id) {
         return Err(Kind::WrongProject);
-    }
-    if t.revision != rev {
-        return Err(Kind::StaleRevision);
     }
     if t.archived || t.queue.is_some() || t.active() {
         return Err(Kind::Busy);
     }
+    let mode = fixture::mode();
+    if t.isolated
+        || t.repository.is_some()
+        || t.agent_worktrees
+        || mode == Some("team")
+        || (mode.is_some() && !t.runs.is_empty())
+    {
+        return Err(Kind::Unsupported);
+    }
+    Ok(())
+}
+
+fn current<'a>(
+    book: &'a TaskBook,
+    root: &Path,
+    physical: &str,
+    id: u64,
+    rev: u64,
+) -> Result<&'a Task> {
+    let t = book.get(id).map_err(|_| Kind::WrongProject)?;
+    if t.project != root || scope_key(root)? != physical {
+        return Err(Kind::WrongProject);
+    }
+    eligible(book, t, physical)?;
+    if t.revision != rev {
+        return Err(Kind::StaleRevision);
+    }
     Ok(t)
 }
 
-pub(crate) fn actions(view: &mut wire::View, service: &TaskService, root: &Path) -> Result<()> {
-    let physical = scope_key(root)?;
-    let external = fixture::mode();
-    service
-        .inspect(|book| {
-            for t in &mut view.tasks {
-                let Ok(id) = t.task_id.parse() else { continue };
-                if !book.created_here(&physical, id)
-                    || external == Some("team")
-                    || (external.is_some() && view.results.iter().any(|r| r.task_id == t.task_id))
-                    || t.archived
-                    || view.queue.iter().any(|q| q.task_id == t.task_id)
-                    || view.active.iter().any(|a| a.task_id == t.task_id)
-                    || view
-                        .results
-                        .iter()
-                        .any(|r| r.task_id == t.task_id && r.state == wire::RunState::Running)
-                {
-                    continue;
-                }
-                t.allowed_actions = vec!["tasks.edit".into(), "tasks.preview".into()];
-            }
-        })
-        .map_err(|_| Kind::Unavailable)
-}
-
 fn action(kind: &str, p: &Value, task: &Task) -> Result<StepAction> {
+    if task.runs.len() >= hub_core::tasks::MAX_ATTEMPTS
+        || p.get("instructions")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() > hub_core::tasks::MAX_PROMPT)
+    {
+        return Err(Kind::LimitExceeded);
+    }
     let run = p.get("run").filter(|v| !v.is_null());
     let instructions =
         p.get("instructions").filter(|v| !v.is_null()).map(parse::<String>).transpose()?;
@@ -278,10 +282,7 @@ impl<C: Connector> Supervisor<C> {
                     } else {
                         let q: wire::Edit = parse(p)?;
                         let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
-                        current(b, &root, id, q.expected_revision.0)?;
-                        if !self.fixture_tasks.contains(&id) && !b.created_here(&physical, id) {
-                            return Err(Kind::AccessDenied);
-                        }
+                        current(b, &root, &physical, id, q.expected_revision.0)?;
                     }
                     let task = apply_draft(b, &root, request).map_err(|_| Kind::Unsupported)?;
                     b.record_operation(key, task.id, create, None)
@@ -308,22 +309,11 @@ impl<C: Connector> Supervisor<C> {
         let project = call.scope.project_id.clone();
         let root = self.home.join("repo");
         let rules = book.rules(&root);
-        let external = fixture::mode();
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let q: wire::Preview = parse(p)?;
         let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
         let revision = q.expected_revision.0;
-        let task = current(book, &root, id, revision)?;
-        if !self.fixture_tasks.contains(&id) && !book.created_here(physical, id) {
-            return Err(Kind::AccessDenied);
-        }
-        if task.isolated
-            || task.repository.is_some()
-            || task.agent_worktrees
-            || (external.is_some() && !task.runs.is_empty())
-        {
-            return Err(Kind::Unsupported);
-        }
+        let task = current(book, &root, physical, id, revision)?;
         let kind = if method == "tasks.preview" {
             q.action.as_deref().unwrap_or("start")
         } else {

@@ -47,6 +47,9 @@ impl Rig {
             .unwrap();
     }
     async fn connect(&self, name: &str) -> Client {
+        self.connect_version(name, "1.5").await
+    }
+    async fn connect_version(&self, name: &str, max: &str) -> Client {
         let socket = self.temp.path().join("ferron.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let a = UnixStream::connect(&socket).await.unwrap();
@@ -55,11 +58,11 @@ impl Rig {
         tokio::spawn(serve(b, self.registry.clone(), self.source.clone()));
         let mut client = Client(BufReader::new(a));
         let reply = client
-            .call("system.hello", json!({"client":name,"min_version":"1.0","max_version":"1.5"}))
+            .call("system.hello", json!({"client":name,"min_version":"1.0","max_version":max}))
             .await;
         assert_eq!(
             reply["result"]["version"],
-            if self.source.writer.is_some() { "1.1" } else { "1.0" }
+            if self.source.writer.is_some() && max != "1.0" { "1.1" } else { "1.0" }
         );
         client
     }

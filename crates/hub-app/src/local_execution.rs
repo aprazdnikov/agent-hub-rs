@@ -43,6 +43,12 @@ fn begin_step(
     roles: hub_core::settings::AgentRoles,
     team: Option<&team::Assignment>,
 ) -> Result<u32, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(key) = book.project_key(task.id)
+        && !crate::supervisor::writes::scope_key(&task.project).is_ok_and(|current| current == key)
+    {
+        return Err("Каталог проекта был заменён".into());
+    }
     if team.is_some() {
         book.begin_team_step(task.id, task.revision, action, now, &roles)
     } else {

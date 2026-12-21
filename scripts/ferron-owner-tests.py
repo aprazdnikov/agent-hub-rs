@@ -81,7 +81,10 @@ def write_session(root, home):
         row = pixels[y*4800:(y+1)*4800]
         if row[480:1080] == row[600:604] * 150 and row[:4] != row[600:604]:
             edges.add(y)
-    [top] = [y for y in edges if y + 31 in edges]
+    # Empty rows near the button can also match. Click inside the shared band.
+    tops = sorted(y for y in edges if y + 31 in edges)
+    assert tops and tops[-1] - tops[0] < 16, tops
+    top = (tops[0] + tops[-1]) // 2
     click(180, top + 16)
     time.sleep(.5)
     grant = rpc("access.status", dict(request_id=request["request_id"]))
@@ -109,12 +112,14 @@ def lose_ack(root, home):
 def run(root, case):
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope") else case.removesuffix("-cancel")
     crash = case == "crash" or mode in ("worker", "check", "timeout", "timeout-check")
     outside = root / "sample.txt"
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
+    if case == "scope":
+        del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
     def invocations():
@@ -161,6 +166,38 @@ def run(root, case):
     pid = owner()
     try:
         open_gui()
+        if case == "scope":
+            import uuid
+            rpc, project = write_session(root, home)
+            op = str(uuid.uuid4())
+            rpc("tasks.create", dict(project_id=project, operation_id=op,
+                                     title="Private", prompt="Secret"))
+            original = book.read_bytes()
+            repo = home / "repo"
+            saved = home / "original"
+            repo.rename(saved)
+            sp.run(["git", "init", "-q", "--template=", repo], env=env, check=True)
+            for restart in (False, True):
+                if restart:
+                    close_gui()
+                    hub("--stop-idle-service")
+                    pid = owner()
+                    open_gui()
+                rpc, other = write_session(root, home)
+                assert other != project
+                for method in ("tasks.list", "events.subscribe"):
+                    view = rpc(method, dict(project_id=other))
+                    assert not view["tasks"] and "Private" not in str(view), view
+                assert book.read_bytes() == original
+            repo.rename(home / "replacement")
+            saved.rename(repo)
+            rpc, restored = write_session(root, home)
+            receipt = rpc("operations.get", dict(project_id=restored, operation_id=op))
+            assert receipt["task"]["title"] == "Private"
+            assert book.read_bytes() == original
+            print("scope replacement hidden live and after restart, original receipt restored")
+            close_gui()
+            return
         if case == "before-cli":
             start = lose_ack(root, home)
             assert attempt()["state"] == "running" and not invocations()

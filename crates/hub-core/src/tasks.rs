@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Extra bounded space lets a legacy full file record terminal recovery metadata.
 pub const MAX_READ_BYTES: usize = MAX_FILE_BYTES + 1024;
-const MAX_PROMPT: usize = 16 * 1024;
+pub const MAX_ATTEMPTS: usize = 32;
+pub const MAX_PROMPT: usize = 16 * 1024;
 const MAX_RESULT: usize = 64 * 1024;
 
 /// Explicit, project-scoped user instructions. Revision zero means never configured.
@@ -589,6 +590,8 @@ pub struct TaskBook {
     project_rules: Vec<ProjectRuleEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     operations: Vec<operations::Entry>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    desktop_projects: std::collections::BTreeMap<u64, String>,
 }
 impl Default for TaskBook {
     fn default() -> Self {
@@ -598,6 +601,7 @@ impl Default for TaskBook {
             tasks: Vec::new(),
             project_rules: Vec::new(),
             operations: Vec::new(),
+            desktop_projects: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -966,6 +970,7 @@ impl TaskBook {
         if self.editable(id, revision)?.queue.is_some() {
             return Err("Сначала снимите задачу с очереди.".into());
         }
+        self.desktop_projects.remove(&id);
         self.tasks.retain(|task| task.id != id);
         Ok(())
     }
@@ -1072,7 +1077,7 @@ impl TaskBook {
                     .into(),
             );
         }
-        if task.runs.len() >= 32 {
+        if task.runs.len() >= MAX_ATTEMPTS {
             return Err("Достигнут лимит 32 запусков; история сохранена.".into());
         }
         if task.queue.as_ref().is_some_and(|q| q.error.is_none()) {

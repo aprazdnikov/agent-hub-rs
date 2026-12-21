@@ -121,6 +121,14 @@ pub struct Row {
     pub editable: bool,
 }
 impl<C: Connector> Supervisor<C> {
+    pub(super) fn matches_fixture(&self, book: &hub_core::tasks::TaskBook, id: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(key) = book.project_key(id) {
+            return super::writes::scope_key(&self.home.join("repo")).is_ok_and(|v| v == key);
+        }
+        let _ = (book, id);
+        true
+    }
     fn dashboard(&self) -> Result<Dashboard, String> {
         let local = self.local.as_ref().map_err(Clone::clone)?;
         let live = local
@@ -141,14 +149,19 @@ impl<C: Connector> Supervisor<C> {
         let (tasks, report) = service.inspect(|book| {
             let report = mode
                 .as_ref()
-                .and_then(|_| book.tasks().iter().rev().find(|t| t.project == project))
+                .and_then(|_| {
+                    book.tasks()
+                        .iter()
+                        .rev()
+                        .find(|t| t.project == project && self.matches_fixture(book, t.id))
+                })
                 .and_then(|t| t.runs.last())
                 .map(report);
             let tasks = book
                 .tasks()
                 .iter()
                 .rev()
-                .filter(|t| t.project == project)
+                .filter(|t| t.project == project && self.matches_fixture(book, t.id))
                 .take(100)
                 .map(|t| {
                     let status = t
@@ -255,6 +268,9 @@ impl<C: Connector> Supervisor<C> {
         };
         if target.is_some_and(|id| {
             !self.fixture_tasks.contains(&id)
+                || !self.connector.task_service().is_some_and(|service| {
+                    service.inspect(|book| self.matches_fixture(book, id)).unwrap_or(false)
+                })
                 || (fixture::mode().is_some()
                     && !self.connector.task_service().is_some_and(|s| {
                         s.inspect(|book| book.get(id).is_ok_and(|t| t.runs.is_empty()))
@@ -263,6 +279,15 @@ impl<C: Connector> Supervisor<C> {
         }) || !self.fixture_project(&project)
         {
             return Err("Доступны только новые тестовые задачи в repo текущего профиля".into());
+        }
+        #[cfg(target_os = "linux")]
+        if target.is_none() {
+            let key = super::writes::scope_key(&project).map_err(|_| "Проверьте repo")?;
+            let service = self.connector.task_service().ok_or("Нет хранилища")?;
+            let snapshot =
+                hub_telegram::hub::tasks::manage::create_bound(&service, &project, request, key)?;
+            self.fixture_tasks.insert(snapshot.tasks.first().ok_or("Нет новой задачи")?.id);
+            return Ok(());
         }
         let snapshot = self.local_request(&project, BackendKind::Qwen, request)?;
         if target.is_none() {

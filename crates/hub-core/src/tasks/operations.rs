@@ -35,6 +35,14 @@ pub struct Entry {
 
 impl TaskBook {
     pub(super) fn validate_operations(&self) -> Result<(), String> {
+        if self.desktop_projects.iter().any(|(id, key)| {
+            self.get(*id).is_err()
+                || key.len() != 64
+                || !key.bytes().all(|b| b.is_ascii_hexdigit())
+                || self.operations.iter().any(|e| e.created && e.task == *id)
+        }) {
+            return Err("Повреждена привязка задачи к проекту".into());
+        }
         let mut keys = std::collections::BTreeSet::new();
         if self.operations.len() > KEYS
             || self.operations.iter().any(|e| {
@@ -64,7 +72,25 @@ impl TaskBook {
     }
     #[must_use]
     pub fn created_here(&self, project: &str, task: u64) -> bool {
-        self.operations.iter().any(|e| e.created && e.key.project == project && e.task == task)
+        self.project_key(task) == Some(project)
+    }
+    #[must_use]
+    pub fn project_key(&self, task: u64) -> Option<&str> {
+        self.desktop_projects.get(&task).map(String::as_str).or_else(|| {
+            self.operations
+                .iter()
+                .find(|e| e.created && e.task == task)
+                .map(|e| e.key.project.as_str())
+        })
+    }
+    /// Called only in the transaction creating a fresh isolated Desktop task.
+    pub fn bind_desktop(&mut self, task: u64, key: String) -> Result<(), String> {
+        self.get(task)?;
+        if self.project_key(task).is_some() {
+            return Err("Задача уже привязана".into());
+        }
+        self.desktop_projects.insert(task, key);
+        Ok(())
     }
     #[must_use]
     pub fn operations_full(&self) -> bool {

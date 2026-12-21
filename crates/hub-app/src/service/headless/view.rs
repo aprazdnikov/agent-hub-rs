@@ -10,7 +10,15 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Kind>;
 
+use crate::supervisor::writes::{eligible, scope_key};
 impl Source {
+    fn visible(&self, book: &tasks::TaskBook, t: &Task) -> bool {
+        match book.project_key(t.id) {
+            Some(key) => scope_key(&t.project).is_ok_and(|current| current == key),
+            None => self.writer.as_ref().is_none_or(|(root, _)| root != &t.project),
+        }
+    }
+
     // Per-owner namespace, independent of grant order or lifetime. Pin the
     // physical object as well as the spelling so a replacement gets a new ID.
     fn identity(&self, domain: &str, path: &Path) -> Result<String> {
@@ -66,7 +74,11 @@ impl Source {
             .inspect(|book| {
                 let in_copy = path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees");
                 let mut candidates = vec![];
-                for task in book.tasks().iter().filter(|t| path.starts_with(&t.project)) {
+                for task in book
+                    .tasks()
+                    .iter()
+                    .filter(|t| path.starts_with(&t.project) && self.visible(book, t))
+                {
                     if !in_copy {
                         candidates.push((
                             task.project.as_path(),
@@ -107,7 +119,9 @@ impl Source {
                 book.tasks()
                     .iter()
                     .filter(|t| {
-                        t.project == Path::new(&scope.canonical_root) && t.selected_worktree()
+                        t.project == Path::new(&scope.canonical_root)
+                            && self.visible(book, t)
+                            && t.selected_worktree()
                     })
                     .flat_map(Self::checkouts)
                     .filter_map(|(copy, source)| {
@@ -119,7 +133,11 @@ impl Source {
             })
             .map_err(|_| Kind::Unavailable)
     }
+    #[cfg(test)]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
+        self.project_view(scope, false)
+    }
+    pub fn project_view(&self, scope: &Resolved, write: bool) -> Result<View> {
         let mut view = View {
             project_id: scope.project_id.clone(),
             cursor: Cursor { epoch: String::new(), seq: Counter(0) },
@@ -130,11 +148,13 @@ impl Source {
             results: vec![],
         };
         let root = Path::new(&scope.canonical_root);
+        let physical = scope_key(root)?;
         self.tasks
             .inspect(|book| {
                 let mut queue = vec![];
-                for t in book.tasks().iter().filter(|t| t.project == root) {
-                    append(&mut view, t);
+                for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
+                {
+                    append(&mut view, t, write && eligible(book, t, &physical).is_ok());
                     if let Some(q) = &t.queue {
                         queue.push((
                             q.sequence,
@@ -183,6 +203,9 @@ impl Source {
             {
                 continue;
             }
+            if let Some(card) = view.tasks.iter_mut().find(|t| t.task_id == task_id) {
+                card.allowed_actions.clear();
+            }
             view.active.push(wire::Active {
                 task_id: task_id.clone(),
                 run_token: run_token.clone(),
@@ -217,7 +240,14 @@ impl Source {
         Ok(view)
     }
 }
-fn append(view: &mut View, t: &Task) {
+fn append(view: &mut View, t: &Task, writable: bool) {
+    let mut allowed_actions = vec![];
+    if writable {
+        allowed_actions.push("tasks.edit".into());
+        if t.runs.len() < tasks::MAX_ATTEMPTS {
+            allowed_actions.push("tasks.preview".into());
+        }
+    }
     let status = match t.status {
         tasks::TaskStatus::Planned => wire::TaskStatus::Planned,
         tasks::TaskStatus::NeedsReview => wire::TaskStatus::NeedsReview,
@@ -230,7 +260,7 @@ fn append(view: &mut View, t: &Task) {
         status,
         revision: Counter(t.revision),
         archived: t.archived,
-        allowed_actions: vec![],
+        allowed_actions,
     });
     for r in &t.runs {
         let state = match r.state {
@@ -270,6 +300,7 @@ impl Source {
                     .iter()
                     .find(|t| {
                         t.project == Path::new(&scope.canonical_root)
+                            && self.visible(book, t)
                             && t.selected_worktree()
                             && Target::task(t).folder().as_deref().is_ok_and(|p| p == copy)
                     })

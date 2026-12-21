@@ -1,4 +1,4 @@
-"""Offline storage regression. Arguments are 5bdc1fc, 30b984f and candidate binaries."""
+"""Offline rollback. Pass 5bdc1fc, 30b984f, candidate and optionally 2252ba8 and a46152b."""
 import json
 import shutil
 import subprocess
@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 
-def check(old, base, candidate, root, previous=None):
+def check(old, base, candidate, root, previous=None, h03=None):
     home = root / "profile"
     home.mkdir(mode=0o700)
     repo = home / "repo"
@@ -65,6 +65,20 @@ def check(old, base, candidate, root, previous=None):
         assert path.read_bytes() == original
         del book["operations"]
         print("2252ba8 rejects spent keys without rewriting them and reopens the full backup")
+    if h03:
+        cycle(h03)
+        book["desktop_projects"] = {"1": "a"*64}
+        path.write_text(json.dumps(book))
+        extended = path.read_bytes()
+        cycle(candidate)
+        cycle(h03, accepted=False)
+        assert path.read_bytes() == extended
+        home.rename(root / "bound")
+        shutil.copytree(backup, home, symlinks=True)
+        cycle(h03)
+        assert path.read_bytes() == original
+        del book["desktop_projects"]
+        print("a46152b rejects desktop bindings without rewriting them and reopens the full backup")
     message.update(origin=None, detached_user=True)
     entry.update(origin=None, error="Detached")
     path.write_text(json.dumps(book))
@@ -84,4 +98,5 @@ def check(old, base, candidate, root, previous=None):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(*(Path(arg).resolve() for arg in sys.argv[1:4]), Path(folder),
-              Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None)
+              Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None,
+              Path(sys.argv[5]).resolve() if len(sys.argv) > 5 else None)

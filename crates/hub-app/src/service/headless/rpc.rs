@@ -173,15 +173,8 @@ impl Connection {
         answer.resolve(&self.source.tasks, self.source.commits.clone()).await
     }
     fn project_view(&self, scope: &wire::Resolved) -> Result<wire::View, Kind> {
-        let mut view = self.source.view(scope)?;
-        if self.session.extended && self.session.write_check()().is_ok() {
-            crate::supervisor::writes::actions(
-                &mut view,
-                &self.source.tasks,
-                std::path::Path::new(&scope.canonical_root),
-            )?;
-        }
-        Ok(view)
+        self.source
+            .project_view(scope, self.session.extended && self.session.write_check()().is_ok())
     }
     fn changed(&mut self) -> Result<Option<Value>, Kind> {
         if self.subscription.is_none() {

@@ -17,6 +17,26 @@ pub fn manage(
     backend: BackendKind,
     request: Request,
 ) -> Result<Snapshot, String> {
+    manage_inner(service, project, backend, request, None)
+}
+pub fn create_bound(
+    service: &TaskService,
+    project: &Path,
+    request: Request,
+    key: String,
+) -> Result<Snapshot, String> {
+    if !matches!(request, Request::CreateConfigured { .. }) {
+        return Err("Ожидалось создание задачи".into());
+    }
+    manage_inner(service, project, BackendKind::Qwen, request, Some(key))
+}
+fn manage_inner(
+    service: &TaskService,
+    project: &Path,
+    backend: BackendKind,
+    request: Request,
+    key: Option<String>,
+) -> Result<Snapshot, String> {
     let repository = infer_repository(service, project, &request)?;
     let access = if matches!(
         request,
@@ -33,6 +53,9 @@ pub fn manage(
     };
     service.access_project(project, access, |book, busy| {
         let tasks = apply(book, project, backend, request, repository)?;
+        if let Some(key) = key {
+            book.bind_desktop(tasks.first().ok_or("Нет новой задачи")?.id, key)?;
+        }
         Ok(Snapshot { tasks, rules: book.rules(project), git_busy: busy })
     })
 }

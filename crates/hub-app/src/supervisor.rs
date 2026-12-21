@@ -774,6 +774,9 @@ impl<C: Connector> Supervisor<C> {
         if let Err(error) = service.dispatch_pending(false, |pending| {
             if self.isolated
                 && (!self.fixture_tasks.contains(&pending.id)
+                    || !service
+                        .inspect(|book| self.matches_fixture(book, pending.id))
+                        .unwrap_or(false)
                     || !self.fixture_project(&pending.project))
             {
                 return None;
