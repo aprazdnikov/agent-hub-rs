@@ -110,9 +110,10 @@ def lose_ack(root, home, marker="committed"):
 
 
 def run(root, case):
+    global binary
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -122,7 +123,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case in ("scope", "hidden-stop"):
+    if case in ("scope", "hidden-stop", "archive-rollback"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -170,6 +171,38 @@ def run(root, case):
     pid = owner()
     try:
         open_gui()
+        if case == "archive-rollback":
+            import uuid
+            candidate = binary
+            old = Path(os.environ["HUB_PRE_ARCHIVE"]).resolve(strict=True)
+            operation = str(uuid.uuid4())
+            for stage, program in enumerate((candidate, old, candidate)):
+                if stage:
+                    binary = program
+                    pid = owner()
+                    open_gui()
+                rpc, project = write_session(root, home)
+                target = dict(project_id=project, task_id="1")
+                if not stage:
+                    rpc("tasks.create", dict(project_id=project, operation_id=str(uuid.uuid4()),
+                                             title="Archive", prompt="Offline"))
+                    saved = rpc("tasks.archive", dict(**target, expected_revision="1",
+                                                       archived=True, operation_id=operation))["task"]
+                    assert saved["archived"] and saved["revision"] == "2"
+                    original = book.read_bytes()
+                card = rpc("tasks.get", target)["task"]
+                receipt = rpc("operations.get", dict(project_id=project, operation_id=operation))["task"]
+                assert card["archived"] and card["revision"] == receipt["revision"] == "2"
+                if stage == 1:
+                    assert receipt["archived"] is False  # Known 3fa8363 projection defect
+                else:
+                    assert receipt == saved
+                close_gui()
+                hub("--stop-idle-service")
+                until(lambda: gone(pid), "archive owner exit")
+                assert book.read_bytes() == original
+                print(stage, "archive task", card["archived"], "receipt", receipt["archived"])
+            return
         if case == "hidden-stop":
             import uuid
             rpc, project = write_session(root, home)
