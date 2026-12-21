@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 use std::{os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::sync::{oneshot, watch};
 
+mod control;
 mod pending;
+pub(crate) use control::archivable;
 pub(crate) use pending::pending_actions;
 pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
@@ -87,14 +89,27 @@ fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option<Value>> {
             "task_id":id,"run_token":token,"run":effect.run,"role":"agent"
         })
     });
-    let allowed = if active.is_none() && !entry.key.digest.contains(':') {
+    let allowed = if entry.key.digest.starts_with("d:") || entry.key.digest.starts_with("e:") {
+        let mut actions = draft_actions(effect.attempts_exhausted);
+        if entry.key.digest.starts_with("d:")
+            && !effect.attempts_exhausted
+            && matches!(
+                effect.status,
+                hub_core::tasks::TaskStatus::Planned | hub_core::tasks::TaskStatus::NeedsReview
+            )
+        {
+            actions.push("queue.enqueue".into());
+        }
+        actions.push("tasks.archive".into());
+        actions
+    } else if active.is_none() && !entry.key.digest.contains(':') {
         draft_actions(effect.attempts_exhausted)
     } else {
         vec![]
     };
     Ok(Some(json!({"project_id":project,"operation_id":entry.key.id,
         "task":{"task_id":id,"revision":effect.revision.to_string(),"title":effect.title,
-                "status":effect.status,"archived":false,"allowed_actions":allowed},"active":active})))
+                "status":effect.status,"archived":entry.key.digest.starts_with("a:"),"allowed_actions":allowed},"active":active})))
 }
 
 fn parse<T: DeserializeOwned>(v: &Value) -> Result<T> {
@@ -124,6 +139,14 @@ fn operation_digest(method: &str, p: &Value) -> Result<String> {
     }
     if method.starts_with("queue.") {
         hash.replace_range(..2, "q:");
+    }
+    match method {
+        "tasks.stop" => hash.replace_range(..2, "s:"),
+        "tasks.archive" if p.get("archived") == Some(&Value::Bool(true)) => {
+            hash.replace_range(..2, "a:");
+        }
+        "tasks.archive" => hash.replace_range(..2, "u:"),
+        _ => {}
     }
     Ok(hash)
 }
@@ -271,8 +294,20 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
     } else {
         let op: wire::OperationGet = parse(p)?;
         let id = op.operation_id.0.to_string();
-        let hash = operation_digest(method, p)?;
-        if let Some(old) = book.operation(physical, &id) {
+        let old = book.operation(physical, &id);
+        let mut hash = operation_digest(method, p)?;
+        // Legacy draft receipts retain their original actions and full digest.
+        if matches!(method, "tasks.create" | "tasks.edit") {
+            match old.map(|e| e.key.digest.as_str()) {
+                Some(tag) if tag.starts_with("d:") => hash.replace_range(..2, "d:"),
+                Some(tag) if tag.starts_with("e:") => hash.replace_range(..2, "e:"),
+                None => {
+                    hash.replace_range(..2, if fixture::mode().is_none() { "d:" } else { "e:" });
+                }
+                _ => {}
+            }
+        }
+        if let Some(old) = old {
             if old.key.digest.starts_with("m:") && !call.messages {
                 return Err(Kind::AccessDenied);
             }
@@ -321,6 +356,9 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        if matches!(method, "tasks.stop" | "tasks.archive") {
+            return self.control_call(call, &book, key.ok_or(Kind::Unsupported)?);
+        }
         if let Some(task) = p
             .get("task_id")
             .and_then(Value::as_str)

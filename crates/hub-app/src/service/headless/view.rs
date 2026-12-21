@@ -187,18 +187,22 @@ impl Source {
         messages: bool,
         jobs: &[local_execution::Live],
     ) -> wire::Card {
-        // Only preflight has no durable attempt. Running tasks keep the
-        // message actions derived from their current book revision.
-        if crate::supervisor::writes::preparing(t, self.tasks.inherited(t.id), jobs.iter()) {
-            return card(t, false);
-        }
-        let mut result = card(t, write && eligible(book, t, physical).is_ok());
+        let inherited = self.tasks.inherited(t.id);
+        let preparing = crate::supervisor::writes::preparing(t, inherited, jobs.iter());
+        let mut result = card(t, write && !preparing && eligible(book, t, physical).is_ok());
         if write && book.created_here(physical, t.id) {
-            result.allowed_actions.extend(crate::supervisor::writes::pending_actions(
-                t,
-                self.tasks.inherited(t.id),
-                messages,
-            ));
+            if !preparing {
+                result
+                    .allowed_actions
+                    .extend(crate::supervisor::writes::pending_actions(t, inherited, messages));
+            }
+            if jobs.iter().any(|j| {
+                j.id == t.id && j.run == t.runs.last().filter(|_| t.active()).map(|r| r.id)
+            }) {
+                result.allowed_actions.push("tasks.stop".into());
+            } else if !preparing && crate::supervisor::writes::archivable(t) {
+                result.allowed_actions.push("tasks.archive".into());
+            }
         }
         result
     }

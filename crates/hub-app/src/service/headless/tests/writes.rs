@@ -363,7 +363,7 @@ async fn desktop_actions_match_dispatch_after_restart() {
         let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
         assert_eq!(
             card["task"]["allowed_actions"],
-            json!(["tasks.edit", "tasks.preview", "queue.enqueue"])
+            json!(["tasks.edit", "tasks.preview", "queue.enqueue", "tasks.archive"])
         );
         let p = json!({"project_id":id,"task_id":"1","expected_revision":card["task"]["revision"]});
         c.ok("tasks.preview", p.clone()).await;
@@ -432,7 +432,7 @@ async fn boundary(last: Option<&str>) {
             let before = rig.source.tasks.read().unwrap();
             assert_eq!(c.ok(&method, p.clone()).await, result);
             let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
-            assert_eq!(card["task"]["allowed_actions"], json!(["tasks.edit"]));
+            assert_eq!(card["task"]["allowed_actions"], json!(["tasks.edit", "tasks.archive"]));
             p["expected_revision"] = json!(before.get(1).unwrap().revision.to_string());
             p["operation_id"] = json!(fresh());
             c.error("tasks.preview", p.clone(), "limit_exceeded").await;
@@ -570,7 +570,7 @@ async fn edit_receipt_freezes_exhausted_actions() {
     let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
     assert_eq!(card["task"]["revision"], "66");
     assert_eq!(receipt["task"], card["task"]);
-    assert_eq!(receipt["task"]["allowed_actions"], json!(["tasks.edit"]));
+    assert_eq!(receipt["task"]["allowed_actions"], json!(["tasks.edit", "tasks.archive"]));
     assert_eq!(receipt, c.ok("operations.get", json!({"project_id":id,"operation_id":op})).await);
     rig.stop(owner).await;
     let owner = rig.open_writer();
@@ -697,3 +697,5 @@ async fn resubscribe_after_unknown_with_unread_completion() {
 }
 
 mod pending;
+
+mod control;

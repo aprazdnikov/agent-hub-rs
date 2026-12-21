@@ -216,7 +216,7 @@ impl TaskService {
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.access_scope(None, access, None, operation)?
+        self.access_scope(None, access, None, operation, || {})?
     }
     pub fn access_project<T>(
         &self,
@@ -224,7 +224,7 @@ impl TaskService {
         access: Access,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.access_scope(Some(project), access, None, operation)?
+        self.access_scope(Some(project), access, None, operation, || {})?
     }
     /// Keep a typed action refusal separate from persistence failure. A refused
     /// operation never commits its working copy, even if it mutated it first.
@@ -233,7 +233,18 @@ impl TaskService {
         project: &Path,
         operation: impl FnOnce(&mut TaskBook) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
-        self.access_scope(Some(project), Access::Edit, None, |book, _busy| operation(book))
+        self.access_scope(Some(project), Access::Edit, None, |book, _busy| operation(book), || {})
+    }
+    /// Stop may arrive during a project lease. Publish cancellation only
+    /// after durable admission and before `begin_step` can acquire the book.
+    /// The callback must not re-enter the service or lock the dispatcher.
+    pub fn commit_stop<T, E>(
+        &self,
+        project: &Path,
+        record: impl FnOnce(&mut TaskBook) -> Result<T, E>,
+        cancel: impl FnOnce(),
+    ) -> Result<Result<T, E>, String> {
+        self.access_scope(Some(project), Access::Internal, None, |book, _| record(book), cancel)
     }
     fn access_scope<T, E>(
         &self,
@@ -241,6 +252,7 @@ impl TaskService {
         access: Access,
         grant: Option<PendingGrant>,
         operation: impl FnOnce(&mut TaskBook, bool) -> Result<T, E>,
+        after_save: impl FnOnce(),
     ) -> Result<Result<T, E>, String> {
         let mut state =
             self.state.lock().map_err(|_| "Сервис задач недоступен; перезапустите приложение")?;
@@ -288,6 +300,7 @@ impl TaskService {
             }
         }
         state.book = Ok(book);
+        after_save();
         if let Some(wake) = self.on_change.get() {
             wake();
         }
@@ -322,7 +335,7 @@ impl TaskService {
         edit: impl FnOnce(&mut TaskBook) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
         let _dispatch = self.dispatcher.lock().map_err(|_| "Диспетчер очереди недоступен")?;
-        self.access_scope(Some(project), Access::Edit, Some(grant), |book, _| edit(book))
+        self.access_scope(Some(project), Access::Edit, Some(grant), |book, _| edit(book), || {})
     }
     /// Serialize selection through durable claim across Desktop and Telegram.
     /// None skips a busy workspace. Never hold the book lock across admission.

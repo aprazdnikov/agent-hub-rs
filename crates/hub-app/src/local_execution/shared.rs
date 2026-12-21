@@ -36,6 +36,32 @@ pub struct SharedRuntime {
     lanes: Arc<Lanes>,
 }
 impl SharedRuntime {
+    /// Capture the current channel, never a reusable lane or task number.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stop_target(
+        &self,
+        project: &Path,
+        id: u64,
+        token: Uuid,
+    ) -> Option<(Option<u32>, impl FnOnce() + use<>)> {
+        self.access(|lanes| {
+            lanes.iter().find_map(|lane| {
+                let job = lane.job.as_ref()?;
+                if job.token != token || job.task.is_finished() || job.cancel.is_cancelled() {
+                    return None;
+                }
+                let live = lane.view.borrow();
+                let current = live.as_ref().filter(|v| {
+                    v.active && v.token == token && v.id == id && v.project == project
+                })?;
+                let channel = job.channel.clone();
+                Some((current.run, move || channel.close()))
+            })
+        })
+        .ok()
+        .flatten()
+    }
+
     pub(crate) fn handoff(
         &self,
         token: Uuid,

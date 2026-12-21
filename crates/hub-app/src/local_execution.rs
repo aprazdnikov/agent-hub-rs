@@ -590,10 +590,14 @@ impl Worker {
             let workspace = pin::Workspace::bind(&self.service, task, &mut session)?;
             (session, workspace)
         };
-        if self.cancel.is_cancelled() {
-            return Err("Запуск остановлен до начала работы агента.".into());
+        #[cfg(test)]
+        if task.project.join(".fixture-hold-preflight").exists() {
+            self.cancel.cancelled().await;
         }
         let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
+            if self.cancel.is_cancelled() {
+                return Err("Запуск остановлен до начала работы агента.".into());
+            }
             if book.rules(&task.project).revision != rules_revision {
                 return Err("Правила изменились. Проверьте контекст.".into());
             }

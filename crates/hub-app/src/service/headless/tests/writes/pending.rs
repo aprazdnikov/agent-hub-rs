@@ -269,7 +269,7 @@ async fn active_actions_match_events_lists_and_details() {
     .await
     .unwrap();
     let mut card = snapshot["tasks"][0].clone();
-    assert_eq!(card["allowed_actions"], json!(["messages.list", "messages.enqueue"]));
+    assert_eq!(card["allowed_actions"], json!(["messages.list", "messages.enqueue", "tasks.stop"]));
     for n in 0..=2 {
         if n > 0 {
             let launch = planned(&mut client, &task, "messages.enqueue", Some("next")).await;
@@ -287,15 +287,22 @@ async fn active_actions_match_events_lists_and_details() {
         assert_eq!(observer.ok("tasks.get", task.clone()).await["task"], card);
         assert_eq!(
             observer.ok("messages.list", task.clone()).await["allowed_actions"],
-            card["allowed_actions"]
+            json!(
+                card["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v.as_str().unwrap().starts_with("messages."))
+                    .collect::<Vec<_>>()
+            )
         );
         assert_eq!(
             reader.ok("tasks.get", task.clone()).await["task"]["allowed_actions"],
-            json!([])
+            json!(["tasks.stop"])
         );
         assert_eq!(
             reader.ok("tasks.list", scope.clone()).await["tasks"][0]["allowed_actions"],
-            json!([])
+            json!(["tasks.stop"])
         );
     }
     assert!(card["allowed_actions"].as_array().unwrap().contains(&json!("messages.move")));
@@ -350,7 +357,7 @@ async fn preflight_hides_actions_and_editable_fields() {
         .await;
     let detail = client.ok("tasks.get", task.clone()).await;
     assert!(detail.get("prompt").is_none());
-    assert_eq!(detail["task"]["allowed_actions"], json!([]));
+    assert_eq!(detail["task"]["allowed_actions"], json!(["tasks.stop"]));
     rig.snapshot_tx.send_modify(|s| s.local_jobs.clear());
     rig.source
         .tasks
@@ -371,7 +378,7 @@ async fn preflight_hides_actions_and_editable_fields() {
     let event = client.next().await;
     let view = client.ok("events.subscribe", scope.clone()).await;
     let detail = client.ok("tasks.get", task.clone()).await;
-    assert_eq!(detail["task"]["allowed_actions"], json!([]));
+    assert_eq!(detail["task"]["allowed_actions"], json!(["tasks.stop"]));
     assert_eq!(view["tasks"][0], detail["task"]);
     assert_eq!(event["params"]["tasks"][0], detail["task"]);
     assert_eq!(client.ok("tasks.list", scope).await["tasks"][0], detail["task"]);

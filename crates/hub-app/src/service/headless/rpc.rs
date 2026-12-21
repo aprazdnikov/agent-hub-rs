@@ -111,12 +111,11 @@ impl Connection {
         let id = q.project_id;
         scope.project_id.check(&id)?;
         match method {
-            "tasks.create" | "tasks.edit" | "tasks.preview" | "tasks.start" | "tasks.retry"
-            | "queue.enqueue" | "queue.dequeue" | "queue.resume" | "messages.list"
-            | "messages.enqueue" | "messages.edit" | "messages.move" | "messages.remove"
-            | "messages.resume" | "tasks.resume" | "operations.get" => {
-                self.write(scope, method, p).await
-            }
+            "tasks.stop" | "tasks.archive" | "tasks.create" | "tasks.edit" | "tasks.preview"
+            | "tasks.start" | "tasks.retry" | "queue.enqueue" | "queue.dequeue"
+            | "queue.resume" | "messages.list" | "messages.enqueue" | "messages.edit"
+            | "messages.move" | "messages.remove" | "messages.resume" | "tasks.resume"
+            | "operations.get" => self.write(scope, method, p).await,
             "agents.list" => {
                 let agents = agent_list(&self.source.snapshot.borrow());
                 Ok(json!({"project_id":id,"agents":agents}))
