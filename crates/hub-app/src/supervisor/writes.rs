@@ -400,7 +400,7 @@ impl<C: Connector> Supervisor<C> {
             let request = draft(method, p)?;
             let key = key.ok_or(Kind::Unsupported)?;
             let entry = service
-                .edit_project(&root, |b| {
+                .edit_if_idle(&root, Kind::Busy, |b| {
                     if create {
                         if b.tasks().len() >= 100 {
                             return Err(Kind::LimitExceeded);

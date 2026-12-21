@@ -148,12 +148,15 @@ impl Source {
         let physical = scope_key(root)?;
         let number = id.parse().map_err(|_| Kind::WrongProject)?;
         self.tasks
-            .inspect(|book| {
+            .inspect_project(root, |book, busy| {
                 let task = book.get(number).map_err(|_| Kind::WrongProject)?;
                 if task.id.to_string() != id || task.project != root || !self.visible(book, task) {
                     return Err(Kind::WrongProject);
                 }
-                let card = self.card(book, task, &physical, write, messages, &self.live_jobs(root));
+                let card = for_lease(
+                    self.card(book, task, &physical, write, messages, &self.live_jobs(root)),
+                    busy,
+                );
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
                 let reply = serde_json::json!(wire::GetTaskReply {
                     project_id: scope.project_id.clone(),
@@ -220,11 +223,14 @@ impl Source {
         let physical = scope_key(root)?;
         let jobs = self.live_jobs(root);
         self.tasks
-            .inspect(|book| {
+            .inspect_project(root, |book, busy| {
                 let mut queue = vec![];
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
-                    view.tasks.push(self.card(book, t, &physical, write, messages, &jobs));
+                    view.tasks.push(for_lease(
+                        self.card(book, t, &physical, write, messages, &jobs),
+                        busy,
+                    ));
                     append_attempts(&mut view, t);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         queue.push((
@@ -301,6 +307,12 @@ impl Source {
         }
         Ok(view)
     }
+}
+fn for_lease(mut card: wire::Card, busy: bool) -> wire::Card {
+    if busy {
+        card.allowed_actions.retain(|a| !matches!(a.as_str(), "tasks.archive" | "tasks.edit"));
+    }
+    card
 }
 fn card(t: &Task, writable: bool) -> wire::Card {
     let allowed_actions = if writable {

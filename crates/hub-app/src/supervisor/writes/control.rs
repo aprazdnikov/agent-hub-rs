@@ -64,7 +64,7 @@ impl<C: Connector> Supervisor<C> {
             }
             (call.check)()?;
             service
-                .edit_project(&root, |current| {
+                .edit_if_idle(&root, Kind::Busy, |current| {
                     let t = bound(current, &root, &key.project, &q.task_id)?;
                     if t.revision != q.expected_revision.0 {
                         return Err(Kind::StaleRevision);

@@ -28,6 +28,7 @@ async fn preflight_stop() {
     let mut rig = Rig::new();
     let owner = rig.open_writer();
     rig.desktop_create().await;
+    rig.desktop_create().await;
     std::fs::write(rig.root.join(".fixture-hold-preflight"), []).unwrap();
     let (mut client, grant) = rig.writer().await;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -41,8 +42,23 @@ async fn preflight_stop() {
         .unwrap();
     assert!(rx.await.unwrap().unwrap().error.is_none());
     let stop = stop_params(&mut client, &grant["project_id"], None).await;
+    let archive = json!({"project_id":grant["project_id"],"operation_id":fresh(),"task_id":"2","expected_revision":"1","archived":true});
+    client.error("tasks.archive", archive.clone(), "busy").await;
+    let detail =
+        client.ok("tasks.get", json!({"project_id":grant["project_id"],"task_id":"2"})).await;
+    let actions = detail["task"]["allowed_actions"].as_array().unwrap();
+    assert!(!actions.contains(&json!("tasks.archive")) && !actions.contains(&json!("tasks.edit")));
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":grant["project_id"],"operation_id":archive["operation_id"]}),
+            "outcome_unknown",
+        )
+        .await;
     let receipt = client.ok("tasks.stop", stop.clone()).await;
     idle(&rig).await;
+    let _other = rig.source.tasks.reserve_project(&rig.temp.path().join("other")).unwrap();
+    client.ok("tasks.archive", archive).await;
     assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
     assert_eq!(receipt, client.ok("tasks.stop", stop.clone()).await);
     rig.stop(owner).await;
@@ -129,5 +145,44 @@ async fn archive_replay_survives_restore_and_restart() {
         client.ok("tasks.get", json!({"project_id":grant["project_id"],"task_id":"1"})).await;
     assert_eq!(detail["task"]["archived"], false);
     assert_eq!(detail["prompt"], "First");
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn archive_storage_failure_has_no_success_receipt() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.desktop_create().await;
+    let (mut client, g) = rig.writer().await;
+    let archive = json!({"project_id":g["project_id"],"operation_id":fresh(),"task_id":"1","expected_revision":"1","archived":true});
+    let lease = rig.source.tasks.reserve_project(&rig.root).unwrap();
+    client.error("tasks.archive", archive.clone(), "busy").await;
+    client
+        .error(
+            "tasks.create",
+            json!({"project_id":g["project_id"],"operation_id":fresh(),"title":"X","prompt":"Y"}),
+            "busy",
+        )
+        .await;
+    drop(lease);
+    let path = rig.temp.path().join("data/topics.tasks.json");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    client.error("tasks.archive", archive.clone(), "outcome_unknown").await;
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, original).unwrap();
+    rig.stop(owner).await;
+    let owner = rig.open_writer();
+    let book = rig.source.tasks.read().unwrap();
+    assert!(!book.get(1).unwrap().archived);
+    let (mut client, g) = rig.writer().await;
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":g["project_id"],"operation_id":archive["operation_id"]}),
+            "outcome_unknown",
+        )
+        .await;
     rig.stop(owner).await;
 }

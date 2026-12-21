@@ -182,6 +182,15 @@ impl TaskService {
         let state = self.state.lock().map_err(|_| "Сервис задач недоступен")?;
         state.book.as_ref().map(project).map_err(Clone::clone)
     }
+    /// Project admission and cards must describe the same book snapshot.
+    pub fn inspect_project<T>(
+        &self,
+        root: &Path,
+        read: impl FnOnce(&TaskBook, bool) -> T,
+    ) -> Result<T, String> {
+        let state = self.state.lock().map_err(|_| "Сервис задач недоступен")?;
+        state.book.as_ref().map(|book| read(book, state.busy(Some(root)))).map_err(Clone::clone)
+    }
     pub fn operation(
         &self,
         project: &str,
@@ -234,6 +243,21 @@ impl TaskService {
         operation: impl FnOnce(&mut TaskBook) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
         self.access_scope(Some(project), Access::Edit, None, |book, _busy| operation(book), || {})
+    }
+    /// Return a typed admission refusal under the same lock as the edit.
+    pub fn edit_if_idle<T, E>(
+        &self,
+        project: &Path,
+        busy: E,
+        edit: impl FnOnce(&mut TaskBook) -> Result<T, E>,
+    ) -> Result<Result<T, E>, String> {
+        self.access_scope(
+            Some(project),
+            Access::Internal,
+            None,
+            |book, held| if held { Err(busy) } else { edit(book) },
+            || {},
+        )
     }
     /// Stop may arrive during a project lease. Publish cancellation only
     /// after durable admission and before `begin_step` can acquire the book.
