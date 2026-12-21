@@ -189,7 +189,7 @@ impl Source {
     ) -> wire::Card {
         // Only preflight has no durable attempt. Running tasks keep the
         // message actions derived from their current book revision.
-        if !t.active() && jobs.iter().any(|j| j.id == t.id && j.run.is_none()) {
+        if crate::supervisor::writes::preparing(t, self.tasks.inherited(t.id), jobs.iter()) {
             return card(t, false);
         }
         let mut result = card(t, write && eligible(book, t, physical).is_ok());

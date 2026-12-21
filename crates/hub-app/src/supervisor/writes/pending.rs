@@ -94,6 +94,7 @@ fn message_page(
     rules: u64,
     inherited: bool,
     actions: Vec<String>,
+    preparing: bool,
 ) -> Result<Answer> {
     let offset = query.offset.unwrap_or_default();
     let limit = query.limit.unwrap_or(MAX_ATTEMPTS);
@@ -114,7 +115,10 @@ fn message_page(
         revision: wire::Counter(task.revision),
         rules_revision: wire::Counter(rules),
         paused: paused(task, inherited),
-        allowed_actions: actions.into_iter().filter(|a| a.starts_with("messages.")).collect(),
+        allowed_actions: actions
+            .into_iter()
+            .filter(|a| !preparing && a.starts_with("messages."))
+            .collect(),
         offset: Some(offset),
         next_offset: Some(MAX_ATTEMPTS),
         messages: vec![],
@@ -163,7 +167,8 @@ impl<C: Connector> Supervisor<C> {
         let inherited = service.inherited(id);
         let actions = pending_actions(task, inherited, call.messages);
         if call.method == "messages.list" {
-            return message_page(parse(p)?, task, rules.revision, inherited, actions);
+            let frozen = self.preparing(call, task, inherited);
+            return message_page(parse(p)?, task, rules.revision, inherited, actions, frozen);
         }
         let preview = call.method == "tasks.preview";
         if !preview {

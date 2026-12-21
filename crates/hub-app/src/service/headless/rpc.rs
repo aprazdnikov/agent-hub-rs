@@ -163,6 +163,7 @@ impl Connection {
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
         let call = crate::supervisor::writes::Call {
+            snapshot: self.source.snapshot.clone(),
             check: Arc::new(check),
             grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
             messages: self.session.write_check(true)().is_ok(),

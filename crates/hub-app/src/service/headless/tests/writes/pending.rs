@@ -315,8 +315,18 @@ async fn preflight_hides_actions_and_editable_fields() {
     use hub_telegram::execution::{Live, Workspace};
     let mut rig = Rig::new();
     let owner = rig.open_writer();
-    rig.desktop_create().await;
     rig.source.snapshot = rig.snapshot_tx.subscribe();
+    let (mut client, grant) = rig.chat_writer().await;
+    let project = &grant["project_id"];
+    let task = json!({"project_id":project,"task_id":"1"});
+    let scope = json!({"project_id":project});
+    let old = client
+        .ok(
+            "tasks.create",
+            json!({"project_id":project,"operation_id":fresh(),"title":"A","prompt":"First"}),
+        )
+        .await;
+    let launch = planned(&mut client, &task, "queue.enqueue", None).await;
     rig.snapshot_tx.send_modify(|s| {
         s.local_jobs = vec![Live {
             token: uuid::Uuid::new_v4(),
@@ -329,13 +339,60 @@ async fn preflight_hides_actions_and_editable_fields() {
             interaction: None,
         }];
     });
-    let (mut client, grant) = rig.chat_writer().await;
-    let detail =
-        client.ok("tasks.get", json!({"project_id":grant["project_id"],"task_id":"1"})).await;
+    let job = rig.snapshot_tx.borrow().local_jobs[0].clone();
+    client.error("queue.enqueue", launch, "busy").await;
+    client
+        .error(
+            "tasks.preview",
+            json!({"project_id":project,"task_id":"1","expected_revision":"1"}),
+            "busy",
+        )
+        .await;
+    let detail = client.ok("tasks.get", task.clone()).await;
     assert!(detail.get("prompt").is_none());
     assert_eq!(detail["task"]["allowed_actions"], json!([]));
-    let view = client.ok("events.subscribe", json!({"project_id":grant["project_id"]})).await;
+    rig.snapshot_tx.send_modify(|s| s.local_jobs.clear());
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            let run = book.begin(
+                1,
+                1,
+                None,
+                jiff::Timestamp::now(),
+                &hub_core::settings::AgentRoles::default(),
+            )?;
+            book.finish(1, run, hub_core::tasks::RunState::Completed, jiff::Timestamp::now())
+        })
+        .unwrap();
+    let command = planned(&mut client, &task, "messages.enqueue", Some("Later")).await;
+    client.ok("events.subscribe", scope.clone()).await;
+    rig.snapshot_tx.send_modify(|s| s.local_jobs.push(job));
+    let event = client.next().await;
+    let view = client.ok("events.subscribe", scope.clone()).await;
+    let detail = client.ok("tasks.get", task.clone()).await;
+    assert_eq!(detail["task"]["allowed_actions"], json!([]));
     assert_eq!(view["tasks"][0], detail["task"]);
+    assert_eq!(event["params"]["tasks"][0], detail["task"]);
+    assert_eq!(client.ok("tasks.list", scope).await["tasks"][0], detail["task"]);
+    let list = client.ok("messages.list", task.clone()).await;
+    assert_eq!(list["allowed_actions"], json!([]));
+    client.error("tasks.preview",json!({"project_id":project,"task_id":"1","action":"messages.enqueue","expected_revision":command["expected_revision"],"instructions":"Later"}),"busy").await;
+    client.error("messages.enqueue", command.clone(), "busy").await;
+    assert_eq!(client.ok("messages.list", task).await, list);
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":project,"operation_id":command["operation_id"]}),
+            "outcome_unknown",
+        )
+        .await;
+    assert_eq!(
+        client
+            .ok("operations.get", json!({"project_id":project,"operation_id":old["operation_id"]}))
+            .await,
+        old
+    );
     rig.stop(owner).await;
 }
 
@@ -425,5 +482,48 @@ async fn escaped_message_pages_are_bounded_and_revision_pinned() {
     restored.ok("messages.resume", resume).await;
     assert_eq!(read_all_bound(&rig, &grant).await, expected);
     assert_eq!(restored.ok("messages.list", task).await["paused"], false);
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn claimed_message_is_readable_but_frozen_until_numbered() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    let (mut client, grant) = rig.chat_writer().await;
+    let project = &grant["project_id"];
+    let task = json!({"project_id":project,"task_id":"1"});
+    let plan = draft_plan(&mut client, project).await;
+    client.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    rig.finish().await;
+    let q = planned(&mut client, &task, "messages.enqueue", Some("Next")).await;
+    let receipt = client.ok("messages.enqueue", q.clone()).await;
+    let command = planned(&mut client, &task, "messages.enqueue", Some("Also")).await;
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| book.claim_queue(1, book.get(1)?.revision))
+        .unwrap();
+    let frozen = client.ok("messages.list", task.clone()).await;
+    assert_eq!(frozen["messages"], json!(["Next"]));
+    assert_eq!(frozen["allowed_actions"], json!([]));
+    assert_eq!(client.ok("tasks.get", task.clone()).await["task"]["allowed_actions"], json!([]));
+    client.error("messages.enqueue", command, "busy").await;
+    assert_eq!(receipt, client.ok("messages.enqueue", q).await);
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            book.begin(
+                1,
+                book.get(1)?.revision,
+                Some("Next"),
+                jiff::Timestamp::now(),
+                &hub_core::settings::AgentRoles::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        client.ok("messages.list", task).await["allowed_actions"],
+        json!(["messages.list", "messages.enqueue"])
+    );
     rig.stop(owner).await;
 }

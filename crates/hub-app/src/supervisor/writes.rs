@@ -24,6 +24,7 @@ pub(crate) use pending::pending_actions;
 pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
 pub struct Call {
+    pub(crate) snapshot: watch::Receiver<super::Snapshot>,
     pub(crate) nonce: uuid::Uuid,
     pub(crate) scope: wire::Resolved,
     pub(crate) method: String,
@@ -134,6 +135,29 @@ pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
     digest(&json!([root, stat.dev(), stat.ino(), format!("{:?}", stat.created().ok())]))
 }
 
+pub(crate) fn preparing<'a>(
+    task: &Task,
+    inherited: bool,
+    mut jobs: impl Iterator<Item = &'a crate::local_execution::Live>,
+) -> bool {
+    !task.active()
+        && ((!inherited && task.queue.as_ref().is_some_and(hub_core::tasks::queue::Entry::claimed))
+            || jobs.any(|j| {
+                j.active && j.id == task.id && j.project == task.project && j.run.is_none()
+            }))
+}
+
+impl<C: Connector> Supervisor<C> {
+    fn preparing(&self, call: &Call, task: &Task, inherited: bool) -> bool {
+        let snapshot = call.snapshot.borrow();
+        preparing(task, inherited, snapshot.local_jobs.iter().chain(snapshot.local.iter()))
+            || self
+                .local
+                .as_ref()
+                .is_ok_and(|runtime| preparing(task, inherited, runtime.snapshots().iter()))
+    }
+}
+
 pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> {
     if !book.created_here(physical, t.id) {
         return Err(Kind::WrongProject);
@@ -235,6 +259,44 @@ fn draft(method: &str, p: &Value) -> Result<Request> {
     }
 }
 
+enum Operation {
+    New(Option<Key>),
+    Replay(Answer),
+}
+fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> {
+    let p = &call.params;
+    let method = call.method.as_str();
+    let key = if matches!(method, "tasks.preview" | "messages.list") {
+        None
+    } else {
+        let op: wire::OperationGet = parse(p)?;
+        let id = op.operation_id.0.to_string();
+        let hash = operation_digest(method, p)?;
+        if let Some(old) = book.operation(physical, &id) {
+            if old.key.digest.starts_with("m:") && !call.messages {
+                return Err(Kind::AccessDenied);
+            }
+            if method != "operations.get" && hash != old.key.digest {
+                return Err(Kind::OperationConflict);
+            }
+            if old.effect.is_none() {
+                return Err(Kind::OutcomeUnknown);
+            }
+            return Ok(Operation::Replay(Answer::Saved(
+                call.scope.project_id.clone(),
+                old.clone(),
+            )));
+        }
+        if method == "operations.get" {
+            return Err(Kind::OutcomeUnknown);
+        }
+        if book.operations_full() {
+            return Err(Kind::LimitExceeded);
+        }
+        Some(Key { project: physical.to_owned(), id, digest: hash })
+    };
+    Ok(Operation::New(key))
+}
 impl<C: Connector> Supervisor<C> {
     pub(super) fn ferron(&mut self, call: Call) {
         let result = (call.check)().and_then(|()| self.apply_call(&call));
@@ -255,32 +317,22 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         let physical = scope_key(&root)?;
-        let key = if matches!(method, "tasks.preview" | "messages.list") {
-            None
-        } else {
-            let op: wire::OperationGet = parse(p)?;
-            let id = op.operation_id.0.to_string();
-            let hash = operation_digest(method, p)?;
-            if let Some(old) = book.operation(&physical, &id) {
-                if old.key.digest.starts_with("m:") && !call.messages {
-                    return Err(Kind::AccessDenied);
-                }
-                if method != "operations.get" && hash != old.key.digest {
-                    return Err(Kind::OperationConflict);
-                }
-                if old.effect.is_none() {
-                    return Err(Kind::OutcomeUnknown);
-                }
-                return Ok(Answer::Saved(project, old.clone()));
-            }
-            if method == "operations.get" {
-                return Err(Kind::OutcomeUnknown);
-            }
-            if book.operations_full() {
-                return Err(Kind::LimitExceeded);
-            }
-            Some(Key { project: physical.clone(), id, digest: hash })
+        let key = match operation(call, &book, &physical)? {
+            Operation::New(key) => key,
+            Operation::Replay(answer) => return Ok(answer),
         };
+        if let Some(task) = p
+            .get("task_id")
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse().ok())
+            .and_then(|id| book.get(id).ok())
+            && task.project == root
+            && book.created_here(&physical, task.id)
+            && method != "messages.list"
+            && self.preparing(call, task, service.inherited(task.id))
+        {
+            return Err(Kind::Busy);
+        }
         let external = fixture::mode();
         if external == Some("team") {
             return Err(Kind::Unsupported);
