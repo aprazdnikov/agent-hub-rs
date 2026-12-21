@@ -302,7 +302,8 @@ impl Source {
 }
 fn for_lease(mut card: wire::Card, busy: bool) -> wire::Card {
     if busy {
-        card.allowed_actions.retain(|a| !matches!(a.as_str(), "tasks.archive" | "tasks.edit"));
+        card.allowed_actions
+            .retain(|a| matches!(a.as_str(), "tasks.preview" | "tasks.stop" | "messages.list"));
     }
     card
 }

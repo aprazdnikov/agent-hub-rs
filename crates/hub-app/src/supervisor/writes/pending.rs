@@ -165,7 +165,13 @@ impl<C: Connector> Supervisor<C> {
         }
         let rules = book.rules(&root);
         let inherited = service.inherited(id);
-        let actions = pending_actions(task, inherited, call.messages);
+        let mut actions = pending_actions(task, inherited, call.messages);
+        if service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)? {
+            actions.retain(|a| a == "messages.list");
+            if call.method != "messages.list" {
+                return Err(Kind::Busy);
+            }
+        }
         if call.method == "messages.list" {
             let frozen = self.preparing(call, task, inherited);
             return message_page(parse(p)?, task, rules.revision, inherited, actions, frozen);
@@ -281,7 +287,7 @@ impl<C: Connector> Supervisor<C> {
         };
         (call.check)()?;
         let entry = service
-            .edit_pending(root, grant, |b| {
+            .edit_pending(root, grant, Kind::Busy, |b| {
                 if !b.created_here(&physical, id) || scope_key(root)? != physical {
                     return Err(Kind::WrongProject);
                 }

@@ -259,16 +259,17 @@ impl TaskService {
             || {},
         )
     }
-    /// Stop may arrive during a project lease. Publish cancellation only
+    /// Stop and interaction decisions remain available during a project lease.
+    /// Publish cancellation only
     /// after durable admission and before `begin_step` can acquire the book.
     /// The callback must not re-enter the service or lock the dispatcher.
-    pub fn commit_stop<T, E>(
+    pub fn commit_control<T, E>(
         &self,
         project: &Path,
         record: impl FnOnce(&mut TaskBook) -> Result<T, E>,
-        cancel: impl FnOnce(),
+        after_save: impl FnOnce(),
     ) -> Result<Result<T, E>, String> {
-        self.access_scope(Some(project), Access::Internal, None, |book, _| record(book), cancel)
+        self.access_scope(Some(project), Access::Internal, None, |book, _| record(book), after_save)
     }
     fn access_scope<T, E>(
         &self,
@@ -356,10 +357,17 @@ impl TaskService {
         &self,
         project: &Path,
         grant: PendingGrant,
+        busy: E,
         edit: impl FnOnce(&mut TaskBook) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
         let _dispatch = self.dispatcher.lock().map_err(|_| "Диспетчер очереди недоступен")?;
-        self.access_scope(Some(project), Access::Edit, Some(grant), |book, _| edit(book), || {})
+        self.access_scope(
+            Some(project),
+            Access::Internal,
+            Some(grant),
+            |book, held| if held { Err(busy) } else { edit(book) },
+            || {},
+        )
     }
     /// Serialize selection through durable claim across Desktop and Telegram.
     /// None skips a busy workspace. Never hold the book lock across admission.

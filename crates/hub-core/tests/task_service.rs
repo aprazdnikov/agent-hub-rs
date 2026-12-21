@@ -138,7 +138,7 @@ mod tests {
                 clear: false,
             };
             service
-                .edit_pending(&path, grant, |b| b.enqueue(id, 1, None, false, None))
+                .edit_pending(&path, grant, "busy".into(), |b| b.enqueue(id, 1, None, false, None))
                 .unwrap()
                 .unwrap();
         }

@@ -69,7 +69,7 @@ impl<C: Connector> Supervisor<C> {
         (call.check)()?;
         let mut delivery = None;
         let entry = service
-            .commit_stop(
+            .commit_control(
                 &root,
                 |current| {
                     let t = bound(current, &root, &key.project, &task_id)?;
@@ -120,7 +120,7 @@ impl<C: Connector> Supervisor<C> {
                 .ok_or(Kind::StaleRun)?;
             (call.check)()?;
             service
-                .commit_stop(
+                .commit_control(
                     &root,
                     |current| {
                         let t = bound(current, &root, &key.project, &q.task_id)?;

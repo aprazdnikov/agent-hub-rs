@@ -64,11 +64,13 @@ async fn queue_replay_revoke_dequeue_and_restart() {
     wrong = q.clone();
     wrong["preview_id"] = json!("bad");
     c.error("queue.enqueue", wrong, "stale_result").await;
+    blocked(&rig, &mut c, "queue.enqueue", &q).await;
     let saved = c.ok("queue.enqueue", q.clone()).await;
     assert_eq!(saved, c.ok("queue.enqueue", q.clone()).await);
     let mut remove = json!({"project_id":g["project_id"],"task_id":"1","expected_revision":"0","operation_id":fresh()});
     c.error("queue.dequeue", remove.clone(), "stale_revision").await;
     remove["expected_revision"] = saved["task"]["revision"].clone();
+    blocked(&rig, &mut c, "queue.dequeue", &remove).await;
     c.ok("queue.dequeue", remove).await;
     let q = planned(&mut c, &task, "queue.enqueue", None).await;
     let saved = c.ok("queue.enqueue", q.clone()).await;
@@ -101,6 +103,7 @@ async fn queue_replay_revoke_dequeue_and_restart() {
     let lookup = json!({"project_id":g["project_id"],"operation_id":q["operation_id"]});
     assert_eq!(saved["task"], c.ok("operations.get", lookup).await["task"]);
     let resume = planned(&mut c, &task, "queue.resume", None).await;
+    blocked(&rig, &mut c, "queue.resume", &resume).await;
     c.ok("queue.resume", resume.clone()).await;
     rig.finish().await;
     c.ok("queue.resume", resume).await;
@@ -136,15 +139,19 @@ async fn messages_are_separate_ordered_and_recover_with_new_consent() {
         .await;
     let q = planned(&mut c, &t, "messages.edit", Some("updated")).await;
     verify_edit_binding(&mut c, &t, &q).await;
+    blocked(&rig, &mut c, "messages.edit", &q).await;
     let edited = c.ok("messages.edit", q.clone()).await;
     assert_eq!(edited, c.ok("messages.edit", q.clone()).await);
     let stale = planned(&mut c, &t, "messages.edit", Some("wrong")).await;
     let mut mv = json!({"project_id":project,"task_id":"1","expected_revision":edited["task"]["revision"],"operation_id":fresh(),"index":1,"to":0});
+    blocked(&rig, &mut c, "messages.move", &mv).await;
     let moved = c.ok("messages.move", mv.clone()).await;
     c.error("messages.edit", stale, "stale_revision").await;
     mv["to"] = json!(1);
     c.error("messages.move", mv, "operation_conflict").await;
-    c.ok("messages.remove",json!({"project_id":project,"task_id":"1","expected_revision":moved["task"]["revision"],"operation_id":fresh(),"index":1})).await;
+    let remove = json!({"project_id":project,"task_id":"1","expected_revision":moved["task"]["revision"],"operation_id":fresh(),"index":1});
+    blocked(&rig, &mut c, "messages.remove", &remove).await;
+    c.ok("messages.remove", remove).await;
     rig.finish().await;
     assert_eq!(c.ok("messages.list", t).await["messages"], json!(["updated"]));
     assert_eq!(c.ok("queue.list", json!({"project_id":project})).await["queue"], json!([]));
@@ -154,6 +161,7 @@ async fn messages_are_separate_ordered_and_recover_with_new_consent() {
     let t = json!({"project_id":g["project_id"],"task_id":"1"});
     assert_eq!(c.ok("messages.list", t.clone()).await["paused"], true);
     let q = planned(&mut c, &t, "messages.resume", None).await;
+    blocked(&rig, &mut c, "messages.resume", &q).await;
     c.ok("messages.resume", q).await;
     rig.finish().await;
     let book = rig.source.tasks.read().unwrap();
@@ -532,5 +540,63 @@ async fn claimed_message_is_readable_but_frozen_until_numbered() {
         client.ok("messages.list", task).await["allowed_actions"],
         json!(["messages.list", "messages.enqueue"])
     );
+    rig.stop(owner).await;
+}
+
+async fn blocked(rig: &Rig, client: &mut Client, method: &str, body: &Value) {
+    let project = json!({"project_id":body["project_id"]});
+    let target = json!({"project_id":body["project_id"],"task_id":body["task_id"]});
+    let before = rig.source.tasks.read().unwrap();
+    let lease = rig.source.tasks.reserve_project(&rig.root).unwrap();
+    let view = client.ok("events.subscribe", project.clone()).await;
+    let card = &view["tasks"][0];
+    assert!(!card["allowed_actions"].as_array().unwrap().contains(&json!(method)));
+    assert_eq!(card, &client.ok("tasks.get", target.clone()).await["task"]);
+    assert_eq!(card, &client.ok("tasks.list", project).await["tasks"][0]);
+    if method.starts_with("messages.") {
+        assert_eq!(
+            client.ok("messages.list", target).await["allowed_actions"],
+            json!(["messages.list"])
+        );
+    }
+    if body.get("preview_id").is_some() {
+        let mut preview = body.clone();
+        for field in ["operation_id", "rules_revision", "preview_id"] {
+            preview.as_object_mut().unwrap().remove(field);
+        }
+        preview["action"] = json!(method);
+        client.error("tasks.preview", preview, "busy").await;
+    }
+    client.error(method, body.clone(), "busy").await;
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":body["project_id"],"operation_id":body["operation_id"]}),
+            "outcome_unknown",
+        )
+        .await;
+    assert!(rig.source.tasks.read().unwrap() == before);
+    drop(lease);
+}
+#[tokio::test]
+async fn lease_after_message_plan_keeps_read_and_replay() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    let (mut client, g) = rig.chat_writer().await;
+    let project = &g["project_id"];
+    let task = json!({"project_id":project,"task_id":"1"});
+    let plan = draft_plan(&mut client, project).await;
+    client.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    rig.finish().await;
+    let add = planned(&mut client, &task, "messages.enqueue", Some("Next")).await;
+    blocked(&rig, &mut client, "messages.enqueue", &add).await;
+    let other = rig.source.tasks.reserve_project(&rig.other).unwrap();
+    let saved = client.ok("messages.enqueue", add.clone()).await;
+    drop(other);
+    let held = rig.source.tasks.reserve_project(&rig.root).unwrap();
+    assert_eq!(client.ok("messages.enqueue", add).await, saved);
+    assert_eq!(client.ok("messages.list", task).await["messages"], json!(["Next"]));
+    drop(held);
     rig.stop(owner).await;
 }
