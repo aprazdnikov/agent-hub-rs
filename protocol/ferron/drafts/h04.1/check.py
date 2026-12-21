@@ -75,8 +75,6 @@ assert params["expected_revision"] == plan["revision"]
 assert params["agent"] == plan["agent"] and params["options"] == context["options"]
 assert all(context["target"][k] == v for k, v in params["target"].items())
 assert not plan["allowed_actions"] and "preview_only" in context["warnings"]
-data = plan["prompt"].split("\n\nКонтекст IDE (данные):\n", 1)[1]
-assert list(map(json.loads, data.split("\n"))) == sources
 assert len(context["sources"]) == len(sources)
 for index, source in enumerate(sources):
     digest = hashlib.sha256(source["text"].encode()).hexdigest()
@@ -89,4 +87,10 @@ prompt = plan["prompt"].encode()
 assert len(prompt) == context["prompt_bytes"] <= context["limits"]["prompt_bytes"]
 assert hashlib.sha256(prompt).hexdigest() == context["prompt_sha256"]
 assert sum(len(item["text"].encode()) for item in sources) == context["sources_bytes"]
+assert plan["preview_id"].startswith("context:") and plan["preview_id"][8:].strip()
+assert plan["provider"] is None and plan["policy"] == "offline"
+assert plan["model"] == "scripted" and plan["base"] == params["target"]["base"]
+assert context["access"] == {"profile": "offline", "network": False, "approval": "ask"}
+lines = (json.dumps(s, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for s in sources)
+assert plan["prompt"].endswith("\n\nКонтекст IDE (данные):\n" + "\n".join(lines))
 print(len(sources), "sources,", len(prompt), "prompt bytes,", len(frames), "frames OK")

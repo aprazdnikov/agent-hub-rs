@@ -37,6 +37,8 @@ async fn context_preview_only() {
     q["sources"][4]["command"] = json!(format!("touch {}", marker.display()));
     let book = rig.source.tasks.read().unwrap();
     let plan = client.ok("tasks.preview", q.clone()).await;
+    let request: hub_protocol::context::ContextPreview = serde_json::from_value(q.clone()).unwrap();
+    hub_protocol::Method::check(&request, &serde_json::from_value(plan.clone()).unwrap()).unwrap();
     let context = &plan["context"];
     assert_eq!(context["rules"], policy);
     assert_eq!(context["sources"][0]["disk"], "matches");

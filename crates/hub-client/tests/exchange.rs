@@ -765,3 +765,45 @@ fn context_negotiation_and_typed_preview() {
         assert_eq!(response.context.sources.len(), 5);
     }
 }
+
+#[test]
+fn context_mismatch_never_returns_a_plan() {
+    let examples = include_str!("../../../protocol/ferron/v1/context.jsonl");
+    let cases: Value = serde_json::from_str(include_str!("context-mutations.json")).unwrap();
+    let wrong_root = json!("/other");
+    for (path, new) in cases
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(p, n)| (p.as_str(), n))
+        .chain([("/result/context/target/actual_root", &wrong_root)])
+    {
+        let mut pair =
+            json!({"params":line(examples,3)["params"],"result":line(examples,4)["result"]});
+        *pair.pointer_mut(path).unwrap() = new.clone();
+        let mut hello = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
+        hello["result"]["version"] = json!("1.2");
+        hello["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "context"]);
+        let mut frames =
+            [hello, line(ACCESS, 12), grant(), json!({"jsonrpc":"2.0","result":pair["result"]})];
+        frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+        let mut input = vec![];
+        for (i, mut frame) in frames.into_iter().enumerate() {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut input, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello_context().unwrap();
+        let mut access = request();
+        access.actions.truncate(2);
+        c.call(access).unwrap();
+        c.call(status()).unwrap();
+        let query: hub_protocol::context::ContextPreview =
+            serde_json::from_value(pair["params"].clone()).unwrap();
+        let expected =
+            if path.ends_with("actual_root") { Kind::WrongProject } else { Kind::StaleResult };
+        let result = c.call(query);
+        assert!(matches!(result,Err(Error::Protocol(k)) if k==expected), "{path}: {result:?}");
+    }
+}

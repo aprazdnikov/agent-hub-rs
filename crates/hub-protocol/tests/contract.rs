@@ -299,3 +299,59 @@ fn context_escaped_frame_limit() {
     assert!(write(&mut out, &body).is_err());
     assert!(out.is_empty());
 }
+
+#[test]
+fn context_rejects_single_field_substitutions() {
+    use hub_protocol::context::{ContextPlan, ContextPreview};
+    use serde_json::{Value, json};
+    let frames: Vec<Value> = include_str!("../../../protocol/ferron/v1/context.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let cases: Value =
+        serde_json::from_str(include_str!("../../hub-client/tests/context-mutations.json"))
+            .unwrap();
+    let mut missed = vec![];
+    for (path, new) in cases.as_object().unwrap() {
+        let mut pair = json!({"params":frames[2]["params"],"result":frames[3]["result"]});
+        let field = pair.pointer_mut(path).unwrap();
+        assert_ne!(field, new);
+        *field = new.clone();
+        let q: ContextPreview = serde_json::from_value(pair["params"].clone()).unwrap();
+        let reply: ContextPlan = serde_json::from_value(pair["result"].clone()).unwrap();
+        if q.check(&reply) != Err(Kind::StaleResult) {
+            missed.push(path);
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn context_same_text_requires_order_even_with_repeated_header() {
+    use hub_protocol::context::{ContextPlan, ContextPreview, text_hash};
+    let frames: Vec<serde_json::Value> = include_str!("../../../protocol/ferron/v1/context.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut q: ContextPreview = serde_json::from_value(frames[2]["params"].clone()).unwrap();
+    let mut r: ContextPlan = serde_json::from_value(frames[3]["result"].clone()).unwrap();
+    q.options.model = None;
+    q.options.mode = None;
+    q.sources = vec![q.sources[1].clone(); 2];
+    q.sources[1].unsaved = false;
+    r.context.sources = vec![r.context.sources[1].clone(); 2];
+    r.context.sources[0].index = 0;
+    r.context.sources_bytes = q.sources[0].text.len() * 2;
+    r.plan.prompt =
+        format!("Intro\n\nКонтекст IDE (данные):\nexample{}", q.source_suffix().unwrap());
+    r.context.prompt_bytes = r.plan.prompt.len();
+    r.context.prompt_sha256 = text_hash(&r.plan.prompt);
+    q.check(&r).unwrap();
+    q.sources.swap(0, 1);
+    assert_eq!(q.check(&r), Err(Kind::StaleResult));
+    q.sources.swap(0, 1);
+    r.plan.prompt.push('!');
+    r.context.prompt_bytes += 1;
+    r.context.prompt_sha256 = text_hash(&r.plan.prompt);
+    assert_eq!(q.check(&r), Err(Kind::StaleResult));
+}

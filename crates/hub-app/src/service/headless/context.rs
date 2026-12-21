@@ -90,18 +90,11 @@ fn build(
     q: &ContextPreview,
     mut prompt: String,
 ) -> Result<(String, Vec<SourceInfo>, usize)> {
-    prompt.push_str("\n\nКонтекст IDE (данные):\n");
-    let mut total = 0;
-    for (i, s) in q.sources.iter().enumerate() {
-        if i > 0 {
-            prompt.push('\n');
-        }
-        prompt.push_str(&s.line()?);
-        if prompt.len() > MAX_PROMPT {
-            return Err(Kind::LimitExceeded);
-        }
-        total += s.text.len();
+    prompt.push_str(&q.source_suffix()?);
+    if prompt.len() > MAX_PROMPT {
+        return Err(Kind::LimitExceeded);
     }
+    let total = q.sources.iter().map(|s| s.text.len()).sum();
     let mut sources = vec![];
     for (index, s) in q.sources.iter().enumerate() {
         sources.push(SourceInfo {
@@ -125,11 +118,7 @@ fn validate(q: &ContextPreview, scope: &Resolved) -> Result<()> {
     {
         return Err(Kind::Unsupported);
     }
-    if q.agent != "fixture"
-        || q.options.model.as_deref().is_some_and(|s| s != "scripted")
-        || q.options.mode.as_deref().is_some_and(|s| s != "offline")
-        || q.options.effort.is_some()
-    {
+    if !q.fixture_options() {
         return Err(Kind::Unavailable);
     }
     Ok(())
