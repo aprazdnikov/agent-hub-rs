@@ -159,10 +159,33 @@ pub(crate) fn prepare(project: &Path, cwd: &Path, files: &[Upload]) -> Result<Ve
     if files.is_empty() {
         return Ok(Vec::new());
     }
+    let real_project = fs::canonicalize(project).map_err(attachment_error)?;
+    let root = Dir::root(&real_project).map_err(attachment_error)?;
+    let target = root.execution_root(project, &real_project, cwd).map_err(attachment_error)?;
+    prepare_in(&root, target, files)
+}
+
+fn attachment_error(error: impl std::fmt::Display) -> String {
+    format!("Не удалось подготовить вложения: {error:#}")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pinned_reader(
+    project: &Path,
+    cwd: &Path,
+    files: Vec<Upload>,
+) -> Result<impl FnOnce() -> Result<Vec<Image>, String> + Send + use<>, String> {
+    // Open the descriptor aliases while the attempt still owns them. The
+    // blocking reader may outlive cancellation and subsequent fd reuse.
+    let root = Dir::root(project).map_err(attachment_error)?;
+    let target =
+        if cwd == project { None } else { Some(Dir::root(cwd).map_err(attachment_error)?) };
+    Ok(move || prepare_in(&root, target, &files))
+}
+
+fn prepare_in(root: &Dir, target: Option<Dir>, files: &[Upload]) -> Result<Vec<Image>, String> {
     let result = (|| -> Result<_> {
         ensure!(files.len() <= MAX_FILES, "В сообщении может быть до {MAX_FILES} файлов");
-        let real_project = fs::canonicalize(project)?;
-        let root = Dir::root(&real_project)?;
         let source = root.uploads(false)?;
         let mut remaining = MAX_BATCH_BYTES;
         // Read the complete selection before putting any part of it in a worktree.
@@ -173,7 +196,7 @@ pub(crate) fn prepare(project: &Path, cwd: &Path, files: &[Upload]) -> Result<Ve
                     .with_context(|| file.relative_path().display().to_string())
             })
             .collect::<Result<Vec<_>>>()?;
-        if let Some(target) = root.execution_root(project, &real_project, cwd)? {
+        if let Some(target) = target {
             let target = target.uploads(true)?;
             for (file, bytes) in files.iter().zip(&contents) {
                 target

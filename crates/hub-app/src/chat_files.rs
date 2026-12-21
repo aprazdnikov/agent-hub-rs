@@ -179,6 +179,12 @@ pub(crate) async fn images_for_step(
     if uploads.is_empty() {
         return Ok(Vec::new());
     }
+    #[cfg(target_os = "linux")]
+    if project.starts_with(format!("/proc/{}/fd", std::process::id())) {
+        return tokio::task::spawn_blocking(storage::pinned_reader(project, cwd, uploads)?)
+            .await
+            .map_err(|error| format!("Подготовка вложений прервана: {error}"))?;
+    }
     let project = project.to_path_buf();
     let cwd = cwd.to_path_buf();
     tokio::task::spawn_blocking(move || storage::prepare(&project, &cwd, &uploads))

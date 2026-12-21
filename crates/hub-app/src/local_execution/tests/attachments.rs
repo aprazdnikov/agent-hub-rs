@@ -100,3 +100,91 @@ async fn executor_receives_selected_file_contents_and_only_the_current_steps_ima
     assert!(runs[2].diagnostic.contains("вложения"));
     assert!(captured.try_recv().is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_source_cannot_supply_an_attachment_after_begin() {
+    use hub_core::tasks::service::TaskStorage;
+    use std::{fs, path::PathBuf};
+    struct Swap {
+        book: TaskBook,
+        root: PathBuf,
+    }
+    impl TaskStorage for Swap {
+        fn load_tasks(&mut self) -> Result<TaskBook, String> {
+            Ok(self.book.clone())
+        }
+        fn save_tasks(&mut self, book: &TaskBook) -> Result<(), String> {
+            if self.book.get(1)?.runs.is_empty() && !book.get(1)?.runs.is_empty() {
+                fs::rename(&self.root, self.root.with_extension("saved")).unwrap();
+                fs::rename(self.root.with_extension("other"), &self.root).unwrap();
+            }
+            self.book = book.clone();
+            Ok(())
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let source = home.path().join("diagram.gif");
+    fs::write(&source, b"GIF89a-first").unwrap();
+    let picked = pick_batch(&root, &[source], &[]).unwrap();
+    let prompt = compose("Inspect", picked.files());
+    let relative = picked.files()[0].relative_path();
+    picked.accept();
+    let foreign = root.with_extension("other").join(&relative);
+    fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    fs::write(&foreign, b"GIF89a-foreign").unwrap();
+    fs::File::open(&foreign)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))
+        .unwrap();
+    fs::remove_dir_all(root.join(&relative).parent().unwrap()).unwrap();
+    let mut book = TaskBook::default();
+    let id = book.create(root.clone(), "qwen", "Test", &prompt).unwrap();
+    book.bind_desktop(id, crate::supervisor::writes::scope_key(&root).unwrap()).unwrap();
+    let service = Arc::new(TaskService::new(Box::new(Swap { book, root: root.clone() })));
+    let (tx, mut captured) = mpsc::unbounded_channel();
+    let mut runtime =
+        Runtime::new(service.clone(), Arc::new(Capture(tx)), Arc::new(crate::git::LocalGitRunner));
+    send_step(&mut runtime, &root, id, None).await;
+    assert!(
+        !root.with_extension("saved").join(&relative).exists(),
+        "copied foreign data into original project"
+    );
+    assert_eq!(root.join(relative).metadata().unwrap().accessed().unwrap(), std::time::UNIX_EPOCH);
+    assert!(captured.try_recv().is_err());
+    assert_eq!(service.read().unwrap().get(id).unwrap().runs[0].state, RunState::Interrupted);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_attachment_reader_keeps_original_source_and_target() {
+    use std::{fs, os::fd::AsRawFd};
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("repo");
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let image = home.path().join("image.gif");
+    fs::write(&image, b"GIF89a-original").unwrap();
+    let picked = pick_batch(&root, &[image], &[]).unwrap();
+    let files = picked.files().to_vec();
+    picked.accept();
+    let source = fs::File::open(&root).unwrap();
+    let target = fs::File::open(&work).unwrap();
+    let alias = |file: &fs::File| {
+        std::path::PathBuf::from(format!("/proc/{}/fd/{}/.", std::process::id(), file.as_raw_fd()))
+    };
+    let saved = home.path().join("saved");
+    fs::rename(&root, &saved).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let relative = files[0].relative_path();
+    let foreign = root.join(&relative);
+    fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    fs::write(&foreign, b"GIF89a-foreign").unwrap();
+    let images =
+        crate::chat_files::images_for_step(&alias(&source), &alias(&target), files).await.unwrap();
+    assert_eq!(images[0].data, b"GIF89a-original");
+    assert_eq!(fs::read(saved.join("work").join(&relative)).unwrap(), b"GIF89a-original");
+    assert!(!work.join(relative).exists());
+}

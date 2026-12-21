@@ -536,7 +536,7 @@ fn process_scenarios(cases: &[&str]) -> std::io::Result<()> {
 #[test]
 #[ignore = "requires Xvfb, xdotool, Git and software OpenGL"]
 fn gui_exit_preserves_run() -> std::io::Result<()> {
-    process_scenarios(&["run", "permission", "team"])
+    process_scenarios(&["run", "permission", "team", "hidden-stop"])
 }
 
 #[cfg(target_os = "linux")]

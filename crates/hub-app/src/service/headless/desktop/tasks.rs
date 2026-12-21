@@ -65,11 +65,24 @@ impl Panel {
             .map(|_| "Команда не отправлена. Проверьте связь с сервисом.".into());
     }
     fn confirm_shutdown(&mut self, ui: &mut egui::Ui, view: &Dashboard) {
+        if view.shutdown_blocked {
+            self.confirm = None;
+            ui.label("Остановка недоступна, пока есть запуски вне текущего проекта.");
+            return;
+        }
         if let Some(tokens) = self.confirm.clone() {
+            if tokens.len() != view.live.len()
+                || view.live.iter().any(|job| !tokens.contains(&job.token))
+            {
+                self.confirm = None;
+                self.notice =
+                    Some("Состав запусков изменился. Подтвердите остановку заново.".into());
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "Активных запусков — {}. Прервать их и завершить сервис?",
-                    view.live.len()
+                    tokens.len()
                 ));
                 if ui.button("Завершить сервис").clicked() {
                     self.submit(Input::Shutdown(tokens));
@@ -101,7 +114,10 @@ impl Panel {
             if ui.checkbox(&mut auto, "Автозапуск очереди").changed() {
                 self.submit(Input::AutoQueue(auto));
             }
-            if ui.button("Остановить сервис…").clicked() {
+            if ui
+                .add_enabled(!view.shutdown_blocked, egui::Button::new("Остановить сервис…"))
+                .clicked()
+            {
                 self.confirm = Some(view.live.iter().map(|j| j.token).collect());
             }
         });
@@ -183,4 +199,72 @@ impl Panel {
             }
         }
     }
+}
+
+#[test]
+fn shutdown_confirmation_cancels_and_invalidates_changed_or_hidden_runs() {
+    use crate::supervisor::console::Job;
+    let (actions, mut rx) = mpsc::channel(4);
+    let mut panel = Panel { actions, view: watch::channel(None).1, notice: None, confirm: None };
+    let context = egui::Context::default();
+    let token = Uuid::new_v4();
+    let mut dashboard = Dashboard {
+        live: vec![Job { token, id: 1, status: String::new(), interaction: None }],
+        ..Default::default()
+    };
+    let draw = |panel: &mut Panel, view: &Dashboard, events| {
+        let mut out = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            panel.confirm_shutdown(ui, view);
+        });
+        out.textures_delta.clear();
+        out
+    };
+    let click = |panel: &mut Panel, view: &Dashboard, label: &str| {
+        let _ = draw(panel, view, vec![]);
+        let point = draw(panel, view, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text() == label
+                {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            let _ = draw(
+                panel,
+                view,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    panel.confirm = Some(vec![token]);
+    click(&mut panel, &dashboard, "Отмена");
+    assert!(panel.confirm.is_none() && rx.try_recv().is_err());
+    panel.confirm = Some(vec![token]);
+    let replacement = Uuid::new_v4();
+    dashboard.live[0].token = replacement;
+    let _ = draw(&mut panel, &dashboard, vec![]);
+    assert!(panel.confirm.is_none() && rx.try_recv().is_err());
+    panel.confirm = Some(vec![replacement]);
+    click(&mut panel, &dashboard, "Завершить сервис");
+    assert!(matches!(rx.try_recv(),Ok(Input::Shutdown(tokens)) if tokens==[replacement]));
+    dashboard.live.clear();
+    dashboard.shutdown_blocked = true;
+    panel.confirm = Some(vec![]);
+    let frame = draw(&mut panel, &dashboard, vec![]);
+    assert!(panel.confirm.is_none() && rx.try_recv().is_err());
+    assert!(!frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Активных запусков") || t.galley.text()=="Завершить сервис")));
 }

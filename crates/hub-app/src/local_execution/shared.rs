@@ -109,8 +109,33 @@ impl SharedRuntime {
             self.lanes.lock().map_err(|_| "Исполнитель недоступен; перезапустите приложение")?;
         Ok(operation(guard.as_mut().ok_or("Приложение завершает работу")?))
     }
+    /// Validate and close admission under the same lock used by dispatch.
+    /// No project-filtered snapshot may stand in for the owner's jobs.
+    pub(crate) async fn shutdown_confirmed(&self, mut expected: Vec<Uuid>) -> Result<bool, String> {
+        expected.sort_unstable();
+        let runtimes = {
+            let mut guard = self.lanes.lock().map_err(|_| "Нет доступа к запускам")?;
+            let lanes = guard.as_ref().ok_or("Сервис завершает работу")?;
+            let mut actual: Vec<_> = lanes
+                .iter()
+                .filter_map(|r| r.job.as_ref())
+                .filter(|j| !j.task.is_finished())
+                .map(|j| j.token)
+                .collect();
+            actual.sort_unstable();
+            if actual != expected {
+                return Ok(false);
+            }
+            guard.take()
+        };
+        Self::drain(runtimes).await;
+        Ok(true)
+    }
     pub async fn shutdown(&self) {
         let runtimes = self.lanes.lock().ok().and_then(|mut guard| guard.take());
+        Self::drain(runtimes).await;
+    }
+    async fn drain(runtimes: Option<Vec<Runtime>>) {
         if let Some(runtimes) = runtimes {
             futures::future::join_all(
                 runtimes.into_iter().map(|mut r| async move { r.shutdown().await }),

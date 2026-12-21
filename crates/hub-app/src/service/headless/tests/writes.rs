@@ -583,3 +583,48 @@ async fn edit_receipt_freezes_exhausted_actions() {
     }
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn hidden_run_refuses_empty_and_stale_shutdown() {
+    use hub_core::tasks::RunState;
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let id = &g["project_id"];
+    let plan = draft_plan(&mut c, id).await;
+    c.ok("tasks.start",json!({"project_id":id,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    let token = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(job) = rig.dashboard().await.live.iter().find(|j| j.interaction.is_some()) {
+                return job.token;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let old = rig.root.with_extension("old");
+    std::fs::rename(&rig.root, &old).unwrap();
+    init_repo(&rig.root);
+    let tx = &rig.source.writer.as_ref().unwrap().1;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    tx.send(Command::QuitIfIdle(reply)).await.unwrap();
+    assert!(!rx.await.unwrap());
+    for tokens in [vec![], vec![token]] {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send(Command::Console(Input::Shutdown(tokens), reply)).await.unwrap();
+        let d = rx.await.unwrap().unwrap();
+        assert!(!d.stopped && d.error.is_some() && d.live.is_empty());
+        assert!(!serde_json::to_string(&d).unwrap().contains(&token.to_string()));
+        assert_eq!(
+            rig.source.tasks.read().unwrap().get(1).unwrap().runs[0].state,
+            RunState::Running
+        );
+    }
+    std::fs::rename(&rig.root, rig.root.with_extension("new")).unwrap();
+    std::fs::rename(old, &rig.root).unwrap();
+    assert_eq!(rig.dashboard().await.live[0].token, token);
+    rig.finish().await;
+    assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs[0].state, RunState::Completed);
+    rig.stop(owner).await;
+}

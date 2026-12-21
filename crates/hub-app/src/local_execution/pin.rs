@@ -14,7 +14,8 @@ const LOST: &str = "Каталог проекта был заменён";
 pub(super) struct Workspace {
     root: PathBuf,
     key: String,
-    _directory: File,
+    directory: File,
+    source: Option<File>,
 }
 impl Workspace {
     pub(super) fn bind(
@@ -37,6 +38,11 @@ impl Workspace {
             return Err(LOST.into());
         }
         let relative = session.cwd.as_path().strip_prefix(root).map_err(|_| LOST)?;
+        let source = if relative.as_os_str().is_empty() {
+            None
+        } else {
+            Some(file.try_clone().map_err(|_| LOST)?)
+        };
         for part in relative.components() {
             let std::path::Component::Normal(name) = part else { return Err(LOST.into()) };
             file = nix::fcntl::openat(
@@ -50,9 +56,12 @@ impl Workspace {
         }
         let directory = file;
         session.cwd = AbsolutePath::new(alias(&directory)).ok_or(LOST)?;
-        let pin = Self { root: root.clone(), key, _directory: directory };
+        let pin = Self { root: root.clone(), key, directory, source };
         pin.check()?;
         Ok(Some(pin))
+    }
+    pub(super) fn source(&self) -> PathBuf {
+        alias(self.source.as_ref().unwrap_or(&self.directory))
     }
     pub(super) fn check(&self) -> Result<(), String> {
         if scope_key(&self.root).is_ok_and(|key| key == self.key) {

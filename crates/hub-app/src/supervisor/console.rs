@@ -101,6 +101,7 @@ pub struct Dashboard {
     pub live: Vec<Job>,
     pub auto: bool,
     pub stopped: bool,
+    pub shutdown_blocked: bool,
     pub error: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
@@ -142,6 +143,7 @@ impl<C: Connector> Supervisor<C> {
                 interaction: j.interaction.map(|i| i.id),
             })
             .collect();
+        let total = live.len();
         let project = self.home.join("repo");
         let errors = local.start_errors();
         let service = self.connector.task_service().ok_or("Нет хранилища")?;
@@ -196,7 +198,15 @@ impl<C: Connector> Supervisor<C> {
                 .collect();
             (tasks, report)
         })?;
-        Ok(Dashboard { mode, report, tasks, live, auto: self.auto_queue, ..Dashboard::default() })
+        Ok(Dashboard {
+            shutdown_blocked: total != live.len(),
+            mode,
+            report,
+            tasks,
+            live,
+            auto: self.auto_queue,
+            ..Dashboard::default()
+        })
     }
     fn execute_console(&mut self, input: Input) -> Result<(), String> {
         let project = self.home.join("repo");
@@ -311,18 +321,18 @@ impl<C: Connector> Supervisor<C> {
             })
     }
     pub(super) async fn console(&mut self, input: Input) -> Result<Dashboard, String> {
-        if let Input::Shutdown(mut expected) = input {
+        if let Input::Shutdown(expected) = input {
             let mut view = self.dashboard()?;
-            let mut actual = view.live.iter().map(|j| j.token).collect::<Vec<_>>();
-            expected.sort_unstable();
-            actual.sort_unstable();
-            if expected != actual {
+            if view.shutdown_blocked {
+                view.error =
+                    Some("Остановка недоступна, пока есть запуски вне текущего проекта.".into());
+                return Ok(view);
+            }
+            let local = self.local.as_ref().map_err(Clone::clone)?;
+            if !local.shutdown_confirmed(expected).await? {
                 view.error =
                     Some("Состав запусков изменился. Подтвердите остановку заново.".into());
                 return Ok(view);
-            }
-            if let Ok(local) = &self.local {
-                local.shutdown().await;
             }
             self.stop().await;
             return Ok(Dashboard { stopped: true, ..Dashboard::default() });

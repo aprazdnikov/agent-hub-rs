@@ -723,8 +723,14 @@ impl Worker {
         if !uploads.is_empty() {
             self.status("Подготовка вложений…");
         }
+        attempt.check_workspace()?;
+        #[cfg(target_os = "linux")]
+        let source = attempt.workspace.as_ref().map(pin::Workspace::source);
+        #[cfg(target_os = "linux")]
+        let project = source.as_deref().unwrap_or(project);
         let images =
             crate::chat_files::images_for_step(project, session.cwd.as_path(), uploads).await;
+        attempt.check_workspace()?;
         if self.cancel.is_cancelled() {
             return Err(RunState::Interrupted.label().into());
         }

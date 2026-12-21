@@ -112,7 +112,7 @@ def lose_ack(root, home, marker="committed"):
 def run(root, case):
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -122,7 +122,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case == "scope":
+    if case in ("scope", "hidden-stop"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -170,6 +170,43 @@ def run(root, case):
     pid = owner()
     try:
         open_gui()
+        if case == "hidden-stop":
+            import uuid
+            rpc, project = write_session(root, home)
+            rpc("tasks.create", dict(project_id=project, operation_id=str(uuid.uuid4()),
+                                     title="Private", prompt="Offline"))
+            params = dict(project_id=project, task_id="1", expected_revision="1")
+            plan = rpc("tasks.preview", params)
+            rpc("tasks.start", dict(**params, operation_id=str(uuid.uuid4()),
+                                    preview_id=plan["preview_id"], rules_revision=plan["rules_revision"]))
+            until(lambda: rpc("events.subscribe", dict(project_id=project))["pending"], "permission")
+            time.sleep(.8)
+            click(432, 96)  # Stop service
+            click(585, 184)  # Cancel
+            assert not gone(pid) and attempt()["state"] == "running"
+            click(432, 96)
+            repo = home / "repo"
+            saved = home / "original"
+            repo.rename(saved)
+            sp.run(["git", "init", "-q", "--template=", repo], env=env, check=True)
+            time.sleep(1)
+            click(432, 96)
+            click(466, 140)  # Old empty confirmation would finish the owner.
+            time.sleep(.8)
+            assert not gone(pid) and attempt()["state"] == "running"
+            close_gui()
+            refused = sp.run([binary, "--stop-idle-service"], env=env, cwd=home,
+                             capture_output=True, timeout=10)
+            assert refused.returncode != 0 and not gone(pid) and attempt()["state"] == "running"
+            repo.rename(home / "other")
+            saved.rename(repo)
+            open_gui()
+            click(432, 96)
+            click(466, 184)
+            until(lambda: gone(pid), "confirmed shutdown")
+            assert attempt()["state"] == "interrupted"
+            print("hidden-stop cancellation, hidden attempt, GUI close, idle refusal and explicit shutdown passed")
+            return
         if case == "scope":
             import uuid
             rpc, project = write_session(root, home)
