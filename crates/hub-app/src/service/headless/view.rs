@@ -250,6 +250,8 @@ impl Source {
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         let (state, reason, occupied_by) = if self.tasks.inherited(t.id) {
                             (wire::QueueState::Paused, "previous_session", None)
+                        } else if q.claimed() {
+                            (wire::QueueState::Waiting, "preparing", None)
                         } else if q.error.is_some() {
                             (wire::QueueState::Paused, "paused", None)
                         } else {

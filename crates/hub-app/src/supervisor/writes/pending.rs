@@ -16,7 +16,10 @@ fn edit_index(method: &str, p: &Value, task: &Task) -> Result<Option<usize>> {
 
 fn paused(t: &Task, inherited: bool) -> bool {
     !t.active()
-        && (inherited || t.queue.as_ref().map_or(!t.messages.is_empty(), |q| q.error.is_some()))
+        && (inherited
+            || t.queue
+                .as_ref()
+                .map_or(!t.messages.is_empty(), |q| q.error.is_some() && !q.claimed()))
 }
 
 pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<String> {

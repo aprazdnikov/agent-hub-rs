@@ -654,3 +654,148 @@ async fn capacity_events_without_task_writes() {
     assert_eq!(rig.source.tasks.read().unwrap(), original);
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn queue_preparation_is_not_a_pause() {
+    check_preparation(false).await;
+}
+
+#[tokio::test]
+async fn message_preparation_is_not_a_pause() {
+    check_preparation(true).await;
+}
+
+async fn check_preparation(chat: bool) {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    let (mut c, g) = rig.chat_writer().await;
+    let project = &g["project_id"];
+    let t = json!({"project_id":project,"task_id":"1"});
+    let scope = json!({"project_id":project});
+    let plan = draft_plan(&mut c, project).await;
+    let (enqueue, resume) = if chat {
+        c.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+        rig.finish().await;
+        ("messages.enqueue", "messages.resume")
+    } else {
+        ("queue.enqueue", "queue.resume")
+    };
+    let hold = rig.root.join(".fixture-hold-preflight");
+    std::fs::write(&hold, []).unwrap();
+    let q = planned(&mut c, &t, enqueue, chat.then_some("Next")).await;
+    let receipt = c.ok(enqueue, q.clone()).await;
+    c.ok("events.subscribe", scope.clone()).await;
+    rig.auto(true).await;
+    let event = timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = c.next().await;
+            assert_eq!(frame["method"], "events.changed");
+            let view = &frame["params"];
+            if !chat {
+                assert_ne!(view["queue"][0]["state"], "paused");
+            }
+            if view["active"][0]["task_id"] == "1" {
+                break view.clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let v = c.ok("events.subscribe", scope.clone()).await;
+    assert_eq!(event["active"], v["active"]);
+    assert_eq!(event["queue"], v["queue"]);
+    assert_eq!(v["tasks"][0]["allowed_actions"], json!(["tasks.stop"]));
+    assert!(v["active"][0]["run"].is_null());
+    assert_eq!(c.ok("queue.list", scope.clone()).await["queue"], v["queue"]);
+    if chat {
+        assert_eq!(v["queue"], json!([]));
+        for _ in 0..2 {
+            let list = c.ok("messages.list", t.clone()).await;
+            assert_eq!(list["paused"], false);
+            assert_eq!(list["allowed_actions"], json!([]));
+            assert_eq!(list["messages"], json!(["Next"]));
+        }
+    } else {
+        assert_eq!(v["queue"], json!([{"task_id":"1","reason":"preparing","state":"waiting"}]));
+    }
+    let rev = &v["tasks"][0]["revision"];
+    c.error(
+        "tasks.preview",
+        json!({"project_id":project,"task_id":"1","expected_revision":rev,"action":resume}),
+        "busy",
+    )
+    .await;
+    assert_eq!(c.ok(enqueue, q).await, receipt);
+    let stop = json!({"project_id":project,"operation_id":fresh(),"task_id":"1","expected_revision":rev,"run_token":v["active"][0]["run_token"]});
+    let stopped = c.ok("tasks.stop", stop.clone()).await;
+    assert_eq!(c.ok("tasks.stop", stop).await, stopped);
+    super::control::idle(&rig).await;
+    std::fs::remove_file(hold).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !c.ok("events.subscribe", scope.clone()).await["active"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if chat {
+        assert_eq!(c.ok("messages.list", t.clone()).await["paused"], true);
+    } else {
+        assert_eq!(c.ok("queue.list", scope).await["queue"][0]["reason"], "paused");
+    }
+    let next = planned(&mut c, &t, resume, None).await;
+    c.ok(resume, next).await;
+    rig.finish().await;
+    assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1 + usize::from(chat));
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn persisted_claim_after_crash_requires_explicit_resume() {
+    for chat in [false, true] {
+        let mut rig = Rig::new();
+        let owner = rig.open_writer();
+        rig.auto(false).await;
+        let (mut c, g) = rig.chat_writer().await;
+        let project = &g["project_id"];
+        let plan = draft_plan(&mut c, project).await;
+        let task = json!({"project_id":project,"task_id":"1"});
+        let (enqueue, resume) = if chat {
+            c.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+            rig.finish().await;
+            ("messages.enqueue", "messages.resume")
+        } else {
+            ("queue.enqueue", "queue.resume")
+        };
+        let q = planned(&mut c, &task, enqueue, chat.then_some("Next")).await;
+        c.ok(enqueue, q).await;
+        // Persist exactly the state left by a crash before begin_step.
+        rig.source
+            .tasks
+            .access(Access::Internal, |book, _| book.claim_queue(1, book.get(1)?.revision))
+            .unwrap();
+        rig.stop(owner).await;
+        let owner = rig.open_writer();
+        let (mut c, g) = rig.chat_writer().await;
+        let task = json!({"project_id":g["project_id"],"task_id":"1"});
+        let v = c.ok("events.subscribe", json!({"project_id":g["project_id"]})).await;
+        assert_eq!(v["active"], json!([]));
+        assert_eq!(v["results"].as_array().unwrap().len(), usize::from(chat));
+        if chat {
+            assert_eq!(c.ok("messages.list", task.clone()).await["paused"], true);
+        } else {
+            assert_eq!(v["queue"][0]["reason"], "previous_session");
+            assert_eq!(v["queue"][0]["state"], "paused");
+        }
+        let q = planned(&mut c, &task, resume, None).await;
+        c.ok(resume, q).await;
+        rig.finish().await;
+        rig.stop(owner).await;
+    }
+}
