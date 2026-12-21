@@ -544,3 +544,36 @@ fn write_contract_and_recovered_receipt() {
     let saved = invoke!(OperationGet, 19);
     assert_eq!(saved.active.unwrap().run_token, started.active.unwrap().run_token);
 }
+
+#[test]
+fn resubscribe_drains_only_previous_project_events() {
+    for kind in ["stale_revision", "outcome_unknown"] {
+        for end in ["snapshot", "foreign", "denied", "eof"] {
+            let error = |k: &str| json!({"jsonrpc":"2.0","id":"x","error":{"code":-32000,"message":"Rejected","data":{"kind":k}}});
+            let mut frames =
+                vec![grant(), line(EVENTS, 2), error(kind), line(EVENTS, 3), line(EVENTS, 4)];
+            match end {
+                "foreign" => frames[4]["params"]["project_id"] = json!("foreign"),
+                "denied" => frames.push(error("access_denied")),
+                "eof" => {}
+                _ => frames.extend([line(EVENTS, 2), line(TASKS, 2)]),
+            }
+            let input = session(frames);
+            let mut output = vec![];
+            let mut c = subscribed(&input, &mut output);
+            assert!(matches!(c.call(create()), Err(Error::Remote(_))));
+            assert!(c.view().is_none());
+            assert!(matches!(c.call(create()), Err(Error::Protocol(Kind::Unavailable))));
+            let result = c.subscribe(project());
+            if end == "snapshot" {
+                result.unwrap();
+                assert!(c.view().unwrap().active[0].run.is_none());
+                c.call(create()).unwrap();
+            } else {
+                assert!(result.is_err());
+                assert!(c.view().is_none());
+                assert!(c.call(create()).is_err());
+            }
+        }
+    }
+}

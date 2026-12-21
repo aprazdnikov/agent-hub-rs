@@ -36,6 +36,7 @@ pub struct Client<R, W> {
     id: u64,
     welcome: Option<Welcome>,
     view: Option<View>,
+    subscription: Option<ProjectId>,
     access: Option<Session>,
     clock: Box<dyn Fn() -> jiff::Timestamp + Send + Sync>,
 }
@@ -55,6 +56,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
             id: 0,
             welcome: None,
             view: None,
+            subscription: None,
             access: None,
             clock: Box::new(clock),
         }
@@ -91,6 +93,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
             .require(&project_id, Subscribe::CAPABILITY)?;
         self.view = None;
         let view = self.exchange(&Subscribe { project_id })?;
+        self.subscription = Some(view.project_id.clone());
         self.view = Some(view);
         Ok(())
     }
@@ -138,6 +141,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
     fn disconnect_project(&mut self) {
         self.view = None;
         self.access = None;
+        self.subscription = None;
     }
     fn exchange<M: Method>(&mut self, params: &M) -> Result<M::Output> {
         self.id += 1;
@@ -173,7 +177,20 @@ impl<R: BufRead, W: Write> Client<R, W> {
         loop {
             let msg: Value = read(&mut self.reader)?;
             if msg.get("method").is_some() {
-                self.apply(msg)?;
+                // Invalidating a snapshot does not unsubscribe the server. Drain
+                // already queued frames without publishing a partial snapshot.
+                if self.view.is_none()
+                    && let Some(project) = &self.subscription
+                {
+                    if msg.get("id").is_some() {
+                        self.disconnect_project();
+                        return Err(Kind::Unsupported.into());
+                    }
+                    let event: Event = serde_json::from_value(msg)?;
+                    project.check(&event.params.project_id)?;
+                } else {
+                    self.apply(msg)?;
+                }
                 continue;
             }
             if msg.get("id").and_then(Value::as_str) != Some(&request.id)

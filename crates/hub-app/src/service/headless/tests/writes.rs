@@ -628,3 +628,67 @@ async fn hidden_run_refuses_empty_and_stale_shutdown() {
     assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs[0].state, RunState::Completed);
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn resubscribe_after_unknown_with_unread_completion() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, g) = rig.writer().await;
+    let project = &g["project_id"];
+    let receipt = c
+        .ok(
+            "tasks.create",
+            json!({"project_id":project,"operation_id":fresh(),"title":"A","prompt":"First"}),
+        )
+        .await;
+    let mut q =
+        json!({"project_id":project,"task_id":"1","expected_revision":receipt["task"]["revision"]});
+    let plan = c.ok("tasks.preview", q.clone()).await;
+    for field in ["preview_id", "rules_revision"] {
+        q[field] = plan[field].clone();
+    }
+    q["operation_id"] = json!(fresh());
+    let started = c.ok("tasks.start", q.clone()).await;
+    let (a, b) = UnixStream::pair().unwrap();
+    tokio::spawn(serve(b, rig.registry.clone(), rig.source.clone()));
+    let stream = a.into_std().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let bind = binding(&rig.root, &g, &fresh());
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let monitor = stream.try_clone().unwrap();
+    let client = tokio::task::spawn_blocking(move || {
+        use hub_protocol::*;
+        let mut client = hub_client::Client::new(
+            std::io::BufReader::new(stream.try_clone().unwrap()),
+            stream.try_clone().unwrap(),
+        );
+        client.hello_write().unwrap();
+        let id =
+            client.call(serde_json::from_value::<Bind>(bind).unwrap()).unwrap().project_id.unwrap();
+        client.subscribe(id.clone()).unwrap();
+        assert!(
+            matches!(client.call(OperationGet{project_id:id.clone(),operation_id:serde_json::from_value(json!(fresh())).unwrap()}),Err(hub_client::Error::Remote(e)) if e.data.kind==Kind::OutcomeUnknown)
+        );
+        ready.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        client.subscribe(id.clone()).unwrap();
+        let saved = client
+            .call(OperationGet {
+                project_id: id,
+                operation_id: serde_json::from_value(q["operation_id"].clone()).unwrap(),
+            })
+            .unwrap();
+        assert_eq!(json!(saved.active.unwrap().run_token), started["active"]["run_token"]);
+    });
+    wait.await.unwrap();
+    rig.finish().await;
+    monitor.set_nonblocking(true).unwrap();
+    let monitor = UnixStream::from_std(monitor).unwrap();
+    timeout(Duration::from_secs(3), monitor.readable()).await.unwrap().unwrap();
+    monitor.into_std().unwrap().set_nonblocking(false).unwrap();
+    release.send(()).unwrap();
+    client.await.unwrap();
+    rig.stop(owner).await;
+}
