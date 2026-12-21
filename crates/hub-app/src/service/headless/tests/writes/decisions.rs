@@ -48,9 +48,17 @@ async fn launch(rig: &Rig) -> (Client, Value, Value) {
     let (mut writer, g) = rig.writer().await;
     let project = &g["project_id"];
     let plan = draft_plan(&mut writer, project).await;
-    writer.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+    let started=writer.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
     writer.error("approvals.list", json!({"project_id":project}), "access_denied").await;
     let (mut client, project) = access(rig).await;
+
+    client
+        .error(
+            "operations.get",
+            json!({"project_id":project,"operation_id":started["operation_id"]}),
+            "access_denied",
+        )
+        .await;
     let request = pending(&mut client, &project).await;
     let params = json!({"project_id":project,"operation_id":fresh(),"task_id":request["task_id"],"request_id":request["request_id"],"run_token":request["run_token"],"expected_revision":request["revision"],"allow":true});
     writer.error("approvals.respond", params.clone(), "access_denied").await;

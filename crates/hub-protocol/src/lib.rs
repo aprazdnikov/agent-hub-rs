@@ -635,11 +635,22 @@ fn schema<M: Method>() -> serde_json::Value {
     if let Some(method) = request.pointer_mut("/properties/method") {
         *method = serde_json::json!({"const":M::NAME});
     }
-    serde_json::json!({
+    let mut method = serde_json::json!({
         "request": request,
         "response": schemars::schema_for!(Reply<M::Output>),
         "capability": M::CAPABILITY
-    })
+    });
+    if M::NAME == "operations.get" {
+        method["capability_any_of"] = serde_json::json!(["tasks.write", "interactions"]);
+        method["receipt_grants"] = serde_json::json!({
+          "tasks.*":["tasks.read","tasks.write"],
+          "queue.*":["tasks.read","tasks.write"],
+          "messages.*":["tasks.read","tasks.write","messages"],
+          "approvals.respond":["tasks.read","interactions"],
+          "questions.respond":["tasks.read","interactions"]
+        });
+    }
+    method
 }
 
 macro_rules! methods {
@@ -661,7 +672,7 @@ macro_rules! methods {
         #[must_use]
         pub fn schemas() -> serde_json::Value {
             serde_json::json!({
-                "version": "1.0", "ready": ["system.hello", "access.request", "access.status", "access.bind", "access.revoke", "projects.resolve", "events.subscribe", "events.changed", "system.health", "projects.list", "agents.list", "tasks.list", "tasks.get", "queue.list", "worktrees.list", "tasks.create", "tasks.edit", "tasks.preview", "tasks.start", "tasks.retry", "tasks.resume", "operations.get", "queue.enqueue", "queue.dequeue", "queue.resume", "messages.list", "messages.enqueue", "messages.edit", "messages.move", "messages.remove", "messages.resume","tasks.stop","tasks.archive"],
+                "version": "1.0", "ready": ["system.hello", "access.request", "access.status", "access.bind", "access.revoke", "projects.resolve", "events.subscribe", "events.changed", "system.health", "projects.list", "agents.list", "tasks.list", "tasks.get", "queue.list", "worktrees.list", "tasks.create", "tasks.edit", "tasks.preview", "tasks.start", "tasks.retry", "tasks.resume", "operations.get", "queue.enqueue", "queue.dequeue", "queue.resume", "messages.list", "messages.enqueue", "messages.edit", "messages.move", "messages.remove", "messages.resume","tasks.stop","tasks.archive","approvals.list","approvals.respond","questions.respond"],
                 "methods": { $($name: schema::<$ty>()),* },
                 "error": schemars::schema_for!(Failure),
                 "events.changed": schemars::schema_for!(Event)

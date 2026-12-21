@@ -199,3 +199,24 @@ fn binding_secret_is_absent_from_debug() {
         assert!(!debug.contains("handle"), "line {n}");
     }
 }
+
+#[test]
+fn ready_and_receipt_permissions_cover_decisions() {
+    let index = schemas();
+    for name in ["approvals.list", "approvals.respond", "questions.respond"] {
+        assert!(index["ready"].as_array().unwrap().iter().any(|item| item == name));
+        assert_eq!(index["methods"][name]["capability"], "interactions");
+    }
+    let lookup = &index["methods"]["operations.get"];
+    assert_eq!(lookup["capability_any_of"], serde_json::json!(["tasks.write", "interactions"]));
+    for name in ["approvals.respond", "questions.respond"] {
+        assert_eq!(
+            lookup["receipt_grants"][name],
+            serde_json::json!(["tasks.read", "interactions"])
+        );
+    }
+    assert_eq!(
+        lookup["receipt_grants"]["messages.*"],
+        serde_json::json!(["tasks.read", "tasks.write", "messages"])
+    );
+}

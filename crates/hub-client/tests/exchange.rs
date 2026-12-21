@@ -682,7 +682,7 @@ fn typed_control_receipts_and_decision_contract() {
 fn interactions_without_task_write_read_group_and_recover_receipt() {
     const CONTROL: &str = include_str!("../../../protocol/ferron/v1/control.jsonl");
     let mut welcome = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
-    welcome["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "interactions"]);
+    welcome["result"]["capabilities"] = json!(["tasks.read", "interactions"]);
     let mut granted = grant();
     granted["result"]["actions"] = json!(["tasks.read", "interactions"]);
     let mut input = vec![];
