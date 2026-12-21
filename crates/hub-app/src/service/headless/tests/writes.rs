@@ -700,3 +700,65 @@ mod pending;
 
 mod control;
 mod decisions;
+
+#[tokio::test]
+async fn reservation_blocks_direct_plans_and_preserves_operation_id() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.chat_writer().await;
+    let project = &grant["project_id"];
+    let target = json!({"project_id":project,"task_id":"1"});
+    draft_plan(&mut client, project).await;
+    for (name, run) in [("start", 1), ("retry", 2), ("resume", 3)] {
+        let detail = client.ok("tasks.get", target.clone()).await;
+        let mut query = json!({"project_id":project,"task_id":"1","expected_revision":detail["task"]["revision"],"action":name});
+        match name {
+            "retry" => query["run"] = json!(1),
+            "resume" => query["instructions"] = json!("Continue"),
+            _ => {}
+        }
+        let method = format!("tasks.{name}");
+        let plan = client.ok("tasks.preview", query.clone()).await;
+        assert_eq!(plan["allowed_actions"], json!([method]));
+        let mut start = query.clone();
+        start.as_object_mut().unwrap().remove("action");
+        start["rules_revision"] = plan["rules_revision"].clone();
+        start["preview_id"] = plan["preview_id"].clone();
+        start["operation_id"] = json!(fresh());
+        let lease = rig.source.tasks.reserve_project(&rig.root).unwrap();
+        let card = client.ok("tasks.get", target.clone()).await;
+        assert!(
+            card["task"]["allowed_actions"].as_array().unwrap().contains(&json!("tasks.preview"))
+        );
+        if run > 1 {
+            let list = client.ok("messages.list", target.clone()).await;
+            assert_eq!(list["allowed_actions"], json!(["messages.list"]));
+        }
+        let held = client.ok("tasks.preview", query.clone()).await;
+        assert_eq!(held["allowed_actions"], json!([]));
+        assert_eq!(held["wait_reason"], "workspace_busy");
+        assert!(held["occupied_by"].is_null());
+        client.error(&method, start.clone(), "busy").await;
+        client
+            .error(
+                "operations.get",
+                json!({"project_id":project,"operation_id":start["operation_id"]}),
+                "outcome_unknown",
+            )
+            .await;
+        drop(lease);
+        let other = rig.source.tasks.reserve_project(&rig.other).unwrap();
+        assert_eq!(client.ok("tasks.preview", query).await, plan);
+        if run > 1 {
+            let list = client.ok("messages.list", target.clone()).await;
+            assert_eq!(list["allowed_actions"], json!(["messages.list", "messages.enqueue"]));
+        }
+        let receipt = client.ok(&method, start.clone()).await;
+        assert_eq!(receipt["active"]["run"], run);
+        drop(other);
+        rig.finish().await;
+        assert_eq!(client.ok(&method, start).await, receipt);
+        assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), run);
+    }
+    rig.stop(owner).await;
+}

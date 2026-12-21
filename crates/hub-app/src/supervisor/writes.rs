@@ -500,7 +500,11 @@ impl<C: Connector> Supervisor<C> {
             .admission_snapshot()
             .map_err(|_| Kind::Unavailable)?;
         let (wait, visible_owner) =
-            crate::supervisor::writes::wait_for(task, book, physical, &jobs, full);
+            if service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)? {
+                (Some("workspace_busy"), None)
+            } else {
+                wait_for(task, book, physical, &jobs, full)
+            };
         if method == "tasks.preview" {
             if let StepAction::Next(next) = step {
                 self.local_request(&root, BackendKind::Qwen, Request::Preview { id, next })

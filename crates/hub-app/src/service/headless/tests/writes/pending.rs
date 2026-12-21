@@ -12,7 +12,7 @@ impl Rig {
             .unwrap();
         assert_eq!(rx.await.unwrap().unwrap().auto, on);
     }
-    async fn chat_writer(&self) -> (Client, Value) {
+    pub(super) async fn chat_writer(&self) -> (Client, Value) {
         let mut c = self.connect("ferron").await;
         self.registry.lock().unwrap().manage(&Action::Poll);
         let q=c.ok("access.request",json!({"root":self.root,"actions":["tasks.read","tasks.write","messages"],"operation_id":fresh()})).await;
@@ -520,6 +520,7 @@ async fn claimed_message_is_readable_but_frozen_until_numbered() {
         .unwrap();
     let frozen = client.ok("messages.list", task.clone()).await;
     assert_eq!(frozen["messages"], json!(["Next"]));
+    assert_eq!(frozen["paused"], false);
     assert_eq!(frozen["allowed_actions"], json!([]));
     assert_eq!(client.ok("tasks.get", task.clone()).await["task"]["allowed_actions"], json!([]));
     client.error("messages.enqueue", command, "busy").await;
@@ -669,13 +670,13 @@ async fn check_preparation(chat: bool) {
     let mut rig = Rig::new();
     let owner = rig.open_writer();
     rig.auto(false).await;
-    let (mut c, g) = rig.chat_writer().await;
-    let project = &g["project_id"];
-    let t = json!({"project_id":project,"task_id":"1"});
+    let (mut client, grant) = rig.chat_writer().await;
+    let project = &grant["project_id"];
+    let target = json!({"project_id":project,"task_id":"1"});
     let scope = json!({"project_id":project});
-    let plan = draft_plan(&mut c, project).await;
+    let plan = draft_plan(&mut client, project).await;
     let (enqueue, resume) = if chat {
-        c.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+        client.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
         rig.finish().await;
         ("messages.enqueue", "messages.resume")
     } else {
@@ -683,13 +684,13 @@ async fn check_preparation(chat: bool) {
     };
     let hold = rig.root.join(".fixture-hold-preflight");
     std::fs::write(&hold, []).unwrap();
-    let q = planned(&mut c, &t, enqueue, chat.then_some("Next")).await;
-    let receipt = c.ok(enqueue, q.clone()).await;
-    c.ok("events.subscribe", scope.clone()).await;
+    let command = planned(&mut client, &target, enqueue, chat.then_some("Next")).await;
+    let receipt = client.ok(enqueue, command.clone()).await;
+    client.ok("events.subscribe", scope.clone()).await;
     rig.auto(true).await;
     let event = timeout(Duration::from_secs(5), async {
         loop {
-            let frame = c.next().await;
+            let frame = client.next().await;
             assert_eq!(frame["method"], "events.changed");
             let view = &frame["params"];
             if !chat {
@@ -703,38 +704,42 @@ async fn check_preparation(chat: bool) {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let v = c.ok("events.subscribe", scope.clone()).await;
-    assert_eq!(event["active"], v["active"]);
-    assert_eq!(event["queue"], v["queue"]);
-    assert_eq!(v["tasks"][0]["allowed_actions"], json!(["tasks.stop"]));
-    assert!(v["active"][0]["run"].is_null());
-    assert_eq!(c.ok("queue.list", scope.clone()).await["queue"], v["queue"]);
+    let snapshot = client.ok("events.subscribe", scope.clone()).await;
+    assert_eq!(event["active"], snapshot["active"]);
+    assert_eq!(event["queue"], snapshot["queue"]);
+    assert_eq!(snapshot["tasks"][0]["allowed_actions"], json!(["tasks.stop"]));
+    assert!(snapshot["active"][0]["run"].is_null());
+    assert_eq!(client.ok("queue.list", scope.clone()).await["queue"], snapshot["queue"]);
     if chat {
-        assert_eq!(v["queue"], json!([]));
+        assert_eq!(snapshot["queue"], json!([]));
         for _ in 0..2 {
-            let list = c.ok("messages.list", t.clone()).await;
+            let list = client.ok("messages.list", target.clone()).await;
             assert_eq!(list["paused"], false);
             assert_eq!(list["allowed_actions"], json!([]));
             assert_eq!(list["messages"], json!(["Next"]));
         }
     } else {
-        assert_eq!(v["queue"], json!([{"task_id":"1","reason":"preparing","state":"waiting"}]));
+        assert_eq!(
+            snapshot["queue"],
+            json!([{"task_id":"1","reason":"preparing","state":"waiting"}])
+        );
     }
-    let rev = &v["tasks"][0]["revision"];
-    c.error(
-        "tasks.preview",
-        json!({"project_id":project,"task_id":"1","expected_revision":rev,"action":resume}),
-        "busy",
-    )
-    .await;
-    assert_eq!(c.ok(enqueue, q).await, receipt);
-    let stop = json!({"project_id":project,"operation_id":fresh(),"task_id":"1","expected_revision":rev,"run_token":v["active"][0]["run_token"]});
-    let stopped = c.ok("tasks.stop", stop.clone()).await;
-    assert_eq!(c.ok("tasks.stop", stop).await, stopped);
+    let rev = &snapshot["tasks"][0]["revision"];
+    client
+        .error(
+            "tasks.preview",
+            json!({"project_id":project,"task_id":"1","expected_revision":rev,"action":resume}),
+            "busy",
+        )
+        .await;
+    assert_eq!(client.ok(enqueue, command).await, receipt);
+    let stop = json!({"project_id":project,"operation_id":fresh(),"task_id":"1","expected_revision":rev,"run_token":snapshot["active"][0]["run_token"]});
+    let stopped = client.ok("tasks.stop", stop.clone()).await;
+    assert_eq!(client.ok("tasks.stop", stop).await, stopped);
     super::control::idle(&rig).await;
     std::fs::remove_file(hold).unwrap();
     timeout(Duration::from_secs(4), async {
-        while !c.ok("events.subscribe", scope.clone()).await["active"]
+        while !client.ok("events.subscribe", scope.clone()).await["active"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -745,12 +750,12 @@ async fn check_preparation(chat: bool) {
     .await
     .unwrap();
     if chat {
-        assert_eq!(c.ok("messages.list", t.clone()).await["paused"], true);
+        assert_eq!(client.ok("messages.list", target.clone()).await["paused"], true);
     } else {
-        assert_eq!(c.ok("queue.list", scope).await["queue"][0]["reason"], "paused");
+        assert_eq!(client.ok("queue.list", scope).await["queue"][0]["reason"], "paused");
     }
-    let next = planned(&mut c, &t, resume, None).await;
-    c.ok(resume, next).await;
+    let next = planned(&mut client, &target, resume, None).await;
+    client.ok(resume, next).await;
     rig.finish().await;
     assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1 + usize::from(chat));
     rig.stop(owner).await;
@@ -762,19 +767,19 @@ async fn persisted_claim_after_crash_requires_explicit_resume() {
         let mut rig = Rig::new();
         let owner = rig.open_writer();
         rig.auto(false).await;
-        let (mut c, g) = rig.chat_writer().await;
-        let project = &g["project_id"];
-        let plan = draft_plan(&mut c, project).await;
+        let (mut client, grant) = rig.chat_writer().await;
+        let project = &grant["project_id"];
+        let plan = draft_plan(&mut client, project).await;
         let task = json!({"project_id":project,"task_id":"1"});
         let (enqueue, resume) = if chat {
-            c.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
+            client.ok("tasks.start",json!({"project_id":project,"task_id":"1","expected_revision":plan["revision"],"operation_id":fresh(),"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"]})).await;
             rig.finish().await;
             ("messages.enqueue", "messages.resume")
         } else {
             ("queue.enqueue", "queue.resume")
         };
-        let q = planned(&mut c, &task, enqueue, chat.then_some("Next")).await;
-        c.ok(enqueue, q).await;
+        let command = planned(&mut client, &task, enqueue, chat.then_some("Next")).await;
+        client.ok(enqueue, command).await;
         // Persist exactly the state left by a crash before begin_step.
         rig.source
             .tasks
@@ -782,19 +787,20 @@ async fn persisted_claim_after_crash_requires_explicit_resume() {
             .unwrap();
         rig.stop(owner).await;
         let owner = rig.open_writer();
-        let (mut c, g) = rig.chat_writer().await;
-        let task = json!({"project_id":g["project_id"],"task_id":"1"});
-        let v = c.ok("events.subscribe", json!({"project_id":g["project_id"]})).await;
-        assert_eq!(v["active"], json!([]));
-        assert_eq!(v["results"].as_array().unwrap().len(), usize::from(chat));
+        let (mut client, grant) = rig.chat_writer().await;
+        let task = json!({"project_id":grant["project_id"],"task_id":"1"});
+        let snapshot =
+            client.ok("events.subscribe", json!({"project_id":grant["project_id"]})).await;
+        assert_eq!(snapshot["active"], json!([]));
+        assert_eq!(snapshot["results"].as_array().unwrap().len(), usize::from(chat));
         if chat {
-            assert_eq!(c.ok("messages.list", task.clone()).await["paused"], true);
+            assert_eq!(client.ok("messages.list", task.clone()).await["paused"], true);
         } else {
-            assert_eq!(v["queue"][0]["reason"], "previous_session");
-            assert_eq!(v["queue"][0]["state"], "paused");
+            assert_eq!(snapshot["queue"][0]["reason"], "previous_session");
+            assert_eq!(snapshot["queue"][0]["state"], "paused");
         }
-        let q = planned(&mut c, &task, resume, None).await;
-        c.ok(resume, q).await;
+        let command = planned(&mut client, &task, resume, None).await;
+        client.ok(resume, command).await;
         rig.finish().await;
         rig.stop(owner).await;
     }
