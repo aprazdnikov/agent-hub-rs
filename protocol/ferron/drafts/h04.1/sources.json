@@ -1,5 +1,12 @@
 [
   {
+    "kind": "file",
+    "text": "mod count;\n",
+    "sha256": "c155b61e2757505cc07d9ebfc9f74fca742cf2fcd7618deaef628f17c9451f1a",
+    "unsaved": false,
+    "path": "src/lib.rs"
+  },
+  {
     "kind": "selection",
     "text": "pub fn count(n: usize) -> usize {\n    n - 1\n}",
     "sha256": "ce9c4ee3e1a4bc2756b0b005bddaea2d7a5aed6fe94f67b8026336b6852a083f",
@@ -16,7 +23,9 @@
     "path": "src/count.rs",
     "start_line": 5,
     "end_line": 5,
-    "severity": "error"
+    "severity": "error",
+    "source": "rustc",
+    "code": "E0080"
   },
   {
     "kind": "test",
@@ -24,8 +33,7 @@
     "sha256": "5e3ca0d99f3cbe940c267da5fbccd02e8695d81ca0454b492fcec874ff9b252d",
     "unsaved": false,
     "path": "tests/count.rs",
-    "start_line": 8,
-    "end_line": 8,
+    "build_system": "cargo",
     "test_name": "zero",
     "module": "count"
   },
@@ -35,6 +43,10 @@
     "sha256": "d9e4bed86c846fedda578c83479dce48d7e25bcba37d40d7cb6d2e16e9bbd814",
     "unsaved": false,
     "command": "cargo test --test count zero",
+    "build_system": "cargo",
+    "stack": [
+      "count::zero at tests/count.rs:8"
+    ],
     "exit_code": 101,
     "redacted": true,
     "truncated": false

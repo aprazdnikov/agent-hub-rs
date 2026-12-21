@@ -1,0 +1,13 @@
+[
+  {"index":0,"set":{"start_line":1,"end_line":2}},
+  {"index":1,"remove":["path"]},
+  {"index":1,"set":{"path":"src//count.rs"}},
+  {"index":1,"set":{"path":"../count.rs"}},
+  {"index":1,"set":{"kind":"future"}},
+  {"index":1,"set":{"start_line":7}},
+  {"index":2,"remove":["path","start_line","end_line"]},
+  {"index":3,"set":{"start_line":2}},
+  {"index":3,"set":{"stack":"raw"}},
+  {"index":4,"set":{"path":"src/count.rs"}},
+  {"index":4,"set":{"sha256":"bad"}}
+]

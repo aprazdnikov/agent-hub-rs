@@ -1,0 +1,10 @@
+{
+  "bindings": [
+    {"project_id":"p1","repository_id":"r1","actual_root":"/a/demo","confirmed":true},
+    {"project_id":"p1","repository_id":"r1","actual_root":"/a/demo/.agent-hub-worktrees/other","confirmed":true}
+  ],
+  "target":{"repository_id":"r1","mode":"shared","base":"workspace"},
+  "granted_actual_root":"/a/demo",
+  "selected":"/a/demo",
+  "after_directory_replacement":{"error":{"code":-32000,"message":"Request rejected","data":{"kind":"access_denied"}}}
+}
