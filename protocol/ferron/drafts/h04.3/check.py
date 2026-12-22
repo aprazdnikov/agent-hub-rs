@@ -1,54 +1,158 @@
-"""Offline cross-frame checks for draft examples only."""
+"""Offline cross-frame verifier for the closed set of Linux draft scenarios."""
 import json
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
+from uuid import UUID
+
+CASES = ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base",
+         "dirty_shared", "root_changed", "lost_ack")
 
 
-def check(name):
+def require(ok, label):
+    if not ok:
+        raise ValueError(label)
+
+
+def equal(got, expected):
+    # JSON serialization distinguishes false from 0, and 0.0 from 0.
+    require(json.dumps(got, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            f"expected {expected!r}, got {got!r}")
+
+
+def fields(obj, names):
+    require(type(obj) is dict and set(obj) == set(names.split()), names)
+
+
+def text(value):
+    require(type(value) is str and value.strip() and "\0" not in value, "nonempty string")
+    value.encode("utf-8")
+    return value
+
+
+def sha(value):
+    require(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", text(value)), "SHA")
+    return value
+
+
+def counter(value):
+    require(re.fullmatch(r"0|[1-9][0-9]*", text(value)) and int(value) < 2**64, "counter")
+    return int(value)
+
+
+def listing(data):
+    fields(data, "total sample oversized partial")
+    total, sample, skipped = data["total"], data["sample"], data["oversized"]
+    require(type(total) is int and 0 <= total < 2**64, "total")
+    require(type(skipped) is int and 0 <= skipped <= min(total, 32), "oversized")
+    require(type(sample) is list and len(sample) + skipped == min(total, 32), "sample")
+    for item in sample:
+        require(len(text(item).encode("utf-8")) <= 512, "UTF-8 length")
+    equal(data["partial"], len(sample) < total)
+
+
+def unique(items):
+    result = dict(items)
+    require(len(items) == len(result), "duplicate key")
+    return result
+
+
+def read(name):
     lines = Path(__file__).with_name(name + ".jsonl").read_text(encoding="utf-8")
-    rows = [json.loads(line) for line in lines.splitlines()]
-    methods = ["git.preview", "git.prepare"]
-    if name != "busy":
-        methods.append("git.status")
-    assert len(rows) == 2 * len(methods)
-    for i, method in enumerate(methods):
-        req, reply = rows[2*i:2*i+2]
-        assert req["jsonrpc"] == reply["jsonrpc"] == "2.0"
-        assert req["method"] == method and req["id"] == reply["id"] == i + 1
-    task, view, consent = rows[0]["params"], rows[1]["result"], rows[2]["params"]
-    assert all(view[k] == consent[k] == v for k, v in task.items())
-    assert view["root_id"] and view["repository_id"] and consent["confirmed"] is True
-    assert view["preview_id"] == consent["preview_id"]
-    assert view["base"]["cached_sha"] == consent["expected_sha"]
-    for listing in (view["tree"], view["changes"]):
-        shown = len(listing["sample"])
-        assert shown <= min(32, listing["total"])
-        assert listing["partial"] == (shown < listing["total"])
-    shared = view["mode"] == "shared"
-    assert shared == view["may_switch_shared_branch"]
-    assert not shared or view["changes"]["total"] == 0
-    if name == "busy":
-        assert rows[3]["error"]["data"]["reason"] == name and "result" not in rows[3]
+    return [json.loads(line, object_pairs_hook=unique) for line in lines.splitlines()]
+
+
+def check(name, rows):
+    frames = iter(rows)
+
+    def frame(number, kind, method=None):
+        row = next(frames)
+        fields(row, "jsonrpc id " + kind + (" method" if method else ""))
+        equal(row["jsonrpc"], "2.0")
+        equal(row["id"], str(number))
+        if method:
+            equal(row["method"], method)
+        return row[kind]
+
+    task = frame(1, "params", "git.preview")
+    keys = "project_id task_id expected_revision rules_revision branch"
+    fields(task, keys)
+    rev = counter(task["expected_revision"])
+    counter(task["rules_revision"])
+    require(counter(task["task_id"]) > 0, "task")
+    text(task["project_id"])
+    text(task["branch"])
+    v = frame(1, "result")
+    fields(v, keys + " preview_id repository_id git_dir_id root_id actual_root execution_dir "
+           "mode current_branch head base tree changes may_switch_shared_branch allowed_actions")
+    equal({k: v[k] for k in task}, task)
+    for k in ("preview_id", "repository_id", "git_dir_id", "root_id", "current_branch"):
+        text(v[k])
+    base = v["base"]
+    fields(base, "remote branch local_sha cached_sha")
+    text(base["remote"])
+    text(base["branch"])
+    if base["local_sha"] is not None:
+        sha(base["local_sha"])
+    expected = sha(base["cached_sha"])
+    require(len(sha(v["head"])) == len(expected), "object format")
+    if v["current_branch"] == base["branch"]:
+        equal(base["local_sha"], v["head"])
+    for key in ("tree", "changes"):
+        listing(v[key])
+    isolated = name in ("isolated", "conflict", "lost_ack")
+    equal(v["mode"], "isolated" if isolated else "shared")
+    equal(v["may_switch_shared_branch"], not isolated)
+    root = PurePosixPath(text(v["actual_root"]))
+    require(root.anchor == "/" and ".." not in root.parts and str(root) == v["actual_root"], "root")
+    dest = root / ".agent-hub-worktrees" / task["task_id"] if isolated else root
+    equal(v["execution_dir"], str(dest))
+    blocked = not isolated and v["changes"]["total"] > 0
+    equal(blocked, name == "dirty_shared")
+    equal(v["allowed_actions"], [] if blocked else ["git.prepare"])
+    if blocked:
+        equal(list(frames), [])
         return
-    receipt, query, end = rows[3]["result"], rows[4]["params"], rows[5]["result"]
-    for key in ("project_id", "operation_id"):
-        assert consent[key] == receipt[key] == query[key] == end[key]
-    assert receipt["task_id"] == task["task_id"] == end["task_id"]
-    assert receipt["state"] == "Preparing" and end["attempts_created"] == 0
-    assert int(task["expected_revision"]) + 1 == int(receipt["revision"]) == int(end["revision"]) - 1
-    ready = name in ("shared", "isolated")
-    assert end["state"] == ("Ready" if ready else "Failed")
-    assert end["reason"] == (None if ready else name)
-    fetched = end["fetched_sha"]
-    assert (fetched is None) == (name == "fetch_failed")
-    assert (fetched == consent["expected_sha"]) == (name not in ("stale_base", "fetch_failed"))
-    assert end["prepared_sha"] == (fetched if ready else None)
-    assert end["execution_dir"] == (view["execution_dir"] if ready else None)
-    moved = shared and ready
-    assert end["primary_branch"] == (task["branch"] if moved else view["current_branch"])
-    assert end["primary_head"] == (fetched if moved else view["head"])
-    assert end["local_base_sha"] == (fetched if moved else view["base"]["local_sha"])
+
+    consent = frame(2, "params", "git.prepare")
+    op = text(consent["operation_id"])
+    equal(str(UUID(op)), op)
+    equal(consent, dict(task, operation_id=op, preview_id=v["preview_id"],
+                        expected_sha=expected, confirmed=True))
+    if name in ("busy", "root_changed"):
+        error = frame(2, "error")
+        equal(error, dict(code=-32001 if name == "busy" else -32002,
+                          message=text(error["message"]), data=dict(reason=name)))
+        equal(list(frames), [])
+        return
+
+    query = dict(operation_id=op, project_id=task["project_id"])
+    lost = name == "lost_ack"
+    if lost:
+        equal(frame(3, "params", "operations.get"), query)
+    receipt = frame(3 if lost else 2, "result")
+    card = dict(task_id=task["task_id"], title=text(receipt["task"]["title"]),
+                revision=str(rev + 1), status="planned", archived=False, allowed_actions=[])
+    equal(receipt, dict(query, task=card, active=None, git_state="Preparing"))
+    number = 4 if lost else 3
+    equal(frame(number, "params", "git.status"), query)
+    end = frame(number, "result")
+    equal(list(frames), [])
+    ready = name in ("shared", "isolated", "lost_ack")
+    moved = ready and not isolated
+    fetched = None if name == "fetch_failed" else expected
+    if name == "stale_base":
+        fetched = sha(end["fetched_sha"])
+        require(fetched != expected and len(fetched) == len(expected), "stale base")
+    equal(end, dict(query, task_id=task["task_id"], revision=str(rev + 2),
+                    state="Ready" if ready else "Failed", reason=None if ready else name,
+                    fetched_sha=fetched, primary_branch=task["branch"] if moved else v["current_branch"],
+                    primary_head=fetched if moved else v["head"],
+                    local_base_sha=fetched if moved else base["local_sha"],
+                    execution_dir=str(dest) if ready else None,
+                    prepared_sha=fetched if ready else None, attempts_created=0))
 
 
-for case in ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base"):
-    check(case)
-    print(case, "OK")
+if __name__ == "__main__":
+    for case in CASES:
+        check(case, read(case))
+        print(case, "OK")
