@@ -235,7 +235,7 @@ async fn context_matches_host_workflow_without_running_it() {
 }
 
 fn confirmation(plan: &Value) -> Value {
-    json!({"project_id":plan["project_id"],"task_id":plan["task_id"],"expected_revision":plan["revision"],"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"],"operation_id":fresh(),"prompt_sha256":text_hash(plan["prompt"].as_str().unwrap())})
+    json!({"project_id":plan["project_id"],"task_id":plan["task_id"],"expected_revision":plan["revision"],"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"],"operation_id":fresh(),"snapshot_sha256":plan["context"]["confirmation"]["snapshot_sha256"],"prompt_sha256":text_hash(plan["prompt"].as_str().unwrap())})
 }
 
 #[tokio::test]
@@ -333,6 +333,7 @@ async fn confirmed_context_rechecks_files_rules_and_grant() {
         .lock()
         .unwrap()
         .manage(&Action::Revoke(grant["request_id"].as_str().unwrap().into()));
+    assert_eq!(rig.registry.lock().unwrap().ticket_count(grant["request_id"].as_str().unwrap()), 0);
     let response = c.rpc("tasks.start", confirmation(&b)).await;
     assert!(response.is_null() || response["error"]["data"]["kind"] == "access_denied");
     assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
@@ -350,7 +351,8 @@ async fn confirmed_context_expiry_eviction_and_root_replacement() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(301)).await;
     tokio::time::resume();
-    c.error("tasks.start", confirmation(&a), "stale_result").await;
+    rejected(&mut c, confirmation(&a), "stale_result").await;
+    assert_eq!(rig.registry.lock().unwrap().ticket_count(grant["request_id"].as_str().unwrap()), 0);
     let a = c.ok("tasks.preview", query.clone()).await;
     for _ in 0..16 {
         c.ok("tasks.preview", query.clone()).await;
@@ -402,6 +404,161 @@ async fn confirmed_context_concurrent_admission_and_utf8_limit() {
         let pos =
             received.iter().position(|(_, text)| text == a["prompt"].as_str().unwrap()).unwrap();
         received.remove(pos);
+    }
+    rig.stop(owner).await;
+}
+
+async fn rejected(c: &mut Client, body: Value, kind: &str) {
+    c.error("tasks.start", body.clone(), kind).await;
+    c.error(
+        "operations.get",
+        json!({"project_id":body["project_id"],"operation_id":body["operation_id"]}),
+        "outcome_unknown",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn confirmed_context_same_prompt_disk_swap() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut client, &grant).await;
+    query["confirm_method"] = json!("tasks.start");
+    fs::create_dir(rig.root.join("src")).unwrap();
+    let path = rig.root.join("src/lib.rs");
+    query["sources"][4]["command"] = json!("unique-swap-probe");
+    let before = rig.source.tasks.read().unwrap();
+    fs::write(&path, query["sources"][0]["text"].as_str().unwrap()).unwrap();
+    let a = client.ok("tasks.preview", query.clone()).await;
+    fs::write(&path, "updated").unwrap();
+    let b = client.ok("tasks.preview", query.clone()).await;
+    assert_eq!(a["context"]["sources"][0]["disk"], "matches");
+    assert_eq!(b["context"]["sources"][0]["disk"], "differs");
+    assert_eq!(a["prompt"], b["prompt"]);
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let mut body = confirmation(from);
+        body["preview_id"] = to["preview_id"].clone();
+        rejected(&mut client, body, "stale_result").await;
+    }
+    let old = client.ok("tasks.preview", query.clone()).await;
+    fs::write(&path, "still different").unwrap();
+    let new = client.ok("tasks.preview", query.clone()).await;
+    assert_eq!(old["context"]["sources"], new["context"]["sources"]);
+    let mut body = confirmation(&old);
+    body["preview_id"] = new["preview_id"].clone();
+    rejected(&mut client, body, "stale_result").await;
+    let mut legacy = confirmation(&old);
+    legacy.as_object_mut().unwrap().remove("snapshot_sha256");
+    rejected(&mut client, legacy, "stale_result").await;
+    assert_eq!(rig.source.tasks.read().unwrap(), before);
+    assert!(rig.dashboard().await.live.is_empty());
+    assert!(
+        !crate::local_execution::fixture::RECEIVED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, text)| text.contains("unique-swap-probe"))
+    );
+    let valid = client.ok("tasks.preview", query).await;
+    client.ok("tasks.start", confirmation(&valid)).await;
+    rig.finish().await;
+    assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1);
+    {
+        let mut received = crate::local_execution::fixture::RECEIVED.lock().unwrap();
+        let pos = received.iter().position(|(_, text)| text.contains("unique-swap-probe")).unwrap();
+        assert_eq!(received.remove(pos).1.as_bytes(), valid["prompt"].as_str().unwrap().as_bytes());
+    }
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn confirmed_context_busy_before_and_after_preview() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut client, &grant).await;
+    query["confirm_method"] = json!("tasks.start");
+    let plan = client.ok("tasks.preview", query.clone()).await;
+    let lease = rig.source.tasks.reserve_project(&rig.root).unwrap();
+    client.error("tasks.preview", query.clone(), "busy").await;
+    rejected(&mut client, confirmation(&plan), "busy").await;
+    drop(lease);
+    rejected(&mut client, confirmation(&plan), "stale_result").await;
+    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
+    let new = client.ok("tasks.preview", query).await;
+    assert_ne!(plan["preview_id"], new["preview_id"]);
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn confirmed_context_grant_fifo_and_channel_isolation() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut client, &grant).await;
+    query["confirm_method"] = json!("tasks.start");
+    let first = client.ok("tasks.preview", query.clone()).await;
+    let survivor = client.ok("tasks.preview", query.clone()).await;
+    let mut peer = rig.connect("ferron").await;
+    peer.ok(
+        "access.bind",
+        json!({"root":rig.root,"operation_id":fresh(),"binding_id":grant["binding_id"]}),
+    )
+    .await;
+    peer.ok("events.subscribe", json!({"project_id":grant["project_id"]})).await;
+    rejected(&mut peer, confirmation(&survivor), "stale_result").await;
+    for _ in 0..14 {
+        peer.ok("tasks.preview", query.clone()).await;
+    }
+    let count = || rig.registry.lock().unwrap().ticket_count(grant["request_id"].as_str().unwrap());
+    assert_eq!(count(), 16);
+    let (mut independent, _) = rig.writer().await;
+    for _ in 0..17 {
+        independent.ok("tasks.preview", query.clone()).await;
+    }
+    assert_eq!(count(), 16);
+    peer.ok("tasks.preview", query).await;
+    assert_eq!(count(), 16);
+    rejected(&mut client, confirmation(&first), "stale_result").await;
+    assert_eq!(count(), 16);
+    drop(peer);
+    timeout(Duration::from_secs(2), async {
+        while count() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
+    client.ok("tasks.start", confirmation(&survivor)).await;
+    rig.finish().await;
+    assert_eq!(count(), 0);
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn selection_reports_disk_without_rewriting_bytes() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut client, &grant).await;
+    fs::create_dir(rig.root.join("src")).unwrap();
+    for (disk, text, status) in [
+        ("abc\ndef\n", "abc", "matches"),
+        ("abc\ndef\n", "abc\n", "matches"),
+        ("abc\ndef\n", "bc", "unknown"),
+        ("abc", "abc\n", "differs"),
+        ("ответ = 42\n", "ответ", "unknown"),
+        ("я\nдва\nтри", "я\nдва\n", "matches"),
+    ] {
+        fs::write(rig.root.join("src/count.rs"), disk).unwrap();
+        query["sources"] = json!([{"kind":"selection","path":"src/count.rs","text":text,"unsaved":false,"sha256":text_hash(text),"start_line":1,"end_line":text.lines().count()}]);
+        let plan = client.ok("tasks.preview", query.clone()).await;
+        assert_eq!(plan["context"]["sources"][0]["disk"], status);
+        let source: Value =
+            serde_json::from_str(plan["prompt"].as_str().unwrap().lines().last().unwrap()).unwrap();
+        assert_eq!(source, query["sources"][0]);
     }
     rig.stop(owner).await;
 }

@@ -145,7 +145,10 @@ impl<R: BufRead, W: Write> Client<R, W> {
         let hello = self.welcome.as_ref().ok_or(Kind::Unavailable)?;
         if (M::CAPABILITY == "context" && !matches!(hello.version.as_str(), "1.2" | "1.3"))
             || (M::CAPABILITY == "context.confirm"
-                && (hello.version != "1.3" || !hello.capabilities.iter().any(|c| c == "context")))
+                && (hello.version != "1.3"
+                    || !["context", "context.snapshot"]
+                        .iter()
+                        .all(|cap| hello.capabilities.iter().any(|c| c == cap))))
         {
             return Err(Kind::Unsupported.into());
         }

@@ -80,6 +80,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False):
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
     assert ("context" in hello["capabilities"]) == (context or confirm)
     assert ("context.confirm" in hello["capabilities"]) == confirm
+    assert ("context.snapshot" in hello["capabilities"]) == confirm
     assert hello["version"] == version and "tasks.write" in hello["capabilities"]
     actions = ["tasks.read", "tasks.write"]
     if decisions:
@@ -162,7 +163,34 @@ class Panel:
         return live
 
 
-def exercise_panel(panel, rpc, project):
+def confirmation_query(rpc, home, target):
+    examples = Path(__file__).resolve().parents[1] / "protocol/ferron/v1/confirm.jsonl"
+    query = json.loads(examples.read_text().splitlines()[4])["params"]
+    query.update(target)
+    query["target"]["repository_id"] = rpc("projects.resolve", dict(root=str(home / "repo")))["repository_id"]
+    return query
+
+
+def confirmation_body(q, plan):
+    import hashlib
+    import uuid
+    ctx = plan["context"]
+    digest = hashlib.sha256(plan["prompt"].encode()).hexdigest()
+    assert digest == ctx["prompt_sha256"]
+    binding = ["hub.snapshot.v1", plan["preview_id"], "tasks.start", q["project_id"], q["task_id"],
+               q["expected_revision"], q["rules_revision"], q["action"], q["agent"],
+               *[q["options"].get(k) for k in ("model", "mode", "effort")],
+               *[q["target"][k] for k in ("repository_id", "mode", "base")],
+               ctx["target"]["actual_root"], digest,
+               [[s[k] for k in ("index", "kind", "sha256", "disk")] for s in ctx["sources"]]]
+    snapshot = hashlib.sha256(json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    assert snapshot == ctx["confirmation"]["snapshot_sha256"]
+    return dict(project_id=q["project_id"], task_id=q["task_id"], expected_revision=q["expected_revision"],
+                rules_revision=q["rules_revision"], preview_id=plan["preview_id"],
+                operation_id=str(uuid.uuid4()), prompt_sha256=digest, snapshot_sha256=snapshot)
+
+
+def exercise_panel(panel, rpc, project, home):
     import uuid
     scope = dict(project_id=project)
 
@@ -171,16 +199,23 @@ def exercise_panel(panel, rpc, project):
         task = saved["task"]["task_id"]
         target = dict(**scope, task_id=task, expected_revision=saved["task"]["revision"])
         direct = rpc("tasks.preview", target)
+        query = confirmation_query(rpc, home, target)
         if stale:
+            ready = rpc("tasks.preview", query)
             assert direct["allowed_actions"] == ["tasks.start"] and not direct["wait_reason"]
             panel.send("fill 1")
             panel.occupied(5)
+            rejected = confirmation_body(query, ready)
+            rpc("tasks.start", rejected, expected="busy")
+            rpc("operations.get", dict(**scope, operation_id=rejected["operation_id"]), expected="outcome_unknown")
             old = dict(**target, operation_id=str(uuid.uuid4()),
                        preview_id=direct["preview_id"], rules_revision=direct["rules_revision"])
             rpc("tasks.start", old, expected="busy")
             rpc("operations.get", dict(**scope, operation_id=old["operation_id"]), expected="outcome_unknown")
             direct = rpc("tasks.preview", target)
             print("old plan rejected without receipt")
+        rpc("tasks.preview", query, expected="busy")
+        print("confirm preview busy", reason)
         plan = rpc("tasks.preview", dict(**target, action="queue.enqueue"))
         for item in [direct, plan]:
             assert item["wait_reason"] == reason and item["occupied_by"] == owner, item
@@ -379,20 +414,30 @@ def run(root, case):
             import uuid
             rpc, project = write_session(root, home, decisions=True, confirm=True)
             scope = dict(project_id=project)
-            resolved = rpc("projects.resolve", dict(root=str(home / "repo")))
             saved = rpc("tasks.create", dict(**scope, operation_id=str(uuid.uuid4()), title="IDE", prompt="Original"))
-            examples = Path(__file__).resolve().parents[1] / "protocol/ferron/v1/confirm.jsonl"
-            q = json.loads(examples.read_text().splitlines()[4])["params"]
-            q.update(**scope, task_id=saved["task"]["task_id"], expected_revision=saved["task"]["revision"])
-            q["target"]["repository_id"] = resolved["repository_id"]
+            target = dict(**scope, task_id=saved["task"]["task_id"], expected_revision=saved["task"]["revision"])
+            q = confirmation_query(rpc, home, target)
             q["sources"][-1]["command"] = "touch PRIVATE_CONTEXT_MARKER"
+            path = home / "repo/src/lib.rs"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(q["sources"][0]["text"].encode())
+            first = rpc("tasks.preview", q)
+            path.write_bytes(b"modified")
+            second = rpc("tasks.preview", q)
+            assert first["prompt"] == second["prompt"]
+            assert first["context"]["sources"][0]["disk"] == "matches"
+            assert second["context"]["sources"][0]["disk"] == "differs"
+            original = book.read_bytes()
+            for shown, swapped in [(first, second), (second, first)]:
+                bad = confirmation_body(q, shown)
+                bad["preview_id"] = swapped["preview_id"]
+                rpc("tasks.start", bad, expected="stale_result")
+                rpc("operations.get", dict(**scope, operation_id=bad["operation_id"]), expected="outcome_unknown")
+            assert book.read_bytes() == original and not task()["runs"]
+            print("equal prompt, both swapped snapshots rejected, no effect")
             plan = rpc("tasks.preview", q)
             assert plan["allowed_actions"] == ["tasks.start"] and not plan["context"]["rules"]["enabled"]
-            digest = hashlib.sha256(plan["prompt"].encode()).hexdigest()
-            assert digest == plan["context"]["prompt_sha256"]
-            body = dict(**scope, task_id=q["task_id"], expected_revision=q["expected_revision"],
-                        rules_revision=q["rules_revision"], preview_id=plan["preview_id"],
-                        operation_id=str(uuid.uuid4()), prompt_sha256=digest)
+            body = confirmation_body(q, plan)
             rpc("queue.enqueue", body, expected="stale_result")
             rpc("tasks.start", body, drop=True)
             until(lambda: task()["runs"], "confirmed admission")
@@ -425,8 +470,8 @@ def run(root, case):
             close_gui()
             return
         if case == "g03":
-            rpc, project = write_session(root, home, decisions=True)
-            operation = exercise_panel(panel, rpc, project)
+            rpc, project = write_session(root, home, decisions=True, confirm=True)
+            operation = exercise_panel(panel, rpc, project, home)
             close_gui()
             hub("--stop-idle-service")
             assert stand.wait(timeout=10) == 0

@@ -85,17 +85,26 @@ fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
     {
         return Ok("unknown");
     }
-    let matched = if let Origin::Selection { start_line, end_line, .. } = s.origin {
-        let mut lines = content
-            .split('\n')
-            .skip((start_line - 1) as usize)
-            .take((end_line - start_line + 1) as usize);
-        s.text.split('\n').eq(&mut lines)
-            && s.text.split('\n').count() == (end_line - start_line + 1) as usize
-    } else {
-        content == s.text
-    };
-    Ok(if matched { "matches" } else { "differs" })
+    if let Origin::Selection { start_line, end_line, .. } = s.origin {
+        return Ok(compare_lines(&content, &s.text, start_line, end_line));
+    }
+    Ok(if content == s.text { "matches" } else { "differs" })
+}
+
+// A line range has no columns. Only a whole-line selection is unambiguous.
+fn compare_lines(content: &str, text: &str, start: u32, end: u32) -> &'static str {
+    let mut lines = content.split_inclusive('\n').skip((start - 1) as usize);
+    let mut range = String::new();
+    for _ in start..=end {
+        let Some(line) = lines.next() else {
+            return "differs";
+        };
+        range.push_str(line);
+    }
+    if range == text || range.strip_suffix('\n') == Some(text) {
+        return "matches";
+    }
+    if range.contains(text) { "unknown" } else { "differs" }
 }
 
 fn build(
@@ -227,11 +236,14 @@ pub(super) fn read(
     plan.plan.preview_id = format!("context:confirm:{}", uuid::Uuid::new_v4());
     plan.plan.allowed_actions = Some(vec!["tasks.start".into()]);
     plan.context.warnings.retain(|w| w != "preview_only");
+    let snapshot_sha256 = q.snapshot_hash(&plan)?;
     plan.context.confirmation = Some(wire::context::Confirmation {
         method: wire::context::ConfirmMethod::Start,
         ttl_ms: 300_000,
+        snapshot_sha256: snapshot_sha256.clone(),
     });
     let ticket = Ticket {
+        snapshot_sha256,
         token: plan.plan.preview_id.clone(),
         expires: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
         query: q,
@@ -262,6 +274,7 @@ fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
 // Owned by one connection. No task, event or receipt stores the source bytes.
 pub(super) struct Ticket {
     pub token: String,
+    snapshot_sha256: String,
     pub expires: tokio::time::Instant,
     query: ContextPreview,
     prompt: String,
@@ -269,7 +282,14 @@ pub(super) struct Ticket {
     before: Vec<Option<Stamp>>,
 }
 impl Ticket {
+    pub fn admission(&self) -> Value {
+        let q = &self.query;
+        json!({"project_id":q.project_id,"task_id":q.task_id,"expected_revision":q.expected_revision,"action":"start"})
+    }
     pub fn check(&self, p: &Value) -> Result<String> {
+        if p.get("snapshot_sha256").and_then(Value::as_str) != Some(self.snapshot_sha256.as_str()) {
+            return Err(Kind::StaleResult);
+        }
         let c: wire::context::ConfirmStart = parse(p.clone())?;
         let q = &self.query;
         if tokio::time::Instant::now() >= self.expires

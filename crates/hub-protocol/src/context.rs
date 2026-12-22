@@ -323,6 +323,35 @@ impl Method for ContextPreview {
     }
 }
 impl ContextPreview {
+    /// Hash a versioned tuple, never an extensible reply object. The prompt
+    /// already commits to every canonical source line in request order.
+    pub fn snapshot_hash(&self, r: &ContextPlan) -> Result<String, Kind> {
+        let ctx = &r.context;
+        let sources =
+            ctx.sources.iter().map(|m| (m.index, &m.kind, &m.sha256, &m.disk)).collect::<Vec<_>>();
+        let tuple = serde_json::json!([
+            "hub.snapshot.v1",
+            r.plan.preview_id,
+            "tasks.start",
+            self.project_id,
+            self.task_id,
+            self.expected_revision,
+            self.rules_revision,
+            self.action,
+            self.agent,
+            self.options.model,
+            self.options.mode,
+            self.options.effort,
+            self.target.repository_id,
+            self.target.mode,
+            self.target.base,
+            ctx.target.actual_root,
+            ctx.prompt_sha256,
+            sources
+        ]);
+        Ok(text_hash(&serde_json::to_string(&tuple).map_err(|_| Kind::Unsupported)?))
+    }
+
     fn check_plan(&self, r: &ContextPlan, confirm: bool) -> Result<(), Kind> {
         let p = &r.plan;
         let ctx = &r.context;
@@ -335,6 +364,19 @@ impl ContextPreview {
             || p.rules_revision.0 != ctx.rules.rules_revision.0
         {
             return Err(Kind::StaleRules);
+        }
+        if confirm {
+            let proof = ctx.confirmation.as_ref().ok_or(Kind::StaleResult)?;
+            if proof.snapshot_sha256 != self.snapshot_hash(r)?
+                || ctx.sources.iter().any(|m| {
+                    !matches!(
+                        m.disk.as_str(),
+                        "matches" | "differs" | "missing" | "unknown" | "not_applicable"
+                    )
+                })
+            {
+                return Err(Kind::StaleResult);
+            }
         }
         if !self.matches_profile(r)
             || p.prompt.len() > 16_384
@@ -399,6 +441,12 @@ pub(crate) fn constrain_schema(method: &mut serde_json::Value) {
             "confirmation",
             json!({"$ref":"#/$defs/Confirmation"}),
         );
+        set(
+            method,
+            "/response/$defs/SourceInfo/properties/disk",
+            "enum",
+            json!(["matches", "differs", "missing", "unknown", "not_applicable"]),
+        );
         set(method, "/response/$defs/Confirmation/properties", "ttl_ms", json!({"const":300_000}));
         for (def, key) in [("Context", "confirmation"), ("ContextPlan", "allowed_actions")] {
             if let Some(fields) = method
@@ -457,6 +505,8 @@ pub(crate) fn constrain_schema(method: &mut serde_json::Value) {
 pub struct Confirmation {
     pub method: ConfirmMethod,
     pub ttl_ms: u64,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub snapshot_sha256: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub enum ConfirmMethod {
@@ -476,6 +526,8 @@ pub struct ConfirmStart {
     pub start: super::Start,
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub prompt_sha256: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub snapshot_sha256: String,
 }
 impl ContextPlan {
     fn valid_intent(&self, confirm: bool) -> bool {
@@ -516,6 +568,7 @@ impl ConfirmPreview {
                 preview_id: plan.plan.preview_id.clone(),
             },
             prompt_sha256: text_hash(&plan.plan.prompt),
+            snapshot_sha256: q.snapshot_hash(plan)?,
         })
     }
 }

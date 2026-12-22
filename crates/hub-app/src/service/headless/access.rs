@@ -41,6 +41,7 @@ pub(super) enum Action {
 }
 
 struct Grant {
+    tickets: std::collections::VecDeque<(Uuid, super::context::Ticket)>,
     row: Row,
     channel: Uuid,
     operation: wire::OperationId,
@@ -64,6 +65,8 @@ fn same(file: &File, path: &str) -> bool {
 }
 impl Grant {
     fn refresh(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.tickets.retain(|(_, t)| t.expires > now);
         if self.state == State::Pending && Instant::now() >= self.expires {
             self.state = State::Expired;
         }
@@ -76,6 +79,7 @@ impl Grant {
                 .is_some_and(|(path, proof)| proof.check(path).is_err()))
         {
             self.state = State::Revoked;
+            self.tickets.clear();
         }
     }
     fn reply(&self) -> Value {
@@ -106,6 +110,15 @@ enum Effect<'a> {
     Revoke(&'a str),
 }
 impl Registry {
+    fn ticket_grant(&mut self, id: Option<&String>) -> Result<&mut Grant> {
+        self.refresh();
+        self.grants
+            .iter_mut()
+            .find(|g| {
+                Some(&g.row.id) == id && g.delivered && g.row.write && g.state == State::Granted
+            })
+            .ok_or(Kind::AccessDenied)
+    }
     fn all(&self) -> impl Iterator<Item = &Grant> {
         self.grants.iter().chain(&self.closed)
     }
@@ -135,6 +148,7 @@ impl Registry {
         for mut g in
             self.grants.extract_if(.., |g| !matches!(g.state, State::Granted | State::Pending))
         {
+            g.tickets.clear();
             g.pins = None;
             g.checkout = None;
             self.closed.push_back(g);
@@ -151,6 +165,7 @@ impl Registry {
     }
     fn detach(&mut self, channel: Uuid) {
         for g in &mut self.grants {
+            g.tickets.retain(|(owner, _)| *owner != channel);
             if g.channel == channel && !g.delivered {
                 g.state = State::Revoked;
             }
@@ -220,6 +235,38 @@ impl Row {
     }
 }
 impl Session {
+    pub fn remember(&self, ticket: super::context::Ticket) -> Result<()> {
+        let mut registry = self.registry.lock().map_err(|_| Kind::Unavailable)?;
+        let g = registry.ticket_grant(self.id.as_ref())?;
+        if g.tickets.len() >= 16 {
+            g.tickets.pop_front();
+        }
+        g.tickets.push_back((self.channel, ticket));
+        Ok(())
+    }
+    // Look up only after operation replay. Do not retain ticket data in the
+    // supervisor mailbox or run filesystem checks with the grant lock held.
+    pub fn confirmation(&self) -> crate::supervisor::writes::Confirm {
+        let shared = self.registry.clone();
+        let id = self.id.clone();
+        let channel = self.channel;
+        Box::new(move |params| {
+            let token =
+                params.get("preview_id").and_then(Value::as_str).ok_or(Kind::StaleResult)?;
+            let ticket = {
+                let mut registry = shared.lock().map_err(|_| Kind::Unavailable)?;
+                let g = registry.ticket_grant(id.as_ref())?;
+                let pos = g
+                    .tickets
+                    .iter()
+                    .position(|(owner, t)| *owner == channel && t.token == token)
+                    .ok_or(Kind::StaleResult)?;
+                g.tickets.remove(pos).ok_or(Kind::StaleResult)?.1
+            };
+            ticket.check(params)
+        })
+    }
+
     pub fn checkout_pin(&self) -> Result<File> {
         self.check(Right::Write)()?;
         let registry = self.registry.lock().map_err(|_| Kind::Unavailable)?;
@@ -288,6 +335,7 @@ impl Session {
         }
         let ttl = Duration::from_secs(120);
         let g = Grant {
+            tickets: std::collections::VecDeque::new(),
             checkout: source.checkout(&resolved)?,
             row: Row {
                 id: fresh(),
@@ -461,5 +509,12 @@ impl Session {
 impl Registry {
     pub fn expire(&mut self) {
         self.grants[0].expires = Instant::now();
+    }
+}
+
+#[cfg(test)]
+impl Registry {
+    pub(super) fn ticket_count(&self, id: &str) -> usize {
+        self.all().filter(|g| g.row.id == id).map(|g| g.tickets.len()).sum()
     }
 }

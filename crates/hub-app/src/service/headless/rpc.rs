@@ -53,7 +53,6 @@ impl Subscription {
 struct Connection {
     context: bool,
     confirm: bool,
-    tickets: std::collections::VecDeque<super::context::Ticket>,
     session: Session,
     source: Source,
     subscription: Option<Subscription>,
@@ -81,7 +80,7 @@ impl Connection {
         };
         self.confirm = version == "1.3";
         if self.confirm {
-            capabilities.push("context.confirm");
+            capabilities.extend(["context.confirm", "context.snapshot"]);
         }
         if self.context {
             capabilities.push("context");
@@ -115,16 +114,20 @@ impl Connection {
         let root = self.session.checkout_pin()?;
         let source = self.source.clone();
         let only_rules = method == "projects.rules";
+        let checkout = scope.clone();
         let (answer, ticket) = tokio::task::spawn_blocking(move || {
-            super::context::read(&source, &scope, &root, p, only_rules, confirm)
+            super::context::read(&source, &checkout, &root, p, only_rules, confirm)
         })
         .await
         .map_err(|_| Kind::Unavailable)??;
         if let Some(ticket) = ticket {
-            if self.tickets.len() >= 16 {
-                self.tickets.pop_front();
+            // Ask the owner for the same live admission decision as plain
+            // preview. No context or generated prompt crosses this channel.
+            let admission = self.write(scope, "tasks.preview", ticket.admission(), true).await?;
+            if admission.get("allowed_actions") != Some(&json!(["tasks.start"])) {
+                return Err(Kind::Busy);
             }
-            self.tickets.push_back(ticket);
+            self.session.remember(ticket)?;
         }
         Ok(answer)
     }
@@ -149,7 +152,8 @@ impl Connection {
         if contextual {
             return Err(Kind::Unsupported);
         }
-        if (p.get("prompt_sha256").is_some()
+        if (p.get("snapshot_sha256").is_some()
+            || p.get("prompt_sha256").is_some()
             || p.get("preview_id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.starts_with("context:")))
@@ -175,11 +179,7 @@ impl Connection {
             return Ok(json!({"ok":true}));
         }
         if method.starts_with("access.") {
-            let old = self.session.id.clone();
             let result = self.session.access(method, p, &self.source);
-            if self.session.id != old {
-                self.tickets.clear();
-            }
             if self.session.id.is_none() {
                 self.subscription = None;
             }
@@ -218,7 +218,7 @@ impl Connection {
             | "queue.enqueue" | "queue.dequeue" | "queue.resume" | "messages.list"
             | "messages.enqueue" | "messages.edit" | "messages.move" | "messages.remove"
             | "messages.resume" | "tasks.resume" | "operations.get" => {
-                self.write(scope, method, p).await
+                self.write(scope, method, p, false).await
             }
             "agents.list" => {
                 let agents = agent_list(&self.source.snapshot.borrow());
@@ -254,6 +254,7 @@ impl Connection {
         scope: wire::Resolved,
         method: &str,
         p: Value,
+        admission_only: bool,
     ) -> Result<Value, Kind> {
         if !self.session.extended {
             return Err(Kind::Unsupported);
@@ -276,9 +277,12 @@ impl Connection {
         };
         let check = self.session.check(right);
         check()?;
-        let subscription = self.subscription.as_ref().ok_or(Kind::Unavailable)?;
+        if !admission_only && self.subscription.is_none() {
+            return Err(Kind::Unavailable);
+        }
         let decision_error = if matches!(method, "approvals.respond" | "questions.respond") {
             let request = p.get("request_id").and_then(Value::as_str).ok_or(Kind::Unsupported)?;
+            let subscription = self.subscription.as_ref().ok_or(Kind::Unavailable)?;
             let previous =
                 subscription.last.get("pending").and_then(Value::as_array).and_then(|items| {
                     items.iter().find(|item| {
@@ -301,17 +305,7 @@ impl Connection {
         };
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let confirm = if p.get("prompt_sha256").is_some() {
-            let index = self.tickets.iter().position(|t| {
-                Some(t.token.as_str()) == p.get("preview_id").and_then(Value::as_str)
-            });
-            let ticket = index.and_then(|i| self.tickets.remove(i));
-            Some(Box::new(move |params: &Value| {
-                ticket.as_ref().ok_or(Kind::StaleResult)?.check(params)
-            }) as crate::supervisor::writes::Confirm)
-        } else {
-            None
-        };
+        let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation());
         let call = crate::supervisor::writes::Call {
             confirm,
             snapshot: self.source.snapshot.clone(),
@@ -380,29 +374,21 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         channel: Uuid::new_v4(),
         id: None,
     };
-    let mut c = Connection {
-        context: false,
-        confirm: false,
-        tickets: std::collections::VecDeque::new(),
-        session,
-        source,
-        subscription: None,
-    };
+    let mut c = Connection { context: false, confirm: false, session, source, subscription: None };
     let (input, mut out) = stream.into_split();
     let mut input = BufReader::new(input);
     let mut frame = vec![];
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
-        c.tickets.retain(|t| t.expires > tokio::time::Instant::now());
-        if !c.tickets.is_empty() && c.session.authorized().is_err() {
-            c.tickets.clear();
-        }
         let left = wire::MAX + 1 - frame.len();
         let mut bounded = (&mut input).take(left as u64);
         let active = c.subscription.is_some();
         let received = tokio::select! {
             n = bounded.read_until(b'\n', &mut frame) => Some(n?),
-            _ = tick.tick(), if active || !c.tickets.is_empty() => None,
+            _ = tick.tick(), if active || (c.confirm && c.session.id.is_some()) => {
+                if !active {let _=c.session.authorized();continue;}
+                None
+            },
             result = c.source.commits.changed(), if active => {result?; None},
             result = c.source.snapshot.changed(), if active => {result?; None},
         };

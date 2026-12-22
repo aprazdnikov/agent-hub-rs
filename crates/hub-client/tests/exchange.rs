@@ -857,3 +857,40 @@ fn typed_confirm_requires_explicit_intent() {
     assert_eq!(json!(start), json!(expected));
     c.call(start).unwrap();
 }
+
+#[test]
+fn confirmation_binds_disk_even_with_equal_prompt() {
+    use hub_protocol::context::{ConfirmPreview, ContextPlan};
+    let file = include_str!("../../../protocol/ferron/v1/confirm.jsonl");
+    let query: ConfirmPreview = serde_json::from_value(line(file, 55)["params"].clone()).unwrap();
+    let mut plans: Vec<ContextPlan> = [56, 58]
+        .into_iter()
+        .map(|n| serde_json::from_value(line(file, n)["result"].clone()).unwrap())
+        .collect();
+    assert_eq!(plans[0].plan.prompt, plans[1].plan.prompt);
+    assert_ne!(plans[0].context.sources[0].disk, plans[1].context.sources[0].disk);
+    let operation: OperationId =
+        serde_json::from_value(line(file, 7)["params"]["operation_id"].clone()).unwrap();
+    for plan in &mut plans {
+        plan.context.access["display_label"] = json!("future");
+        let start = query.confirm(plan, operation.clone()).unwrap();
+        assert_eq!(
+            start.snapshot_sha256,
+            plan.context.confirmation.as_ref().unwrap().snapshot_sha256
+        );
+        let mut bad = plan.clone();
+        bad.context.sources[0].disk = if bad.context.sources[0].disk == "matches" {
+            "differs".into()
+        } else {
+            "matches".into()
+        };
+        assert!(matches!(query.confirm(&bad, operation.clone()), Err(Kind::StaleResult)));
+        bad.context.sources[0].disk = "future".into();
+        bad.context.confirmation.as_mut().unwrap().snapshot_sha256 =
+            query.preview.snapshot_hash(&bad).unwrap();
+        assert_eq!(query.check(&bad), Err(Kind::StaleResult));
+        let mut changed = plan.clone();
+        changed.plan.preview_id.push('x');
+        assert_eq!(query.check(&changed), Err(Kind::StaleResult));
+    }
+}

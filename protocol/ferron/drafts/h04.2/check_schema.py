@@ -34,10 +34,12 @@ check(4, "tasks.preview", "request", [
 ])
 check(5, "tasks.preview", "response", [
     ("result.context.confirmation", None), ("result.context.confirmation.ttl_ms", 0),
+    ("result.context.confirmation.snapshot_sha256", None), ("result.context.confirmation.snapshot_sha256", "bad"),
     ("result.allowed_actions", []), ("result.preview_id", "context:old"),
 ])
 check(6, "tasks.start", "request", [
     ("params.prompt_sha256", None), ("params.prompt_sha256", "F" * 64),
+    ("params.snapshot_sha256", None), ("params.snapshot_sha256", "a" * 63),
     ("params.preview_id", "legacy"), ("params.sources", []),
 ])
 print("IPC 1.3 confirmation schemas OK")

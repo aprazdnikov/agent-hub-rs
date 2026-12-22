@@ -7023,13 +7023,18 @@
                 "method": {
                   "$ref": "#/$defs/ConfirmMethod"
                 },
+                "snapshot_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "ttl_ms": {
                   "const": 300000
                 }
               },
               "required": [
                 "method",
-                "ttl_ms"
+                "ttl_ms",
+                "snapshot_sha256"
               ],
               "type": "object"
             },
@@ -7232,6 +7237,13 @@
             "SourceInfo": {
               "properties": {
                 "disk": {
+                  "enum": [
+                    "matches",
+                    "differs",
+                    "missing",
+                    "unknown",
+                    "not_applicable"
+                  ],
                   "type": "string"
                 },
                 "index": {
@@ -7745,6 +7757,10 @@
                 "method": {
                   "$ref": "#/$defs/ConfirmMethod"
                 },
+                "snapshot_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "ttl_ms": {
                   "format": "uint64",
                   "minimum": 0,
@@ -7753,7 +7769,8 @@
               },
               "required": [
                 "method",
-                "ttl_ms"
+                "ttl_ms",
+                "snapshot_sha256"
               ],
               "type": "object"
             },
@@ -8979,6 +8996,10 @@
                 "rules_revision": {
                   "$ref": "#/$defs/Counter"
                 },
+                "snapshot_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "task_id": {
                   "type": "string"
                 }
@@ -8990,7 +9011,8 @@
                 "expected_revision",
                 "rules_revision",
                 "preview_id",
-                "prompt_sha256"
+                "prompt_sha256",
+                "snapshot_sha256"
               ],
               "type": "object"
             },
