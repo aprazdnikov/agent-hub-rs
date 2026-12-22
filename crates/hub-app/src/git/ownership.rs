@@ -28,7 +28,6 @@ pub(crate) async fn check_pinned(
     file: &fs::File,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     let git = task.git.as_ref().ok_or(UNOWNED)?;
     let proof = inspect(
         &task.checked_workspace_project()?,
@@ -41,9 +40,15 @@ pub(crate) async fn check_pinned(
     .await?;
     let stat = file.metadata().map_err(|_| UNOWNED)?;
     match proof {
-        Target::Owned(p) if p.directory == format!("{}:{}", stat.dev(), stat.ino()) => Ok(()),
+        Target::Owned(p) if p.directory == physical_id(&stat) => Ok(()),
         _ => Err(UNOWNED.into()),
     }
+}
+
+#[cfg(unix)]
+fn physical_id(metadata: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}", metadata.dev(), metadata.ino())
 }
 
 fn physical(path: &Path) -> Result<String, String> {
@@ -53,8 +58,7 @@ fn physical(path: &Path) -> Result<String, String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+        Ok(physical_id(&metadata))
     }
     #[cfg(not(unix))]
     {

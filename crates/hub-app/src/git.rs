@@ -308,17 +308,43 @@ async fn fetch_base(
 }
 // Compare the fetched object before updating a local branch or creating a worktree.
 // Existing Desktop/Telegram preparations do not supply a preview.
+struct Confirmation<'a> {
+    identity: &'a identity::Identity,
+    branch: &'a str,
+    head: &'a str,
+    base: &'a str,
+}
+impl Confirmation<'_> {
+    async fn verify(&self, cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
+        self.identity.verify(cwd, cancel).await?;
+        if root_head(cwd, cancel).await.as_deref() != Ok(self.branch) {
+            return Err("Текущая ветка изменилась. Требуется новый просмотр.".into());
+        }
+        if required(
+            cwd,
+            &["rev-parse", "--verify", "HEAD"],
+            cancel,
+            "Нет HEAD. Требуется новый просмотр.",
+        )
+        .await?
+            != self.head
+        {
+            return Err("Коммит HEAD изменился. Требуется новый просмотр.".into());
+        }
+        Ok(())
+    }
+}
 async fn execute(
     request: &Request,
     cancel: &CancellationToken,
-    confirmation: Option<(&str, &identity::Identity)>,
+    confirmation: Option<Confirmation<'_>>,
 ) -> Result<String, String> {
     let cwd = &request.project;
     let git = &request.preparation;
     git.validate()?;
     let check_copy = async || {
-        if let Some((_, identity)) = confirmation {
-            identity.verify(cwd, cancel).await?;
+        if let Some(snapshot) = &confirmation {
+            snapshot.verify(cwd, cancel).await?;
         }
         Ok::<(), String>(())
     };
@@ -326,7 +352,7 @@ async fn execute(
         check_copy().await?;
         let sha = fetch_base(cwd, &git.policy, cancel).await?;
         check_copy().await?;
-        if confirmation.is_some_and(|(expected, _)| expected != sha) {
+        if confirmation.as_ref().is_some_and(|snapshot| snapshot.base != sha) {
             return Err("База Git изменилась. Требуется новый просмотр.".to_owned());
         }
         Ok(sha)
@@ -408,7 +434,9 @@ async fn execute(
         return Err("База изменилась во время подготовки. Рабочая ветка не создавалась.".into());
     }
     clean(cwd, cancel).await?;
-    check_copy().await?;
+    if let Some(snapshot) = &confirmation {
+        snapshot.identity.verify(cwd, cancel).await?;
+    }
     required(
         cwd,
         &["switch", "--no-track", "--no-overwrite-ignore", "-c", &git.branch, &sha],
@@ -435,7 +463,7 @@ pub async fn run(request: Request, cancel: CancellationToken) -> Result<String, 
 async fn run_checked(
     request: Request,
     cancel: CancellationToken,
-    confirmation: Option<(&str, &identity::Identity)>,
+    confirmation: Option<Confirmation<'_>>,
 ) -> Result<String, String> {
     let operation = cancel.child_token();
     if let Ok(result) =

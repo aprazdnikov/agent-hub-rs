@@ -1,9 +1,9 @@
 //! Internal only. The session maps p1 to a previously resolved physical project.
 //! A replay needs no live preview, lease, or Git worker.
 use super::*;
-use crate::{local_execution::GIT_OPERATION, supervisor::operations, topics::FileTopics};
+use crate::{supervisor::operations, topics::FileTopics};
 use hub_core::tasks::operations::Key;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 pub(super) fn key(scope: &str, params: &Value) -> Result<Key, &'static str> {
     if params["project_id"] != "p1" {
@@ -37,7 +37,7 @@ pub(super) fn commit(
     runtime: &SharedRuntime,
     key: Key,
 ) -> Result<(), String> {
-    GIT_OPERATION.sync_scope(key, || admission.accept(runtime))
+    admission.accept(runtime, Some(key))
 }
 
 async fn submit(
@@ -55,7 +55,7 @@ async fn submit(
     if params["confirmed"] != true
         || params["expected_sha"] != plan.base_sha
         || params["branch"] != plan.branch
-        || params["preview_id"] != "pv-lost_ack"
+        || params["preview_id"] != plan.preview_id.to_string()
         || params["task_id"] != repo.id.to_string()
         || params["expected_revision"] != repo.task().revision.to_string()
         || params["rules_revision"]
@@ -68,18 +68,6 @@ async fn submit(
     lookup(repo, &scope, &k.id, Some(&k))
 }
 
-struct Count(Preview, Arc<AtomicUsize>);
-impl GitRunner for Count {
-    fn run(
-        &self,
-        request: hub_telegram::git::Request,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'static, Result<String, String>> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        self.0.run(request, cancel)
-    }
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn lost_ack_same_operation_across_restart() {
     let mut repo = Fixture::new(true, false);
@@ -88,15 +76,16 @@ async fn lost_ack_same_operation_across_restart() {
     store.save_tasks(&repo.service.read().unwrap()).unwrap();
     repo.service = Arc::new(TaskService::new(Box::new(store)));
     let plan = repo.preview().await.unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
+    let calls = plan.calls.clone();
     let runtime = SharedRuntime::new(Runtime::new(
         repo.service.clone(),
         Arc::new(MustNotRun),
-        Arc::new(Count(plan.clone(), calls.clone())),
+        Arc::new(plan.clone()),
     ));
     let rows = trace("lost_ack");
     let mut body = rows[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
+    body["preview_id"] = json!(plan.preview_id);
     let scope = operations::scope_key(&repo.work).unwrap();
     let id = rows[3]["params"]["operation_id"].as_str().unwrap();
     let expected = &rows[4]["result"];
@@ -183,13 +172,14 @@ async fn failed_admission_save_publishes_neither_effect_nor_receipt() {
     let plan = repo.preview().await.unwrap();
     let mut body = trace("lost_ack")[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
+    body["preview_id"] = json!(plan.preview_id);
     let k = key(&operations::scope_key(&repo.work).unwrap(), &body).unwrap();
     repo.service = Arc::new(TaskService::new(Box::new(Refuse(store, k))));
-    let calls = Arc::new(AtomicUsize::new(0));
+    let calls = plan.calls.clone();
     let runtime = SharedRuntime::new(Runtime::new(
         repo.service.clone(),
         Arc::new(MustNotRun),
-        Arc::new(Count(plan.clone(), calls.clone())),
+        Arc::new(plan.clone()),
     ));
     let before = evidence(&repo);
     assert_eq!(submit(&repo, &body, Some((&plan, &runtime))).await, Err("not_accepted"));
@@ -201,4 +191,114 @@ async fn failed_admission_save_publishes_neither_effect_nor_receipt() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(before, evidence(&repo));
     assert!(repo.service.reserve_project(&repo.work).is_ok());
+}
+
+fn confirmation(repo: &Fixture, plan: &Preview) -> Value {
+    let mut body = trace("lost_ack")[2]["params"].clone();
+    body["expected_sha"] = json!(plan.base_sha);
+    body["preview_id"] = json!(plan.preview_id);
+    body["expected_revision"] = json!(repo.task().revision.to_string());
+    body
+}
+
+fn runtime_for(repo: &Fixture, plan: &Preview) -> SharedRuntime {
+    SharedRuntime::new(Runtime::new(
+        repo.service.clone(),
+        Arc::new(MustNotRun),
+        Arc::new(plan.clone()),
+    ))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_snapshot_overrides_another_runtime_plan() {
+    for isolated in [false, true] {
+        let repo = Fixture::new(isolated, false);
+        let a = repo.preview().await.unwrap();
+        Fixture::publish(&repo.seed, "advance");
+        git(&repo.work, &["fetch", "origin", "main"]);
+        let b = repo.preview().await.unwrap();
+        assert_ne!(a.base_sha, b.base_sha);
+        let before = evidence(&repo);
+        let runtime = runtime_for(&repo, &b);
+        let body = confirmation(&repo, &a);
+        assert_eq!(submit(&repo, &body, Some((&b, &runtime))).await, Err("stale_preview"));
+        let mut forged = body.clone();
+        forged["expected_sha"] = json!(b.base_sha);
+        assert_eq!(submit(&repo, &forged, Some((&a, &runtime))).await, Err("stale_preview"));
+        let receipt = submit(&repo, &body, Some((&a, &runtime))).await.unwrap();
+        wait_for_finish(&runtime).await;
+        let result = repo.task().git.unwrap();
+        println!("isolated={isolated} A={} B={} result={result:?}", a.base_sha, b.base_sha);
+        assert_eq!(result.state, PreparationState::Failed);
+        assert!(result.message.contains("База Git изменилась"));
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(submit(&repo, &body, None).await.unwrap(), receipt);
+        let mut next = confirmation(&repo, &b);
+        assert_eq!(submit(&repo, &next, None).await, Err("operation_conflict"));
+        assert!(repo.service.reserve_project(&repo.work).is_ok());
+        assert_eq!(before, evidence(&repo));
+        assert!(repo.task().runs.is_empty());
+        next["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+        assert_eq!(submit(&repo, &next, Some((&b, &runtime))).await, Err("stale_revision"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn head_changes_while_fetching() {
+    for isolated in [false, true] {
+        for event in ["feature", "main", "branch"] {
+            let repo = Fixture::new(isolated, false);
+            if event != "main" {
+                git(&repo.work, &["switch", "-c", "feature"]);
+            }
+            let marker = repo.dir.path().join("calls");
+            // Git executes this local upload-pack command after the worker's first HEAD check.
+            let external = if event == "branch" {
+                "switch -c external"
+            } else {
+                "-c user.name=Fixture -c user.email=test@example.invalid commit --quiet --allow-empty -m external"
+            };
+            let cmd = format!(
+                "echo call >> '{}' && git -C '{}' {external} && git-upload-pack",
+                marker.display(),
+                repo.work.display()
+            );
+            git(&repo.work, &["config", "remote.origin.uploadpack", &cmd]);
+            let a = repo.preview().await.unwrap();
+            let runtime = runtime_for(&repo, &a);
+            let body = confirmation(&repo, &a);
+            let before = repo.original();
+            let receipt = submit(&repo, &body, Some((&a, &runtime))).await.unwrap();
+            wait_for_finish(&runtime).await;
+            let after = repo.original();
+            let result = repo.task().git.unwrap();
+            println!(
+                "isolated={isolated} event={event} before={before:?} after={after:?} result={result:?}"
+            );
+            assert_eq!(fs::read_to_string(marker).unwrap(), "call\n");
+            assert_eq!(result.state, PreparationState::Failed);
+            assert!(result.message.contains("новый просмотр"));
+            assert_eq!(after.2, before.2);
+            assert_eq!(after.3, before.3);
+            if event == "branch" {
+                assert_eq!(after.0, "external");
+                assert_eq!(after.1, before.1);
+            } else {
+                assert_eq!(after.0, event);
+                assert_ne!(after.1, before.1);
+                assert_eq!(git(&repo.work, &["rev-parse", "HEAD^"]), before.1);
+            }
+            assert_eq!(
+                git(&repo.work, &["rev-parse", "main"]),
+                if event == "main" { after.1 } else { before.1 }
+            );
+            assert!(git(&repo.work, &["branch", "--list", &a.branch]).is_empty());
+            assert!(!repo.work.join(".agent-hub-worktrees").exists());
+            assert!(repo.task().runs.is_empty());
+            assert!(repo.service.reserve_project(&repo.work).is_ok());
+            assert_eq!(submit(&repo, &body, None).await.unwrap(), receipt);
+        }
+    }
 }

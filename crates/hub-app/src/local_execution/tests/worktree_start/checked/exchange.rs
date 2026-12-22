@@ -2,6 +2,7 @@
 //! Only the transport, IDs and display paths are simulated.
 mod receipts;
 use super::*;
+use crate::local_execution::GitAdmission;
 use serde_json::{Value, json};
 
 fn trace(name: &str) -> Vec<Value> {
@@ -375,13 +376,12 @@ async fn draft_matches_checked_preparation() {
                 Some("root_changed")
             }
             PreparationState::Failed
-                if preparation.message.contains("Рабочая копия изменилась") =>
+                if preparation.message.contains("Текущая ветка изменилась") =>
             {
-                Some(if git(work, &["symbolic-ref", "HEAD"]) != plan.current_branch {
-                    "branch_changed"
-                } else {
-                    "head_changed"
-                })
+                Some("branch_changed")
+            }
+            PreparationState::Failed if preparation.message.contains("Коммит HEAD изменился") => {
+                Some("head_changed")
             }
             PreparationState::Failed if preparation.message.contains("Базовая ветка открыта") => {
                 Some("base_busy")
@@ -463,7 +463,11 @@ impl<'a> Admission<'a> {
         plan.preflight(cancel).await?;
         Ok(Self { plan, project, lease })
     }
-    fn accept(self, runtime: &SharedRuntime) -> Result<(), String> {
+    fn accept(
+        self,
+        runtime: &SharedRuntime,
+        operation: Option<hub_core::tasks::operations::Key>,
+    ) -> Result<(), String> {
         let settings = Arc::new(
             hub_core::settings::Draft::default()
                 .execution(self.project)
@@ -473,7 +477,11 @@ impl<'a> Admission<'a> {
             self.project,
             self.plan.request(),
             settings,
-            Some(self.lease),
+            Some(GitAdmission {
+                lease: self.lease,
+                runner: Arc::new(self.plan.clone()),
+                operation,
+            }),
         )
     }
 }
@@ -498,7 +506,7 @@ async fn reservation_passes_through_competing_dispatch_and_releases_on_refusal()
     assert!(matches!(Admission::check(&repo, &plan, &cancel).await, Err("busy")));
     assert_eq!(repo.task(), draft);
     assert_eq!(evidence(&repo), before);
-    accepted.accept(&runtime).unwrap();
+    accepted.accept(&runtime, None).unwrap();
     let receipt = repo.task();
     assert_eq!(receipt.revision, draft.revision + 1);
     assert_eq!(receipt.git.as_ref().unwrap().state, PreparationState::Preparing);
@@ -538,7 +546,12 @@ async fn refused_transfer_never_admits_or_leaks_a_reservation() {
             Arc::new(hub_core::settings::Draft::default().execution(&repo.work).unwrap());
         assert!(
             runtime
-                .dispatch_with_reservation(&repo.work, plan.request(), settings, Some(lease))
+                .dispatch_with_reservation(
+                    &repo.work,
+                    plan.request(),
+                    settings,
+                    Some(GitAdmission { lease, runner: Arc::new(plan.clone()), operation: None })
+                )
                 .unwrap_err()
                 .contains("Резерв")
         );
@@ -572,7 +585,7 @@ async fn prior_head_and_base_under_reservation() {
                     Arc::new(MustNotRun),
                     Arc::new(plan.clone()),
                 ));
-                admission.unwrap().accept(&runtime).unwrap();
+                admission.unwrap().accept(&runtime, None).unwrap();
                 wait_for_finish(&runtime).await;
                 assert_eq!(repo.task().git.unwrap().state, PreparationState::Ready);
             } else {

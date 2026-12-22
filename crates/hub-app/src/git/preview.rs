@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Preview {
+    pub(crate) preview_id: uuid::Uuid,
+    pub(crate) calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     root: PathBuf,
     identity: std::sync::Arc<identity::Identity>,
     id: u64,
@@ -20,6 +22,10 @@ pub(crate) struct Preview {
     pub base_sha: String,
     pub local_changes: paths::Summary,
     pub tracked_at_base: paths::Summary,
+}
+
+fn checkout_for(task: &Task, policy: &GitPolicy) -> Option<uuid::Uuid> {
+    task.git.as_ref().filter(|g| &g.policy == policy).and_then(|g| g.checkout_id)
 }
 
 impl Preview {
@@ -56,7 +62,7 @@ impl Preview {
         }
         let local_changes = paths::status(&cwd, true, cancel).await?;
         let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
-        let checkout = task.git.as_ref().filter(|g| g.policy == policy).and_then(|g| g.checkout_id);
+        let checkout = checkout_for(task, &policy);
         let target = if task.isolated {
             Some(
                 ownership::inspect(
@@ -74,6 +80,8 @@ impl Preview {
         };
         identity.verify(&cwd, cancel).await?;
         Ok(Self {
+            preview_id: uuid::Uuid::new_v4(),
+            calls: Default::default(),
             identity: identity.into(),
             target,
             checkout,
@@ -99,8 +107,7 @@ impl Preview {
             && rules.git.as_ref() == Some(&self.policy)
             && self.isolated == task.isolated
             && task.checked_workspace_project().as_ref() == Ok(&self.root)
-            && self.checkout
-                == task.git.as_ref().filter(|g| g.policy == self.policy).and_then(|g| g.checkout_id)
+            && self.checkout == checkout_for(task, &self.policy)
     }
 
     // Experimental admission gate. The worker must still revalidate after dispatch.
@@ -185,9 +192,16 @@ impl GitRunner for Preview {
         request: Request,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<String, String>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let plan = self.clone();
         Box::pin(async move {
-            plan.identity.verify(&plan.root, &cancel).await?;
+            let confirmed = Confirmation {
+                base: &plan.base_sha,
+                identity: &plan.identity,
+                branch: &plan.current_branch,
+                head: &plan.head,
+            };
+            confirmed.verify(&plan.root, &cancel).await?;
             if let Some(expected) = &plan.target {
                 let actual = ownership::inspect(
                     &plan.root,
@@ -209,14 +223,10 @@ impl GitRunner for Preview {
                 || request.worktree_id != plan.isolated.then_some(plan.id)
                 || request.preparation.branch != plan.branch
                 || request.preparation.policy != plan.policy
-                || root_head(&plan.root, &cancel).await? != plan.current_branch
-                || required(&plan.root, &["rev-parse", "--verify", "HEAD"], &cancel, "Нет HEAD")
-                    .await?
-                    != plan.head
             {
                 return Err("Рабочая копия изменилась. Требуется новый просмотр.".into());
             }
-            run_checked(request, cancel, Some((&plan.base_sha, &plan.identity))).await
+            run_checked(request, cancel, Some(confirmed)).await
         })
     }
 }

@@ -41,7 +41,7 @@ impl SharedRuntime {
         project: &Path,
         request: Request,
         settings: Arc<ExecutionSettings>,
-        reservation: Option<hub_core::tasks::service::BusyLease>,
+        reservation: Option<super::GitAdmission>,
     ) -> Result<(), String> {
         self.access(|lanes| {
             let occupied = occupied(lanes);

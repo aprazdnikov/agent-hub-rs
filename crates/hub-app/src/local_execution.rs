@@ -151,9 +151,12 @@ tokio::task_local! {
     pub(crate) static IPC_PROMPT:Option<String>;
     pub(crate) static IPC_START: hub_core::tasks::operations::Key;
 }
-#[cfg(test)]
-tokio::task_local! {
-    static GIT_OPERATION: hub_core::tasks::operations::Key;
+// One move transfers the lease, the verified runner and the operation key.
+// A pooled lane must never substitute its own Git runner after admission.
+struct GitAdmission {
+    lease: hub_core::tasks::service::BusyLease,
+    runner: Arc<dyn GitRunner>,
+    operation: Option<hub_core::tasks::operations::Key>,
 }
 pub struct Runtime {
     start_errors: watch::Sender<Vec<StartError>>,
@@ -297,7 +300,7 @@ impl Runtime {
         mut settings: Arc<ExecutionSettings>,
         occupied: &[hub_telegram::execution::Workspace],
         lanes: std::sync::Weak<shared::Lanes>,
-        reservation: Option<hub_core::tasks::service::BusyLease>,
+        reservation: Option<GitAdmission>,
     ) -> Result<(), String> {
         if self.busy() {
             return Err(
@@ -322,16 +325,16 @@ impl Runtime {
         let workspace = hub_telegram::execution::Workspace::from(task);
         workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
-        let lease = match reservation {
-            Some(lease)
+        let (lease, git, operation) = match reservation {
+            Some(GitAdmission { lease, runner, operation })
                 if matches!(action, Action::Prepare(_)) && lease.covers(&self.service, project) =>
             {
-                lease
+                (lease, runner, operation)
             }
             Some(_) => {
                 return Err("Резерв не соответствует проекту или владельцу подготовки.".into());
             }
-            None => self.service.reserve_project(project)?,
+            None => (self.service.reserve_project(project)?, self.git.clone(), None),
         };
         let token = Uuid::new_v4();
         let task = self.service.access(Access::Internal, |book, _| {
@@ -351,8 +354,7 @@ impl Runtime {
             match &action {
                 Action::Prepare(branch) => {
                     book.prepare_git(id, revision, branch)?;
-                    #[cfg(test)]
-                    if let Ok(key) = GIT_OPERATION.try_with(Clone::clone) {
+                    if let Some(key) = operation {
                         book.record_operation(key, id, false, None)?;
                     }
                 }
@@ -395,7 +397,7 @@ impl Runtime {
             activity: activity_tx.clone(),
             service: self.service.clone(),
             executor: self.executor.clone(),
-            git: self.git.clone(),
+            git,
             view: self.view.clone(),
             cancel: cancel.clone(),
             channel: channel.clone(),
