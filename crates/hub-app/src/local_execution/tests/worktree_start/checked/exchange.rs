@@ -227,12 +227,10 @@ async fn draft_matches_checked_preparation() {
             interfere(&repo, name, &plan);
         }
         let snapshot = evidence(&repo);
-        let admission = {
-            let _reservation = repo.service.reserve_project(work).unwrap();
-            plan.preflight(&cancel).await
-        };
-        if refused {
-            let rejection = admission.unwrap_err();
+        let _hold = (name == "busy").then(|| repo.service.reserve_project(work).unwrap());
+        let admission = Admission::check(&repo, &plan, &cancel).await;
+        if refused || name == "busy" {
+            let rejection = admission.err().expect("expected refusal");
             assert_eq!(rows[3]["error"]["data"]["reason"], rejection);
             assert_eq!(repo.task(), draft);
             assert_eq!(evidence(&repo), snapshot);
@@ -240,26 +238,22 @@ async fn draft_matches_checked_preparation() {
             println!("{name}: rejected before Preparing, no receipt");
             continue;
         }
-        admission.unwrap();
-        let hold = match name {
-            "busy" => Some(repo.service.reserve_project(work).unwrap()),
+        let admission = admission.unwrap();
+        match name {
             "fetch_failed" => {
                 let dir = repo.dir.path();
                 fs::rename(dir.join("origin.git"), dir.join("offline")).unwrap();
-                None
             }
             "stale_base" => {
                 Fixture::publish(&repo.seed, "changed");
-                None
             }
             "partial_add" => {
                 fs::write(work.join(".git/info/attributes"), "tracked filter=fixture\n").unwrap();
                 git(work, &["config", "filter.fixture.required", "true"]);
                 git(work, &["config", "filter.fixture.clean", "cat"]);
                 git(work, &["config", "filter.fixture.smudge", "false"]);
-                None
             }
-            _ => None,
+            _ => (),
         };
         let latest = git(&repo.seed, &["rev-parse", "HEAD"]);
         let symbolic = |sha: &str| {
@@ -277,16 +271,7 @@ async fn draft_matches_checked_preparation() {
             Arc::new(MustNotRun),
             Arc::new(plan.clone()),
         ));
-        let settings = Arc::new(hub_core::settings::Draft::default().execution(work).unwrap());
-        let result = runtime.dispatch(work, plan.request(), settings);
-        if hold.is_some() {
-            assert!(result.is_err());
-            assert_eq!(repo.task(), draft);
-            assert_eq!(repo.original(), before);
-            assert_eq!(rows[3]["error"]["data"]["reason"], "busy");
-            continue;
-        }
-        result.unwrap();
+        admission.accept(&runtime).unwrap();
         // Dispatch persists Preparing synchronously. No yield until the snapshot is taken.
         let accepted = repo.task();
         assert_eq!(accepted.git.as_ref().unwrap().state, PreparationState::Preparing);
@@ -385,4 +370,118 @@ async fn draft_matches_checked_preparation() {
         println!("{name}: {} -> {} ({reason:?})", accepted.revision, task.revision);
         assert_eq!(status, rows.last().unwrap()["result"], "{name}");
     }
+}
+
+// The guard is moved, never cloned or reacquired between preflight and dispatch.
+struct Admission<'a> {
+    plan: &'a Preview,
+    project: &'a std::path::Path,
+    lease: hub_core::tasks::service::BusyLease,
+}
+
+impl<'a> Admission<'a> {
+    async fn check(
+        repo: &'a Fixture,
+        plan: &'a Preview,
+        cancel: &CancellationToken,
+    ) -> Result<Self, &'static str> {
+        let project = &repo.work;
+        let lease = repo.service.reserve_project(project).map_err(|_| "busy")?;
+        let book = repo.service.read().map_err(|_| "unavailable")?;
+        let task = book.get(repo.id).map_err(|_| "stale_revision")?;
+        let rules = book.rules(project);
+        if !plan.matches_task(task, &rules) {
+            return Err("stale_revision");
+        }
+        plan.preflight(cancel).await?;
+        Ok(Self { plan, project, lease })
+    }
+    fn accept(self, runtime: &SharedRuntime) -> Result<(), String> {
+        let settings = Arc::new(
+            hub_core::settings::Draft::default()
+                .execution(self.project)
+                .map_err(|e| format!("{e:?}"))?,
+        );
+        runtime.dispatch_with_reservation(
+            self.project,
+            self.plan.request(),
+            settings,
+            Some(self.lease),
+        )
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reservation_passes_through_competing_dispatch_and_releases_on_refusal() {
+    let repo = Fixture::new(true, false);
+    let cancel = CancellationToken::new();
+    let plan = repo.preview().await.unwrap();
+    let draft = repo.task();
+    let before = evidence(&repo);
+    let runtime = SharedRuntime::new(Runtime::new(
+        repo.service.clone(),
+        Arc::new(MustNotRun),
+        Arc::new(plan.clone()),
+    ));
+    let settings = Arc::new(hub_core::settings::Draft::default().execution(&repo.work).unwrap());
+    let accepted = Admission::check(&repo, &plan, &cancel).await.unwrap();
+    // A real command arrives after the check but before the first caller commits.
+    let competitor = runtime.dispatch(&repo.work, plan.request(), settings.clone()).unwrap_err();
+    assert!(competitor.contains("Дождитесь"), "{competitor}");
+    assert!(matches!(Admission::check(&repo, &plan, &cancel).await, Err("busy")));
+    assert_eq!(repo.task(), draft);
+    assert_eq!(evidence(&repo), before);
+    accepted.accept(&runtime).unwrap();
+    let receipt = repo.task();
+    assert_eq!(receipt.revision, draft.revision + 1);
+    assert_eq!(receipt.git.as_ref().unwrap().state, PreparationState::Preparing);
+    assert!(repo.service.reserve_project(&repo.work).is_err());
+    wait_for_finish(&runtime).await;
+    assert!(repo.service.reserve_project(&repo.work).is_ok());
+    let done = repo.task();
+    assert_eq!(done.revision, receipt.revision + 1);
+    assert_eq!(done.git.as_ref().unwrap().state, PreparationState::Ready);
+    assert_eq!(done.git.as_ref().unwrap().checkout_id, receipt.git.unwrap().checkout_id);
+    assert!(done.runs.is_empty());
+    assert!(matches!(Admission::check(&repo, &plan, &cancel).await, Err("stale_revision")));
+    assert_eq!(repo.task(), done);
+    assert_eq!(
+        git(&repo.work, &["worktree", "list", "--porcelain"]).matches("worktree ").count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn refused_transfer_never_admits_or_leaks_a_reservation() {
+    let repo = Fixture::new(true, false);
+    let plan = repo.preview().await.unwrap();
+    let draft = repo.task();
+    let before = evidence(&repo);
+    let other = Arc::new(TaskService::new(Box::new(Store(repo.service.read().unwrap()))));
+    let runtime = SharedRuntime::new(Runtime::new(
+        repo.service.clone(),
+        Arc::new(MustNotRun),
+        Arc::new(plan.clone()),
+    ));
+    for lease in [
+        other.reserve_project(&repo.work).unwrap(),
+        repo.service.reserve_project(&repo.seed).unwrap(),
+    ] {
+        let settings =
+            Arc::new(hub_core::settings::Draft::default().execution(&repo.work).unwrap());
+        assert!(
+            runtime
+                .dispatch_with_reservation(&repo.work, plan.request(), settings, Some(lease))
+                .unwrap_err()
+                .contains("Резерв")
+        );
+    }
+    let permit = Admission::check(&repo, &plan, &CancellationToken::new()).await.unwrap();
+    drop(permit);
+    assert!(repo.service.reserve_project(&repo.work).is_ok());
+    assert!(repo.service.reserve_project(&repo.seed).is_ok());
+    assert!(other.reserve_project(&repo.work).is_ok());
+    assert_eq!(repo.task(), draft);
+    assert_eq!(evidence(&repo), before);
+    assert!(!runtime.busy());
 }

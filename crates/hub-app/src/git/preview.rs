@@ -96,6 +96,21 @@ impl Preview {
         })
     }
 
+    pub(crate) fn matches_task(&self, task: &Task, rules: &ProjectRules) -> bool {
+        self.id == task.id
+            && self.revision == task.revision
+            && self.rules_revision == rules.revision
+            && rules.git.as_ref() == Some(&self.policy)
+            && self.isolated == task.isolated
+            && task.checked_workspace_project().as_ref() == Ok(&self.root)
+            && self.checkout
+                == task
+                    .git
+                    .as_ref()
+                    .filter(|g| g.policy == self.policy && g.branch == self.branch)
+                    .and_then(|g| g.checkout_id)
+    }
+
     // Experimental admission gate. The worker must still revalidate after dispatch.
     pub async fn preflight(&self, cancel: &CancellationToken) -> Result<(), &'static str> {
         self.identity.verify(&self.root, cancel).await.map_err(|_| "root_changed")?;

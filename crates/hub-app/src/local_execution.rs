@@ -284,7 +284,7 @@ impl Runtime {
         request: Request,
         settings: Arc<ExecutionSettings>,
     ) -> Result<(), String> {
-        self.dispatch_with_occupied(project, request, settings, &[], std::sync::Weak::new())
+        self.dispatch_with_occupied(project, request, settings, &[], std::sync::Weak::new(), None)
     }
     fn dispatch_with_occupied(
         &mut self,
@@ -293,6 +293,7 @@ impl Runtime {
         mut settings: Arc<ExecutionSettings>,
         occupied: &[hub_telegram::execution::Workspace],
         lanes: std::sync::Weak<shared::Lanes>,
+        reservation: Option<hub_core::tasks::service::BusyLease>,
     ) -> Result<(), String> {
         if self.busy() {
             return Err(
@@ -317,7 +318,17 @@ impl Runtime {
         let workspace = hub_telegram::execution::Workspace::from(task);
         workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
-        let lease = self.service.reserve_project(project)?;
+        let lease = match reservation {
+            Some(lease)
+                if matches!(action, Action::Prepare(_)) && lease.covers(&self.service, project) =>
+            {
+                lease
+            }
+            Some(_) => {
+                return Err("Резерв не соответствует проекту или владельцу подготовки.".into());
+            }
+            None => self.service.reserve_project(project)?,
+        };
         let token = Uuid::new_v4();
         let task = self.service.access(Access::Internal, |book, _| {
             if book.get(id)?.revision != revision || book.rules(project).revision != rules_revision

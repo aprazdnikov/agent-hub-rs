@@ -58,6 +58,13 @@ pub struct BusyLease {
     project: Option<PathBuf>,
     service: Arc<TaskService>,
 }
+impl BusyLease {
+    /// A reservation is transferable only within the service and project that issued it.
+    #[must_use]
+    pub fn covers(&self, service: &Arc<TaskService>, project: &Path) -> bool {
+        Arc::ptr_eq(&self.service, service) && self.project.as_deref() == Some(project)
+    }
+}
 impl Drop for BusyLease {
     fn drop(&mut self) {
         if let Ok(mut state) = self.service.state.lock() {

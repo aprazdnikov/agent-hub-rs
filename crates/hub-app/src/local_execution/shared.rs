@@ -36,6 +36,52 @@ pub struct SharedRuntime {
     lanes: Arc<Lanes>,
 }
 impl SharedRuntime {
+    pub(super) fn dispatch_with_reservation(
+        &self,
+        project: &Path,
+        request: Request,
+        settings: Arc<ExecutionSettings>,
+        reservation: Option<hub_core::tasks::service::BusyLease>,
+    ) -> Result<(), String> {
+        self.access(|lanes| {
+            let occupied = occupied(lanes);
+            if let Request::StartTeam { group, handoff, .. } = &request {
+                require_free(lanes, *group)?;
+                if let Some(request) = handoff {
+                    require_free(lanes, request.target)?;
+                }
+            } else if !matches!(request, Request::PrepareGitChecked { .. })
+                && !task_slot_available(lanes)
+            {
+                return Err(TASK_LIMIT.into());
+            }
+            if let Some(lane) = lanes.iter_mut().find(|r| !r.busy()) {
+                return lane.dispatch_with_occupied(
+                    project,
+                    request,
+                    settings,
+                    &occupied,
+                    Arc::downgrade(&self.lanes),
+                    reservation,
+                );
+            }
+            let source = lanes.first().ok_or("Исполнитель недоступен")?;
+            let mut lane =
+                Runtime::new(source.service.clone(), source.executor.clone(), source.git.clone());
+            lane.start_errors = source.start_errors.clone();
+            lane.dispatch_with_occupied(
+                project,
+                request,
+                settings,
+                &occupied,
+                Arc::downgrade(&self.lanes),
+                reservation,
+            )?;
+            lanes.push(lane);
+            Ok(())
+        })?
+    }
+
     /// Capture preflight, checkout conflicts and single-task capacity under the dispatch lock.
     pub(crate) fn admission_snapshot(&self) -> Result<(Vec<Live>, bool), String> {
         self.access(|lanes| {
@@ -255,41 +301,7 @@ impl Control for SharedRuntime {
         request: Request,
         settings: Arc<ExecutionSettings>,
     ) -> Result<(), String> {
-        self.access(|lanes| {
-            let occupied = occupied(lanes);
-            if let Request::StartTeam { group, handoff, .. } = &request {
-                require_free(lanes, *group)?;
-                if let Some(request) = handoff {
-                    require_free(lanes, request.target)?;
-                }
-            } else if !matches!(request, Request::PrepareGitChecked { .. })
-                && !task_slot_available(lanes)
-            {
-                return Err(TASK_LIMIT.into());
-            }
-            if let Some(lane) = lanes.iter_mut().find(|r| !r.busy()) {
-                return lane.dispatch_with_occupied(
-                    project,
-                    request,
-                    settings,
-                    &occupied,
-                    Arc::downgrade(&self.lanes),
-                );
-            }
-            let source = lanes.first().ok_or("Исполнитель недоступен")?;
-            let mut lane =
-                Runtime::new(source.service.clone(), source.executor.clone(), source.git.clone());
-            lane.start_errors = source.start_errors.clone();
-            lane.dispatch_with_occupied(
-                project,
-                request,
-                settings,
-                &occupied,
-                Arc::downgrade(&self.lanes),
-            )?;
-            lanes.push(lane);
-            Ok(())
-        })?
+        self.dispatch_with_reservation(project, request, settings, None)
     }
     fn stop(&self, token: Uuid) -> Result<(), String> {
         self.access(|r| {
