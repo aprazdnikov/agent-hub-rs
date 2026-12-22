@@ -557,3 +557,18 @@ fn service_crash_recovers_once() -> std::io::Result<()> {
         "timeout-check-cancel",
     ])
 }
+
+#[cfg(all(target_os = "linux", feature = "git-ipc"))]
+#[test]
+#[ignore = "build hub-client --example git_ipc first, requires Xvfb and xdotool"]
+fn checked_git_ipc() -> std::io::Result<()> {
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_agent-hub"));
+    let example = binary.with_file_name("examples").join("git_ipc");
+    let status = Command::new("python3")
+        .args(["-I", "-u", concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-git-ipc.py")])
+        .arg(binary)
+        .arg(example)
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}

@@ -45,36 +45,74 @@ fn main() -> Result<(), hub_client::Error> {
         }
     };
     client.subscribe(project_id.clone())?;
-    let q = Preview {
+    let mut q = Preview {
         project_id: project_id.clone(),
         task_id: "2".into(),
         expected_revision: Counter(2),
         rules_revision: Counter(1),
         branch: "review/isolated".into(),
     };
-    let plan = client.call(q.clone())?;
-    assert_eq!(plan.mode, Mode::Isolated);
-    println!("{}", serde_json::to_string(&plan).map_err(std::io::Error::other)?);
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    if line.trim() != "prepare" {
-        return Err(Kind::AccessDenied.into());
-    }
-    let operation_id = id()?;
-    let request = q.confirm(&plan, operation_id.clone())?;
-    client.call(request.clone())?;
-    client.call(request)?;
-    client.call(Lookup { project_id: project_id.clone(), operation_id: operation_id.clone() })?;
-    for _ in 0..100 {
-        let reply = client
-            .call(Status { project_id: project_id.clone(), operation_id: operation_id.clone() })?;
-        if reply.state != State::Preparing {
-            println!("{}", serde_json::to_string(&reply).map_err(std::io::Error::other)?);
-            assert_eq!(reply.state, State::Ready);
-            assert_eq!(reply.prepared_sha, Some(plan.base.cached_sha));
-            return Ok(());
+    let mut prior = None;
+    for attempt in 0..2 {
+        let plan = client.call(q.clone())?;
+        assert_eq!(plan.mode, Mode::Isolated);
+        println!("{}", serde_json::to_string(&plan).map_err(std::io::Error::other)?);
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if line.trim() != "prepare" {
+            return Err(Kind::AccessDenied.into());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let operation_id = id()?;
+        let request = q.confirm(&plan, operation_id.clone())?;
+        client.call(request.clone())?;
+        if attempt == 0 {
+            for _ in 0..100 {
+                let status = client.call(Status {
+                    project_id: project_id.clone(),
+                    operation_id: operation_id.clone(),
+                })?;
+                if status.state == State::Failed {
+                    assert_eq!(status.reason.as_deref(), Some("fetch_failed"));
+                    q.expected_revision = status.revision;
+                    prior = Some(operation_id.clone());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(prior.is_some());
+            println!("failed");
+            line.clear();
+            std::io::stdin().read_line(&mut line)?;
+            if line.trim() != "preview" {
+                return Err(Kind::AccessDenied.into());
+            }
+            continue;
+        }
+        let old = prior.take().ok_or(Kind::Unavailable)?;
+        let result =
+            client.call(Status { project_id: project_id.clone(), operation_id: old.clone() });
+        assert!(
+            matches!(result,Err(hub_client::Error::Remote(e)) if e.data.kind==Kind::OutcomeUnknown && e.data.reason.as_deref()==Some("result_evicted"))
+        );
+        assert!(client.view().is_none());
+        client.subscribe(project_id.clone())?;
+        client.call(Lookup { project_id: project_id.clone(), operation_id: old })?;
+        client.call(request)?;
+        client
+            .call(Lookup { project_id: project_id.clone(), operation_id: operation_id.clone() })?;
+        for _ in 0..100 {
+            let reply = client.call(Status {
+                project_id: project_id.clone(),
+                operation_id: operation_id.clone(),
+            })?;
+            if reply.state != State::Preparing {
+                println!("{}", serde_json::to_string(&reply).map_err(std::io::Error::other)?);
+                assert_eq!(reply.state, State::Ready);
+                assert_eq!(reply.prepared_sha, Some(plan.base.cached_sha));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     Err(Kind::OutcomeUnknown.into())
 }

@@ -65,3 +65,25 @@ if args.update:
 elif not manifest.exists() or manifest.read_bytes() != contents:
     raise SystemExit("stale Ferron manifest")
 print(hashlib.sha256(contents).hexdigest(), " SHA256SUMS")
+
+# The base manifest pins each opt-in protocol, including its negative examples.
+import subprocess
+import sys
+extensions = json.loads((root / "extensions.json").read_bytes())
+if "git-1.4" not in extensions:
+    raise ValueError("missing Git extension")
+for name, digest in extensions.items():
+    directory = root.parent / name
+    if directory.parent != root.parent or not name.startswith("git-1."):
+        raise ValueError(name)
+    hashes = (directory / "SHA256SUMS").read_bytes()
+    if hashlib.sha256(hashes).hexdigest() != digest:
+        raise ValueError("extension digest mismatch " + name)
+    expected = "".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+        for p in sorted(directory.iterdir()) if p.is_file() and p.name != "SHA256SUMS"
+    ).encode()
+    if expected != hashes:
+        raise ValueError("extension files mismatch " + name)
+    if args.validate:
+        subprocess.run([sys.executable, "-I", "check.py"], cwd=directory, check=True)

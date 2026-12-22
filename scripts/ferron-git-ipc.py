@@ -104,7 +104,7 @@ def run(root, case):
         socket_root = str(home)
         if case == "typed":
             before = (head, git("write-tree"), (repo / "sample.txt").read_bytes())
-            with sp.Popen([typed, socket_root, uid(), uid()], env=env, stdin=sp.PIPE,
+            with sp.Popen([typed, socket_root, uid(), uid(), uid()], env=env, stdin=sp.PIPE,
                           stdout=sp.PIPE, text=True) as proc:
                 assert select.select([proc.stdout], [], [], 10)[0]
                 assert proc.stdout.readline().strip() == "pending"
@@ -112,6 +112,16 @@ def run(root, case):
                 assert select.select([proc.stdout], [], [], 10)[0]
                 view = json.loads(proc.stdout.readline())
                 assert view["head"] == head and view["mode"] == "isolated"
+                remote.rename(root / "hidden")
+                proc.stdin.write("prepare\n")
+                proc.stdin.flush()
+                assert select.select([proc.stdout], [], [], 12)[0]
+                assert proc.stdout.readline().strip() == "failed"
+                (root / "hidden").rename(remote)
+                proc.stdin.write("preview\n")
+                proc.stdin.flush()
+                assert select.select([proc.stdout], [], [], 12)[0]
+                view = json.loads(proc.stdout.readline())
                 output, _ = proc.communicate("prepare\n", timeout=15)
                 print(output)
                 assert proc.returncode == 0
@@ -238,12 +248,32 @@ exec git-upload-pack "$@"
             assert not any(t.get("runs") for t in json.loads(book.read_bytes())["tasks"])
             print("shared and isolated branch race, stale_base, unchanged index and files OK")
             return
+        if case in ("early", "incomplete"):
+            other, other_id = owner.write_session(root, home, git=True, binding=rpc.binding)
+            other("events.subscribe", dict(project_id=other_id))
+            q = prepare()
+            rpc("git.prepare", q, drop="incomplete" if case == "incomplete" else True)
+            rpc, project = other, other_id
+            release.touch()
+            time.sleep(.8)
+            stop()
+            start()
+            rpc, project = owner.write_session(root, home, git=True)
+            if marker.exists():
+                assert case != "incomplete"
+                assert rpc("operations.get", lookup(q))["git_state"] == "Preparing"
+                assert len(marker.read_text().splitlines()) == 1
+            else:
+                rpc("operations.get", lookup(q), expected="outcome_unknown")
+                assert query()["expected_revision"] == "3"
+            print(case, "accepted", marker.exists(), "no automatic replay")
+            return
         other = prepare(2)
         peer, peer_id = owner.write_session(root, home, git=True, binding=rpc.binding)
         peer("events.subscribe", dict(project_id=peer_id))
         rpc, peer = peer, rpc
         b = prepare()
-        rpc("git.prepare", b, drop=True)
+        rpc("git.prepare", b, drop=lambda: owner.until(marker.exists, "accepted before loss"))
         owner.until(marker.exists, "fetch")
         rpc, project = peer, peer_id
         assert rpc("git.status", lookup(b))["state"] == "Preparing"
@@ -307,5 +337,5 @@ exec git-upload-pack "$@"
         stop()
 
 
-for scenario in sys.argv[3:] or ["typed", "local", "races", "git"]:
+for scenario in sys.argv[3:] or ["typed", "local", "races", "incomplete", "early", "git"]:
     owner.isolated(scenario, run)

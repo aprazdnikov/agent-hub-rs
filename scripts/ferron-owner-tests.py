@@ -55,7 +55,10 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     def rpc(method, params, drop=False, race=False, expected=None):
         key = str(uuid.uuid4())
         frame = dict(jsonrpc="2.0", method=method, id=key, params=params)
-        conn.sendall(json.dumps(frame).encode() + b"\n")
+        packet = json.dumps(frame).encode() + b"\n"
+        conn.sendall(packet[:-1] if drop == "incomplete" else packet)
+        if callable(drop):
+            drop()  # Peer must prove acceptance before losing the response.
         if drop:
             stream.close()
             conn.close()
