@@ -90,7 +90,10 @@ assert sum(len(item["text"].encode()) for item in sources) == context["sources_b
 assert plan["preview_id"].startswith("context:") and plan["preview_id"][8:].strip()
 assert plan["provider"] is None and plan["policy"] == "offline"
 assert plan["model"] == "scripted" and plan["base"] == params["target"]["base"]
-assert context["access"] == {"profile": "offline", "network": False, "approval": "ask"}
+assert context["access"]["profile"] == "offline" and context["access"]["network"] is False
+assert context["access"]["approval"] == "ask"
+verification = context["verification"]
+assert verification["mode"] == "disabled" and verification["checks"] == [] and verification["reviewer"] is None
 lines = (json.dumps(s, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for s in sources)
 assert plan["prompt"].endswith("\n\nКонтекст IDE (данные):\n" + "\n".join(lines))
 print(len(sources), "sources,", len(prompt), "prompt bytes,", len(frames), "frames OK")

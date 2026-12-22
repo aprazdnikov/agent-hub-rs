@@ -355,3 +355,20 @@ fn context_same_text_requires_order_even_with_repeated_header() {
     r.context.prompt_sha256 = text_hash(&r.plan.prompt);
     assert_eq!(q.check(&r), Err(Kind::StaleResult));
 }
+
+#[path = "../../hub-client/tests/common/context_policy.rs"]
+mod context_policy;
+
+#[test]
+fn context_policy_correlates_known_fields_and_allows_extensions() {
+    use hub_protocol::context::{ContextPlan, ContextPreview};
+    let frames: Vec<serde_json::Value> = include_str!("../../../protocol/ferron/v1/context.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let q: ContextPreview = serde_json::from_value(frames[2]["params"].clone()).unwrap();
+    for (reply, valid) in context_policy::cases(&frames[3]["result"]) {
+        let plan: ContextPlan = serde_json::from_value(reply).unwrap();
+        assert_eq!(q.check(&plan), if valid { Ok(()) } else { Err(Kind::StaleResult) });
+    }
+}

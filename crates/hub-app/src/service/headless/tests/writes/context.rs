@@ -189,3 +189,47 @@ async fn context_requires_current_host_rules() {
     assert!(response["prompt"].as_str().unwrap().contains("Keep the interface stable"));
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn context_matches_host_workflow_without_running_it() {
+    use hub_core::{
+        domain::BackendKind,
+        tasks::workflow::{WorkflowChoice, WorkflowPreset},
+    };
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut client, &grant).await;
+    let marker = rig.root.join("check-must-not-run");
+    let command = format!("touch {}", marker.display());
+    for choice in [
+        WorkflowChoice::Inherit { command: command.clone() },
+        WorkflowChoice::Custom(WorkflowPreset {
+            implementer: BackendKind::Codex,
+            command: command.clone(),
+            reviewer: BackendKind::Claude,
+        }),
+    ] {
+        rig.source
+            .tasks
+            .access(Access::Internal, |book, _| {
+                let mut policy = book.rules(&rig.root);
+                policy.workflow = Some(choice);
+                book.configure_rules(rig.root.clone(), policy.revision, policy)
+            })
+            .unwrap();
+        let rules = client.ok("projects.rules", json!({"project_id":grant["project_id"]})).await;
+        query["rules_revision"] = rules["rules_revision"].clone();
+        let plan = client.ok("tasks.preview", query.clone()).await;
+        assert_eq!(plan["context"]["rules"], rules);
+        assert_eq!(
+            plan["context"]["verification"],
+            json!({"mode":"configured","checks":[command],"reviewer":null})
+        );
+        let q: hub_protocol::context::ContextPreview =
+            serde_json::from_value(query.clone()).unwrap();
+        hub_protocol::Method::check(&q, &serde_json::from_value(plan).unwrap()).unwrap();
+        assert!(!marker.exists());
+    }
+    rig.stop(owner).await;
+}

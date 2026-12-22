@@ -781,29 +781,50 @@ fn context_mismatch_never_returns_a_plan() {
         let mut pair =
             json!({"params":line(examples,3)["params"],"result":line(examples,4)["result"]});
         *pair.pointer_mut(path).unwrap() = new.clone();
-        let mut hello = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
-        hello["result"]["version"] = json!("1.2");
-        hello["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "context"]);
-        let mut frames =
-            [hello, line(ACCESS, 12), grant(), json!({"jsonrpc":"2.0","result":pair["result"]})];
-        frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
-        let mut input = vec![];
-        for (i, mut frame) in frames.into_iter().enumerate() {
-            frame["id"] = json!((i + 1).to_string());
-            write(&mut input, &frame).unwrap();
-        }
-        let mut output = vec![];
-        let mut c = client(&input, &mut output);
-        c.hello_context().unwrap();
-        let mut access = request();
-        access.actions.truncate(2);
-        c.call(access).unwrap();
-        c.call(status()).unwrap();
-        let query: hub_protocol::context::ContextPreview =
-            serde_json::from_value(pair["params"].clone()).unwrap();
+        let result = call_context(&pair);
         let expected =
             if path.ends_with("actual_root") { Kind::WrongProject } else { Kind::StaleResult };
-        let result = c.call(query);
+
         assert!(matches!(result,Err(Error::Protocol(k)) if k==expected), "{path}: {result:?}");
     }
+}
+
+#[path = "common/context_policy.rs"]
+mod context_policy;
+
+#[test]
+fn context_policy_extensions_and_mismatches() {
+    let examples = include_str!("../../../protocol/ferron/v1/context.jsonl");
+    for (reply, valid) in context_policy::cases(&line(examples, 4)["result"]) {
+        let result = call_context(&json!({"params":line(examples,3)["params"],"result":reply}));
+        if valid {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(Error::Protocol(Kind::StaleResult))));
+        }
+    }
+}
+
+fn call_context(pair: &Value) -> std::result::Result<hub_protocol::context::ContextPlan, Error> {
+    let mut hello = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
+    hello["result"]["version"] = json!("1.2");
+    hello["result"]["capabilities"] = json!(["tasks.read", "tasks.write", "context"]);
+    let mut frames =
+        [hello, line(ACCESS, 12), grant(), json!({"jsonrpc":"2.0","result":pair["result"]})];
+    frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+    let mut input = vec![];
+    for (i, mut frame) in frames.into_iter().enumerate() {
+        frame["id"] = json!((i + 1).to_string());
+        write(&mut input, &frame).unwrap();
+    }
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    c.hello_context().unwrap();
+    let mut access = request();
+    access.actions.truncate(2);
+    c.call(access).unwrap();
+    c.call(status()).unwrap();
+    let query: hub_protocol::context::ContextPreview =
+        serde_json::from_value(pair["params"].clone()).unwrap();
+    c.call(query)
 }
