@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 CASES = ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base",
-         "dirty_shared", "root_changed", "lost_ack")
+         "dirty_shared", "root_changed", "lost_ack", "partial_add")
 
 
 def require(ok, label):
@@ -110,7 +110,7 @@ def check(name, rows):
         equal(base["local_sha"], v["head"])
     for key in ("tree", "changes"):
         listing(v[key])
-    isolated = name in ("isolated", "conflict", "lost_ack")
+    isolated = name in ("isolated", "conflict", "lost_ack", "partial_add")
     equal(v["mode"], "isolated" if isolated else "shared")
     equal(v["may_switch_shared_branch"], not isolated)
     root = PurePosixPath(text(v["actual_root"]))
@@ -157,13 +157,16 @@ def check(name, rows):
     if name == "stale_base":
         fetched = sha(end["fetched_sha"])
         require(fetched != expected and len(fetched) == len(expected), "stale base")
+    extra = {}
+    if name == "partial_add":
+        extra["observed"] = dict(branch_present=True, registered=False, directory_present=False)
     equal(end, dict(query, task_id=task["task_id"], revision=str(rev + 2),
                     state="Ready" if ready else "Failed", reason=None if ready else name,
                     fetched_sha=fetched, primary_branch=task["branch"] if moved else v["current_branch"],
                     primary_head=fetched if moved else v["head"],
                     local_base_sha=fetched if moved else base["local_sha"],
                     execution_dir=str(dest) if ready else None,
-                    prepared_sha=fetched if ready else None, attempts_created=0))
+                    prepared_sha=fetched if ready else None, attempts_created=0, **extra))
 
 
 if __name__ == "__main__":

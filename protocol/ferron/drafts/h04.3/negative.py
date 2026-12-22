@@ -81,6 +81,8 @@ for invalid in ("main", "HEAD", "-foo", "a/.x", "a..b", "a//b", "x.LoCk/z", "x."
 reject("invalid base", lambda r: r[1]["result"]["base"].update(branch=".private"))
 reject("invalid remote", lambda r: r[1]["result"]["base"].update(remote="-repo"))
 reject("NUL in path", lambda r: r[1]["result"]["tree"].update(sample=["a\0b"]))
+reject("hidden partial branch", lambda r: r[-1]["result"]["observed"].update(branch_present=False), "partial_add")
+reject("false registration", lambda r: r[-1]["result"]["observed"].update(registered=True), "partial_add")
 valid = read("isolated")
 set_revision(valid, 2**64 - 3)
 set_branch(valid, "x"*160)
