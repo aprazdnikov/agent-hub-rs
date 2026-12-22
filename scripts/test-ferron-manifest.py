@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (clone / "scripts").mkdir()
     check = clone / "scripts/ferron-contract.py"
     shutil.copyfile(root / "scripts/ferron-contract.py", check)
-    for name in ["v1", "git-1.4"]:
+    for name in ["v1", "git-1.4", "git-1.5"]:
         rel = Path("protocol/ferron") / name
         shutil.copytree(root / rel, clone / rel)
     cmd = [sys.executable, "-I", check]

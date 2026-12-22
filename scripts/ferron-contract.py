@@ -70,7 +70,7 @@ print(hashlib.sha256(contents).hexdigest(), " SHA256SUMS")
 import subprocess
 import sys
 extensions = json.loads((root / "extensions.json").read_bytes())
-if "git-1.4" not in extensions:
+if not {"git-1.4", "git-1.5"} <= extensions.keys():
     raise ValueError("missing Git extension")
 for name, digest in extensions.items():
     directory = root.parent / name
