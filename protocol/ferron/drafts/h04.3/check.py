@@ -6,7 +6,8 @@ from uuid import UUID
 
 CASES = ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base",
          "dirty_shared", "root_changed", "lost_ack", "partial_add", "upstream",
-         "branch_busy", "dirty_changed", "root_late", "dirty_late")
+         "branch_busy", "dirty_changed", "root_late", "dirty_late", "branch_late", "head_late", "base_late",
+         "branch_changed", "head_changed", "base_busy")
 
 
 def require(ok, label):
@@ -131,7 +132,8 @@ def check(name, rows):
     equal(str(UUID(op)), op)
     equal(consent, dict(task, operation_id=op, preview_id=v["preview_id"],
                         expected_sha=expected, confirmed=True))
-    errors = {"busy": -32001, "root_changed": -32002, "branch_busy": -32003, "dirty_changed": -32004}
+    errors = {"busy": -32001, "root_changed": -32002, "branch_busy": -32003, "dirty_changed": -32004,
+              "branch_changed": -32005, "head_changed": -32006, "base_busy": -32007}
     if name in errors:
         error = frame(2, "error")
         equal(error, dict(code=errors[name],
@@ -155,19 +157,32 @@ def check(name, rows):
     counter(end["revision"])
     ready = name in ("shared", "isolated", "lost_ack", "upstream")
     moved = ready and not isolated
-    fetched = None if name in ("fetch_failed", "root_late", "dirty_late") else expected
+    fetched = None if name in ("fetch_failed", "root_late", "dirty_late", "branch_late", "head_late", "base_late") else expected
     if name == "stale_base":
         fetched = sha(end["fetched_sha"])
         require(fetched != expected and len(fetched) == len(expected), "stale base")
     extra = {}
     if name == "partial_add":
         extra["observed"] = dict(branch_present=True, registered=False, directory_present=False)
-    reason = {"root_late":"root_changed", "dirty_late":"dirty_shared"}.get(name, name)
+    reason = {"root_late":"root_changed", "dirty_late":"dirty_shared",
+              "branch_late":"branch_changed", "head_late":"head_changed", "base_late":"base_busy"}.get(name, name)
+    primary = task["branch"] if moved else v["current_branch"]
+    head = fetched if moved else v["head"]
+    local = fetched if moved else base["local_sha"]
+    if name == "head_late":
+        head = local = sha(end["primary_head"])
+        require(head != v["head"] and len(head) == len(expected), "new HEAD")
+        equal(v["current_branch"], base["branch"])
+    if name == "branch_late":
+        primary = text(end["primary_branch"])
+        require(primary != v["current_branch"], "new branch")
+    if name == "base_late":
+        require(primary != base["branch"], "base already checked out")
     equal(end, dict(query, task_id=task["task_id"], revision=str(rev + 2),
                     state="Ready" if ready else "Failed", reason=None if ready else reason,
-                    fetched_sha=fetched, primary_branch=task["branch"] if moved else v["current_branch"],
-                    primary_head=fetched if moved else v["head"],
-                    local_base_sha=fetched if moved else base["local_sha"],
+                    fetched_sha=fetched, primary_branch=primary,
+                    primary_head=head,
+                    local_base_sha=local,
                     execution_dir=str(dest) if ready else None,
                     prepared_sha=fetched if ready else None, attempts_created=0, **extra))
 

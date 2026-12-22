@@ -18,13 +18,15 @@ pub(super) struct Workspace {
     source: Option<File>,
 }
 impl Workspace {
-    pub(super) fn bind(
+    pub(super) async fn bind(
         service: &TaskService,
         task: &Task,
         session: &mut TopicSession,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Self>, String> {
-        let Some(key) = service.inspect(|book| book.project_key(task.id).map(str::to_owned))?
-        else {
+        let key = service.inspect(|book| book.project_key(task.id).map(str::to_owned))?;
+        let prepared = task.isolated && task.git.is_some();
+        if key.is_none() && !prepared {
             return Ok(None);
         };
         let root = &task.project;
@@ -34,7 +36,8 @@ impl Workspace {
             .open(root)
             .map_err(|_| LOST)?;
         let stat = file.metadata().map_err(|_| LOST)?;
-        if !stat.is_dir() || metadata_key(root, &stat) != key {
+        let actual = metadata_key(root, &stat);
+        if !stat.is_dir() || key.is_some_and(|key| key != actual) {
             return Err(LOST.into());
         }
         let relative = session.cwd.as_path().strip_prefix(root).map_err(|_| LOST)?;
@@ -55,6 +58,10 @@ impl Workspace {
             .into();
         }
         let directory = file;
+        let key = actual;
+        if prepared {
+            crate::git::check_pinned(task, &directory, cancel).await?;
+        }
         session.cwd = AbsolutePath::new(alias(&directory)).ok_or(LOST)?;
         let pin = Self { root: root.clone(), key, directory, source };
         pin.check()?;

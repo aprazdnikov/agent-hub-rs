@@ -608,7 +608,8 @@ impl Worker {
         #[cfg(target_os = "linux")]
         let (session, workspace) = {
             let mut session = session;
-            let workspace = pin::Workspace::bind(&self.service, task, &mut session)?;
+            let workspace =
+                pin::Workspace::bind(&self.service, task, &mut session, &self.cancel).await?;
             (session, workspace)
         };
         #[cfg(test)]

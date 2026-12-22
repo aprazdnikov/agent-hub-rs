@@ -157,9 +157,17 @@ async fn branch_available(request: &Request, cancel: &CancellationToken) -> Resu
     if command(&request.project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
         return Err("Рабочая ветка уже существует. Укажите новое имя; существующая ветка не перезаписывается.".into());
     }
-    let trees = registry::checked(&request.project, cancel).await?;
-    let base = format!("refs/heads/{}", git.policy.base);
-    let root = std::fs::canonicalize(&request.project).map_err(|_| "Каталог проекта недоступен")?;
+    base_available(&request.project, &git.policy.base, cancel).await
+}
+
+async fn base_available(
+    project: &Path,
+    base: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let trees = registry::checked(project, cancel).await?;
+    let base = format!("refs/heads/{base}");
+    let root = std::fs::canonicalize(project).map_err(|_| "Каталог проекта недоступен")?;
     for (record, admin) in trees {
         let location = record.path;
         if location == root {
@@ -452,3 +460,6 @@ pub(crate) use isolated::worktree;
 
 #[cfg(test)]
 pub(crate) mod preview;
+
+#[cfg(target_os = "linux")]
+pub(crate) use ownership::check_pinned;

@@ -91,6 +91,27 @@ async fn unchanged_hashes_do_not_authorize_another_source() {
 // Inject the same external change either before admission or after Preparing.
 fn interfere(repo: &Fixture, name: &str, plan: &Preview) {
     match name {
+        "branch_changed" | "branch_late" => {
+            git(&repo.work, &["switch", "-c", "switched"]);
+        }
+        "head_changed" | "head_late" => {
+            git(
+                &repo.work,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "external",
+                ],
+            );
+        }
+        "base_busy" | "base_late" => {
+            git(&repo.work, &["worktree", "add", "../occupied", "main"]);
+        }
         "root_changed" | "root_late" => {
             let base = repo.dir.path();
             fs::rename(&repo.work, base.join("previous")).unwrap();
@@ -143,6 +164,12 @@ async fn draft_matches_checked_preparation() {
         "branch_busy",
         "root_changed",
         "root_late",
+        "branch_changed",
+        "branch_late",
+        "head_changed",
+        "head_late",
+        "base_busy",
+        "base_late",
     ] {
         if cfg!(not(unix)) && name == "partial_add" {
             continue;
@@ -155,6 +182,9 @@ async fn draft_matches_checked_preparation() {
         let repo = Fixture::with_remote(isolated, false, remote);
         let reference = format!("{remote}/main");
         let work = &repo.work;
+        if name.starts_with("base_") {
+            git(work, &["switch", "-c", "feature"]);
+        }
         let initial = git(work, &["rev-parse", "HEAD"]);
         let replacement = repo.dir.path().join("replacement");
         if name.starts_with("root_") {
@@ -222,7 +252,15 @@ async fn draft_matches_checked_preparation() {
         assert_eq!(confirm["branch"], plan.branch);
         assert_eq!(confirm["expected_sha"], view["base"]["cached_sha"]);
         assert_eq!(confirm["confirmed"], true);
-        let refused = matches!(name, "branch_busy" | "dirty_changed" | "root_changed");
+        let refused = matches!(
+            name,
+            "branch_busy"
+                | "dirty_changed"
+                | "root_changed"
+                | "branch_changed"
+                | "head_changed"
+                | "base_busy"
+        );
         if refused {
             interfere(&repo, name, &plan);
         }
@@ -235,6 +273,8 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(repo.task(), draft);
             assert_eq!(evidence(&repo), snapshot);
             assert!(lookup.is_empty());
+            drop(_hold);
+            assert!(repo.service.reserve_project(work).is_ok());
             println!("{name}: rejected before Preparing, no receipt");
             continue;
         }
@@ -262,6 +302,10 @@ async fn draft_matches_checked_preparation() {
             } else if sha == cached {
                 "b".repeat(40)
             } else {
+                if name == "head_late" && sha != latest {
+                    assert_eq!(sha, git(work, &["rev-parse", "HEAD"]));
+                    return "d".repeat(40);
+                }
                 assert_eq!(sha, latest);
                 "c".repeat(40)
             }
@@ -283,12 +327,13 @@ async fn draft_matches_checked_preparation() {
             "task":{"task_id":accepted.id.to_string(),"revision":accepted.revision.to_string(),"title":accepted.title,
             "archived":accepted.archived,"status":"planned","allowed_actions":[]}});
         lookup.insert((project, op), receipt);
-        let late = matches!(name, "root_late" | "dirty_late" | "conflict");
+        let late = name.ends_with("_late") || name == "conflict";
         if late {
             interfere(&repo, name, &plan);
         }
         let snapshot = late.then(|| evidence(&repo));
         wait_for_finish(&runtime).await;
+        assert!(repo.service.reserve_project(work).is_ok());
         if let Some(snapshot) = snapshot {
             assert_eq!(evidence(&repo), snapshot);
         }
@@ -329,6 +374,18 @@ async fn draft_matches_checked_preparation() {
             PreparationState::Failed if preparation.message.contains("репозиторий изменились") => {
                 Some("root_changed")
             }
+            PreparationState::Failed
+                if preparation.message.contains("Рабочая копия изменилась") =>
+            {
+                Some(if git(work, &["symbolic-ref", "HEAD"]) != plan.current_branch {
+                    "branch_changed"
+                } else {
+                    "head_changed"
+                })
+            }
+            PreparationState::Failed if preparation.message.contains("Базовая ветка открыта") => {
+                Some("base_busy")
+            }
             _ => panic!("{name}: {preparation:?}"),
         };
         // Never derive status for the original project from the replacement clone.
@@ -336,8 +393,18 @@ async fn draft_matches_checked_preparation() {
         let work = if name == "root_late" { &previous } else { work };
         let tracking = git(work, &["rev-parse", &reference]);
         assert_eq!(tracking, latest);
-        let fetched = (!matches!(reason, Some("fetch_failed" | "dirty_shared" | "root_changed")))
-            .then(|| symbolic(&tracking));
+        let fetched = (!matches!(
+            reason,
+            Some(
+                "fetch_failed"
+                    | "dirty_shared"
+                    | "root_changed"
+                    | "base_busy"
+                    | "branch_changed"
+                    | "head_changed"
+            )
+        ))
+        .then(|| symbolic(&tracking));
         let dir = task.execution_dir();
         let dest = ready.then(|| {
             assert_eq!(git(&dir, &["branch", "--show-current"]), plan.branch);
@@ -484,4 +551,36 @@ async fn refused_transfer_never_admits_or_leaks_a_reservation() {
     assert_eq!(repo.task(), draft);
     assert_eq!(evidence(&repo), before);
     assert!(!runtime.busy());
+}
+
+#[tokio::test]
+async fn prior_head_and_base_under_reservation() {
+    for isolated in [false, true] {
+        for name in ["branch_changed", "head_changed", "base_busy"] {
+            let repo = Fixture::new(isolated, false);
+            if name == "base_busy" {
+                git(&repo.work, &["switch", "-c", "feature"]);
+            }
+            let plan = repo.preview().await.unwrap();
+            let task = repo.task();
+            interfere(&repo, name, &plan);
+            let before = evidence(&repo);
+            let admission = Admission::check(&repo, &plan, &CancellationToken::new()).await;
+            if isolated && name == "base_busy" {
+                let runtime = SharedRuntime::new(Runtime::new(
+                    repo.service.clone(),
+                    Arc::new(MustNotRun),
+                    Arc::new(plan.clone()),
+                ));
+                admission.unwrap().accept(&runtime).unwrap();
+                wait_for_finish(&runtime).await;
+                assert_eq!(repo.task().git.unwrap().state, PreparationState::Ready);
+            } else {
+                assert_eq!(admission.err(), Some(name));
+                assert_eq!(repo.task(), task);
+                assert_eq!(evidence(&repo), before);
+            }
+            assert!(repo.service.reserve_project(&repo.work).is_ok());
+        }
+    }
 }

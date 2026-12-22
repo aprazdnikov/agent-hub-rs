@@ -56,11 +56,7 @@ impl Preview {
         }
         let local_changes = paths::status(&cwd, true, cancel).await?;
         let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
-        let checkout = task
-            .git
-            .as_ref()
-            .filter(|g| g.policy == policy && g.branch == branch)
-            .and_then(|g| g.checkout_id);
+        let checkout = task.git.as_ref().filter(|g| g.policy == policy).and_then(|g| g.checkout_id);
         let target = if task.isolated {
             Some(
                 ownership::inspect(
@@ -104,16 +100,25 @@ impl Preview {
             && self.isolated == task.isolated
             && task.checked_workspace_project().as_ref() == Ok(&self.root)
             && self.checkout
-                == task
-                    .git
-                    .as_ref()
-                    .filter(|g| g.policy == self.policy && g.branch == self.branch)
-                    .and_then(|g| g.checkout_id)
+                == task.git.as_ref().filter(|g| g.policy == self.policy).and_then(|g| g.checkout_id)
     }
 
     // Experimental admission gate. The worker must still revalidate after dispatch.
     pub async fn preflight(&self, cancel: &CancellationToken) -> Result<(), &'static str> {
         self.identity.verify(&self.root, cancel).await.map_err(|_| "root_changed")?;
+        if root_head(&self.root, cancel).await.map_err(|_| "unavailable")? != self.current_branch {
+            return Err("branch_changed");
+        }
+        if required(&self.root, &["rev-parse", "--verify", "HEAD"], cancel, "Нет HEAD")
+            .await
+            .map_err(|_| "unavailable")?
+            != self.head
+        {
+            return Err("head_changed");
+        }
+        if !self.isolated {
+            base_available(&self.root, &self.policy.base, cancel).await.map_err(|_| "base_busy")?;
+        }
         if let Some(expected) = &self.target {
             let actual = ownership::inspect(
                 &self.root,

@@ -92,4 +92,7 @@ set_revision(valid, 2**64 - 3)
 set_branch(valid, "x"*160)
 valid[1]["result"]["tree"]["sample"] = [" "]
 check("isolated", valid)
+reject("unchanged head", lambda r: r[-1]["result"].update(primary_head=r[1]["result"]["head"], local_base_sha=r[1]["result"]["head"]), "head_late")
+reject("unchanged branch", lambda r: r[-1]["result"].update(primary_branch="main"), "branch_late")
+reject("fetched busy base", lambda r: r[-1]["result"].update(fetched_sha="b"*40), "base_late")
 print(len(cases), "mutations rejected, UTF-8, path, branch and revision boundaries OK")

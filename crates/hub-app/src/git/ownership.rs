@@ -12,8 +12,38 @@ const UNOWNED: &str = "Каталог worktree занят, принадлежн�
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Free,
-    Owned(String),
+    Owned(Proof),
     Foreign,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Proof {
+    stamp: String,
+    directory: String,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn check_pinned(
+    task: &hub_core::tasks::Task,
+    file: &fs::File,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let git = task.git.as_ref().ok_or(UNOWNED)?;
+    let proof = inspect(
+        &task.checked_workspace_project()?,
+        task.id,
+        &git.branch,
+        &git.sha,
+        git.checkout_id,
+        cancel,
+    )
+    .await?;
+    let stat = file.metadata().map_err(|_| UNOWNED)?;
+    match proof {
+        Target::Owned(p) if p.directory == format!("{}:{}", stat.dev(), stat.ino()) => Ok(()),
+        _ => Err(UNOWNED.into()),
+    }
 }
 
 fn physical(path: &Path) -> Result<String, String> {
@@ -40,19 +70,20 @@ async fn evidence(
     sha: &str,
     checkout: Option<uuid::Uuid>,
     cancel: &CancellationToken,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, Proof), String> {
     let admin = marker_directory(dir, cancel).await?;
     let common = isolated::common(project, cancel).await?;
     super::registry::verify_link(&common, dir, &admin)?;
     let version = checkout.map_or_else(|| "v1".to_string(), |value| format!("v2:{value}"));
+    let directory = physical(dir)?;
     let stamp = format!(
         "{version}\n{id}\n{branch}\n{sha}\n{}\n{}\n{}\n{}\n",
         physical(project)?,
         physical(&common)?,
         physical(&admin)?,
-        physical(dir)?
+        directory
     );
-    Ok((admin.join("agent-hub-creation"), stamp))
+    Ok((admin.join("agent-hub-creation"), Proof { stamp, directory }))
 }
 
 pub(super) async fn inspect(
@@ -72,13 +103,13 @@ pub(super) async fn inspect(
     if checkout.is_some_and(|id| id.is_nil()) {
         return Ok(Target::Foreign);
     }
-    let Ok((file, stamp)) = evidence(project, &dir, id, branch, sha, checkout, cancel).await else {
+    let Ok((file, proof)) = evidence(project, &dir, id, branch, sha, checkout, cancel).await else {
         return Ok(Target::Foreign);
     };
-    if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() == stamp.len() as u64)
-        && fs::read(file).is_ok_and(|data| data == stamp.as_bytes())
+    if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() == proof.stamp.len() as u64)
+        && fs::read(file).is_ok_and(|data| data == proof.stamp.as_bytes())
     {
-        Ok(Target::Owned(stamp))
+        Ok(Target::Owned(proof))
     } else {
         Ok(Target::Foreign)
     }
@@ -109,7 +140,7 @@ pub(super) async fn record(
     checkout: Option<uuid::Uuid>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let (path, stamp) = evidence(project, dir, id, branch, sha, checkout, cancel).await?;
+    let (path, proof) = evidence(project, dir, id, branch, sha, checkout, cancel).await?;
     let mut file = fs::File::create_new(path).map_err(|e| e.to_string())?;
-    file.write_all(stamp.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
+    file.write_all(proof.stamp.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
 }

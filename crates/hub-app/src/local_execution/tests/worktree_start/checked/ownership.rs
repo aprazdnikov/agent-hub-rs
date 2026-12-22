@@ -229,3 +229,56 @@ async fn bare_common_supports_only_verified_linked_projects() {
     assert_eq!(git(&repo.work, &["rev-parse", "main"]), plan.base_sha);
     assert_eq!(git(&repo.work, &["branch", "--show-current"]), plan.branch);
 }
+#[cfg(target_os = "linux")]
+mod swap;
+
+async fn ordinary(repo: &Fixture, branch: &str, state: PreparationState) -> uuid::Uuid {
+    let runtime = SharedRuntime::new(Runtime::new(
+        repo.service.clone(),
+        Arc::new(MustNotRun),
+        Arc::new(crate::git::LocalGitRunner),
+    ));
+    runtime
+        .dispatch(
+            &repo.work,
+            Request::PrepareGitChecked {
+                id: repo.id,
+                revision: repo.task().revision,
+                rules_revision: 1,
+                branch: branch.into(),
+            },
+            Arc::new(hub_core::settings::Draft::default().execution(&repo.work).unwrap()),
+        )
+        .unwrap();
+    wait_for_finish(&runtime).await;
+    let task = repo.task();
+    assert!(task.runs.is_empty());
+    let prep = task.git.unwrap();
+    println!("{branch} {:?} {:?}", prep.state, prep.checkout_id);
+    assert_eq!(prep.state, state, "{}", prep.message);
+    prep.checkout_id.unwrap()
+}
+
+#[tokio::test]
+async fn retry_original_after_rejected_branch_switch() {
+    let mut repo = Fixture::new(true, false);
+    let other = repo.service.read().unwrap();
+    fs::write(repo.work.join(".git/info/attributes"), "tracked filter=fixture\n").unwrap();
+    git(&repo.work, &["config", "filter.fixture.smudge", "printf private > local-only && cat"]);
+    let a = "review/checked";
+    let first = ordinary(&repo, a, PreparationState::Failed).await;
+    let trees = git(&repo.work, &["worktree", "list", "--porcelain"]);
+    let second = ordinary(&repo, "review/other", PreparationState::Failed).await;
+    let saved = serde_json::to_vec(&repo.service.read().unwrap()).unwrap();
+    let local = repo.dir.path().join("saved");
+    fs::rename(repo.task().execution_dir().join("local-only"), &local).unwrap();
+    repo.service = Arc::new(TaskService::new(Box::new(Store(other))));
+    assert_ne!(ordinary(&repo, a, PreparationState::Failed).await, first);
+    repo.service =
+        Arc::new(TaskService::new(Box::new(Store(serde_json::from_slice(&saved).unwrap()))));
+    assert_eq!(ordinary(&repo, a, PreparationState::Ready).await, first);
+    assert_eq!(second, first);
+    assert_eq!(fs::read(local).unwrap(), b"private");
+    assert_eq!(git(&repo.work, &["worktree", "list", "--porcelain"]), trees);
+    assert!(git(&repo.work, &["branch", "--list", "review/other"]).is_empty());
+}

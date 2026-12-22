@@ -148,7 +148,8 @@ impl TaskBook {
                 .as_ref()
                 .filter(|old| {
                     old.policy == policy
-                        && old.branch == branch
+                        // One unfinished checkout per task. The on-disk proof still
+                        // binds its branch and SHA even after a rejected rename.
                         && matches!(
                             old.state,
                             PreparationState::Interrupted | PreparationState::Failed
