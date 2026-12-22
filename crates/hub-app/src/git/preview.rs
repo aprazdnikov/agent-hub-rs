@@ -6,6 +6,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub(crate) struct Preview {
     root: PathBuf,
+    identity: std::sync::Arc<identity::Identity>,
     id: u64,
     revision: u64,
     rules_revision: u64,
@@ -28,6 +29,7 @@ impl Preview {
         cancel: &CancellationToken,
     ) -> Result<Self, String> {
         let cwd = task.checked_workspace_project()?;
+        let identity = identity::Identity::open(&cwd, cancel).await?;
         let policy = rules.git.clone().ok_or("Не задана база Git")?;
         policy.validate()?;
         let current_branch = root_head(&cwd, cancel).await?;
@@ -52,7 +54,9 @@ impl Preview {
         }
         let local_changes = paths::status(&cwd, true, cancel).await?;
         let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
+        identity.verify(&cwd, cancel).await?;
         Ok(Self {
+            identity: identity.into(),
             root: cwd,
             id: task.id,
             revision: task.revision,
@@ -106,6 +110,7 @@ impl GitRunner for Preview {
     ) -> BoxFuture<'static, Result<String, String>> {
         let plan = self.clone();
         Box::pin(async move {
+            plan.identity.verify(&plan.root, &cancel).await?;
             if request.verify_only
                 || request.continuation
                 || request.project != plan.root
@@ -119,7 +124,7 @@ impl GitRunner for Preview {
             {
                 return Err("Рабочая копия изменилась. Требуется новый просмотр.".into());
             }
-            run_checked(request, cancel, Some(&plan.base_sha)).await
+            run_checked(request, cancel, Some((&plan.base_sha, &plan.identity))).await
         })
     }
 }

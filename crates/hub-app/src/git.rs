@@ -126,28 +126,18 @@ async fn branch_available(request: &Request, cancel: &CancellationToken) -> Resu
     if command(&request.project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
         return Err("Рабочая ветка уже существует. Укажите новое имя; существующая ветка не перезаписывается.".into());
     }
-    let trees = required(
-        &request.project,
-        &["worktree", "list", "--porcelain", "-z"],
-        cancel,
-        "Не удалось проверить worktree.",
-    )
-    .await?;
+    let trees = registry::list(&request.project, cancel).await?;
+    let base = format!("refs/heads/{}", git.policy.base);
     let root = std::fs::canonicalize(&request.project).map_err(|_| "Каталог проекта недоступен")?;
-    for record in trees.split("\0\0") {
-        let Some(path) = record.split('\0').find_map(|field| field.strip_prefix("worktree "))
-        else {
-            continue;
-        };
-        let location = std::fs::canonicalize(path)
+    for record in trees {
+        let location = std::fs::canonicalize(record.path)
             .map_err(|_| "Один из worktree недоступен. Проверьте git worktree list.")?;
         if location == root {
             continue;
         }
         // A detached worktree may still reserve its original branch during rebase/bisect.
         no_operation(&location, cancel).await.map_err(|_| "В другом worktree не завершена операция Git или его состояние недоступно. Проверьте worktree перед подготовкой.".to_owned())?;
-        if record.split('\0').any(|field| field == format!("branch refs/heads/{}", git.policy.base))
-        {
+        if record.branch.as_deref() == Some(base.as_bytes()) {
             return Err(
                 "Базовая ветка открыта в другом worktree. Освободите её самостоятельно.".into()
             );
@@ -283,14 +273,22 @@ async fn fetch_base(
 async fn execute(
     request: &Request,
     cancel: &CancellationToken,
-    expected_base: Option<&str>,
+    confirmation: Option<(&str, &identity::Identity)>,
 ) -> Result<String, String> {
     let cwd = &request.project;
     let git = &request.preparation;
     git.validate()?;
+    let check_copy = async || {
+        if let Some((_, identity)) = confirmation {
+            identity.verify(cwd, cancel).await?;
+        }
+        Ok::<(), String>(())
+    };
     let checked_base = async || {
+        check_copy().await?;
         let sha = fetch_base(cwd, &git.policy, cancel).await?;
-        if expected_base.is_some_and(|expected| expected != sha) {
+        check_copy().await?;
+        if confirmation.is_some_and(|(expected, _)| expected != sha) {
             return Err("База Git изменилась. Требуется новый просмотр.".to_owned());
         }
         Ok(sha)
@@ -339,6 +337,7 @@ async fn execute(
     {
         return Err("Ветка изменилась во время подготовки; повторите после проверки Git.".into());
     }
+    check_copy().await?;
     if head == base {
         if required(cwd, &["rev-parse", "--verify", &base], cancel, "Не удалось прочитать базу.")
             .await?
@@ -370,6 +369,7 @@ async fn execute(
         return Err("База изменилась во время подготовки. Рабочая ветка не создавалась.".into());
     }
     clean(cwd, cancel).await?;
+    check_copy().await?;
     required(
         cwd,
         &["switch", "--no-track", "--no-overwrite-ignore", "-c", &git.branch, &sha],
@@ -396,11 +396,11 @@ pub async fn run(request: Request, cancel: CancellationToken) -> Result<String, 
 async fn run_checked(
     request: Request,
     cancel: CancellationToken,
-    expected_base: Option<&str>,
+    confirmation: Option<(&str, &identity::Identity)>,
 ) -> Result<String, String> {
     let operation = cancel.child_token();
     if let Ok(result) =
-        tokio::time::timeout(Duration::from_mins(2), execute(&request, &operation, expected_base))
+        tokio::time::timeout(Duration::from_mins(2), execute(&request, &operation, confirmation))
             .await
     {
         result
@@ -411,9 +411,11 @@ async fn run_checked(
 }
 
 pub mod collection;
+mod identity;
 mod isolated;
 pub(crate) mod parallel;
 mod paths;
+mod registry;
 pub(crate) use isolated::worktree;
 
 #[cfg(test)]

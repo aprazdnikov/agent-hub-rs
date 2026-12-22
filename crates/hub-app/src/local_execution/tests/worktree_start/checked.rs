@@ -337,3 +337,100 @@ async fn foreign_worktree_home_stays_visible() {
         }
     }
 }
+
+#[tokio::test]
+async fn identical_clone_invalidates_confirmation() {
+    for isolated in [false, true] {
+        for metadata_only in [false, true] {
+            let repo = Fixture::new(isolated, false);
+            let plan = repo.preview().await.unwrap();
+            let base = repo.dir.path();
+            git(base, &["clone", "origin.git", "other"]);
+            let other = base.join("other");
+            let part = if metadata_only { ".git" } else { "" };
+            let old = base.join("original");
+            fs::rename(repo.work.join(part), &old).unwrap();
+            fs::rename(other.join(part), repo.work.join(part)).unwrap();
+            fs::rename(old, other.join(part)).unwrap();
+            let snapshot = |path: &std::path::Path| {
+                (
+                    git(path, &["show-ref"]),
+                    git(path, &["symbolic-ref", "HEAD"]),
+                    git(path, &["ls-files", "--stage"]),
+                    fs::read(path.join("tracked")).unwrap(),
+                    fs::read(path.join(".git/FETCH_HEAD")).ok(),
+                    path.join(".agent-hub-worktrees").exists(),
+                )
+            };
+            let before = (snapshot(&repo.work), snapshot(&other));
+            let err = repo.prepare(&plan).await.unwrap_err();
+            assert!(err.contains("новый просмотр"), "{err}");
+            assert_eq!(before, (snapshot(&repo.work), snapshot(&other)));
+            repo.prepare(&repo.preview().await.unwrap()).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_worktree_registry() {
+    for (isolated, occupied) in [(false, false), (true, false), (false, true)] {
+        let repo = Fixture::new(isolated, false);
+        for i in 0..21 {
+            let path = repo.dir.path().join(format!("a{i:02} путь {}", "x".repeat(165)));
+            git(&repo.work, &["worktree", "add", "--detach", path.to_str().unwrap(), "HEAD"]);
+        }
+        let listing = git(&repo.work, &["worktree", "list", "--porcelain", "-z"]);
+        assert!(listing.len() > 4096);
+        if occupied {
+            git(&repo.work, &["switch", "-c", "feature"]);
+            let path = repo.dir.path().join("zz-last");
+            git(&repo.work, &["worktree", "add", path.to_str().unwrap(), "main"]);
+            assert!(
+                git(&repo.work, &["worktree", "list", "--porcelain", "-z"])
+                    .find("branch refs/heads/main")
+                    .unwrap()
+                    > 4096
+            );
+        }
+        let plan = repo.preview().await.unwrap();
+        let before = repo.original();
+        let result = repo.prepare(&plan).await;
+        if occupied {
+            assert!(result.unwrap_err().contains("Базовая ветка открыта"));
+            assert_eq!(repo.original(), before);
+            assert!(git(&repo.work, &["branch", "--list", &plan.branch]).is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                git(&repo.task().execution_dir(), &["branch", "--show-current"]),
+                plan.branch
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn late_worktree_failure_reuses_checkout_without_losing_files() {
+    let repo = Fixture::new(true, false);
+    // Materialize a local file during checkout, after Git has allocated the branch.
+    fs::write(repo.work.join(".git/info/attributes"), "tracked filter=fixture\n").unwrap();
+    git(&repo.work, &["config", "filter.fixture.smudge", "printf private > local-only && cat"]);
+    let plan = repo.preview().await.unwrap();
+    let before = repo.original();
+    let err = repo.prepare(&plan).await.unwrap_err();
+    assert!(err.contains("Созданы ветка") && err.contains(&plan.branch), "{err}");
+    let copy = repo.work.join(".agent-hub-worktrees").join(repo.id.to_string());
+    let local = copy.join("local-only");
+    let trees = git(&repo.work, &["worktree", "list", "--porcelain"]);
+    assert_eq!(git(&copy, &["branch", "--show-current"]), plan.branch);
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), plan.base_sha);
+    assert!(repo.prepare(&repo.preview().await.unwrap()).await.is_err());
+    assert_eq!(fs::read(&local).unwrap(), b"private");
+    let saved = repo.dir.path().join("saved");
+    fs::rename(local, &saved).unwrap();
+    repo.prepare(&repo.preview().await.unwrap()).await.unwrap();
+    assert_eq!(fs::read(saved).unwrap(), b"private");
+    assert_eq!(repo.original(), before);
+    assert_eq!(git(&repo.work, &["worktree", "list", "--porcelain"]), trees);
+}

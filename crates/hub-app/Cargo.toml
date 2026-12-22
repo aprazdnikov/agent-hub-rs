@@ -11,6 +11,7 @@ name = "agent-hub"
 path = "src/main.rs"
 
 [dependencies]
+same-file = "1.0.6"
 hub-protocol = { path = "../hub-protocol" }
 anyhow.workspace = true
 directories.workspace = true

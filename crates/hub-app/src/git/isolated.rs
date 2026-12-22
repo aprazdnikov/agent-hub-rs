@@ -52,6 +52,7 @@ pub(super) async fn resolve(
         }
     }
     prepare_home(project, home, base.is_some(), cancel).await?;
+    let mut created = false;
     if let Some(sha) = &base {
         match fs::symlink_metadata(&dir) {
             Ok(_) => (), // A previous attempt can stop just after worktree add.
@@ -70,32 +71,46 @@ pub(super) async fn resolve(
                         "Не удалось создать worktree для ветки {branch}. Проверьте каталог .agent-hub-worktrees/{id}."
                     ));
                 }
+                created = true;
             }
             Err(error) => return Err(error.to_string()),
         }
     }
-    verify_home(home, project)?;
-    let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(id.to_string());
-    if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected {
-        return Err("Рабочий каталог задачи изменился.".into());
-    }
-    registered(project, &expected, cancel).await?;
-    if let Some(sha) = base {
-        super::verify_worktree_branch(&dir, branch, cancel).await?;
-        let actual = required(
-            &dir,
-            &["rev-parse", "--verify", "HEAD"],
-            cancel,
-            "Не удалось проверить HEAD worktree.",
-        )
-        .await?;
-        if actual != sha {
-            return Err(
-                "Worktree уже существует и указывает на другой коммит. Проверьте ветку задачи."
-                    .into(),
-            );
+    let verified = async {
+        verify_home(home, project)?;
+        let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(id.to_string());
+        if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected {
+            return Err("Рабочий каталог задачи изменился.".into());
         }
-        clean(&dir, cancel).await?;
+        registered(project, &expected, cancel).await?;
+        if let Some(sha) = base {
+            super::verify_worktree_branch(&dir, branch, cancel).await?;
+            let actual = required(
+                &dir,
+                &["rev-parse", "--verify", "HEAD"],
+                cancel,
+                "Не удалось проверить HEAD worktree.",
+            )
+            .await?;
+            if actual != sha {
+                return Err(
+                    "Worktree уже существует и указывает на другой коммит. Проверьте ветку задачи."
+                        .into(),
+                );
+            }
+            clean(&dir, cancel).await?;
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = verified {
+        if created {
+            return Err(format!(
+                "Созданы ветка {branch} и worktree {}. Проверка не завершена. {error}",
+                dir.display()
+            ));
+        }
+        return Err(error);
     }
     Ok(dir)
 }
@@ -185,19 +200,11 @@ pub(super) async fn registered(
     {
         return Err("Регистрация Git указывает на другую рабочую копию.".into());
     }
-    let trees = required(
-        project,
-        &["worktree", "list", "--porcelain", "-z"],
-        cancel,
-        "Не удалось проверить регистрацию worktree.",
-    )
-    .await?;
-    if !trees.split("\0\0").any(|entry| {
-        entry
-            .split('\0')
-            .filter_map(|field| field.strip_prefix("worktree "))
-            .any(|path| fs::canonicalize(path).ok().as_deref() == Some(expected))
-    }) {
+    if !super::registry::list(project, cancel)
+        .await?
+        .iter()
+        .any(|entry| fs::canonicalize(&entry.path).ok().as_deref() == Some(expected))
+    {
         return Err("Каталог задачи не зарегистрирован как worktree проекта.".into());
     }
     Ok(())
