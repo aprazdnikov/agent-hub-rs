@@ -1682,6 +1682,7 @@ mod tests {
 
     fn live_running(project: &Path, id: u64) -> Live {
         Live {
+            preparing_git: false,
             token: Uuid::new_v4(),
             project: project.to_owned(),
             workspace: hub_telegram::execution::Workspace::for_task(project, id, false),
@@ -1697,6 +1698,7 @@ mod tests {
         let options = ["Да", "Нет"]
             .map(|label| QuestionOption { label: label.into(), description: String::new() });
         Live {
+            preparing_git: false,
             token: Uuid::new_v4(),
             project: project.to_owned(),
             workspace: hub_telegram::execution::Workspace::for_task(project, id, false),

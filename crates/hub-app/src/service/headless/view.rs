@@ -135,7 +135,7 @@ impl Source {
     }
     #[cfg(test)]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
-        self.project_view(scope, false, false, false)
+        self.project_view(scope, false, false, false, false)
     }
     pub fn task_detail(
         &self,
@@ -143,6 +143,7 @@ impl Source {
         id: &str,
         write: bool,
         messages: bool,
+        git: bool,
     ) -> Result<serde_json::Value> {
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
@@ -154,7 +155,7 @@ impl Source {
                     return Err(Kind::WrongProject);
                 }
                 let card = for_lease(
-                    self.card(book, task, &physical, write, messages, &self.live_jobs(root)),
+                    self.card(book, task, &physical, write, messages, git, &self.live_jobs(root)),
                     busy,
                 );
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
@@ -188,19 +189,42 @@ impl Source {
         physical: &str,
         write: bool,
         messages: bool,
+        git: bool,
         jobs: &[local_execution::Live],
     ) -> wire::Card {
         let inherited = self.tasks.inherited(t.id);
         let preparing = crate::supervisor::writes::preparing(t, inherited, jobs.iter());
-        let mut result = card(t, write && !preparing && eligible(book, t, physical).is_ok());
+        let managed = book.rules(&t.project).git.is_some();
+        let mut result =
+            card(t, !managed && write && !preparing && eligible(book, t, physical).is_ok());
         if write && book.created_here(physical, t.id) {
-            if !preparing {
+            if managed
+                && git
+                && !preparing
+                && !t.active()
+                && !t.archived
+                && t.queue.is_none()
+                && t.messages.is_empty()
+                && t.runs.is_empty()
+                && !t.agent_worktrees
+                && t.repository.is_none()
+                && !matches!(t.status, tasks::TaskStatus::Accepted | tasks::TaskStatus::Deferred)
+                && !(t.isolated
+                    && t.git
+                        .as_ref()
+                        .is_some_and(|g| g.state == tasks::git::PreparationState::Ready))
+            {
+                result.allowed_actions.push("git.preview".into());
+            }
+            if !managed && !preparing {
                 result
                     .allowed_actions
                     .extend(crate::supervisor::writes::pending_actions(t, inherited, messages));
             }
             if jobs.iter().any(|j| {
-                j.id == t.id && j.run == t.runs.last().filter(|_| t.active()).map(|r| r.id)
+                !j.preparing_git
+                    && j.id == t.id
+                    && j.run == t.runs.last().filter(|_| t.active()).map(|r| r.id)
             }) {
                 result.allowed_actions.push("tasks.stop".into());
             } else if !preparing && crate::supervisor::writes::archivable(t) {
@@ -214,6 +238,7 @@ impl Source {
         scope: &Resolved,
         write: bool,
         messages: bool,
+        git: bool,
         details: bool,
     ) -> Result<View> {
         let mut view = View {
@@ -240,7 +265,7 @@ impl Source {
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
                     view.tasks.push(for_lease(
-                        self.card(book, t, &physical, write, messages, &jobs),
+                        self.card(book, t, &physical, write, messages, git, &jobs),
                         busy,
                     ));
                     if details {
@@ -284,7 +309,7 @@ impl Source {
                 view.queue = queue.into_iter().map(|(_, q)| q).collect();
             })
             .map_err(|_| Kind::Unavailable)?;
-        for job in &jobs {
+        for job in jobs.iter().filter(|j| !j.preparing_git) {
             let task_id = job.id.to_string();
             // The supervisor can still show the previous attempt after a book commit.
             // A preflight without a durable number is valid until a running row exists.

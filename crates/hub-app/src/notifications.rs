@@ -334,6 +334,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let notices = Notifications(Some(tx));
         let question = Live {
+            preparing_git: false,
             token: Uuid::new_v4(),
             project: "project".into(),
             workspace: hub_telegram::execution::Workspace::for_task(

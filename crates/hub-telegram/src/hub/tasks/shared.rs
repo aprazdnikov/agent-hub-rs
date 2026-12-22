@@ -120,6 +120,7 @@ pub(super) fn current_live(
                 return live;
             }
             (!task.active()).then(|| Live {
+                preparing_git: false,
                 token: Uuid::nil(),
                 project: project.to_path_buf(),
                 workspace: Workspace::from(task),

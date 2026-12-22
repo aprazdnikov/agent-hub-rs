@@ -7447,6 +7447,7 @@ mod tests {
             })?;
             self.launches.fetch_add(1, Ordering::SeqCst);
             *live = Some(crate::execution::Live {
+                preparing_git: false,
                 run: None,
                 token: uuid::Uuid::new_v4(),
                 project: project.into(),

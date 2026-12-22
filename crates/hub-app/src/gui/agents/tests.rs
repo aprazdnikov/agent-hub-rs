@@ -34,6 +34,7 @@ fn running(snapshot: &mut Snapshot, id: u64, team: Option<(Group, Role)>, status
     let project = std::env::temp_dir().join("marketplaces");
     let token = Uuid::new_v4();
     let live = Live {
+        preparing_git: false,
         token,
         workspace: Workspace::for_task(&project, id, true),
         project,

@@ -381,6 +381,7 @@ impl Runtime {
         self.retain_completed();
         let (activity_tx, _) = watch::channel(activity);
         self.view.send_replace(Some(Live {
+            preparing_git: matches!(action, Action::Prepare(_)),
             token,
             workspace,
             project: project.to_path_buf(),

@@ -62,6 +62,24 @@ def run(root, case):
         return dict(project_id=project, task_id=str(task), expected_revision=str(row["revision"]),
                     rules_revision="1", branch=f"review/task-{task}")
 
+    def cards(state, task=1):
+        scope = dict(project_id=project)
+        view = rpc("events.subscribe", scope)
+        assert not view["active"], view
+        for card in view["tasks"]:
+            args = dict(scope, task_id=card["task_id"])
+            assert rpc("tasks.get", args)["task"] == card
+            actions = card["allowed_actions"]
+            assert not set(actions).difference({"git.preview", "tasks.archive"}), card
+            if state == "Preparing":
+                assert not actions
+            else:
+                assert "git.preview" in actions
+                query_args = dict(args, expected_revision=card["revision"])
+                rpc("tasks.preview", dict(query_args, action="start"), expected="unsupported")
+                rpc("tasks.edit", dict(query_args, prompt="no", operation_id=uid()), expected="unsupported")
+        print(state, task, "cards", view["tasks"])
+
     def prepare(task=1):
         q = query(task)
         view = rpc("git.preview", q)
@@ -103,7 +121,9 @@ def run(root, case):
             assert not json.loads(book.read_bytes())["tasks"][1].get("runs")
             return
         rpc, project = owner.write_session(root, home, git=True, subscribe=False)
+        assert "git.preview" not in rpc("tasks.get", dict(project_id=project, task_id="1"))["task"]["allowed_actions"]
         rpc("git.preview", query(), expected="unavailable")
+        cards("Draft")
         rpc("events.subscribe", dict(project_id=project))
         rpc("git.preview", dict(query(), project_id=uid()), expected="wrong_project")
         rpc("git.preview", dict(query(), rules_revision="2"), expected="stale_rules")
@@ -131,6 +151,8 @@ def run(root, case):
         receipt = rpc("git.prepare", a)
         assert result(a)["reason"] == "fetch_failed"
         (root / "hidden").rename(remote)
+        time.sleep(.4)
+        cards("Failed")
         marker = root / "fetch"
         release = root / "release"
         delay = root / "delay"
@@ -225,6 +247,7 @@ exec git-upload-pack "$@"
         owner.until(marker.exists, "fetch")
         rpc, project = peer, peer_id
         assert rpc("git.status", lookup(b))["state"] == "Preparing"
+        cards("Preparing")
         rpc("git.prepare", other, expected="busy")
         assert rpc("git.status", lookup(a), expected="outcome_unknown")["reason"] == "result_evicted"
         assert rpc("operations.get", lookup(a)) == receipt
@@ -250,6 +273,7 @@ exec git-upload-pack "$@"
         rpc, project = owner.write_session(root, home, git=True)
         assert rpc("git.status", lookup(a), expected="outcome_unknown")["reason"] == "result_evicted"
         assert result(b)["state"] == "Ready"
+        cards("Ready")
         for item in (a, b):
             assert rpc("git.prepare", dict(item, project_id=project)) == rpc("operations.get", lookup(item))
         assert marker.read_text().splitlines() == ["fetch"]
@@ -264,6 +288,7 @@ exec git-upload-pack "$@"
         start()
         rpc, project = owner.write_session(root, home, git=True)
         assert result(c)["state"] == "Interrupted"
+        cards("Interrupted", 2)
         assert rpc("git.prepare", dict(c, project_id=project))["git_state"] == "Preparing"
         assert marker.read_text().splitlines() == ["fetch"]
         assert not (repo / ".agent-hub-worktrees/2").exists()

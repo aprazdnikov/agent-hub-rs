@@ -121,6 +121,7 @@ impl Workspace {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
+    pub preparing_git: bool,
     pub token: Uuid,
     pub project: PathBuf,
     pub workspace: Workspace,

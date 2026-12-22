@@ -84,6 +84,7 @@ impl Screen {
 
 fn job(id: u64, project: &str, kind: Kind) -> Live {
     Live {
+        preparing_git: false,
         token: Uuid::new_v4(),
         project: std::env::temp_dir().join(project),
         workspace: hub_telegram::execution::Workspace::for_task(

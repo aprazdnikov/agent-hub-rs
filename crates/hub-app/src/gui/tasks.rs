@@ -1327,6 +1327,7 @@ mod tests {
         view.local_mode = Some(false);
         snapshot.bot = BotStatus::Stopped;
         snapshot.local = Some(Live {
+            preparing_git: false,
             project: project.clone(),
             workspace: hub_telegram::execution::Workspace::for_task(&project, id, false),
             id,
@@ -5030,6 +5031,7 @@ mod tests {
         let token = uuid::Uuid::new_v4();
         let snapshot = Snapshot {
             local: Some(crate::local_execution::Live {
+                preparing_git: false,
                 token,
                 project: project.to_owned(),
                 workspace: hub_telegram::execution::Workspace::for_task(project, id, false),
@@ -5160,6 +5162,7 @@ mod tests {
         book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default()).unwrap();
         let snapshot = Snapshot {
             local: Some(crate::local_execution::Live {
+                preparing_git: false,
                 token: uuid::Uuid::new_v4(),
                 project: project.clone(),
                 workspace: hub_telegram::execution::Workspace::for_task(&project, id, false),

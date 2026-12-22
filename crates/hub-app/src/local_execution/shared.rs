@@ -124,7 +124,11 @@ impl SharedRuntime {
                 }
                 let live = lane.view.borrow();
                 let current = live.as_ref().filter(|v| {
-                    v.active && v.token == token && v.id == id && v.project == project
+                    !v.preparing_git
+                        && v.active
+                        && v.token == token
+                        && v.id == id
+                        && v.project == project
                 })?;
                 let channel = job.channel.clone();
                 Some((current.run, move || channel.close()))

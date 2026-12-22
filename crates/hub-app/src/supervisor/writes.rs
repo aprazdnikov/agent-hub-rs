@@ -397,6 +397,14 @@ impl<C: Connector> Supervisor<C> {
         };
         let remove_context = method == "queue.dequeue"
             && target.and_then(|t| t.queue.as_ref()).is_some_and(|q| q.context);
+        if rules.git.is_some() && !remove_context {
+            if let Some(rev) = p.get("rules_revision")
+                && parse::<wire::Counter>(rev)?.0 != rules.revision
+            {
+                return Err(Kind::StaleRules);
+            }
+            return Err(Kind::Unsupported);
+        }
         if !remove_context && rules != expected && !(create && rules == ProjectRules::default()) {
             return Err(Kind::StaleRules);
         }

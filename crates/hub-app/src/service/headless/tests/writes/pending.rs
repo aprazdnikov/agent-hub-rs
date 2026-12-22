@@ -344,6 +344,7 @@ async fn preflight_hides_actions_and_editable_fields() {
     let launch = planned(&mut client, &task, "queue.enqueue", None).await;
     rig.snapshot_tx.send_modify(|s| {
         s.local_jobs = vec![Live {
+            preparing_git: false,
             token: uuid::Uuid::new_v4(),
             project: rig.root.clone(),
             workspace: Workspace::for_task(&rig.root, 1, false),
@@ -628,6 +629,7 @@ async fn capacity_events_without_task_writes() {
     drop(hold);
     assert_eq!(client.next().await["params"]["queue"], view["queue"]);
     let job = Live {
+        preparing_git: false,
         token: uuid::Uuid::new_v4(),
         project: rig.root.clone(),
         workspace: Workspace::for_task(&rig.root, 1, false),

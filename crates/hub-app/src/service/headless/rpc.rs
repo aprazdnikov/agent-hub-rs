@@ -282,7 +282,13 @@ impl Connection {
                 let q: wire::GetTask = parse(p)?;
                 let write = self.session.extended && self.session.check(Right::Write)().is_ok();
                 let messages = write && self.session.check(Right::Messages)().is_ok();
-                self.source.task_detail(&scope, &q.task_id, write, messages)
+                self.source.task_detail(
+                    &scope,
+                    &q.task_id,
+                    write,
+                    messages,
+                    self.subscription.is_some() && self.git_allowed(),
+                )
             }
             "events.subscribe" => {
                 // Arm both watches before reading. A concurrent commit either appears
@@ -291,7 +297,7 @@ impl Connection {
                 self.source.snapshot.borrow_and_update();
                 let mut sub = Subscription { last: Value::Null, epoch: fresh(), seq: 0 };
                 let view =
-                    sub.advance(json!(self.project_view(&scope)?)).ok_or(Kind::Unavailable)?;
+                    sub.advance(json!(self.scoped_view(&scope, true)?)).ok_or(Kind::Unavailable)?;
                 self.subscription = Some(sub);
                 Ok(view)
             }
@@ -397,11 +403,18 @@ impl Connection {
             .map_err(|_| Kind::OutcomeUnknown)??;
         answer.resolve(&self.source.tasks, self.source.commits.clone()).await
     }
+    fn git_allowed(&self) -> bool {
+        self.session.git && self.session.check(Right::Git)().is_ok()
+    }
     fn project_view(&self, scope: &wire::Resolved) -> Result<wire::View, Kind> {
+        self.scoped_view(scope, self.subscription.is_some())
+    }
+    fn scoped_view(&self, scope: &wire::Resolved, subscribed: bool) -> Result<wire::View, Kind> {
         self.source.project_view(
             scope,
             self.session.extended && self.session.check(Right::Write)().is_ok(),
             self.session.extended && self.session.check(Right::Messages)().is_ok(),
+            subscribed && self.git_allowed(),
             self.session.extended && self.session.check(Right::Interactions)().is_ok(),
         )
     }

@@ -305,6 +305,7 @@ async fn live_projection_keeps_deadline_queue_and_attempt_without_secrets() {
     assert_eq!(first["result"]["results"][0]["state"], "running");
     let deadline = jiff::Timestamp::now().checked_add(Duration::from_secs(60)).unwrap();
     let job = Live {
+        preparing_git: false,
         token: uuid::Uuid::new_v4(),
         project: rig.root.clone(),
         workspace: Workspace::for_task(&rig.root, 1, false),
