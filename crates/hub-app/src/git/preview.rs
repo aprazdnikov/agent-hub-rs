@@ -1,5 +1,9 @@
 //! H04.3 experiment. Only the local test harness can install this runner.
-use super::*;
+use super::{
+    BoxFuture, CancellationToken, Code, Confirmation, GitRunner, Request, base_available, failure,
+    identity, isolated, ownership, paths, required, root_head, run_checked, valid_sha,
+    validate_names,
+};
 use hub_core::tasks::{ProjectRules, Task, git::GitPolicy};
 use std::path::PathBuf;
 
@@ -201,7 +205,7 @@ impl GitRunner for Preview {
         let plan = self.clone();
         let observed = plan.observed.clone();
         let execute = async move {
-            *plan.observed.lock().unwrap() = None;
+            *plan.observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             let confirmed = Confirmation {
                 observed: &plan.observed,
                 base: &plan.base_sha,
@@ -238,7 +242,15 @@ impl GitRunner for Preview {
         };
         Box::pin(failure::ERROR.scope(std::cell::Cell::new(Code::PreparationFailed), async move {
             execute.await.map_err(|message| {
-                failure::ERROR.with(|c| c.get().tag(observed.lock().unwrap().as_deref(), &message))
+                failure::ERROR.with(|c| {
+                    c.get().tag(
+                        observed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_deref(),
+                        &message,
+                    )
+                })
             })
         }))
     }
@@ -272,7 +284,8 @@ impl Preview {
         }
         let reference = format!("refs/heads/{}", self.policy.base);
         let (found, local) =
-            command(&self.root, &["rev-parse", "--verify", "--quiet", &reference], cancel).await?;
+            super::command(&self.root, &["rev-parse", "--verify", "--quiet", &reference], cancel)
+                .await?;
         Ok(Plan {
             project_id: scope.project_id.clone(),
             task_id: self.id.to_string(),

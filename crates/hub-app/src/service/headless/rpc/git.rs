@@ -1,5 +1,5 @@
 //! One connection-local, expiring preview. No lease is held while waiting for consent.
-use super::*;
+use super::{Arc, Connection, Duration, Kind, Result, Right, Value, json, parse, wire};
 use crate::{
     git::{failure::Code, preview::Preview},
     supervisor::{
@@ -88,44 +88,7 @@ impl Connection {
                 });
         }
         if method == "git.preview" {
-            self.ticket = None;
-            let q: wire::git::Preview = parse(p)?;
-            let task = target(&book, root, &physical, &q)?;
-            let rules = book.rules(root);
-            let plan = Preview::inspect(task, &rules, &q.branch, &cancel).await.map_err(|err| {
-                self.reason = Some(match Code::parse(&err) {
-                    Some((Code::MissingHead, _)) => "missing_head",
-                    Some((Code::MissingBase, _)) => "missing_base",
-                    _ => "preview_unavailable",
-                });
-                Kind::Unavailable
-            })?;
-            let mut view = plan.wire(&scope, task, &cancel).await.map_err(|_| Kind::Unavailable)?;
-            let allowed = match plan.preflight(&cancel).await {
-                Ok(()) => true,
-                Err("dirty_changed") if plan.local_changes.total > 0 => false,
-                Err(reason) => {
-                    self.reason = Some(reason);
-                    return Err(Kind::StaleResult);
-                }
-            };
-            check()?;
-            if operations::scope_key(root)? != physical {
-                return Err(Kind::WrongProject);
-            }
-            let current = service.read().map_err(|_| Kind::Unavailable)?;
-            target(&current, root, &physical, &q)?;
-            if allowed {
-                view.allowed_actions.push("git.prepare".into());
-                self.ticket = Some(Ticket {
-                    grant,
-                    physical,
-                    plan,
-                    request: q,
-                    expires: std::time::Instant::now() + Duration::from_secs(300),
-                });
-            }
-            return Ok(json!(view));
+            return self.git_preview(&scope, p, &book, physical, grant).await;
         }
         let q: wire::git::Prepare = parse(p.clone())?;
         let key = git::key(&physical, &p)?;
@@ -179,5 +142,57 @@ impl Connection {
             },
         };
         self.write_inner(scope, method, p, Some(admitted)).await
+    }
+
+    async fn git_preview(
+        &mut self,
+        scope: &wire::Resolved,
+        p: Value,
+        book: &TaskBook,
+        physical: String,
+        grant: String,
+    ) -> Result<Value, Kind> {
+        let check = self.session.check(Right::Git);
+        let root = Path::new(&scope.actual_root);
+        let service = self.source.tasks.clone();
+        let cancel = CancellationToken::new();
+        self.ticket = None;
+        let q: wire::git::Preview = parse(p)?;
+        let task = target(book, root, &physical, &q)?;
+        let rules = book.rules(root);
+        let plan = Preview::inspect(task, &rules, &q.branch, &cancel).await.map_err(|err| {
+            self.reason = Some(match Code::parse(&err) {
+                Some((Code::MissingHead, _)) => "missing_head",
+                Some((Code::MissingBase, _)) => "missing_base",
+                _ => "preview_unavailable",
+            });
+            Kind::Unavailable
+        })?;
+        let mut view = plan.wire(scope, task, &cancel).await.map_err(|_| Kind::Unavailable)?;
+        let allowed = match plan.preflight(&cancel).await {
+            Ok(()) => true,
+            Err("dirty_changed") if plan.local_changes.total > 0 => false,
+            Err(reason) => {
+                self.reason = Some(reason);
+                return Err(Kind::StaleResult);
+            }
+        };
+        check()?;
+        if operations::scope_key(root)? != physical {
+            return Err(Kind::WrongProject);
+        }
+        let current = service.read().map_err(|_| Kind::Unavailable)?;
+        target(&current, root, &physical, &q)?;
+        if allowed {
+            view.allowed_actions.push("git.prepare".into());
+            self.ticket = Some(Ticket {
+                grant,
+                physical,
+                plan,
+                request: q,
+                expires: std::time::Instant::now() + Duration::from_secs(300),
+            });
+        }
+        Ok(json!(view))
     }
 }

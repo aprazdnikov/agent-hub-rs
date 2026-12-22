@@ -375,7 +375,7 @@ impl Connection {
         let call = crate::supervisor::writes::Call {
             #[cfg(feature = "git-ipc")]
             admission,
-            git: self.session.git && self.session.check(Right::Git)().is_ok(),
+            git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
             confirm,
             snapshot: self.source.snapshot.clone(),
             check: Arc::new(check),
@@ -490,10 +490,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
                         json!({"jsonrpc":"2.0","id":q.id,"result":result})
                     }
                     Err(kind) => {
-                        let mut data = json!({"kind":kind});
-                        if let Some(reason) = c.reason {
-                            data["reason"] = json!(reason);
-                        }
+                        let data = wire::ErrorData { kind, reason: c.reason.map(str::to_owned) };
                         json!({"jsonrpc":"2.0","id":q.id,"error":{"code":-32000,"message":"Request rejected","data":data}})
                     }
                 }

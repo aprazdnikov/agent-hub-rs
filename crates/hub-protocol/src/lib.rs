@@ -149,6 +149,7 @@ pub struct Welcome {
 }
 
 impl Hello {
+    #[must_use]
     pub fn supports_git(&self) -> bool {
         fn version(s: &str) -> Option<(u32, u32)> {
             let (major, minor) = s.split_once('.')?;

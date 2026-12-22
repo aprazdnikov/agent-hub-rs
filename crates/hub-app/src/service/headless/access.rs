@@ -287,17 +287,18 @@ impl Session {
             .ok_or(Kind::AccessDenied)?;
         selected.try_clone().map_err(|_| Kind::Unavailable)
     }
-    fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
-        let resolved = source.resolve(&q.root)?;
-        let git = q.actions.last().is_some_and(|s| s == "git.prepare");
+    fn git_rights<'a>(&self, actions: &'a [String]) -> Result<(bool, &'a [String])> {
+        let git = actions.last().is_some_and(|s| s == "git.prepare");
         if git && !self.git {
             return Err(Kind::Unsupported);
         }
-        let requested = if git {
-            q.actions.split_last().ok_or(Kind::Unsupported)?.1
-        } else {
-            q.actions.as_slice()
-        };
+        let requested =
+            if git { actions.split_last().ok_or(Kind::Unsupported)?.1 } else { actions };
+        Ok((git, requested))
+    }
+    fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
+        let resolved = source.resolve(&q.root)?;
+        let (git, requested) = self.git_rights(&q.actions)?;
         let interactions = requested.last().is_some_and(|a| a == "interactions");
         let actions = match requested.split_last() {
             Some((_, prefix)) if interactions => prefix,

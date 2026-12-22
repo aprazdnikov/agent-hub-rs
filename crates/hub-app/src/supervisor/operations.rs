@@ -100,7 +100,7 @@ pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
 
 #[cfg(any(test, feature = "git-ipc"))]
 pub(crate) mod git {
-    use super::*;
+    use super::{Entry, Kind, Result, Value, json, operation_digest, receipt, wire};
     use hub_core::tasks::operations::Key;
     const TAG: &str = "g:";
     pub(crate) fn key(scope: &str, params: &Value) -> Result<Key> {
@@ -117,7 +117,10 @@ pub(crate) mod git {
             return Err(Kind::OperationConflict);
         }
         let mut value = receipt(project, entry)?.ok_or(Kind::OutcomeUnknown)?;
-        value["git_state"] = json!("Preparing");
+        value
+            .as_object_mut()
+            .ok_or(Kind::OutcomeUnknown)?
+            .insert("git_state".into(), json!("Preparing"));
         Ok(value)
     }
 
@@ -144,7 +147,9 @@ pub(crate) mod git {
         project: &wire::ProjectId,
         id: &str,
     ) -> std::result::Result<Value, Missing> {
+        use crate::git::failure::Code;
         use hub_core::tasks::git::PreparationState;
+        use hub_protocol::git::State;
         let entry = book
             .operation(scope, id)
             .filter(|e| e.key.digest.starts_with(TAG) && !e.created)
@@ -167,8 +172,6 @@ pub(crate) mod git {
         if !valid {
             return Err(Missing::Evicted);
         }
-        use crate::git::failure::Code;
-        use hub_protocol::git::State;
         let (state, reason, fetched) = match git.state {
             PreparationState::Interrupted => (State::Interrupted, json!("interrupted"), None),
             PreparationState::Failed => {

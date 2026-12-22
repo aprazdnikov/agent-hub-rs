@@ -1,10 +1,13 @@
 //! Test profile only. The harness explicitly authorizes one isolated preparation.
 #[cfg(unix)]
 fn main() -> Result<(), hub_client::Error> {
-    use hub_protocol::{AccessRequest, AccessStatus, Counter, OperationId, git::*};
+    use hub_protocol::{
+        AccessRequest, AccessStatus, Counter, Kind, OperationId,
+        git::{Lookup, Mode, Preview, State, Status},
+    };
     use std::{io::BufReader, os::unix::net::UnixStream, time::Duration};
     let mut args = std::env::args().skip(1);
-    let home = std::path::PathBuf::from(args.next().unwrap());
+    let home = std::path::PathBuf::from(args.next().ok_or(Kind::Unsupported)?);
     assert!(home.join("git-stand").is_file());
     let stream = UnixStream::connect(home.join("data/agent-hub/run/ferron.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
@@ -16,14 +19,24 @@ fn main() -> Result<(), hub_client::Error> {
         return Ok(());
     }
     assert_eq!(welcome.version, "1.4");
-    let mut id = || OperationId(args.next().unwrap().parse().unwrap());
+    let mut id = || {
+        args.next()
+            .ok_or(Kind::Unsupported)?
+            .parse()
+            .map(OperationId)
+            .map_err(|_| Kind::Unsupported)
+    };
     let req = client.call(AccessRequest {
         root: home.join("repo").display().to_string(),
-        operation_id: id(),
+        operation_id: id()?,
         actions: vec!["tasks.read".into(), "tasks.write".into(), "git.prepare".into()],
     })?;
     println!("pending");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let project_id = loop {
+        if std::time::Instant::now() > deadline {
+            return Err(Kind::Expired.into());
+        }
         std::thread::sleep(Duration::from_millis(100));
         if let Some(p) =
             client.call(AccessStatus { request_id: req.request_id.clone() })?.project_id
@@ -41,9 +54,13 @@ fn main() -> Result<(), hub_client::Error> {
     };
     let plan = client.call(q.clone())?;
     assert_eq!(plan.mode, Mode::Isolated);
-    println!("{}", serde_json::to_string(&plan).unwrap());
-    assert_eq!(args_remaining_consent(), "prepare");
-    let operation_id = id();
+    println!("{}", serde_json::to_string(&plan).map_err(std::io::Error::other)?);
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != "prepare" {
+        return Err(Kind::AccessDenied.into());
+    }
+    let operation_id = id()?;
     let request = q.confirm(&plan, operation_id.clone())?;
     client.call(request.clone())?;
     client.call(request)?;
@@ -52,20 +69,14 @@ fn main() -> Result<(), hub_client::Error> {
         let reply = client
             .call(Status { project_id: project_id.clone(), operation_id: operation_id.clone() })?;
         if reply.state != State::Preparing {
-            println!("{}", serde_json::to_string(&reply).unwrap());
+            println!("{}", serde_json::to_string(&reply).map_err(std::io::Error::other)?);
             assert_eq!(reply.state, State::Ready);
             assert_eq!(reply.prepared_sha, Some(plan.base.cached_sha));
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("timeout");
-}
-#[cfg(unix)]
-fn args_remaining_consent() -> String {
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).unwrap();
-    line.trim().into()
+    Err(Kind::OutcomeUnknown.into())
 }
 #[cfg(not(unix))]
 fn main() {}

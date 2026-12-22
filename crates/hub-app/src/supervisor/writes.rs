@@ -57,7 +57,7 @@ pub(crate) struct Admitted {
 pub struct Call {
     #[cfg(feature = "git-ipc")]
     pub(crate) admission: Option<Admitted>,
-    pub(crate) git: bool,
+    pub(crate) git: Option<Guard>,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
     pub(crate) nonce: uuid::Uuid,
@@ -263,7 +263,8 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             }
         }
         if let Some(old) = old {
-            if (old.key.digest.starts_with("g:") && !call.git)
+            if (old.key.digest.starts_with("g:")
+                && call.git.as_ref().is_none_or(|check| check().is_err()))
                 || (old.key.digest.starts_with("i:") && !call.interactions)
                 || (!old.key.digest.starts_with("i:") && !call.write)
                 || (old.key.digest.starts_with("m:") && !call.messages)
@@ -308,7 +309,7 @@ impl<C: Connector> Supervisor<C> {
                 let admitted = call.admission.take().ok_or(Kind::Unsupported)?;
                 let key = admitted.reservation.operation.clone().ok_or(Kind::Unsupported)?;
                 let root = self.home.join("repo");
-                if !call.git
+                if call.git.as_ref().is_none_or(|check| check().is_err())
                     || !self.isolated
                     || scope_key(&root)? != key.project
                     || call.scope.actual_root != root.to_string_lossy()

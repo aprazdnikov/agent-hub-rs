@@ -364,7 +364,8 @@ async fn execute(
             fetch_base(cwd, &git.policy, cancel).await.map_err(|e| Code::FetchFailed.note(e))?;
         #[cfg(any(test, feature = "git-ipc"))]
         if let Some(snapshot) = &confirmation {
-            *snapshot.observed.lock().unwrap() = Some(sha.clone());
+            *snapshot.observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(sha.clone());
         }
         check_copy().await?;
         if confirmation.as_ref().is_some_and(|snapshot| snapshot.base != sha) {
