@@ -17,7 +17,7 @@ pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<
 
 // A failed checkout can leave a newly visible ref. Its name and SHA alone
 // prove neither ownership nor permission to reuse or delete it.
-async fn branch_exists(
+pub(super) async fn branch_exists(
     project: &Path,
     branch: &str,
     cancel: &CancellationToken,

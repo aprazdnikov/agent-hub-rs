@@ -79,6 +79,32 @@ impl Preview {
         })
     }
 
+    // Experimental admission gate. The worker must still revalidate after dispatch.
+    pub async fn preflight(&self, cancel: &CancellationToken) -> Result<(), &'static str> {
+        self.identity.verify(&self.root, cancel).await.map_err(|_| "root_changed")?;
+        if let Some(expected) = &self.target {
+            let actual =
+                ownership::inspect(&self.root, self.id, &self.branch, &self.base_sha, cancel)
+                    .await
+                    .map_err(|_| "unavailable")?;
+            if &actual != expected || actual.check().is_err() {
+                return Err("worktree_changed");
+            }
+        } else if self.local_changes.total != 0
+            || paths::status(&self.root, true, cancel).await.map_err(|_| "unavailable")?.total != 0
+        {
+            return Err("dirty_changed");
+        }
+        if !matches!(self.target, Some(ownership::Target::Owned(_)))
+            && isolated::branch_exists(&self.root, &self.branch, cancel)
+                .await
+                .map_err(|_| "unavailable")?
+        {
+            return Err("branch_busy");
+        }
+        Ok(())
+    }
+
     pub fn request(&self) -> hub_telegram::hub::tasks::Request {
         hub_telegram::hub::tasks::Request::PrepareGitChecked {
             id: self.id,

@@ -35,6 +35,43 @@ async fn unchanged_hashes_do_not_authorize_another_source() {
     }
 }
 
+// Inject the same external change either before admission or after Preparing.
+fn interfere(repo: &Fixture, name: &str, plan: &Preview) {
+    match name {
+        "root_changed" | "root_late" => {
+            let base = repo.dir.path();
+            fs::rename(&repo.work, base.join("previous")).unwrap();
+            fs::rename(base.join("replacement"), &repo.work).unwrap();
+        }
+        "conflict" | "branch_busy" => {
+            git(&repo.work, &["branch", &plan.branch, &plan.base_sha]);
+        }
+        "dirty_changed" | "dirty_late" => {
+            fs::write(repo.work.join("tracked"), "private edit").unwrap()
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn evidence(repo: &Fixture) -> Value {
+    let mut snapshots = Vec::new();
+    for dir in [repo.work.clone(), repo.dir.path().join("previous")] {
+        if dir.exists() {
+            snapshots.push(json!([
+                git(&dir, &["show-ref"]),
+                git(&dir, &["symbolic-ref", "HEAD"]),
+                git(&dir, &["ls-files", "--stage"]),
+                git(&dir, &["status", "--porcelain"]),
+                git(&dir, &["worktree", "list", "--porcelain"]),
+                fs::read(dir.join("tracked")).unwrap(),
+                fs::read(dir.join("private")).ok(),
+                dir.join(".agent-hub-worktrees").exists()
+            ]));
+        }
+    }
+    json!(snapshots)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn draft_matches_checked_preparation() {
     for name in [
@@ -46,20 +83,37 @@ async fn draft_matches_checked_preparation() {
         "busy",
         "partial_add",
         "upstream",
+        "dirty_shared",
+        "dirty_changed",
+        "dirty_late",
+        "conflict",
+        "branch_busy",
+        "root_changed",
+        "root_late",
     ] {
         if cfg!(not(unix)) && name == "partial_add" {
             continue;
         }
         let rows = trace(name);
         let view = &rows[1]["result"];
-        let confirm = &rows[2]["params"];
+
         let isolated = view["mode"] == "isolated";
         let remote = if name == "upstream" { "upstream" } else { "origin" };
         let repo = Fixture::with_remote(isolated, false, remote);
         let reference = format!("{remote}/main");
         let work = &repo.work;
         let initial = git(work, &["rev-parse", "HEAD"]);
+        let replacement = repo.dir.path().join("replacement");
+        if name.starts_with("root_") {
+            git(repo.dir.path(), &["clone", "origin.git", "replacement"]);
+        }
         Fixture::publish(&repo.seed, "remote");
+        if replacement.exists() {
+            git(&replacement, &["fetch", "origin", "main"]);
+        }
+        if name == "dirty_shared" {
+            fs::write(work.join("tracked"), "private edit").unwrap();
+        }
         git(work, &["fetch", remote, "main"]);
         let cached = git(work, &["rev-parse", &reference]);
         assert_ne!(initial, cached);
@@ -83,15 +137,48 @@ async fn draft_matches_checked_preparation() {
         assert_eq!(view["current_branch"], before.0);
         assert_eq!(plan.head, initial);
         assert_eq!(plan.base_sha, cached);
-        assert_eq!(confirm["branch"], plan.branch);
-        assert_eq!(confirm["expected_sha"], view["base"]["cached_sha"]);
-        assert_eq!(confirm["confirmed"], true);
         for (key, summary) in [("changes", &plan.local_changes), ("tree", &plan.tracked_at_base)] {
             assert_eq!(view[key]["total"], summary.total);
             let records: Vec<_> =
                 summary.records.iter().map(|b| String::from_utf8_lossy(b)).collect();
             assert_eq!(view[key]["sample"], json!(records));
         }
+        let cancel = CancellationToken::new();
+        let mut lookup = std::collections::HashMap::new();
+        if name == "dirty_shared" {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(view["allowed_actions"], json!([]));
+            assert_eq!(view["changes"]["total"], plan.local_changes.total);
+            assert_eq!(plan.local_changes.records, [b" M tracked"]);
+            assert_eq!(plan.preflight(&cancel).await, Err("dirty_changed"));
+            assert_eq!(repo.original(), before);
+            assert_eq!(repo.task(), draft);
+            assert!(lookup.is_empty());
+            continue;
+        }
+        let confirm = &rows[2]["params"];
+        assert_eq!(confirm["branch"], plan.branch);
+        assert_eq!(confirm["expected_sha"], view["base"]["cached_sha"]);
+        assert_eq!(confirm["confirmed"], true);
+        let refused = matches!(name, "branch_busy" | "dirty_changed" | "root_changed");
+        if refused {
+            interfere(&repo, name, &plan);
+        }
+        let snapshot = evidence(&repo);
+        let admission = {
+            let _reservation = repo.service.reserve_project(work).unwrap();
+            plan.preflight(&cancel).await
+        };
+        if refused {
+            let rejection = admission.unwrap_err();
+            assert_eq!(rows[3]["error"]["data"]["reason"], rejection);
+            assert_eq!(repo.task(), draft);
+            assert_eq!(evidence(&repo), snapshot);
+            assert!(lookup.is_empty());
+            println!("{name}: rejected before Preparing, no receipt");
+            continue;
+        }
+        admission.unwrap();
         let hold = match name {
             "busy" => Some(repo.service.reserve_project(work).unwrap()),
             "fetch_failed" => {
@@ -150,8 +237,16 @@ async fn draft_matches_checked_preparation() {
         let receipt = json!({"project_id":project,"operation_id":op,"active":null,"git_state":"Preparing",
             "task":{"task_id":accepted.id.to_string(),"revision":accepted.revision.to_string(),"title":accepted.title,
             "archived":accepted.archived,"status":"planned","allowed_actions":[]}});
-        let lookup = std::collections::HashMap::from([((project, op), receipt)]);
+        lookup.insert((project, op), receipt);
+        let late = matches!(name, "root_late" | "dirty_late" | "conflict");
+        if late {
+            interfere(&repo, name, &plan);
+        }
+        let snapshot = late.then(|| evidence(&repo));
         wait_for_finish(&runtime).await;
+        if let Some(snapshot) = snapshot {
+            assert_eq!(evidence(&repo), snapshot);
+        }
         let task = repo.task();
         let preparation = task.git.as_ref().unwrap();
         let key = |i: usize| {
@@ -180,11 +275,24 @@ async fn draft_matches_checked_preparation() {
             {
                 Some("partial_add")
             }
+            PreparationState::Failed if preparation.message.contains("уже существует") => {
+                Some("conflict")
+            }
+            PreparationState::Failed if preparation.message.contains("незакоммиченные") => {
+                Some("dirty_shared")
+            }
+            PreparationState::Failed if preparation.message.contains("репозиторий изменились") => {
+                Some("root_changed")
+            }
             _ => panic!("{name}: {preparation:?}"),
         };
+        // Never derive status for the original project from the replacement clone.
+        let previous = repo.dir.path().join("previous");
+        let work = if name == "root_late" { &previous } else { work };
         let tracking = git(work, &["rev-parse", &reference]);
         assert_eq!(tracking, latest);
-        let fetched = (reason != Some("fetch_failed")).then(|| symbolic(&tracking));
+        let fetched = (!matches!(reason, Some("fetch_failed" | "dirty_shared" | "root_changed")))
+            .then(|| symbolic(&tracking));
         let dir = task.execution_dir();
         let dest = ready.then(|| {
             assert_eq!(git(&dir, &["branch", "--show-current"]), plan.branch);
@@ -193,7 +301,7 @@ async fn draft_matches_checked_preparation() {
             let root = PathBuf::from("/tmp/demo/repo");
             if dir == *work { root } else { root.join(dir.strip_prefix(work).unwrap()) }
         });
-        if isolated || !ready {
+        if !late && (isolated || !ready) {
             assert_eq!(repo.original(), before);
         }
         if isolated {
@@ -212,7 +320,7 @@ async fn draft_matches_checked_preparation() {
             let list = git(work, &["worktree", "list", "--porcelain"]);
             status["observed"] = json!({"branch_present":branch_present,"registered":list.lines().any(|line|line==format!("worktree {}",dir.display())),"directory_present":dir.try_exists().unwrap()});
         } else {
-            assert_eq!(branch_present, ready);
+            assert_eq!(branch_present, ready || name == "conflict");
         }
         println!("{name}: {} -> {} ({reason:?})", accepted.revision, task.revision);
         assert_eq!(status, rows.last().unwrap()["result"], "{name}");

@@ -5,7 +5,8 @@ from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 CASES = ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base",
-         "dirty_shared", "root_changed", "lost_ack", "partial_add", "upstream")
+         "dirty_shared", "root_changed", "lost_ack", "partial_add", "upstream",
+         "branch_busy", "dirty_changed", "root_late", "dirty_late")
 
 
 def require(ok, label):
@@ -110,7 +111,7 @@ def check(name, rows):
         equal(base["local_sha"], v["head"])
     for key in ("tree", "changes"):
         listing(v[key])
-    isolated = name in ("isolated", "conflict", "lost_ack", "partial_add", "upstream")
+    isolated = name in ("branch_busy", "isolated", "conflict", "lost_ack", "partial_add", "upstream")
     equal(v["mode"], "isolated" if isolated else "shared")
     equal(v["may_switch_shared_branch"], not isolated)
     root = PurePosixPath(text(v["actual_root"]))
@@ -130,9 +131,10 @@ def check(name, rows):
     equal(str(UUID(op)), op)
     equal(consent, dict(task, operation_id=op, preview_id=v["preview_id"],
                         expected_sha=expected, confirmed=True))
-    if name in ("busy", "root_changed"):
+    errors = {"busy": -32001, "root_changed": -32002, "branch_busy": -32003, "dirty_changed": -32004}
+    if name in errors:
         error = frame(2, "error")
-        equal(error, dict(code=-32001 if name == "busy" else -32002,
+        equal(error, dict(code=errors[name],
                           message=text(error["message"]), data=dict(reason=name)))
         equal(list(frames), [])
         return
@@ -153,15 +155,16 @@ def check(name, rows):
     counter(end["revision"])
     ready = name in ("shared", "isolated", "lost_ack", "upstream")
     moved = ready and not isolated
-    fetched = None if name == "fetch_failed" else expected
+    fetched = None if name in ("fetch_failed", "root_late", "dirty_late") else expected
     if name == "stale_base":
         fetched = sha(end["fetched_sha"])
         require(fetched != expected and len(fetched) == len(expected), "stale base")
     extra = {}
     if name == "partial_add":
         extra["observed"] = dict(branch_present=True, registered=False, directory_present=False)
+    reason = {"root_late":"root_changed", "dirty_late":"dirty_shared"}.get(name, name)
     equal(end, dict(query, task_id=task["task_id"], revision=str(rev + 2),
-                    state="Ready" if ready else "Failed", reason=None if ready else name,
+                    state="Ready" if ready else "Failed", reason=None if ready else reason,
                     fetched_sha=fetched, primary_branch=task["branch"] if moved else v["current_branch"],
                     primary_head=fetched if moved else v["head"],
                     local_base_sha=fetched if moved else base["local_sha"],
