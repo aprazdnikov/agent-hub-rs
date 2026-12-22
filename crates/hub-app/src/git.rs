@@ -279,17 +279,30 @@ async fn fetch_base(
     }
     Ok(sha)
 }
-async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String, String> {
+// Compare the fetched object before updating a local branch or creating a worktree.
+// Existing Desktop/Telegram preparations do not supply a preview.
+async fn execute(
+    request: &Request,
+    cancel: &CancellationToken,
+    expected_base: Option<&str>,
+) -> Result<String, String> {
     let cwd = &request.project;
     let git = &request.preparation;
     git.validate()?;
+    let checked_base = async || {
+        let sha = fetch_base(cwd, &git.policy, cancel).await?;
+        if expected_base.is_some_and(|expected| expected != sha) {
+            return Err("База Git изменилась. Требуется новый просмотр.".to_owned());
+        }
+        Ok(sha)
+    };
     if let Some(id) = request.worktree_id {
         let base = if request.verify_only {
             None
         } else {
             root(cwd, cancel).await?;
             validate_names(cwd, &git.policy, &git.branch, cancel).await?;
-            Some(fetch_base(cwd, &git.policy, cancel).await?)
+            Some(checked_base().await?)
         };
         let dir = isolated::resolve(cwd, id, &git.branch, base.as_deref(), cancel).await?;
         if let Some(sha) = base {
@@ -310,7 +323,7 @@ async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String
     branch_available(request, cancel).await?;
     let base = format!("refs/heads/{}", git.policy.base);
     let old = command(cwd, &["rev-parse", "--verify", &base], cancel).await?;
-    let sha = fetch_base(cwd, &git.policy, cancel).await?;
+    let sha = checked_base().await?;
     if old.0 {
         required(cwd, &["merge-base", "--is-ancestor", &old.1, &sha], cancel, "Локальная база содержит коммиты, отсутствующие на remote. Разберите расхождение вручную; reset и rebase не выполнялись.").await?;
     }
@@ -378,9 +391,18 @@ async fn execute(request: &Request, cancel: &CancellationToken) -> Result<String
     Ok(sha)
 }
 pub async fn run(request: Request, cancel: CancellationToken) -> Result<String, String> {
+    run_checked(request, cancel, None).await
+}
+
+async fn run_checked(
+    request: Request,
+    cancel: CancellationToken,
+    expected_base: Option<&str>,
+) -> Result<String, String> {
     let operation = cancel.child_token();
     if let Ok(result) =
-        tokio::time::timeout(Duration::from_mins(2), execute(&request, &operation)).await
+        tokio::time::timeout(Duration::from_mins(2), execute(&request, &operation, expected_base))
+            .await
     {
         result
     } else {
@@ -393,3 +415,6 @@ pub mod collection;
 mod isolated;
 pub(crate) mod parallel;
 pub(crate) use isolated::worktree;
+
+#[cfg(test)]
+pub(crate) mod preview;
