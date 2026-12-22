@@ -434,3 +434,128 @@ async fn late_worktree_failure_reuses_checkout_without_losing_files() {
     assert_eq!(repo.original(), before);
     assert_eq!(git(&repo.work, &["worktree", "list", "--porcelain"]), trees);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bisect_reserves_base_even_with_non_utf8_worktree() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [b"linked-x", b"linked-\xff"] {
+        let repo = Fixture::new(false, false);
+        for n in 1..5 {
+            Fixture::publish(&repo.seed, &format!("commit-{n}"));
+        }
+        let work = &repo.work;
+        git(work, &["pull", "--ff-only"]);
+        git(work, &["switch", "-c", "feature"]);
+        let linked = repo.dir.path().join(std::ffi::OsStr::from_bytes(name));
+        let out = std::process::Command::new("git")
+            .current_dir(work)
+            .args(["worktree", "add"])
+            .arg(&linked)
+            .arg("main")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(&linked, &["bisect", "start", "HEAD", "HEAD~4"]);
+        assert!(git(&linked, &["branch", "--show-current"]).is_empty());
+        let marker = || {
+            let result = std::process::Command::new("git")
+                .current_dir(&linked)
+                .args(["rev-parse", "--git-path", "BISECT_START"])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let path = std::ffi::OsStr::from_bytes(result.stdout.strip_suffix(b"\n").unwrap());
+            fs::read_to_string(linked.join(path)).unwrap()
+        };
+        assert_eq!(marker().trim(), "main");
+        Fixture::publish(&repo.seed, "advance");
+        git(work, &["fetch", "origin", "main"]);
+        let plan = repo.preview().await.unwrap();
+        assert_ne!(plan.base_sha, plan.head);
+        let snapshot = || {
+            (
+                repo.original(),
+                git(work, &["rev-parse", "main"]),
+                git(&linked, &["rev-parse", "HEAD"]),
+                git(&linked, &["ls-files", "--stage"]),
+                fs::read(work.join("tracked")).unwrap(),
+                fs::read(linked.join("tracked")).unwrap(),
+                marker(),
+            )
+        };
+        let before = snapshot();
+        let err = repo.prepare(&plan).await.unwrap_err();
+        assert!(err.contains("не завершена операция"), "{err}");
+        assert_eq!(before, snapshot());
+        assert!(git(work, &["branch", "--list", &plan.branch]).is_empty());
+        git(&linked, &["bisect", "reset"]);
+        git(&linked, &["switch", "--detach"]);
+        repo.prepare(&repo.preview().await.unwrap()).await.unwrap();
+        assert_eq!(git(work, &["rev-parse", "main"]), plan.base_sha);
+        assert_eq!(git(work, &["branch", "--show-current"]), plan.branch);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_add_reports_partial_branch_without_claiming_it() {
+    let repo = Fixture::new(true, false);
+    let work = &repo.work;
+    fs::write(work.join("private"), "keep").unwrap();
+    fs::write(work.join(".git/info/attributes"), "tracked filter=fixture\n").unwrap();
+    for (key, value) in [("required", "true"), ("clean", "cat"), ("smudge", "false")] {
+        git(work, &["config", &format!("filter.fixture.{key}"), value]);
+    }
+    let before = repo.original();
+    let plan = repo.preview().await.unwrap();
+    let copy = work.join(".agent-hub-worktrees").join(repo.id.to_string());
+    let registry = git(work, &["worktree", "list", "--porcelain"]);
+    let err = repo.prepare(&plan).await.unwrap_err();
+    println!("{err}");
+    assert_eq!(git(work, &["rev-parse", &plan.branch]), plan.base_sha);
+    assert!(!copy.exists());
+    assert_eq!(git(work, &["worktree", "list", "--porcelain"]), registry);
+    assert_eq!(repo.original(), before);
+    assert!(
+        err.contains("После ошибки")
+            && err.contains("ветка — есть")
+            && err.contains("регистрация — нет")
+            && err.contains("каталог — нет")
+            && err.contains("новый просмотр"),
+        "{err}"
+    );
+    git(work, &["config", "filter.fixture.smudge", "cat"]);
+    let conflict = repo.prepare(&repo.preview().await.unwrap()).await.unwrap_err();
+    assert!(conflict.contains("уже существует"), "{conflict}");
+    assert!(!copy.exists());
+    let rules = repo.service.read().unwrap().rules(work);
+    let next = Preview::inspect(&repo.task(), &rules, "review/another", &CancellationToken::new())
+        .await
+        .unwrap();
+    repo.prepare(&next).await.unwrap();
+    assert_eq!(git(work, &["rev-parse", &plan.branch]), plan.base_sha);
+    assert_eq!(git(work, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 2);
+    assert_eq!(git(&copy, &["branch", "--show-current"]), next.branch);
+    assert_eq!(repo.original(), before);
+    assert_eq!(fs::read(work.join("private")).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dangling_operation_markers_never_mean_idle() {
+    let repo = Fixture::new(false, false);
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "BISECT_START",
+    ] {
+        let path = repo.work.join(".git").join(marker);
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        assert!(crate::git::no_operation(&repo.work, &CancellationToken::new()).await.is_err());
+        fs::remove_file(path).unwrap();
+    }
+}

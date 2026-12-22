@@ -39,6 +39,15 @@ def counter(value):
     return int(value)
 
 
+def branch(value):
+    # hub_core::tasks::git::valid_branch, including component-wise .lock.
+    require(re.fullmatch(r"[a-zA-Z0-9_./-]{1,160}", text(value))
+            and value != "HEAD" and not value.startswith(("-", "/"))
+            and not value.endswith((".", "/")) and ".." not in value and "//" not in value
+            and all(not part.startswith(".") and not part.lower().endswith(".lock")
+                    for part in value.split("/")), "branch")
+
+
 def listing(data):
     fields(data, "total sample oversized partial")
     total, sample, skipped = data["total"], data["sample"], data["oversized"]
@@ -46,7 +55,8 @@ def listing(data):
     require(type(skipped) is int and 0 <= skipped <= min(total, 32), "oversized")
     require(type(sample) is list and len(sample) + skipped == min(total, 32), "sample")
     for item in sample:
-        require(len(text(item).encode("utf-8")) <= 512, "UTF-8 length")
+        require(type(item) is str and "\0" not in item and 0 < len(item.encode("utf-8")) <= 512,
+                "path bytes")
     equal(data["partial"], len(sample) < total)
 
 
@@ -80,7 +90,7 @@ def check(name, rows):
     counter(task["rules_revision"])
     require(counter(task["task_id"]) > 0, "task")
     text(task["project_id"])
-    text(task["branch"])
+    branch(task["branch"])
     v = frame(1, "result")
     fields(v, keys + " preview_id repository_id git_dir_id root_id actual_root execution_dir "
            "mode current_branch head base tree changes may_switch_shared_branch allowed_actions")
@@ -89,10 +99,11 @@ def check(name, rows):
         text(v[k])
     base = v["base"]
     fields(base, "remote branch local_sha cached_sha")
-    text(base["remote"])
-    text(base["branch"])
+    require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}", text(base["remote"])), "remote")
+    branch(base["branch"])
+    require(task["branch"] != base["branch"], "target equals base")
     if base["local_sha"] is not None:
-        sha(base["local_sha"])
+        require(len(sha(base["local_sha"])) == len(sha(base["cached_sha"])), "local format")
     expected = sha(base["cached_sha"])
     require(len(sha(v["head"])) == len(expected), "object format")
     if v["current_branch"] == base["branch"]:
@@ -113,6 +124,7 @@ def check(name, rows):
         equal(list(frames), [])
         return
 
+    require(rev + 2 < 2**64, "no room for Preparing and completion")
     consent = frame(2, "params", "git.prepare")
     op = text(consent["operation_id"])
     equal(str(UUID(op)), op)
@@ -130,6 +142,7 @@ def check(name, rows):
     if lost:
         equal(frame(3, "params", "operations.get"), query)
     receipt = frame(3 if lost else 2, "result")
+    counter(receipt["task"]["revision"])
     card = dict(task_id=task["task_id"], title=text(receipt["task"]["title"]),
                 revision=str(rev + 1), status="planned", archived=False, allowed_actions=[])
     equal(receipt, dict(query, task=card, active=None, git_state="Preparing"))
@@ -137,6 +150,7 @@ def check(name, rows):
     equal(frame(number, "params", "git.status"), query)
     end = frame(number, "result")
     equal(list(frames), [])
+    counter(end["revision"])
     ready = name in ("shared", "isolated", "lost_ack")
     moved = ready and not isolated
     fetched = None if name == "fetch_failed" else expected

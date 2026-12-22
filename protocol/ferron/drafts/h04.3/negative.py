@@ -53,4 +53,37 @@ reject("status revision", lambda r: r[6]["result"].update(revision="8"), "lost_a
 reject("numeric id", lambda r: r[0].update(id=1))
 reject("invalid UUID", lambda r: r[2]["params"].update(operation_id="op-test"))
 draft["listing"](dict(total=34, oversized=1, sample=["я"*256]*31, partial=True))
-print(len(cases), "mutations rejected, UTF-8 boundary OK")
+
+
+def set_revision(rows, rev):
+    for obj in (rows[0]["params"], rows[1]["result"], rows[2]["params"]):
+        obj["expected_revision"] = str(rev)
+    rows[3]["result"]["task"]["revision"] = str(rev + 1)
+    rows[5]["result"]["revision"] = str(rev + 2)
+
+
+def mixed_format(rows):
+    rows[1]["result"]["current_branch"] = rows[5]["result"]["primary_branch"] = "feature"
+    rows[1]["result"]["base"]["local_sha"] = rows[5]["result"]["local_base_sha"] = "a"*64
+
+
+def set_branch(rows, branch):
+    for obj in (rows[0]["params"], rows[1]["result"], rows[2]["params"]):
+        obj["branch"] = branch
+
+
+reject("receipt overflow", lambda r: set_revision(r, 2**64 - 1))
+reject("status overflow", lambda r: set_revision(r, 2**64 - 2))
+reject("mixed object formats", mixed_format)
+for invalid in ("main", "HEAD", "-foo", "a/.x", "a..b", "a//b", "x.LoCk/z", "x.",
+                "a/", "/x", "x y", "x"*161, "a@{b"):
+    reject("invalid branch " + invalid, lambda r: set_branch(r, invalid))
+reject("invalid base", lambda r: r[1]["result"]["base"].update(branch=".private"))
+reject("invalid remote", lambda r: r[1]["result"]["base"].update(remote="-repo"))
+reject("NUL in path", lambda r: r[1]["result"]["tree"].update(sample=["a\0b"]))
+valid = read("isolated")
+set_revision(valid, 2**64 - 3)
+set_branch(valid, "x"*160)
+valid[1]["result"]["tree"]["sample"] = [" "]
+check("isolated", valid)
+print(len(cases), "mutations rejected, UTF-8, path, branch and revision boundaries OK")

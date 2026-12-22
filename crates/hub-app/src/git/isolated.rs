@@ -15,6 +15,54 @@ pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<
     resolve(&task.checked_workspace_project()?, task.id, &branch, base, cancel).await
 }
 
+// A failed checkout can leave a newly visible ref. Its name and SHA alone
+// prove neither ownership nor permission to reuse or delete it.
+async fn branch_exists(
+    project: &Path,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<bool, String> {
+    let target = format!("refs/heads/{branch}");
+    let cmd = super::git_command(project, &["show-ref", "--quiet", "--verify", &target]);
+    match crate::actions::run_program(cmd, cancel.clone()).await.status {
+        super::ProcessStatus::Completed(Some(0)) => Ok(true),
+        super::ProcessStatus::Completed(Some(1)) => Ok(false),
+        super::ProcessStatus::Stopped => Err("Проверка Git остановлена.".into()),
+        _ => Err("Не удалось проверить наличие ветки.".into()),
+    }
+}
+
+async fn failed_add(
+    project: &Path,
+    dir: &Path,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> String {
+    fn state(value: Option<bool>) -> &'static str {
+        match value {
+            Some(true) => "есть",
+            Some(false) => "нет",
+            None => "неизвестно",
+        }
+    }
+    let reference = branch_exists(project, branch, cancel).await.ok();
+    let registered = super::registry::list(project, cancel)
+        .await
+        .ok()
+        .map(|entries| entries.iter().any(|entry| entry.path == dir));
+    let directory = match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Some(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(false),
+        _ => None,
+    };
+    format!(
+        "После ошибки worktree add для {branch}: ветка — {}, регистрация — {}, каталог — {}. Проверьте Git вручную. Выберите свободное имя и запросите новый просмотр. Hub ничего не удалял.",
+        state(reference),
+        state(registered),
+        state(directory)
+    )
+}
+
 pub(super) async fn resolve(
     project: &Path,
     id: u64,
@@ -44,8 +92,7 @@ pub(super) async fn resolve(
     // A previous worktree may be a valid interrupted preparation. For a new
     // checkout reject an occupied branch before writing even the home marker.
     if base.is_some() && !dir.try_exists().map_err(|e| e.to_string())? {
-        let target = format!("refs/heads/{branch}");
-        if command(project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
+        if branch_exists(project, branch, cancel).await? {
             return Err(format!(
                 "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
             ));
@@ -59,17 +106,8 @@ pub(super) async fn resolve(
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
                 let add = ["worktree", "add", "-b", branch, "--", path, sha];
-                if !command(project, &add, cancel).await?.0 {
-                    let target = format!("refs/heads/{branch}");
-                    let exists = ["show-ref", "--verify", "--quiet", &target];
-                    if command(project, &exists, cancel).await?.0 {
-                        return Err(format!(
-                            "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
-                        ));
-                    }
-                    return Err(format!(
-                        "Не удалось создать worktree для ветки {branch}. Проверьте каталог .agent-hub-worktrees/{id}."
-                    ));
+                if !matches!(command(project, &add, cancel).await, Ok((true, _))) {
+                    return Err(failed_add(project, &dir, branch, cancel).await);
                 }
                 created = true;
             }

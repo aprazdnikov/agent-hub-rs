@@ -98,7 +98,39 @@ async fn clean(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
     }
     no_operation(cwd, cancel).await
 }
-async fn no_operation(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
+// These per-worktree markers live in the private Git directory. Never round-trip
+// its name through the lossy diagnostic tail (linked worktrees may not be UTF-8).
+async fn marker_directory(
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Result<std::path::PathBuf, String> {
+    const LIMIT: usize = 65536;
+    let cmd = git_command(cwd, &["rev-parse", "--absolute-git-dir"]);
+    let mut raw = Vec::new();
+    let result = crate::actions::observe_stdout(cmd, cancel.clone(), |chunk| {
+        raw.extend_from_slice(&chunk[..chunk.len().min(LIMIT - raw.len())]);
+    })
+    .await;
+    let error = "Не удалось проверить служебный каталог Git.";
+    match result.status {
+        ProcessStatus::Completed(Some(0)) if raw.len() < LIMIT && raw.pop() == Some(b'\n') => (),
+        ProcessStatus::Stopped => return Err("Проверка Git остановлена.".into()),
+        _ => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(raw))
+    };
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(String::from_utf8(raw).map_err(|_| error)?);
+    if !path.is_absolute() || !std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return Err(error.into());
+    }
+    Ok(path)
+}
+pub(crate) async fn no_operation(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
+    let admin = marker_directory(cwd, cancel).await?;
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -107,15 +139,12 @@ async fn no_operation(cwd: &Path, cancel: &CancellationToken) -> Result<(), Stri
         "rebase-apply",
         "BISECT_START",
     ] {
-        let path = required(
-            cwd,
-            &["rev-parse", "--git-path", marker],
-            cancel,
-            "Не удалось проверить незавершённые операции Git.",
-        )
-        .await?;
-        if cwd.join(path).exists() {
-            return Err("В репозитории не завершена операция Git (merge/rebase/cherry-pick/bisect). Завершите её самостоятельно.".into());
+        match std::fs::symlink_metadata(admin.join(marker)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Не удалось проверить {marker}: {e}")),
+            Ok(_) => {
+                return Err("В репозитории не завершена операция Git (merge/rebase/cherry-pick/bisect). Завершите её самостоятельно.".into());
+            }
         }
     }
     Ok(())
