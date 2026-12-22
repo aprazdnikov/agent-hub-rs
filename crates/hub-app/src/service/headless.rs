@@ -245,6 +245,32 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     if env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console")) {
         g03::attach(&repo, &owner)?;
     }
+    #[cfg(feature = "git-ipc")]
+    if repo.parent().is_some_and(|p| p.join("git-stand").is_file()) {
+        ensure!(repo.canonicalize()? == repo, "Необходим локальный repo");
+        let key = crate::supervisor::operations::scope_key(&repo)
+            .map_err(|_| anyhow::anyhow!("Нет проекта"))?;
+        owner
+            .tasks
+            .access(hub_core::tasks::service::Access::Internal, |book, _| {
+                if book.tasks().is_empty() && book.rules(&repo).revision == 0 {
+                    let mut rules = book.rules(&repo);
+                    rules.git = Some(hub_core::tasks::git::GitPolicy {
+                        remote: "origin".into(),
+                        base: "main".into(),
+                    });
+                    book.configure_rules(repo.clone(), 0, rules)?;
+                    for (title, isolated) in [("Shared", false), ("Isolated", true)] {
+                        let id =
+                            book.create(repo.clone(), "qwen", title, "Review the prepared branch")?;
+                        book.set_workspace(id, 1, isolated)?;
+                        book.bind_desktop(id, key.clone())?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(anyhow::Error::msg)?;
+    }
     let mut source = rpc::Source::new(owner.tasks.clone(), watched);
     source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();

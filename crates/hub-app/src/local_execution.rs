@@ -153,10 +153,10 @@ tokio::task_local! {
 }
 // One move transfers the lease, the verified runner and the operation key.
 // A pooled lane must never substitute its own Git runner after admission.
-struct GitAdmission {
-    lease: hub_core::tasks::service::BusyLease,
-    runner: Arc<dyn GitRunner>,
-    operation: Option<hub_core::tasks::operations::Key>,
+pub(crate) struct GitAdmission {
+    pub(crate) lease: hub_core::tasks::service::BusyLease,
+    pub(crate) runner: Arc<dyn GitRunner>,
+    pub(crate) operation: Option<hub_core::tasks::operations::Key>,
 }
 pub struct Runtime {
     start_errors: watch::Sender<Vec<StartError>>,

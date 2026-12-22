@@ -240,7 +240,7 @@ async fn admitted_snapshot_overrides_another_runtime_plan() {
         let stale =
             status::query(&repo, &repo.work, body["operation_id"].as_str().unwrap()).unwrap();
         assert_eq!(stale["reason"], "stale_base");
-        assert!(stale["fetched_sha"].is_null());
+        assert_eq!(stale["fetched_sha"], b.base_sha);
         assert_eq!(a.calls.load(Ordering::SeqCst), 1);
         assert_eq!(b.calls.load(Ordering::SeqCst), 0);
         assert_eq!(submit(&repo, &body, None).await.unwrap(), receipt);

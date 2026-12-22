@@ -95,4 +95,5 @@ workspace = true
 
 [features]
 context-queue = []
+git-ipc = []
 g03 = ["hub-telegram/g03"]

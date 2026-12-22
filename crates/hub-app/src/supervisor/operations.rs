@@ -98,7 +98,7 @@ pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
     digest(&json!([root, stat.dev(), stat.ino(), format!("{:?}", stat.created().ok())]))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "git-ipc"))]
 pub(crate) mod git {
     use super::*;
     use hub_core::tasks::operations::Key;
@@ -126,6 +126,7 @@ pub(crate) mod git {
         NotFound,
         Evicted,
     }
+    #[cfg(test)]
     impl Missing {
         pub(crate) fn data(&self) -> Value {
             match self {
@@ -166,33 +167,22 @@ pub(crate) mod git {
         if !valid {
             return Err(Missing::Evicted);
         }
-        let reason = match git.state {
-            PreparationState::Interrupted => Some("interrupted"),
-            PreparationState::Failed => Some(failure_reason(&git.message)),
-            _ => None,
+        use crate::git::failure::Code;
+        use hub_protocol::git::State;
+        let (state, reason, fetched) = match git.state {
+            PreparationState::Interrupted => (State::Interrupted, json!("interrupted"), None),
+            PreparationState::Failed => {
+                let (code, sha) =
+                    Code::parse(&git.message).unwrap_or((Code::PreparationFailed, None));
+                (State::Failed, json!(code), sha)
+            }
+            PreparationState::Ready => (State::Ready, Value::Null, Some(git.sha.as_str())),
+            PreparationState::Preparing => (State::Preparing, Value::Null, None),
         };
         Ok(
             json!({"project_id":project,"operation_id":entry.key.id,"task_id":entry.task.to_string(),
-        "revision":task.revision.to_string(),"state":format!("{:?}",git.state),"reason":reason,
-        "prepared_sha":(git.state==PreparationState::Ready).then_some(&git.sha),"fetched_sha":null}),
+            "revision":task.revision.to_string(),"state":state,"reason":reason,
+            "prepared_sha":(state==State::Ready).then_some(&git.sha),"fetched_sha":fetched}),
         )
-    }
-
-    // Diagnostic mapping belongs to the draft adapter, not to the storage format.
-    fn failure_reason(message: &str) -> &'static str {
-        [
-            ("получить базовую ветку", "fetch_failed"),
-            ("База Git изменилась", "stale_base"),
-            ("После ошибки worktree add", "partial_add"),
-            ("уже существует", "conflict"),
-            ("незакоммиченные", "dirty_shared"),
-            ("репозиторий изменились", "root_changed"),
-            ("Текущая ветка изменилась", "branch_changed"),
-            ("Коммит HEAD изменился", "head_changed"),
-            ("Базовая ветка открыта", "base_busy"),
-        ]
-        .into_iter()
-        .find_map(|(text, code)| message.contains(text).then_some(code))
-        .unwrap_or("preparation_failed")
     }
 }

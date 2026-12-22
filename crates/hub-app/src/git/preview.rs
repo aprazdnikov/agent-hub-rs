@@ -48,7 +48,8 @@ impl Preview {
             cancel,
             "Нет исходного коммита",
         )
-        .await?;
+        .await
+        .map_err(|e| Code::MissingHead.tag(None, &e))?;
         validate_names(&cwd, &policy, branch, cancel).await?;
         let tracking = format!("refs/remotes/{}/{}^{{commit}}", policy.remote, policy.base);
         let base_sha = required(
@@ -57,7 +58,8 @@ impl Preview {
             cancel,
             "Нет локального снимка remote",
         )
-        .await?;
+        .await
+        .map_err(|e| Code::MissingBase.tag(None, &e))?;
         if !valid_sha(&base_sha) || !valid_sha(&head) {
             return Err("Некорректный SHA".into());
         }
@@ -166,6 +168,7 @@ impl Preview {
         }
     }
 
+    #[cfg(test)]
     pub fn describe(&self) -> String {
         let mode = if self.isolated { "isolated" } else { "shared" };
         let effect = if self.isolated {
@@ -196,7 +199,8 @@ impl GitRunner for Preview {
     ) -> BoxFuture<'static, Result<String, String>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let plan = self.clone();
-        Box::pin(async move {
+        let observed = plan.observed.clone();
+        let execute = async move {
             *plan.observed.lock().unwrap() = None;
             let confirmed = Confirmation {
                 observed: &plan.observed,
@@ -231,6 +235,71 @@ impl GitRunner for Preview {
                 return Err("Рабочая копия изменилась. Требуется новый просмотр.".into());
             }
             run_checked(request, cancel, Some(confirmed)).await
+        };
+        Box::pin(failure::ERROR.scope(std::cell::Cell::new(Code::PreparationFailed), async move {
+            execute.await.map_err(|message| {
+                failure::ERROR.with(|c| c.get().tag(observed.lock().unwrap().as_deref(), &message))
+            })
+        }))
+    }
+}
+
+#[cfg(feature = "git-ipc")]
+impl Preview {
+    pub(crate) async fn wire(
+        &self,
+        scope: &hub_protocol::Resolved,
+        task: &Task,
+        cancel: &CancellationToken,
+    ) -> Result<hub_protocol::git::Plan, String> {
+        use hub_protocol::{
+            Counter,
+            git::{Base, Mode, Plan, Summary},
+        };
+        fn summary(s: &paths::Summary) -> Summary {
+            let sample: Vec<_> = s
+                .records
+                .iter()
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .filter(|v| v.len() <= 512)
+                .collect();
+            Summary {
+                total: s.total,
+                partial: s.total != sample.len(),
+                oversized: s.total.min(32) - sample.len(),
+                sample,
+            }
+        }
+        let reference = format!("refs/heads/{}", self.policy.base);
+        let (found, local) =
+            command(&self.root, &["rev-parse", "--verify", "--quiet", &reference], cancel).await?;
+        Ok(Plan {
+            project_id: scope.project_id.clone(),
+            task_id: self.id.to_string(),
+            expected_revision: Counter(self.revision),
+            rules_revision: Counter(self.rules_revision),
+            branch: self.branch.clone(),
+            preview_id: self.handle.to_string(),
+            repository_id: scope.repository_id.clone(),
+            actual_root: scope.actual_root.clone(),
+            execution_dir: task.execution_dir().to_str().ok_or("Недоступный путь")?.to_owned(),
+            mode: if self.isolated { Mode::Isolated } else { Mode::Shared },
+            current_branch: self
+                .current_branch
+                .strip_prefix("refs/heads/")
+                .ok_or("Нет ветки")?
+                .into(),
+            head: self.head.clone(),
+            base: Base {
+                remote: self.policy.remote.clone(),
+                branch: self.policy.base.clone(),
+                cached_sha: self.base_sha.clone(),
+                local_sha: found.then_some(local),
+            },
+            changes: summary(&self.local_changes),
+            tree: summary(&self.tracked_at_base),
+            may_switch_shared_branch: !self.isolated,
+            allowed_actions: vec![],
         })
     }
 }

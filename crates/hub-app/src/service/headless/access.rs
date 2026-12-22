@@ -31,6 +31,8 @@ pub(super) struct Row {
     pub messages: bool,
     #[serde(default)]
     pub interactions: bool,
+    #[serde(default)]
+    pub git: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Action {
@@ -204,6 +206,7 @@ pub(super) struct Session {
     pub executable: String,
     pub channel: Uuid,
     pub extended: bool,
+    pub git: bool,
     pub id: Option<String>,
 }
 impl Drop for Session {
@@ -218,6 +221,7 @@ pub(super) enum Right {
     Write,
     Messages,
     Interactions,
+    Git,
 }
 impl Row {
     fn actions(&self) -> Vec<&'static str> {
@@ -230,6 +234,9 @@ impl Row {
         }
         if self.interactions {
             a.push("interactions");
+        }
+        if self.git {
+            a.push("git.prepare");
         }
         a
     }
@@ -282,13 +289,25 @@ impl Session {
     }
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
-        let interactions = q.actions.last().is_some_and(|a| a == "interactions");
-        let actions = match q.actions.split_last() {
+        let git = q.actions.last().is_some_and(|s| s == "git.prepare");
+        if git && !self.git {
+            return Err(Kind::Unsupported);
+        }
+        let requested = if git {
+            q.actions.split_last().ok_or(Kind::Unsupported)?.1
+        } else {
+            q.actions.as_slice()
+        };
+        let interactions = requested.last().is_some_and(|a| a == "interactions");
+        let actions = match requested.split_last() {
             Some((_, prefix)) if interactions => prefix,
-            _ => q.actions.as_slice(),
+            _ => requested,
         };
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
         let write = messages || actions == ["tasks.read", "tasks.write"];
+        if git && !write {
+            return Err(Kind::AccessDenied);
+        }
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
         r.refresh();
         if let Some(previous) = r.operation(
@@ -347,6 +366,7 @@ impl Session {
                 write,
                 messages,
                 interactions,
+                git,
             },
             delivered: false,
             pins: Some((
@@ -378,7 +398,8 @@ impl Session {
             .grants
             .iter()
             .find(|g| {
-                (!(g.row.write || g.row.interactions) || self.extended)
+                (!g.row.git || self.git)
+                    && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
                     && g.row.client == self.client
                     && g.row.executable == self.executable
@@ -410,7 +431,8 @@ impl Session {
         let g = r
             .all()
             .find(|g| {
-                (!(g.row.write || g.row.interactions) || self.extended)
+                (!g.row.git || self.git)
+                    && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
                     && g.resolved.project_id == q.project_id
                     && g.row.client == self.client
@@ -481,6 +503,7 @@ impl Session {
                         Right::Write => g.row.write,
                         Right::Messages => g.row.messages,
                         Right::Interactions => g.row.interactions,
+                        Right::Git => g.row.write && g.row.git,
                     }
                     && g.delivered
                     && g.state == State::Granted

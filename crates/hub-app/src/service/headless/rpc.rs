@@ -50,7 +50,12 @@ impl Subscription {
         Some(view)
     }
 }
+#[cfg(feature = "git-ipc")]
+mod git;
 struct Connection {
+    #[cfg(feature = "git-ipc")]
+    ticket: Option<git::Ticket>,
+    reason: Option<&'static str>,
     context: bool,
     confirm: bool,
     session: Session,
@@ -60,7 +65,15 @@ struct Connection {
 impl Connection {
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
-        let mut version = q.negotiate()?;
+        let mut version = if cfg!(feature = "git-ipc")
+            && self.source.writer.is_some()
+            && crate::local_execution::fixture::mode().is_none()
+            && q.supports_git()
+        {
+            "1.4"
+        } else {
+            q.negotiate()?
+        };
         if matches!(version, "1.2" | "1.3") && crate::local_execution::fixture::mode().is_some() {
             let mut legacy = q.clone();
             legacy.max_version = "1.1".into();
@@ -72,13 +85,17 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = matches!(version, "1.2" | "1.3");
+        self.context = matches!(version, "1.2" | "1.3" | "1.4");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
-        self.confirm = version == "1.3";
+        self.session.git = version == "1.4";
+        if self.session.git {
+            capabilities.push("git.prepare");
+        }
+        self.confirm = matches!(version, "1.3" | "1.4");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
             if cfg!(feature = "context-queue") {
@@ -199,7 +216,15 @@ impl Connection {
             return Ok(json!({"ok":true}));
         }
         if method.starts_with("access.") {
+            let previous = self.session.id.clone();
             let result = self.session.access(method, p, &self.source);
+            if previous != self.session.id {
+                self.subscription = None;
+                #[cfg(feature = "git-ipc")]
+                {
+                    self.ticket = None;
+                }
+            }
             if self.session.id.is_none() {
                 self.subscription = None;
             }
@@ -220,6 +245,10 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
+        #[cfg(feature = "git-ipc")]
+        if matches!(method, "git.preview" | "git.prepare" | "git.status") {
+            return self.git_call(method, scope, p).await;
+        }
         if self.context_request(method, &p)? {
             return self.preview_context(method, scope, p).await;
         }
@@ -275,6 +304,22 @@ impl Connection {
         method: &str,
         p: Value,
     ) -> Result<Value, Kind> {
+        self.write_inner(
+            scope,
+            method,
+            p,
+            #[cfg(feature = "git-ipc")]
+            None,
+        )
+        .await
+    }
+    async fn write_inner(
+        &mut self,
+        scope: wire::Resolved,
+        method: &str,
+        p: Value,
+        #[cfg(feature = "git-ipc")] admission: Option<crate::supervisor::writes::Admitted>,
+    ) -> Result<Value, Kind> {
         if !self.session.extended {
             return Err(Kind::Unsupported);
         }
@@ -285,7 +330,9 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if matches!(method, "approvals.respond" | "questions.respond")
+        let right = if method == "git.prepare" {
+            Right::Git
+        } else if matches!(method, "approvals.respond" | "questions.respond")
             || (method == "operations.get" && !write)
         {
             Right::Interactions
@@ -326,6 +373,9 @@ impl Connection {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation(method.to_owned()));
         let call = crate::supervisor::writes::Call {
+            #[cfg(feature = "git-ipc")]
+            admission,
+            git: self.session.git && self.session.check(Right::Git)().is_ok(),
             confirm,
             snapshot: self.source.snapshot.clone(),
             check: Arc::new(check),
@@ -388,12 +438,22 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
     let session = Session {
         registry,
         extended: false,
+        git: false,
         client: String::new(),
         executable,
         channel: Uuid::new_v4(),
         id: None,
     };
-    let mut c = Connection { context: false, confirm: false, session, source, subscription: None };
+    let mut c = Connection {
+        #[cfg(feature = "git-ipc")]
+        ticket: None,
+        reason: None,
+        context: false,
+        confirm: false,
+        session,
+        source,
+        subscription: None,
+    };
     let (input, mut out) = stream.into_split();
     let mut input = BufReader::new(input);
     let mut frame = vec![];
@@ -418,6 +478,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
                 let q: Request<Value> = wire::read(&mut frame.as_slice())?;
                 frame.clear();
                 ensure!(q.id.len() <= wire::MAX_ID_BYTES && q.params.is_object(), "request");
+                c.reason = None;
                 match c.call(&q.method, q.params).await {
                     Ok(result) => {
                         if !q.method.starts_with("system.")
@@ -429,7 +490,11 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
                         json!({"jsonrpc":"2.0","id":q.id,"result":result})
                     }
                     Err(kind) => {
-                        json!({"jsonrpc":"2.0","id":q.id,"error":{"code":-32000,"message":"Request rejected","data":{"kind":kind}}})
+                        let mut data = json!({"kind":kind});
+                        if let Some(reason) = c.reason {
+                            data["reason"] = json!(reason);
+                        }
+                        json!({"jsonrpc":"2.0","id":q.id,"error":{"code":-32000,"message":"Request rejected","data":data}})
                     }
                 }
             }

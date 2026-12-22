@@ -7,6 +7,8 @@ use std::{path::Path, time::Duration};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod failure;
+use failure::Code;
 pub struct LocalGitRunner;
 impl GitRunner for LocalGitRunner {
     fn run(
@@ -42,6 +44,11 @@ pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::from(repository_command(cwd));
+    #[cfg(feature = "git-ipc")]
+    command
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0");
     command
         .args([
             "-c",
@@ -94,7 +101,7 @@ async fn required(
 async fn clean(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
     let status = paths::status(cwd, false, cancel).await?;
     if status.total != 0 {
-        return Err("В каталоге есть незакоммиченные или новые файлы. Сохраните их самостоятельно; приложение не делает stash и не удаляет изменения.".into());
+        return Err(Code::DirtyShared.note("В каталоге есть незакоммиченные или новые файлы. Сохраните их самостоятельно; приложение не делает stash и не удаляет изменения."));
     }
     no_operation(cwd, cancel).await
 }
@@ -155,7 +162,7 @@ async fn branch_available(request: &Request, cancel: &CancellationToken) -> Resu
     let git = &request.preparation;
     let target = format!("refs/heads/{}", git.branch);
     if command(&request.project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
-        return Err("Рабочая ветка уже существует. Укажите новое имя; существующая ветка не перезаписывается.".into());
+        return Err(Code::Conflict.note("Рабочая ветка уже существует. Укажите новое имя; существующая ветка не перезаписывается."));
     }
     base_available(&request.project, &git.policy.base, cancel).await
 }
@@ -176,9 +183,8 @@ async fn base_available(
         // A detached worktree may still reserve its original branch during rebase/bisect.
         check_markers(&admin).map_err(|_| "В другом worktree не завершена операция Git или его состояние недоступно. Проверьте worktree перед подготовкой.".to_owned())?;
         if record.branch.as_deref() == Some(base.as_bytes()) {
-            return Err(
-                "Базовая ветка открыта в другом worktree. Освободите её самостоятельно.".into()
-            );
+            return Err(Code::BaseBusy
+                .note("Базовая ветка открыта в другом worktree. Освободите её самостоятельно."));
         }
     }
     Ok(())
@@ -313,14 +319,16 @@ struct Confirmation<'a> {
     branch: &'a str,
     head: &'a str,
     base: &'a str,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "git-ipc"))]
     observed: &'a std::sync::Mutex<Option<String>>,
 }
 impl Confirmation<'_> {
     async fn verify(&self, cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
-        self.identity.verify(cwd, cancel).await?;
+        self.identity.verify(cwd, cancel).await.map_err(|e| Code::RootChanged.note(e))?;
         if root_head(cwd, cancel).await.as_deref() != Ok(self.branch) {
-            return Err("Текущая ветка изменилась. Требуется новый просмотр.".into());
+            return Err(
+                Code::BranchChanged.note("Текущая ветка изменилась. Требуется новый просмотр.")
+            );
         }
         if required(
             cwd,
@@ -331,7 +339,7 @@ impl Confirmation<'_> {
         .await?
             != self.head
         {
-            return Err("Коммит HEAD изменился. Требуется новый просмотр.".into());
+            return Err(Code::HeadChanged.note("Коммит HEAD изменился. Требуется новый просмотр."));
         }
         Ok(())
     }
@@ -352,14 +360,15 @@ async fn execute(
     };
     let checked_base = async || {
         check_copy().await?;
-        let sha = fetch_base(cwd, &git.policy, cancel).await?;
-        #[cfg(test)]
+        let sha =
+            fetch_base(cwd, &git.policy, cancel).await.map_err(|e| Code::FetchFailed.note(e))?;
+        #[cfg(any(test, feature = "git-ipc"))]
         if let Some(snapshot) = &confirmation {
             *snapshot.observed.lock().unwrap() = Some(sha.clone());
         }
         check_copy().await?;
         if confirmation.as_ref().is_some_and(|snapshot| snapshot.base != sha) {
-            return Err("База Git изменилась. Требуется новый просмотр.".to_owned());
+            return Err(Code::StaleBase.note("База Git изменилась. Требуется новый просмотр."));
         }
         Ok(sha)
     };
@@ -492,7 +501,7 @@ mod paths;
 mod registry;
 pub(crate) use isolated::worktree;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "git-ipc"))]
 pub(crate) mod preview;
 
 #[cfg(target_os = "linux")]

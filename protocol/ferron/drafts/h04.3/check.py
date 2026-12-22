@@ -95,7 +95,7 @@ def check_restart(rows):
             frame["result"] = dict(query, task_id="1", revision=str(rev), state=state,
                                    reason="fetch_failed" if state == "Failed" else None,
                                    prepared_sha="a"*40 if state == "Ready" else None,
-                                   fetched_sha=None)
+                                   fetched_sha="a"*40 if state == "Ready" else None)
         equal(rows[2*index+1], frame)
 
 

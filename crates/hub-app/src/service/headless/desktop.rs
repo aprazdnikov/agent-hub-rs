@@ -159,6 +159,7 @@ impl AccessPanel {
                         ui.label(format!("{kind} {}", row.id));
                         ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
+                        if row.git {ui.strong("Подготовка Git: fetch, изменение веток, индекса и файлов, создание worktree");}
                         if row.interactions {
                             ui.strong("Доступ к решениям по запросам инструментов и ответам на вопросы агентов");
                         }
@@ -177,7 +178,7 @@ impl AccessPanel {
                                     let _ = self.actions.try_send(Action::Deny(row.id.clone()));
                                 }
                                 if ui
-                                    .button(if row.interactions { "Разрешить доступ и ответы" } else if row.write {
+                                    .button(if row.git {"Разрешить доступ и подготовку Git"}else if row.interactions { "Разрешить доступ и ответы" } else if row.write {
                                         "Разрешить изменение и запуск"
                                     } else {
                                         "Разрешить чтение"
@@ -298,6 +299,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             write: false,
             messages: false,
             interactions: false,
+            git: false,
             granted: label == "Отозвать доступ",
         }]))
         .unwrap();

@@ -26,6 +26,8 @@ fn check(repo: &Fixture, rows: &[Value], n: usize, base: &str) {
         Ok(mut value) => {
             if !value["prepared_sha"].is_null() {
                 assert_eq!(value["prepared_sha"], base);
+                assert_eq!(value["fetched_sha"], base);
+                value["fetched_sha"] = json!("a".repeat(40));
                 value["prepared_sha"] = json!("a".repeat(40));
             }
             assert_eq!(value, reply["result"]);

@@ -49,7 +49,15 @@ pub(crate) struct Confirmed {
     pub validate: Validate,
 }
 pub(crate) type Confirm = Box<dyn Fn(&Value) -> Result<Confirmed> + Send + Sync>;
+#[cfg(feature = "git-ipc")]
+pub(crate) struct Admitted {
+    pub request: Request,
+    pub reservation: crate::local_execution::GitAdmission,
+}
 pub struct Call {
+    #[cfg(feature = "git-ipc")]
+    pub(crate) admission: Option<Admitted>,
+    pub(crate) git: bool,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
     pub(crate) nonce: uuid::Uuid,
@@ -255,7 +263,8 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             }
         }
         if let Some(old) = old {
-            if (old.key.digest.starts_with("i:") && !call.interactions)
+            if (old.key.digest.starts_with("g:") && !call.git)
+                || (old.key.digest.starts_with("i:") && !call.interactions)
                 || (!old.key.digest.starts_with("i:") && !call.write)
                 || (old.key.digest.starts_with("m:") && !call.messages)
             {
@@ -266,6 +275,13 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             }
             if old.effect.is_none() {
                 return Err(Kind::OutcomeUnknown);
+            }
+            #[cfg(feature = "git-ipc")]
+            if old.key.digest.starts_with("g:") {
+                return Ok(Operation::Replay(Answer::Plan(super::operations::git::snapshot(
+                    &call.scope.project_id,
+                    old,
+                )?)));
             }
             return Ok(Operation::Replay(Answer::Saved(
                 call.scope.project_id.clone(),
@@ -284,7 +300,49 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
 }
 impl<C: Connector> Supervisor<C> {
     pub(super) fn ferron(&mut self, call: Call) {
-        let result = (call.check)().and_then(|()| self.apply_call(&call));
+        #[cfg(feature = "git-ipc")]
+        let mut call = call;
+        let result = (call.check)().and_then(|()| {
+            #[cfg(feature = "git-ipc")]
+            if call.method == "git.prepare" {
+                let admitted = call.admission.take().ok_or(Kind::Unsupported)?;
+                let key = admitted.reservation.operation.clone().ok_or(Kind::Unsupported)?;
+                let root = self.home.join("repo");
+                if !call.git
+                    || !self.isolated
+                    || scope_key(&root)? != key.project
+                    || call.scope.actual_root != root.to_string_lossy()
+                {
+                    return Err(Kind::WrongProject);
+                }
+                let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
+                let settings = std::sync::Arc::new(
+                    hub_core::settings::Draft::default()
+                        .execution(&root)
+                        .map_err(|_| Kind::Unavailable)?,
+                );
+                (call.check)()?;
+                self.local
+                    .as_ref()
+                    .map_err(|_| Kind::Unavailable)?
+                    .dispatch_with_reservation(
+                        &root,
+                        admitted.request,
+                        settings,
+                        Some(admitted.reservation),
+                    )
+                    .map_err(|_| Kind::Busy)?;
+                let entry = service
+                    .operation(&key.project, &key.id)
+                    .map_err(|_| Kind::OutcomeUnknown)?
+                    .ok_or(Kind::OutcomeUnknown)?;
+                return Ok(Answer::Plan(super::operations::git::snapshot(
+                    &call.scope.project_id,
+                    &entry,
+                )?));
+            }
+            self.apply_call(&call)
+        });
         let _ = call.reply.send(result);
     }
 

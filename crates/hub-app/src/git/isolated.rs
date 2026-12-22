@@ -56,12 +56,12 @@ async fn failed_add(
         Err(e) if e.kind() == ErrorKind::NotFound => Some(false),
         _ => None,
     };
-    format!(
+    super::Code::PartialAdd.note(format!(
         "После ошибки worktree add для {branch}: ветка — {}, регистрация — {}, каталог — {}. Проверьте Git вручную. Выберите свободное имя и запросите новый просмотр. Hub ничего не удалял.",
         state(reference),
         state(registered),
         state(directory)
-    )
+    ))
 }
 
 pub(super) async fn resolve(
@@ -104,9 +104,9 @@ pub(super) async fn resolve(
     // checkout reject an occupied branch before writing even the home marker.
     if base.is_some() && !dir.try_exists().map_err(|e| e.to_string())? {
         if branch_exists(project, branch, cancel).await? {
-            return Err(format!(
+            return Err(super::Code::Conflict.note(format!(
                 "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
-            ));
+            )));
         }
     }
     prepare_home(project, home, base.is_some(), cancel).await?;

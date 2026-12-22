@@ -36,7 +36,7 @@ pub struct SharedRuntime {
     lanes: Arc<Lanes>,
 }
 impl SharedRuntime {
-    pub(super) fn dispatch_with_reservation(
+    pub(crate) fn dispatch_with_reservation(
         &self,
         project: &Path,
         request: Request,

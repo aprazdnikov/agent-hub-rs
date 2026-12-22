@@ -382,9 +382,10 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(fs::read(work.join("private")).unwrap(), b"private");
             assert_eq!(fs::read(work.join("tracked")).unwrap(), b"local");
         }
-        // A live trace also records observations made by this worker. They are
-        // not available from the persisted operation after a restart.
-        status["fetched_sha"] = json!(fetched);
+        // Normalize only the stored observation. The primary checkout details
+        // below are independent test evidence, never fields of git.status.
+        status["fetched_sha"] = json!(status["fetched_sha"].as_str().map(symbolic));
+        assert_eq!(status["fetched_sha"], json!(fetched));
         status["primary_branch"] = json!(git(work, &["branch", "--show-current"]));
         status["primary_head"] = json!(symbolic(&git(work, &["rev-parse", "HEAD"])));
         status["local_base_sha"] = json!(symbolic(&git(work, &["rev-parse", "main"])));
