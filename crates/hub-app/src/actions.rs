@@ -71,6 +71,15 @@ pub async fn run(command: &str, cwd: &Path, cancel: CancellationToken) -> Proces
 }
 /// Runs an argument-based command without interpreting shell syntax.
 pub async fn run_program(command: Command, cancel: CancellationToken) -> ProcessResult {
+    observe_stdout(command, cancel, |_| {}).await
+}
+
+/// Deliver every stdout chunk before tail truncation, retaining managed cancellation and drain errors.
+pub(crate) async fn observe_stdout(
+    command: Command,
+    cancel: CancellationToken,
+    observe: impl FnMut(&[u8]) + Send,
+) -> ProcessResult {
     if cancel.is_cancelled() {
         return ProcessResult {
             status: ProcessStatus::Stopped,
@@ -109,8 +118,8 @@ pub async fn run_program(command: Command, cancel: CancellationToken) -> Process
             finished.cancel();
             status
         },
-        capture(stdout, &finished),
-        capture(stderr, &finished),
+        capture(stdout, &finished, observe),
+        capture(stderr, &finished, |_| {}),
     );
     let status = match (&stdout.error, &stderr.error) {
         (Some(error), _) => failure("Не удалось прочитать вывод действия", error),
@@ -263,10 +272,11 @@ struct Captured {
 async fn capture<R: AsyncRead + Unpin>(
     reader: Option<R>,
     finished: &CancellationToken,
+    observe: impl FnMut(&[u8]) + Send,
 ) -> Captured {
     let mut tail = Tail { bytes: VecDeque::new(), truncated: false };
     let result = if let Some(mut reader) = reader {
-        let mut read = std::pin::pin!(tail.read(&mut reader));
+        let mut read = std::pin::pin!(tail.read(&mut reader, observe));
         tokio::select! {
             result = &mut read => result,
             () = finished.cancelled() => {
@@ -286,13 +296,18 @@ struct Tail {
 }
 
 impl Tail {
-    async fn read(&mut self, reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    async fn read(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        mut observe: impl FnMut(&[u8]) + Send,
+    ) -> io::Result<()> {
         let mut buffer = [0_u8; 1024];
         loop {
             let count = reader.read(&mut buffer).await?;
             if count == 0 {
                 return Ok(());
             }
+            observe(&buffer[..count]);
             for byte in buffer.iter().take(count) {
                 if self.bytes.len() == OUTPUT_LIMIT {
                     self.bytes.pop_front();

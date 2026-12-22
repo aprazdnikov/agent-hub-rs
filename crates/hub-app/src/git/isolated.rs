@@ -41,6 +41,16 @@ pub(super) async fn resolve(
         ),
         None => None,
     };
+    // A previous worktree may be a valid interrupted preparation. For a new
+    // checkout reject an occupied branch before writing even the home marker.
+    if base.is_some() && !dir.try_exists().map_err(|e| e.to_string())? {
+        let target = format!("refs/heads/{branch}");
+        if command(project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
+            return Err(format!(
+                "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
+            ));
+        }
+    }
     prepare_home(project, home, base.is_some(), cancel).await?;
     if let Some(sha) = &base {
         match fs::symlink_metadata(&dir) {
@@ -117,7 +127,11 @@ pub(super) async fn prepare_home(
     }
     verify_home(home, project)?;
     let ignore = home.join(".gitignore");
-    if create {
+    if create && !ignore.try_exists().map_err(|e| e.to_string())? {
+        // Never install a blanket ignore rule over a user's existing files.
+        if fs::read_dir(home).map_err(|e| e.to_string())?.next().is_some() {
+            return Err("Непустой каталог .agent-hub-worktrees без служебного .gitignore. Файлы оставлены без изменений.".into());
+        }
         match fs::File::create_new(&ignore) {
             Ok(mut file) => file.write_all(b"*\n").map_err(|e| e.to_string())?,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => (),

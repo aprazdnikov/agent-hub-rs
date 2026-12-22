@@ -96,8 +96,8 @@ async fn dirty_worktree_preserved() {
     assert!(plan.isolated);
     assert_ne!(plan.head, plan.base_sha);
     assert_eq!(plan.base_sha, git(&repo.seed, &["rev-parse", "HEAD"]));
-    assert_eq!(plan.tracked_at_base, "tracked");
-    assert!(plan.local_changes.contains("MM tracked") && plan.local_changes.contains("?? private"));
+    assert_eq!(plan.tracked_at_base.records, [b"tracked"]);
+    assert_eq!(plan.local_changes.records, [b"MM tracked", b"?? private"]);
     assert_eq!(repo.original(), before);
     repo.prepare(&plan).await.unwrap();
     let copy = repo.task().execution_dir();
@@ -116,7 +116,7 @@ async fn shared_checked_preparation() {
     let repo = Fixture::new(false, false);
     let plan = repo.preview().await.unwrap();
     println!("{}", plan.describe());
-    assert!(!plan.isolated && plan.local_changes.is_empty());
+    assert!(!plan.isolated && plan.local_changes.total == 0);
     assert_eq!(git(&repo.work, &["branch", "--show-current"]), "main");
     repo.prepare(&plan).await.unwrap();
     assert_eq!(git(&repo.work, &["branch", "--show-current"]), plan.branch);
@@ -209,4 +209,131 @@ async fn checked_base_occupied_in_another_worktree() {
     assert_eq!(git(&occupied, &["branch", "--show-current"]), "main");
     assert_eq!(fs::read_to_string(occupied.join("tracked")).unwrap(), "uncommitted");
     assert!(git(&repo.work, &["branch", "--list", &plan.branch]).is_empty());
+}
+
+#[tokio::test]
+async fn large_git_preview() {
+    for isolated in [false, true] {
+        for published in [true, false] {
+            let repo = Fixture::new(isolated, false);
+            let dir = if published { &repo.seed } else { &repo.work };
+            for i in 0..250 {
+                fs::write(dir.join(format!("long path {i:03} Пример.txt")), "value").unwrap();
+            }
+            if published {
+                git(dir, &["add", "."]);
+                Fixture::publish(dir, "many files");
+                git(&repo.work, &["fetch", "origin", "main"]);
+            }
+            let before = repo.original();
+            let plan = repo.preview().await.unwrap();
+            let listing = if published { &plan.tracked_at_base } else { &plan.local_changes };
+            assert_eq!(listing.total, if published { 251 } else { 250 });
+            assert_eq!(listing.records.len(), 32);
+            assert!(plan.describe().contains("неполный список"));
+            println!(
+                "isolated={isolated} published={published} total={} shown={}",
+                listing.total,
+                listing.records.len()
+            );
+            assert_eq!(repo.original(), before);
+            if !isolated && !published {
+                assert!(plan.describe().contains("подготовка запрещена"));
+                assert!(repo.prepare(&plan).await.unwrap_err().contains("незакоммиченные"));
+            } else {
+                repo.prepare(&plan).await.unwrap();
+            }
+            if isolated || !published {
+                assert_eq!(repo.original(), before);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preview_preserves_path_boundaries() {
+    let repo = Fixture::new(true, false);
+    let name = "a name\nс пробелами.txt";
+    fs::write(repo.seed.join(name), "remote").unwrap();
+    git(&repo.seed, &["add", "."]);
+    Fixture::publish(&repo.seed, "add");
+    git(&repo.work, &["fetch", "origin", "main"]);
+    fs::write(repo.work.join(name), "local").unwrap();
+    let plan = repo.preview().await.unwrap();
+    assert_eq!(plan.tracked_at_base.total, 2);
+    assert_eq!(plan.tracked_at_base.records[0], name.as_bytes());
+    assert_eq!(plan.local_changes.total, 1);
+    assert_eq!(plan.local_changes.records[0], format!("?? {name}").as_bytes());
+    assert!(plan.describe().contains("a name\\nс пробелами.txt"));
+    repo.prepare(&plan).await.unwrap();
+    assert_eq!(fs::read_to_string(repo.task().execution_dir().join(name)).unwrap(), "remote");
+    assert_eq!(fs::read_to_string(repo.work.join(name)).unwrap(), "local");
+}
+
+fn ignored(project: &Path) -> bool {
+    let code = crate::git::repository_command(project)
+        .args(["check-ignore", "-q", "--", ".agent-hub-worktrees/local.txt"])
+        .status()
+        .unwrap()
+        .code();
+    assert!(matches!(code, Some(0 | 1)));
+    code == Some(0)
+}
+
+#[tokio::test]
+async fn foreign_worktree_home_stays_visible() {
+    for kind in ["foreign", "new", "managed"] {
+        for conflict in [true, false] {
+            let repo = Fixture::new(true, false);
+            let home = repo.work.join(".agent-hub-worktrees");
+            if kind == "foreign" {
+                fs::create_dir(&home).unwrap();
+                fs::write(home.join("local.txt"), "private").unwrap();
+            } else if kind == "managed" {
+                fs::create_dir(&home).unwrap();
+                fs::write(home.join(".gitignore"), "*\n").unwrap();
+                git(
+                    &repo.work,
+                    &["worktree", "add", "-b", "prior", ".agent-hub-worktrees/42", "HEAD"],
+                );
+                fs::write(home.join("42/tracked"), "keep prior").unwrap();
+            }
+            if conflict {
+                git(&repo.work, &["branch", "review/checked"]);
+            }
+            let before = repo.original();
+            let was_ignored = ignored(&repo.work);
+            let plan = repo.preview().await.unwrap();
+            let result = repo.prepare(&plan).await;
+            let success = !conflict && kind != "foreign";
+            assert_eq!(result.is_ok(), success, "{kind} {conflict} {result:?}");
+            let after = repo.original();
+            let now_ignored = ignored(&repo.work);
+            println!(
+                "{kind} conflict={conflict} success={success} status={:?} -> {:?} ignored={was_ignored}->{now_ignored}",
+                before.2, after.2
+            );
+            assert_eq!(before, after);
+            if !success {
+                assert_eq!(was_ignored, now_ignored);
+                assert!(!repo.task().execution_dir().exists());
+            }
+            if kind == "foreign" {
+                assert!(!now_ignored);
+                assert!(!home.join(".gitignore").exists());
+                assert_eq!(fs::read_to_string(home.join("local.txt")).unwrap(), "private");
+            } else if kind == "managed" {
+                assert_eq!(fs::read_to_string(home.join("42/tracked")).unwrap(), "keep prior");
+                assert_eq!(fs::read_to_string(home.join(".gitignore")).unwrap(), "*\n");
+            } else if conflict {
+                assert!(!home.exists());
+            }
+            assert_eq!(
+                !git(&repo.work, &["branch", "--list", &plan.branch]).is_empty(),
+                success || conflict
+            );
+            assert!(repo.task().runs.is_empty());
+        }
+    }
 }

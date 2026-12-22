@@ -40,11 +40,7 @@ pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
     command
 }
 
-async fn command(
-    cwd: &Path,
-    args: &[&str],
-    cancel: &CancellationToken,
-) -> Result<(bool, String), String> {
+fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::from(repository_command(cwd));
     command
         .args([
@@ -59,6 +55,15 @@ async fn command(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "Never")
         .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    command
+}
+
+async fn command(
+    cwd: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<(bool, String), String> {
+    let command = git_command(cwd, args);
     let result = run_program(command, cancel.clone()).await;
     match result.status {
         ProcessStatus::Completed(code) => {
@@ -87,14 +92,8 @@ async fn required(
     if ok { Ok(text) } else { Err(message.into()) }
 }
 async fn clean(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
-    let status = required(
-        cwd,
-        &["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"],
-        cancel,
-        "Не удалось проверить рабочий каталог.",
-    )
-    .await?;
-    if !status.is_empty() {
+    let status = paths::status(cwd, false, cancel).await?;
+    if status.total != 0 {
         return Err("В каталоге есть незакоммиченные или новые файлы. Сохраните их самостоятельно; приложение не делает stash и не удаляет изменения.".into());
     }
     no_operation(cwd, cancel).await
@@ -349,7 +348,7 @@ async fn execute(
         }
         required(
             cwd,
-            &["merge", "--ff-only", "--no-overwrite-ignore", &sha],
+            &["merge", "--ff-only", "--no-stat", "--no-overwrite-ignore", &sha],
             cancel,
             "Не удалось обновить базовую ветку fast-forward. Проверьте Git.",
         )
@@ -414,6 +413,7 @@ async fn run_checked(
 pub mod collection;
 mod isolated;
 pub(crate) mod parallel;
+mod paths;
 pub(crate) use isolated::worktree;
 
 #[cfg(test)]

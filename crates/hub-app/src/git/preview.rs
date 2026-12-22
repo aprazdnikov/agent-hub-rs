@@ -15,8 +15,8 @@ pub(crate) struct Preview {
     pub head: String,
     pub current_branch: String,
     pub base_sha: String,
-    pub local_changes: String,
-    pub tracked_at_base: String,
+    pub local_changes: paths::Summary,
+    pub tracked_at_base: paths::Summary,
 }
 
 impl Preview {
@@ -50,26 +50,8 @@ impl Preview {
         if !valid_sha(&base_sha) || !valid_sha(&head) {
             return Err("Некорректный SHA".into());
         }
-        let local_changes = required(
-            &cwd,
-            &[
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-            cancel,
-            "Не удалось проверить изменения",
-        )
-        .await?;
-        let tracked_at_base = required(
-            &cwd,
-            &["ls-tree", "-r", "--name-only", &base_sha],
-            cancel,
-            "Не удалось прочитать дерево базы",
-        )
-        .await?;
+        let local_changes = paths::status(&cwd, true, cancel).await?;
+        let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
         Ok(Self {
             root: cwd,
             id: task.id,
@@ -111,7 +93,7 @@ impl Preview {
             self.policy.base,
             self.base_sha,
             self.tracked_at_base,
-            if self.local_changes.is_empty() { "нет" } else { &self.local_changes }
+            self.local_changes
         )
     }
 }
