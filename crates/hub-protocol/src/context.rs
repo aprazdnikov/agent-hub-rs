@@ -326,13 +326,18 @@ impl ContextPreview {
     /// Hash a versioned tuple, never an extensible reply object. The prompt
     /// already commits to every canonical source line in request order.
     pub fn snapshot_hash(&self, r: &ContextPlan) -> Result<String, Kind> {
+        self.snapshot_hash_for(r, "tasks.start")
+    }
+
+    /// The method is part of the immutable intent, even for equal prompt bytes.
+    pub fn snapshot_hash_for(&self, r: &ContextPlan, method: &str) -> Result<String, Kind> {
         let ctx = &r.context;
         let sources =
             ctx.sources.iter().map(|m| (m.index, &m.kind, &m.sha256, &m.disk)).collect::<Vec<_>>();
         let tuple = serde_json::json!([
             "hub.snapshot.v1",
             r.plan.preview_id,
-            "tasks.start",
+            method,
             self.project_id,
             self.task_id,
             self.expected_revision,

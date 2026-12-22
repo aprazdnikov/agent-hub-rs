@@ -152,7 +152,7 @@ pub(super) fn read(
     root: &File,
     p: Value,
     only_rules: bool,
-    confirm: bool,
+    intent: Option<&'static str>,
 ) -> Result<(Value, Option<Ticket>)> {
     let path = Path::new(&scope.actual_root);
     if !scope.confirmed
@@ -196,6 +196,7 @@ pub(super) fn read(
     if !task.runs.is_empty() || policy.isolate_new_tasks {
         return Err(Kind::Unsupported);
     }
+    let confirm = intent.is_some();
     if confirm {
         check_launch(task, &policy)?;
     }
@@ -226,23 +227,24 @@ pub(super) fn read(
     if scope_key(path)? != physical {
         return Err(Kind::WrongProject);
     }
-    if !confirm {
+    let Some(method) = intent else {
         return Ok((answer, None));
-    }
+    };
     if stamps(root, &q)? != before {
         return Err(Kind::StaleResult);
     }
     let mut plan: wire::context::ContextPlan = parse(answer)?;
     plan.plan.preview_id = format!("context:confirm:{}", uuid::Uuid::new_v4());
-    plan.plan.allowed_actions = Some(vec!["tasks.start".into()]);
+    plan.plan.allowed_actions = Some(vec![method.into()]);
     plan.context.warnings.retain(|w| w != "preview_only");
-    let snapshot_sha256 = q.snapshot_hash(&plan)?;
-    plan.context.confirmation = Some(wire::context::Confirmation {
-        method: wire::context::ConfirmMethod::Start,
-        ttl_ms: 300_000,
-        snapshot_sha256: snapshot_sha256.clone(),
-    });
+    let snapshot_sha256 = q.snapshot_hash_for(&plan, method)?;
+    let mut answer = json!(plan);
+    answer["context"]["confirmation"] =
+        json!({"method":method,"ttl_ms":300_000,"snapshot_sha256":snapshot_sha256});
     let ticket = Ticket {
+        method,
+        physical,
+        backend: task.backend.clone(),
         snapshot_sha256,
         token: plan.plan.preview_id.clone(),
         expires: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
@@ -251,7 +253,7 @@ pub(super) fn read(
         root: root.try_clone().map_err(|_| Kind::Unavailable)?,
         before,
     };
-    Ok((json!(plan), Some(ticket)))
+    Ok((answer, Some(ticket)))
 }
 
 type Stamp = (u64, u64, i64, i64, u64);
@@ -273,6 +275,9 @@ fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
 
 // Owned by one connection. No task, event or receipt stores the source bytes.
 pub(super) struct Ticket {
+    pub method: &'static str,
+    physical: String,
+    backend: String,
     pub token: String,
     snapshot_sha256: String,
     pub expires: tokio::time::Instant,
@@ -284,9 +289,12 @@ pub(super) struct Ticket {
 impl Ticket {
     pub fn admission(&self) -> Value {
         let q = &self.query;
-        json!({"project_id":q.project_id,"task_id":q.task_id,"expected_revision":q.expected_revision,"action":"start"})
+        json!({"project_id":q.project_id,"task_id":q.task_id,"expected_revision":q.expected_revision,"action":if self.method=="queue.enqueue" {"queue.enqueue"} else {"start"}})
     }
-    pub fn check(&self, p: &Value) -> Result<String> {
+    pub fn check(self, p: &Value, method: &str) -> Result<crate::supervisor::writes::Confirmed> {
+        if self.method != method {
+            return Err(Kind::StaleResult);
+        }
         if p.get("snapshot_sha256").and_then(Value::as_str) != Some(self.snapshot_sha256.as_str()) {
             return Err(Kind::StaleResult);
         }
@@ -303,7 +311,29 @@ impl Ticket {
             return Err(Kind::StaleResult);
         }
         q.project_id.check(&c.start.project_id)?;
-        Ok(self.prompt.clone())
+        let prompt = self.prompt.clone();
+        Ok(crate::supervisor::writes::Confirmed {
+            prompt,
+            validate: Box::new(move |task, policy| {
+                if *policy != ProjectRules::default() {
+                    return Err(Kind::StaleRules);
+                }
+                check_launch(task, policy)?;
+                if self.query.expected_revision.0.checked_add(1) != Some(task.revision)
+                    || task.backend != self.backend
+                    || !task.runs.is_empty()
+                    || task.isolated
+                    || task.agent_worktrees
+                    || task.repository.is_some()
+                    || scope_key(&task.project)? != self.physical
+                    || stamps(&self.root, &self.query)? != self.before
+                    || build(&self.root, &self.query, task.prompt.clone())?.0 != self.prompt
+                {
+                    return Err(Kind::StaleResult);
+                }
+                Ok(())
+            }),
+        })
     }
 }
 

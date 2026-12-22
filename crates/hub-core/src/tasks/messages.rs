@@ -270,6 +270,7 @@ impl Task {
                 origin: message.origin,
                 origin_backend: message.origin_backend,
                 chat: true,
+                context: false,
                 next: None,
                 isolated: self.isolated,
                 error: message.detached_user.then(|| super::queue::DETACHED.into()),

@@ -311,6 +311,8 @@ struct Bot {
 pub struct Supervisor<C: Connector> {
     isolated: bool,
     auto_queue: bool,
+    #[cfg(target_os = "linux")]
+    context_queue: std::collections::BTreeMap<u64, (writes::Confirmed, writes::Guard)>,
     fixture_tasks: std::collections::BTreeSet<u64>,
     connector: C,
     notifications: Notifications,
@@ -490,6 +492,8 @@ impl<C: Connector> Supervisor<C> {
         Self {
             isolated: false,
             auto_queue: true,
+            #[cfg(target_os = "linux")]
+            context_queue: Default::default(),
             fixture_tasks: std::collections::BTreeSet::new(),
             connector,
             local,
@@ -632,6 +636,8 @@ impl<C: Connector> Supervisor<C> {
                 if self.auto_queue {
                     self.pump_queue();
                 }
+                #[cfg(target_os = "linux")]
+                self.prune_context_queue();
                 if Instant::now() >= self.task_index_next {
                     self.refresh_task_index();
                 }
@@ -786,6 +792,13 @@ impl<C: Connector> Supervisor<C> {
         };
         let Ok(runtime) = self.local.clone() else { return };
         if let Err(error) = service.dispatch_pending(false, |pending| {
+            #[cfg(target_os = "linux")]
+            if self.context_queue.contains_key(&pending.id) {
+                if !runtime.capacity_for(&hub_telegram::execution::Workspace::from(pending)) {
+                    return None;
+                }
+                return Some(self.dispatch_context(pending, &service));
+            }
             if self.isolated
                 && (!self.fixture_tasks.contains(&pending.id)
                     || !service
@@ -807,6 +820,42 @@ impl<C: Connector> Supervisor<C> {
             tracing::warn!(%error,"cannot pause queued task");
         }
     }
+
+    /// Purge revoked snapshots even if automatic dispatch is disabled or all slots are busy.
+    #[cfg(target_os = "linux")]
+    fn prune_context_queue(&mut self) {
+        if self.context_queue.is_empty() {
+            return;
+        }
+        let Some(service) = self.connector.task_service() else {
+            self.context_queue.clear();
+            return;
+        };
+        self.context_queue.retain(|id, (_, guard)| {
+            let Ok(Some(revision)) = service.inspect(|book| {
+                book.get(*id)
+                    .ok()?
+                    .queue
+                    .as_ref()
+                    .filter(|q| q.context && q.error.is_none())
+                    .map(|q| q.revision)
+            }) else {
+                return false;
+            };
+            if guard().is_ok() {
+                return true;
+            }
+            if let Err(error) = service
+                .access(hub_core::tasks::service::Access::Internal, |book, _| {
+                    book.pause_queue(*id, revision, "access_denied")
+                })
+            {
+                tracing::warn!(%error,"cannot pause revoked context");
+            }
+            false
+        });
+    }
+
     fn local_request(
         &mut self,
         project: &std::path::Path,

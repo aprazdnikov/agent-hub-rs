@@ -392,7 +392,17 @@ impl TaskService {
                 .get(&pending.id)
                 .cloned();
             if checks.is_some_and(|checks| checks.values().any(|valid| !valid())) {
-                self.pause_pending(&pending, "Доступ автора очереди отозван. Проверьте очередь.")?;
+                let contextual = self.inspect(|b| {
+                    b.get(pending.id).is_ok_and(|t| t.queue.as_ref().is_some_and(|q| q.context))
+                })?;
+                self.pause_pending(
+                    &pending,
+                    if contextual {
+                        "access_denied"
+                    } else {
+                        "Доступ автора очереди отозван. Проверьте очередь."
+                    },
+                )?;
                 continue;
             }
             if let Some(result) = attempt(&pending) {

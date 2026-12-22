@@ -5480,6 +5480,7 @@ mod tests {
     fn queued_task_unqueues_from_header() {
         let (id, snapshot, mut view) = draft_telegram_fixture();
         view.tasks[0].queue = Some(hub_core::tasks::queue::Entry {
+            context: false,
             chat: false,
             sequence: 1,
             revision: view.tasks[0].revision,

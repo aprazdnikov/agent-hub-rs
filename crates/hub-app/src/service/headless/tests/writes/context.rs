@@ -245,6 +245,7 @@ async fn confirmed_context_swapped_lost_ack_restart() {
     let (mut c, grant) = rig.writer().await;
     let mut query = prepare(&rig, &mut c, &grant).await;
     query["confirm_method"] = json!("queue.enqueue");
+    #[cfg(not(feature = "context-queue"))]
     c.error("tasks.preview", query.clone(), "unsupported").await;
     query["confirm_method"] = json!("tasks.start");
     let a = c.ok("tasks.preview", query.clone()).await;
@@ -630,3 +631,6 @@ async fn selection_reports_disk_without_rewriting_bytes() {
     }
     rig.stop(owner).await;
 }
+
+#[cfg(feature = "context-queue")]
+mod queue;

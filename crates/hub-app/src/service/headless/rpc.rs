@@ -81,6 +81,9 @@ impl Connection {
         self.confirm = version == "1.3";
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
+            if cfg!(feature = "context-queue") {
+                capabilities.push("context.enqueue");
+            }
         }
         if self.context {
             capabilities.push("context");
@@ -107,18 +110,28 @@ impl Connection {
         }
         let mut p = p;
         let confirm = match p.as_object_mut().and_then(|o| o.remove("confirm_method")) {
-            None => false,
-            Some(v) if self.confirm && method == "tasks.preview" && v == "tasks.start" => true,
+            None => None,
+            Some(v) if self.confirm && method == "tasks.preview" && v == "tasks.start" => {
+                Some("tasks.start")
+            }
+            Some(v)
+                if cfg!(feature = "context-queue")
+                    && self.confirm
+                    && method == "tasks.preview"
+                    && v == "queue.enqueue" =>
+            {
+                Some("queue.enqueue")
+            }
             _ => return Err(Kind::Unsupported),
         };
         let root = self.session.checkout_pin()?;
-        if confirm && self.subscription.is_none() {
+        if confirm.is_some() && self.subscription.is_none() {
             return Err(Kind::Unavailable);
         }
         let source = self.source.clone();
         let only_rules = method == "projects.rules";
         let checkout = scope.clone();
-        let (answer, ticket) = tokio::task::spawn_blocking(move || {
+        let (mut answer, ticket) = tokio::task::spawn_blocking(move || {
             super::context::read(&source, &checkout, &root, p, only_rules, confirm)
         })
         .await
@@ -127,8 +140,11 @@ impl Connection {
             // Ask the owner for the same live admission decision as plain
             // preview. No context or generated prompt crosses this channel.
             let admission = self.write(scope, "tasks.preview", ticket.admission()).await?;
-            if admission.get("allowed_actions") != Some(&json!(["tasks.start"])) {
+            if admission.get("allowed_actions") != Some(&json!([ticket.method])) {
                 return Err(Kind::Busy);
+            }
+            for key in ["wait_reason", "occupied_by"] {
+                answer[key] = admission[key].clone();
             }
             self.session.remember(ticket)?;
         }
@@ -161,7 +177,8 @@ impl Connection {
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.starts_with("context:")))
             && !(self.confirm
-                && method == "tasks.start"
+                && (method == "tasks.start"
+                    || (cfg!(feature = "context-queue") && method == "queue.enqueue"))
                 && p.get("prompt_sha256").is_some()
                 && p.get("preview_id")
                     .and_then(Value::as_str)
@@ -307,7 +324,7 @@ impl Connection {
         };
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation());
+        let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation(method.to_owned()));
         let call = crate::supervisor::writes::Call {
             confirm,
             snapshot: self.source.snapshot.clone(),

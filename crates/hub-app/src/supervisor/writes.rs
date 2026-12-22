@@ -40,7 +40,12 @@ pub(crate) use control::archivable;
 pub(crate) use pending::pending_actions;
 pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
-pub(crate) type Confirm = Box<dyn Fn(&Value) -> Result<String> + Send + Sync>;
+type Validate = Box<dyn Fn(&Task, &ProjectRules) -> Result<()> + Send + Sync>;
+pub(crate) struct Confirmed {
+    pub prompt: String,
+    pub validate: Validate,
+}
+pub(crate) type Confirm = Box<dyn Fn(&Value) -> Result<Confirmed> + Send + Sync>;
 pub struct Call {
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
@@ -410,7 +415,10 @@ impl<C: Connector> Supervisor<C> {
         } else {
             ProjectRules::default()
         };
-        if rules != expected && !(create && rules == ProjectRules::default()) {
+        if method != "queue.dequeue"
+            && rules != expected
+            && !(create && rules == ProjectRules::default())
+        {
             return Err(Kind::StaleRules);
         }
         let action = if method == "tasks.preview" {
@@ -422,7 +430,15 @@ impl<C: Connector> Supervisor<C> {
             if external.is_some() {
                 return Err(Kind::Unsupported);
             }
-            return self.pending_call(call, &book, key, &physical, action);
+            let answer = self.pending_call(call, &book, key, &physical, action)?;
+            if let Answer::Saved(_, entry) = &answer {
+                if let Some(snapshot) = confirmed {
+                    self.context_queue.insert(entry.task, (snapshot, call.check.clone()));
+                } else if action == "queue.dequeue" {
+                    self.context_queue.remove(&entry.task);
+                }
+            }
+            return Ok(answer);
         }
         if create || method == "tasks.edit" {
             let request = draft(method, p)?;
@@ -457,7 +473,7 @@ impl<C: Connector> Supervisor<C> {
             }
             return Ok(Answer::Saved(project, entry));
         }
-        self.preview_or_start(call, &book, key, &physical, confirmed)
+        self.preview_or_start(call, &book, key, &physical, confirmed.map(|c| c.prompt))
     }
 
     fn preview_or_start(

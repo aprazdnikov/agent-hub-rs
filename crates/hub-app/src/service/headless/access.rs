@@ -246,7 +246,7 @@ impl Session {
     }
     // Look up only after operation replay. Do not retain ticket data in the
     // supervisor mailbox or run filesystem checks with the grant lock held.
-    pub fn confirmation(&self) -> crate::supervisor::writes::Confirm {
+    pub fn confirmation(&self, method: String) -> crate::supervisor::writes::Confirm {
         let shared = self.registry.clone();
         let id = self.id.clone();
         let channel = self.channel;
@@ -263,7 +263,7 @@ impl Session {
                     .ok_or(Kind::StaleResult)?;
                 g.tickets.remove(pos).ok_or(Kind::StaleResult)?.1
             };
-            ticket.check(params)
+            ticket.check(params, &method)
         })
     }
 

@@ -39,7 +39,7 @@ pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<
     {
         if q.origin.is_none() && (!q.claimed() || inherited) {
             actions.push("queue.dequeue".into());
-            if paused(t, inherited) && room {
+            if !q.context && paused(t, inherited) && room {
                 actions.push("queue.resume".into());
             }
         }
@@ -189,7 +189,7 @@ impl<C: Connector> Supervisor<C> {
             return message_page(parse(p)?, task, rules.revision, inherited, actions, frozen);
         }
         let preview = call.method == "tasks.preview";
-        if !preview {
+        if !preview && call.confirm.is_none() {
             verify_shape(method, p)?;
         }
         let revision =
@@ -257,7 +257,9 @@ impl<C: Connector> Supervisor<C> {
             {
                 return Err(Kind::StaleRules);
             }
-            if p.get("preview_id").and_then(Value::as_str) != Some(plan.as_str()) {
+            if call.confirm.is_none()
+                && p.get("preview_id").and_then(Value::as_str) != Some(plan.as_str())
+            {
                 return Err(Kind::StaleResult);
             }
         } else if preview {
@@ -353,10 +355,45 @@ impl<C: Connector> Supervisor<C> {
                             .map_err(|_| Kind::Unsupported)?;
                     }
                 }
+                if call.confirm.is_some() {
+                    b.bind_queue_context(id).map_err(|_| Kind::Busy)?;
+                }
                 b.record_operation(key, id, false, None).map_err(|_| Kind::OperationConflict)
             })
             .map_err(|_| Kind::OutcomeUnknown)??;
         self.fixture_tasks.insert(id);
         Ok(Answer::Saved(call.scope.project_id.clone(), entry))
+    }
+}
+
+impl<C: Connector> Supervisor<C> {
+    pub(in crate::supervisor) fn dispatch_context(
+        &mut self,
+        pending: &hub_core::tasks::service::Pending,
+        service: &hub_core::tasks::service::TaskService,
+    ) -> std::result::Result<(), String> {
+        let id = pending.id;
+        let (snapshot, guard) = self.context_queue.get(&id).ok_or("stale_result")?;
+        guard().map_err(|_| "access_denied")?;
+        let book = service.read()?;
+        let task = book.get(id)?;
+        if book.rules(&pending.project) != ProjectRules::default() {
+            return Err("stale_rules".into());
+        }
+        if !self.isolated
+            || !self.fixture_project(&pending.project)
+            || !self.matches_fixture(&book, id)
+            || task.queue.as_ref().is_none_or(|q| !q.context || q.revision != pending.revision)
+        {
+            return Err("stale_result".into());
+        }
+        (snapshot.validate)(task, &book.rules(&pending.project))
+            .map_err(|e| if e == Kind::StaleRules { "stale_rules" } else { "stale_result" })?;
+        guard().map_err(|_| "access_denied")?;
+        let request = Request::RunQueued { id, revision: pending.revision };
+        crate::local_execution::IPC_PROMPT.sync_scope(Some(snapshot.prompt.clone()), || {
+            self.local_request(&pending.project, hub_core::domain::BackendKind::Qwen, request)
+                .map(|_| ())
+        })
     }
 }

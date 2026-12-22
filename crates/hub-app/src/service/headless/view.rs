@@ -248,7 +248,16 @@ impl Source {
                     }
                     append_attempts(&mut view, t);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
-                        let (state, reason, occupied_by) = if self.tasks.inherited(t.id) {
+                        let (state, reason, occupied_by) = if q.context
+                            && (self.tasks.inherited(t.id) || (q.error.is_some() && !q.claimed()))
+                        {
+                            let reason = match q.error.as_deref() {
+                                Some("stale_rules") => "stale_rules",
+                                Some("access_denied") => "access_denied",
+                                _ => "stale_result",
+                            };
+                            (wire::QueueState::Paused, reason, None)
+                        } else if self.tasks.inherited(t.id) {
                             (wire::QueueState::Paused, "previous_session", None)
                         } else if q.claimed() {
                             (wire::QueueState::Waiting, "preparing", None)

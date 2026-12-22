@@ -32,6 +32,9 @@ impl Origin {
 pub struct Entry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat: bool,
+    /// Only a live, validated context may claim this entry. No source bytes on disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context: bool,
     pub sequence: u64,
     pub revision: u64,
     pub rules_revision: u64,
@@ -173,6 +176,7 @@ impl TaskBook {
         task.revision = revision;
         task.queue = Some(Entry {
             chat: false,
+            context: false,
             sequence,
             revision,
             rules_revision: rules.revision,
@@ -200,7 +204,28 @@ impl TaskBook {
         q.error = Some(error.chars().take(480).collect());
         Ok(())
     }
+    pub fn bind_queue_context(&mut self, id: u64) -> Result<(), String> {
+        let q = self
+            .get_mut(id)?
+            .queue
+            .as_mut()
+            .filter(|q| !q.chat && q.next.is_none() && !q.isolated && q.origin.is_none())
+            .ok_or("Недопустимая очередь")?;
+        q.context = true;
+        Ok(())
+    }
     pub fn claim_queue(&mut self, id: u64, revision: u64) -> Result<(), String> {
+        self.claim_with_context(id, revision, false)
+    }
+    pub fn claim_with_context(
+        &mut self,
+        id: u64,
+        revision: u64,
+        context: bool,
+    ) -> Result<(), String> {
+        if self.get(id)?.queue.as_ref().is_none_or(|q| q.context != context) {
+            return Err("stale_result".into());
+        }
         let rules_revision = self.rules(&self.get(id)?.project).revision;
         if self.get(id)?.queue.as_ref().is_none_or(|q| q.rules_revision != rules_revision) {
             return Err(

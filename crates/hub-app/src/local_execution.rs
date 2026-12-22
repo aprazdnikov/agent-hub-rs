@@ -327,7 +327,11 @@ impl Runtime {
                 );
             }
             if queued {
-                book.claim_queue(id, revision)?;
+                book.claim_with_context(
+                    id,
+                    revision,
+                    IPC_PROMPT.try_with(Option::is_some).unwrap_or_default(),
+                )?;
             }
             match &action {
                 Action::Prepare(branch) => {

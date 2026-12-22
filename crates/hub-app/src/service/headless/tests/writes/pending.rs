@@ -1,6 +1,6 @@
 use super::*;
 impl Rig {
-    async fn auto(&self, on: bool) {
+    pub(super) async fn auto(&self, on: bool) {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.source
             .writer

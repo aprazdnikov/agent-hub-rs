@@ -93,4 +93,5 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "te
 workspace = true
 
 [features]
+context-queue = []
 g03 = ["hub-telegram/g03"]
