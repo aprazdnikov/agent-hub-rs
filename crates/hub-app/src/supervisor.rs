@@ -30,6 +30,8 @@ pub const RETRY_MAX: Duration = Duration::from_mins(5);
 const OUTBOX_REFRESH: Duration = Duration::from_secs(5);
 
 pub mod console;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod operations;
 #[cfg(target_os = "linux")]
 pub mod writes;
 pub enum Command {

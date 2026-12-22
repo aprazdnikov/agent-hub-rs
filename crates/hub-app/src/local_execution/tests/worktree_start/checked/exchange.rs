@@ -237,7 +237,7 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(view[key]["sample"], json!(records));
         }
         let cancel = CancellationToken::new();
-        let scope = crate::supervisor::writes::scope_key(work).unwrap();
+        let scope = crate::supervisor::operations::scope_key(work).unwrap();
         let initial_book = repo.service.read().unwrap();
         if name == "dirty_shared" {
             assert_eq!(rows.len(), 2);

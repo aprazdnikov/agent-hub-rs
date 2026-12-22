@@ -1,21 +1,15 @@
 //! Internal only. The session maps p1 to a previously resolved physical project.
 //! A replay needs no live preview, lease, or Git worker.
 use super::*;
-use crate::{local_execution::GIT_OPERATION, supervisor::writes, topics::FileTopics};
+use crate::{local_execution::GIT_OPERATION, supervisor::operations, topics::FileTopics};
 use hub_core::tasks::operations::Key;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn key(scope: &str, params: &Value) -> Result<Key, &'static str> {
-    let id = params["operation_id"].as_str().ok_or("invalid_operation")?;
-    if uuid::Uuid::parse_str(id).map_err(|_| "invalid_operation")?.to_string() != id
-        || params["project_id"] != "p1"
-    {
+    if params["project_id"] != "p1" {
         return Err("invalid_operation");
     }
-    let mut digest =
-        writes::operation_digest("git.prepare", params).map_err(|_| "invalid_operation")?;
-    digest.replace_range(..2, "g:");
-    Ok(Key { project: scope.into(), id: id.into(), digest })
+    operations::git::key(scope, params).map_err(|_| "invalid_operation")
 }
 
 pub(super) fn lookup(
@@ -29,14 +23,13 @@ pub(super) fn lookup(
     if body.is_some_and(|k| k != &entry.key) {
         return Err("operation_conflict");
     }
-    if !entry.key.digest.starts_with("g:") {
-        return Err("operation_conflict");
-    }
-    let mut value = writes::receipt(&hub_protocol::ProjectId("p1".into()), entry)
-        .map_err(|_| "outcome_unknown")?
-        .ok_or("outcome_unknown")?;
-    value["git_state"] = json!("Preparing");
-    Ok(value)
+    operations::git::snapshot(&hub_protocol::ProjectId("p1".into()), entry).map_err(|e| {
+        if e == hub_protocol::Kind::OperationConflict {
+            "operation_conflict"
+        } else {
+            "outcome_unknown"
+        }
+    })
 }
 
 pub(super) fn commit(
@@ -52,7 +45,7 @@ async fn submit(
     params: &Value,
     preview: Option<(&Preview, &SharedRuntime)>,
 ) -> Result<Value, &'static str> {
-    let scope = writes::scope_key(&repo.work).map_err(|_| "unavailable")?;
+    let scope = operations::scope_key(&repo.work).map_err(|_| "unavailable")?;
     let k = key(&scope, params)?;
     match lookup(repo, &scope, &k.id, Some(&k)) {
         Err("not_found") => (),
@@ -104,7 +97,7 @@ async fn lost_ack_same_operation_across_restart() {
     let rows = trace("lost_ack");
     let mut body = rows[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
-    let scope = writes::scope_key(&repo.work).unwrap();
+    let scope = operations::scope_key(&repo.work).unwrap();
     let id = rows[3]["params"]["operation_id"].as_str().unwrap();
     let expected = &rows[4]["result"];
     let draft = repo.task();
@@ -190,7 +183,7 @@ async fn failed_admission_save_publishes_neither_effect_nor_receipt() {
     let plan = repo.preview().await.unwrap();
     let mut body = trace("lost_ack")[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
-    let k = key(&writes::scope_key(&repo.work).unwrap(), &body).unwrap();
+    let k = key(&operations::scope_key(&repo.work).unwrap(), &body).unwrap();
     repo.service = Arc::new(TaskService::new(Box::new(Refuse(store, k))));
     let calls = Arc::new(AtomicUsize::new(0));
     let runtime = SharedRuntime::new(Runtime::new(
