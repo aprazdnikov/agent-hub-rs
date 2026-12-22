@@ -168,7 +168,7 @@ impl Connection {
             });
             Kind::Unavailable
         })?;
-        let mut view = plan.wire(scope, task, &cancel).await.map_err(|_| Kind::Unavailable)?;
+        let mut view = plan.wire(scope, task).map_err(|_| Kind::Unavailable)?;
         let allowed = match plan.preflight(&cancel).await {
             Ok(()) => true,
             Err("dirty_changed") if plan.local_changes.total > 0 => false,

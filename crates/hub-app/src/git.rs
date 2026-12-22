@@ -314,11 +314,30 @@ async fn fetch_base(
 }
 // Compare the fetched object before updating a local branch or creating a worktree.
 // Existing Desktop/Telegram preparations do not supply a preview.
+async fn local_base(
+    cwd: &Path,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let reference = format!("refs/heads/{branch}");
+    let result = run_program(
+        git_command(cwd, &["rev-parse", "--verify", "--quiet", &reference]),
+        cancel.clone(),
+    )
+    .await;
+    let sha = result.stdout.trim();
+    match result.status {
+        ProcessStatus::Completed(Some(0)) if valid_sha(sha) => Ok(Some(sha.into())),
+        ProcessStatus::Completed(Some(1)) if sha.is_empty() => Ok(None),
+        _ => Err("Не удалось проверить локальную базу.".into()),
+    }
+}
 struct Confirmation<'a> {
     identity: &'a identity::Identity,
     branch: &'a str,
     head: &'a str,
     base: &'a str,
+    local: Option<(&'a str, Option<&'a str>)>,
     #[cfg(any(test, feature = "git-ipc"))]
     observed: &'a std::sync::Mutex<Option<String>>,
 }
@@ -340,6 +359,13 @@ impl Confirmation<'_> {
             != self.head
         {
             return Err(Code::HeadChanged.note("Коммит HEAD изменился. Требуется новый просмотр."));
+        }
+        if let Some((branch, expected)) = self.local
+            && local_base(cwd, branch, cancel).await?.as_deref() != expected
+        {
+            return Err(
+                Code::LocalBaseChanged.note("Локальная база изменилась. Требуется новый просмотр.")
+            );
         }
         Ok(())
     }
@@ -400,7 +426,11 @@ async fn execute(
     validate_names(cwd, &git.policy, &git.branch, cancel).await?;
     branch_available(request, cancel).await?;
     let base = format!("refs/heads/{}", git.policy.base);
-    let old = command(cwd, &["rev-parse", "--verify", &base], cancel).await?;
+    let old = if let Some((_, expected)) = confirmation.as_ref().and_then(|c| c.local) {
+        (expected.is_some(), expected.unwrap_or_default().to_owned())
+    } else {
+        command(cwd, &["rev-parse", "--verify", &base], cancel).await?
+    };
     let sha = checked_base().await?;
     if old.0 {
         required(cwd, &["merge-base", "--is-ancestor", &old.1, &sha], cancel, "Локальная база содержит коммиты, отсутствующие на remote. Разберите расхождение вручную; reset и rebase не выполнялись.").await?;
@@ -441,7 +471,8 @@ async fn execute(
             cancel,
             "Базовая ветка изменилась во время подготовки. Проверьте Git.",
         )
-        .await?;
+        .await
+        .map_err(|e| Code::LocalBaseChanged.note(e))?;
     }
     if required(cwd, &["rev-parse", "--verify", &base], cancel, "Не удалось проверить базу.")
         .await?

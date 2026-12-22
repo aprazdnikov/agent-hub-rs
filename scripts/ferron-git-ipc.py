@@ -141,6 +141,50 @@ exec git-upload-pack "$@"
 ''')
         delay.chmod(0o700)
         git("config", "remote.origin.uploadpack", delay)
+        if case == "local":
+            git("switch", "-qc", "feature")
+            git("-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                "commit", "--allow-empty", "-qm", "second")
+            git("push", "-q", "origin", "HEAD:main")
+            second = git("rev-parse", "HEAD")
+            original = (git("write-tree"), (repo / "sample.txt").read_bytes())
+            for late in (False, True):
+                for before, after in ((second, None), (None, second), (second, head)):
+                    def base(value):
+                        if value:
+                            git("update-ref", "refs/heads/main", value)
+                        else:
+                            git("update-ref", "-d", "refs/heads/main")
+                    base(before)
+                    q = prepare()
+                    if late:
+                        accepted = rpc("git.prepare", q)
+                        owner.until(marker.exists, "upload-pack")
+                    base(after)
+                    if late:
+                        release.touch()
+                        assert result(q)["reason"] == "local_base_changed"
+                        assert rpc("git.prepare", q) == accepted
+                        assert marker.read_text().splitlines() == ["fetch"]
+                        marker.unlink()
+                        release.unlink()
+                    else:
+                        assert rpc("git.prepare", q, expected="stale_result")["reason"] == "local_base_changed"
+                        rpc("git.prepare", q, expected="stale_result")
+                        rpc("operations.get", lookup(q), expected="outcome_unknown")
+                        assert not marker.exists()
+                    assert git("branch", "--show-current") == "feature"
+                    assert git("rev-parse", "HEAD") == second
+                    assert git("for-each-ref", "--format=%(objectname)", "refs/heads/main") == (after or "")
+                    assert not git("branch", "--list", q["branch"])
+                    assert original == (git("write-tree"), (repo / "sample.txt").read_bytes())
+            release.touch()
+            q = prepare()
+            rpc("git.prepare", q)
+            assert result(q)["prepared_sha"] == second
+            assert git("rev-parse", "main") == second
+            print("local base deletion, appearance, rewind, before and during fetch, control OK")
+            return
         if case == "races":
             original = (git("write-tree"), (repo / "sample.txt").read_bytes())
             for task in (1, 2):
@@ -238,5 +282,5 @@ exec git-upload-pack "$@"
         stop()
 
 
-for scenario in sys.argv[3:] or ["typed", "races", "git"]:
+for scenario in sys.argv[3:] or ["typed", "local", "races", "git"]:
     owner.isolated(scenario, run)

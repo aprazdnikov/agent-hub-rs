@@ -25,6 +25,7 @@ pub(crate) struct Preview {
     pub head: String,
     pub current_branch: String,
     pub base_sha: String,
+    local_sha: Option<String>,
     pub local_changes: paths::Summary,
     pub tracked_at_base: paths::Summary,
 }
@@ -67,6 +68,7 @@ impl Preview {
         if !valid_sha(&base_sha) || !valid_sha(&head) {
             return Err("Некорректный SHA".into());
         }
+        let local_sha = super::local_base(&cwd, &policy.base, cancel).await?;
         let local_changes = paths::status(&cwd, true, cancel).await?;
         let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
         let checkout = checkout_for(task, &policy);
@@ -102,6 +104,7 @@ impl Preview {
             isolated: task.isolated,
             head,
             current_branch,
+            local_sha,
             base_sha,
             local_changes,
             tracked_at_base,
@@ -132,6 +135,13 @@ impl Preview {
             return Err("head_changed");
         }
         if !self.isolated {
+            if super::local_base(&self.root, &self.policy.base, cancel)
+                .await
+                .map_err(|_| "unavailable")?
+                != self.local_sha
+            {
+                return Err("local_base_changed");
+            }
             base_available(&self.root, &self.policy.base, cancel).await.map_err(|_| "base_busy")?;
         }
         if let Some(expected) = &self.target {
@@ -209,6 +219,7 @@ impl GitRunner for Preview {
             let confirmed = Confirmation {
                 observed: &plan.observed,
                 base: &plan.base_sha,
+                local: (!plan.isolated).then_some((&plan.policy.base, plan.local_sha.as_deref())),
                 identity: &plan.identity,
                 branch: &plan.current_branch,
                 head: &plan.head,
@@ -258,11 +269,10 @@ impl GitRunner for Preview {
 
 #[cfg(feature = "git-ipc")]
 impl Preview {
-    pub(crate) async fn wire(
+    pub(crate) fn wire(
         &self,
         scope: &hub_protocol::Resolved,
         task: &Task,
-        cancel: &CancellationToken,
     ) -> Result<hub_protocol::git::Plan, String> {
         use hub_protocol::{
             Counter,
@@ -282,10 +292,6 @@ impl Preview {
                 sample,
             }
         }
-        let reference = format!("refs/heads/{}", self.policy.base);
-        let (found, local) =
-            super::command(&self.root, &["rev-parse", "--verify", "--quiet", &reference], cancel)
-                .await?;
         Ok(Plan {
             project_id: scope.project_id.clone(),
             task_id: self.id.to_string(),
@@ -307,7 +313,7 @@ impl Preview {
                 remote: self.policy.remote.clone(),
                 branch: self.policy.base.clone(),
                 cached_sha: self.base_sha.clone(),
-                local_sha: found.then_some(local),
+                local_sha: self.local_sha.clone(),
             },
             changes: summary(&self.local_changes),
             tree: summary(&self.tracked_at_base),

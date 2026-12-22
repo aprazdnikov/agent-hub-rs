@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum Code {
     FetchFailed,
     StaleBase,
+    LocalBaseChanged,
     PartialAdd,
     Conflict,
     DirtyShared,
