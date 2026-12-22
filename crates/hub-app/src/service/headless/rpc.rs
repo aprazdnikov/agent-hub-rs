@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub(super) struct Source {
+    pub prepared: bool,
     pub writer: Option<(std::path::PathBuf, tokio::sync::mpsc::Sender<crate::supervisor::Command>)>,
     pub tasks: Arc<TaskService>,
     pub namespace: Uuid,
@@ -28,7 +29,7 @@ impl Source {
         assert!(tasks.observe_commits(move || {
             tx.send_replace(());
         }));
-        Self { writer: None, tasks, snapshot, commits, namespace: Uuid::new_v4() }
+        Self { prepared: false, writer: None, tasks, snapshot, commits, namespace: Uuid::new_v4() }
     }
 }
 pub(super) fn parse<T: DeserializeOwned>(p: Value) -> Result<T, Kind> {
@@ -63,6 +64,9 @@ struct Connection {
     subscription: Option<Subscription>,
 }
 impl Connection {
+    fn enqueue_enabled(&self) -> bool {
+        cfg!(feature = "context-queue") && (!cfg!(feature = "git-context") || self.source.prepared)
+    }
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
         let mut version = if cfg!(feature = "git-ipc")
@@ -70,7 +74,7 @@ impl Connection {
             && crate::local_execution::fixture::mode().is_none()
             && q.supports_git()
         {
-            "1.4"
+            if cfg!(feature = "git-context") && q.supports_minor(5) { "1.5" } else { "1.4" }
         } else {
             q.negotiate()?
         };
@@ -85,20 +89,24 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = matches!(version, "1.2" | "1.3" | "1.4");
+        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
-        self.session.git = version == "1.4";
+        self.source.prepared = version == "1.5";
+        self.session.git = matches!(version, "1.4" | "1.5");
+        if self.source.prepared {
+            capabilities.push("git.context");
+        }
         if self.session.git {
             capabilities.push("git.prepare");
         }
-        self.confirm = matches!(version, "1.3" | "1.4");
+        self.confirm = matches!(version, "1.3" | "1.4" | "1.5");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
-            if cfg!(feature = "context-queue") {
+            if self.enqueue_enabled() {
                 capabilities.push("context.enqueue");
             }
         }
@@ -132,7 +140,7 @@ impl Connection {
                 Some("tasks.start")
             }
             Some(v)
-                if cfg!(feature = "context-queue")
+                if self.enqueue_enabled()
                     && self.confirm
                     && method == "tasks.preview"
                     && v == "queue.enqueue" =>
@@ -195,7 +203,7 @@ impl Connection {
                 .is_some_and(|s| s.starts_with("context:")))
             && !(self.confirm
                 && (method == "tasks.start"
-                    || (cfg!(feature = "context-queue") && method == "queue.enqueue"))
+                    || (self.enqueue_enabled() && method == "queue.enqueue"))
                 && p.get("prompt_sha256").is_some()
                 && p.get("preview_id")
                     .and_then(Value::as_str)
@@ -336,7 +344,15 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if method == "git.prepare" {
+        let prepared = p.get("git_mode").is_some()
+            || (method == "tasks.create" && p.get("rules_revision").is_some())
+            || p.get("preview_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("context:confirm:git:"));
+        if prepared && !self.source.prepared {
+            return Err(Kind::Unsupported);
+        }
+        let right = if method == "git.prepare" || prepared {
             Right::Git
         } else if matches!(method, "approvals.respond" | "questions.respond")
             || (method == "operations.get" && !write)
@@ -381,6 +397,7 @@ impl Connection {
         let call = crate::supervisor::writes::Call {
             #[cfg(feature = "git-ipc")]
             admission,
+            prepared: self.source.prepared,
             git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
             confirm,
             snapshot: self.source.snapshot.clone(),

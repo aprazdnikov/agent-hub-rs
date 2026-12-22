@@ -58,6 +58,7 @@ pub struct Call {
     #[cfg(feature = "git-ipc")]
     pub(crate) admission: Option<Admitted>,
     pub(crate) git: Option<Guard>,
+    pub(crate) prepared: bool,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
     pub(crate) nonce: uuid::Uuid,
@@ -262,7 +263,19 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
                 _ => {}
             }
         }
+        if p.get("git_mode").is_some()
+            || p.get("preview_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("context:confirm:git:"))
+        {
+            hash.replace_range(..2, "p:");
+        }
         if let Some(old) = old {
+            if old.key.digest.starts_with("p:")
+                && (!call.prepared || call.git.as_ref().is_none_or(|check| check().is_err()))
+            {
+                return Err(Kind::AccessDenied);
+            }
             if (old.key.digest.starts_with("g:")
                 && call.git.as_ref().is_none_or(|check| check().is_err()))
                 || (old.key.digest.starts_with("i:") && !call.interactions)
@@ -397,6 +410,37 @@ impl<C: Connector> Supervisor<C> {
         };
         let remove_context = method == "queue.dequeue"
             && target.and_then(|t| t.queue.as_ref()).is_some_and(|q| q.context);
+        if create && (p.get("git_mode").is_some() || p.get("rules_revision").is_some()) {
+            let q: wire::git::Create = parse(p)?;
+            if !call.prepared || rules.git.is_none() {
+                return Err(Kind::Unsupported);
+            }
+            if q.rules_revision.0 != rules.revision {
+                return Err(Kind::StaleRules);
+            }
+            if q.prompt.len() > 16384 || q.title.len() > 256 {
+                return Err(Kind::LimitExceeded);
+            }
+            let key = key.ok_or(Kind::Unsupported)?;
+            let entry = service
+                .edit_if_idle(&root, Kind::Busy, |b| {
+                    (call.check)()?;
+                    if scope_key(&root)? != physical {
+                        return Err(Kind::WrongProject);
+                    }
+                    if b.rules(&root) != rules {
+                        return Err(Kind::StaleRules);
+                    }
+                    let id = b
+                        .create(root.clone(), "qwen", &q.title, &q.prompt)
+                        .map_err(|_| Kind::Unsupported)?;
+                    b.set_workspace(id, 1, q.git_mode == wire::git::Mode::Isolated)
+                        .map_err(|_| Kind::Unsupported)?;
+                    b.record_operation(key, id, true, None).map_err(|_| Kind::OperationConflict)
+                })
+                .map_err(|_| Kind::OutcomeUnknown)??;
+            return Ok(Answer::Saved(project, entry));
+        }
         if rules.git.is_some() && !remove_context {
             if let Some(rev) = p.get("rules_revision")
                 && parse::<wire::Counter>(rev)?.0 != rules.revision

@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True):
+def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -83,9 +83,11 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
 
     rpc.last_event = None
     confirm |= git
-    version = "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
+    version = "1.5" if prepared else "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
     rpc.enqueue = "context.enqueue" in hello["capabilities"]
+    if prepared:
+        assert rpc.enqueue and "git.context" in hello["capabilities"]
     assert not rpc.enqueue or confirm
     assert ("context" in hello["capabilities"]) == (context or confirm)
     assert ("context.confirm" in hello["capabilities"]) == confirm

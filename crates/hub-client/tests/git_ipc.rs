@@ -31,3 +31,19 @@ fn shared_exchange_matches_typed_contract() {
     denied.allowed_actions.clear();
     assert_eq!(preview.confirm(&denied, command.operation_id).unwrap_err(), Kind::Busy);
 }
+
+#[test]
+fn legacy_owner_never_gets_a_downgraded_create() {
+    let welcome = serde_json::json!({"jsonrpc":"2.0","id":"1","result":{"version":"1.4","app_version":"1","capabilities":["tasks.write","tasks.read","git.prepare"],"limits":{"frame_bytes":1048576,"prompt_bytes":16384,"title_bytes":256}}});
+    let bytes = format!("{welcome}\n");
+    let mut output = Vec::new();
+    let mut client = hub_client::Client::new(bytes.as_bytes(), &mut output);
+    client.hello_git_context().unwrap();
+    let row: Value = serde_json::from_str(
+        include_str!("../../../protocol/ferron/git-1.5/shared.jsonl").lines().next().unwrap(),
+    )
+    .unwrap();
+    let q: Create = from_value(row["params"].clone()).unwrap();
+    assert!(matches!(client.call(q), Err(hub_client::Error::Protocol(Kind::Unsupported))));
+    assert_eq!(output.iter().filter(|b| **b == b'\n').count(), 1);
+}

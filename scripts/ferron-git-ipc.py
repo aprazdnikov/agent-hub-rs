@@ -102,6 +102,21 @@ def run(root, case):
         start()
         typed = Path(sys.argv[2]).resolve()
         socket_root = str(home)
+        if case == "create":
+            rpc, project = owner.write_session(root, home, git=True, prepared=True)
+            scope = dict(project_id=project)
+            rpc("tasks.create", dict(**scope, operation_id=uid(), git_mode="shared", prompt="Test", title="Test"), expected="unsupported")
+            ids = []
+            for mode in ("shared", "isolated"):
+                create = dict(**scope, operation_id=uid(), title="From IDE", prompt="Test", git_mode=mode, rules_revision="1")
+                saved = rpc("tasks.create", create)
+                print("created", mode, saved)
+                assert rpc("tasks.create", create) == saved
+                rpc("tasks.create", dict(create, rules_revision="2"), expected="operation_conflict")
+                rpc("tasks.create", dict(create, git_mode="isolated" if mode == "shared" else "shared"), expected="operation_conflict")
+                ids.append(int(saved["task"]["task_id"]))
+            assert ids == [3, 4]
+            return
         if case == "typed":
             before = (head, git("write-tree"), (repo / "sample.txt").read_bytes())
             with sp.Popen([typed, socket_root, uid(), uid(), uid()], env=env, stdin=sp.PIPE,

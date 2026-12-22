@@ -78,6 +78,9 @@ impl Session {
 }
 
 pub trait Call: Method {
+    fn prepared(&self) -> bool {
+        false
+    }
     fn authorize(&self, session: Option<&Session>) -> Result<(), Kind> {
         let id = self.project().ok_or(Kind::WrongProject)?;
         let grant = session.ok_or(Kind::AccessDenied)?;
@@ -102,10 +105,22 @@ pub trait Call: Method {
     }
 }
 
+impl Call for hub_protocol::git::Create {
+    fn prepared(&self) -> bool {
+        true
+    }
+    fn authorize(&self, _: Option<&Session>) -> Result<(), Kind> {
+        Ok(())
+    }
+}
 impl Call for Create {}
 impl Call for Preview {}
 impl Call for hub_protocol::context::RulesQuery {}
 impl Call for hub_protocol::context::ContextPreview {
+    fn prepared(&self) -> bool {
+        self.target.base == "prepared"
+    }
+
     fn accept(
         self,
         reply: &mut Self::Output,
@@ -274,8 +289,16 @@ impl Call for hub_protocol::Stop {}
 impl Call for hub_protocol::Archive {}
 impl Call for hub_protocol::Approvals {}
 
-impl Call for hub_protocol::context::ConfirmStart {}
+impl Call for hub_protocol::context::ConfirmStart {
+    fn prepared(&self) -> bool {
+        self.start.preview_id.starts_with("context:confirm:git:")
+    }
+}
 impl Call for hub_protocol::context::ConfirmPreview {
+    fn prepared(&self) -> bool {
+        self.preview.target.base == "prepared"
+    }
+
     fn authorize(&self, session: Option<&Session>) -> Result<(), Kind> {
         if self.confirm_method != hub_protocol::context::ConfirmMethod::Start {
             return Err(Kind::Unsupported);
@@ -292,8 +315,16 @@ impl Call for hub_protocol::context::ConfirmPreview {
     }
 }
 
-impl Call for hub_protocol::context::ConfirmEnqueue {}
+impl Call for hub_protocol::context::ConfirmEnqueue {
+    fn prepared(&self) -> bool {
+        self.enqueue.preview_id.starts_with("context:confirm:git:")
+    }
+}
 impl Call for hub_protocol::context::EnqueuePreview {
+    fn prepared(&self) -> bool {
+        self.preview.target.base == "prepared"
+    }
+
     fn authorize(&self, session: Option<&Session>) -> Result<(), Kind> {
         if self.confirm_method != hub_protocol::context::ConfirmMethod::Enqueue {
             return Err(Kind::Unsupported);
