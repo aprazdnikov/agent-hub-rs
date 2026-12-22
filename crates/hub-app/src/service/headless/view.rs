@@ -216,6 +216,25 @@ impl Source {
             {
                 result.allowed_actions.push("git.preview".into());
             }
+            if managed
+                && self.prepared
+                && git
+                && !preparing
+                && !t.active()
+                && !t.archived
+                && t.runs.is_empty()
+                && t.messages.is_empty()
+                && !t.agent_worktrees
+                && t.repository.is_none()
+                && super::context::check_launch(t, &book.rules(&t.project)).is_ok()
+            {
+                if t.queue.is_none() {
+                    result.allowed_actions.push("tasks.preview".into());
+                }
+                result
+                    .allowed_actions
+                    .extend(crate::supervisor::writes::pending_actions(t, inherited, false));
+            }
             if !managed && !preparing {
                 result
                     .allowed_actions

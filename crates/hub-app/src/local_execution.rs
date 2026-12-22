@@ -145,9 +145,11 @@ impl Drop for Job {
         self.task.abort();
     }
 }
+pub(crate) type LaunchGuard = Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
 // Scoped only over the synchronous dispatcher admission. No implicit
 // inheritance by spawned jobs. The durable token identifies the worker.
 tokio::task_local! {
+    pub(crate) static IPC_GATE:Option<LaunchGuard>;
     pub(crate) static IPC_PROMPT:Option<String>;
     pub(crate) static IPC_START: hub_core::tasks::operations::Key;
 }
@@ -413,13 +415,18 @@ impl Runtime {
         // Only the admitted worker inherits the transient input. The persisted
         // run and its history keep the original step, never the IDE sources.
         let input = IPC_PROMPT.try_with(Clone::clone).unwrap_or_default();
-        let job = tokio::spawn(IPC_PROMPT.scope(input, async move {
-            let _cleanup = cleanup;
-            let mut task = task;
-            let outcome =
-                worker.execute(&mut task, session, action, settings, rules_revision, lease).await;
-            worker.finish(&task, outcome, queued.then_some(revision), starting);
-        }));
+        let gate = IPC_GATE.try_with(Clone::clone).unwrap_or_default();
+        let job = tokio::spawn(IPC_GATE.scope(
+            gate,
+            IPC_PROMPT.scope(input, async move {
+                let _cleanup = cleanup;
+                let mut task = task;
+                let outcome = worker
+                    .execute(&mut task, session, action, settings, rules_revision, lease)
+                    .await;
+                worker.finish(&task, outcome, queued.then_some(revision), starting);
+            }),
+        ));
         self.job = Some(Job { token, activity: activity_tx, cancel, channel, task: job });
         Ok(())
     }
@@ -627,6 +634,9 @@ impl Worker {
         if task.project.join(".fixture-hold-preflight").exists() {
             self.cancel.cancelled().await;
         }
+        if let Some(check) = IPC_GATE.try_with(Clone::clone).unwrap_or_default() {
+            check(session.cwd.as_path())?;
+        }
         let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if self.cancel.is_cancelled() {
                 return Err("Запуск остановлен до начала работы агента.".into());
@@ -695,6 +705,9 @@ impl Worker {
                 self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
             worktree_prompt(task, session.cwd.as_path(), prompt)?
         };
+        if let Some(check) = IPC_GATE.try_with(Clone::clone).unwrap_or_default() {
+            check(session.cwd.as_path())?;
+        }
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 

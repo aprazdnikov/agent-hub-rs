@@ -127,7 +127,16 @@ impl Call for hub_protocol::context::ContextPreview {
         session: &mut Option<Session>,
         _: Timestamp,
     ) -> Result<(), Kind> {
-        if session.as_ref().is_none_or(|s| s.root != reply.context.target.actual_root) {
+        let root = &session.as_ref().ok_or(Kind::AccessDenied)?.root;
+        let expected = if self.target.base == "prepared" && self.target.mode == "isolated" {
+            if self.task_id.parse::<u64>().is_err() {
+                return Err(Kind::WrongProject);
+            }
+            format!("{root}/.agent-hub-worktrees/{}", self.task_id)
+        } else {
+            root.clone()
+        };
+        if expected != reply.context.target.actual_root {
             return Err(Kind::WrongProject);
         }
         Ok(())

@@ -50,7 +50,7 @@ record!(Outcome{project_id:ProjectId,operation_id:OperationId,task_id:String,rev
 impl Response for Plan {}
 impl Response for Accepted {}
 impl Response for Outcome {}
-fn sha(s: &str) -> bool {
+pub(super) fn sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
         && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }

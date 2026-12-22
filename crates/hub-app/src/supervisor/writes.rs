@@ -43,10 +43,32 @@ pub(crate) use control::archivable;
 pub(crate) use pending::pending_actions;
 pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
-type Validate = Box<dyn Fn(&Task, &ProjectRules) -> Result<()> + Send + Sync>;
+type Validate =
+    std::sync::Arc<dyn Fn(&Task, &ProjectRules, bool, Option<&Path>) -> Result<()> + Send + Sync>;
 pub(crate) struct Confirmed {
+    pub prepared: bool,
     pub prompt: String,
     pub validate: Validate,
+}
+impl Confirmed {
+    fn launch_guard(
+        &self,
+        task: &Task,
+        rules: &ProjectRules,
+        guard: Guard,
+    ) -> Option<crate::local_execution::LaunchGuard> {
+        if !self.prepared {
+            return None;
+        }
+        let task = task.clone();
+        let rules = rules.clone();
+        let validate = self.validate.clone();
+        Some(std::sync::Arc::new(move |cwd| {
+            guard().map_err(|_| "access_denied")?;
+            validate(&task, &rules, task.queue.is_some(), Some(cwd)).map_err(|_| "stale_result")?;
+            guard().map_err(|_| "access_denied".to_owned())
+        }))
+    }
 }
 pub(crate) type Confirm = Box<dyn Fn(&Value) -> Result<Confirmed> + Send + Sync>;
 #[cfg(feature = "git-ipc")]
@@ -59,6 +81,7 @@ pub struct Call {
     pub(crate) admission: Option<Admitted>,
     pub(crate) git: Option<Guard>,
     pub(crate) prepared: bool,
+    pub(crate) admission_preview: bool,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
     pub(crate) nonce: uuid::Uuid,
@@ -145,7 +168,7 @@ pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> 
         return Err(Kind::Busy);
     }
     let mode = fixture::mode();
-    if t.isolated
+    if (t.isolated && !(cfg!(feature = "git-context") && book.rules(&t.project).git.is_some()))
         || t.repository.is_some()
         || t.agent_worktrees
         || mode == Some("team")
@@ -441,7 +464,20 @@ impl<C: Connector> Supervisor<C> {
                 .map_err(|_| Kind::OutcomeUnknown)??;
             return Ok(Answer::Saved(project, entry));
         }
-        if rules.git.is_some() && !remove_context {
+        let managed = rules.git.is_some();
+        let prepared = call.prepared
+            && managed
+            && (call.admission_preview || confirmed.as_ref().is_some_and(|c| c.prepared));
+        if prepared {
+            let check = call.git.as_ref().ok_or(Kind::AccessDenied)?;
+            check()?;
+            let task = target.ok_or(Kind::WrongProject)?;
+            if let Some(snapshot) = &confirmed {
+                (snapshot.validate)(task, &rules, false, None)?;
+                check()?;
+            }
+        }
+        if managed && !prepared && !remove_context {
             if let Some(rev) = p.get("rules_revision")
                 && parse::<wire::Counter>(rev)?.0 != rules.revision
             {
@@ -449,7 +485,11 @@ impl<C: Connector> Supervisor<C> {
             }
             return Err(Kind::Unsupported);
         }
-        if !remove_context && rules != expected && !(create && rules == ProjectRules::default()) {
+        if !prepared
+            && !remove_context
+            && rules != expected
+            && !(create && rules == ProjectRules::default())
+        {
             return Err(Kind::StaleRules);
         }
         let action = if method == "tasks.preview" {
@@ -504,7 +544,7 @@ impl<C: Connector> Supervisor<C> {
             }
             return Ok(Answer::Saved(project, entry));
         }
-        self.preview_or_start(call, &book, key, &physical, confirmed.map(|c| c.prompt))
+        self.preview_or_start(call, &book, key, &physical, confirmed)
     }
 
     fn preview_or_start(
@@ -513,7 +553,7 @@ impl<C: Connector> Supervisor<C> {
         book: &TaskBook,
         key: Option<Key>,
         physical: &str,
-        confirmed: Option<String>,
+        confirmed: Option<Confirmed>,
     ) -> Result<Answer> {
         let p = &call.params;
         let method = call.method.as_str();
@@ -554,7 +594,9 @@ impl<C: Connector> Supervisor<C> {
             service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)?;
         let (wait, visible_owner) = wait_for(task, book, physical, &jobs, full, reserved);
         if method == "tasks.preview" {
-            if let StepAction::Next(next) = step {
+            if let StepAction::Next(next) = step
+                && !call.admission_preview
+            {
                 self.local_request(&root, BackendKind::Qwen, Request::Preview { id, next })
                     .map_err(|_| Kind::Unavailable)?;
             }
@@ -576,7 +618,7 @@ impl<C: Connector> Supervisor<C> {
                 || fixture::mode().is_some()
                 || !task.options.is_empty()
                 || task.team.is_some()
-                || task.git.is_some()
+                || task.git.is_some() != confirmed.as_ref().is_some_and(|c| c.prepared)
                 || task.memory == Some(true)
             {
                 return Err(Kind::Unsupported);
@@ -598,9 +640,14 @@ impl<C: Connector> Supervisor<C> {
             }
         };
         let key = key.ok_or(Kind::Unsupported)?;
-        let result = IPC_START.sync_scope(key.clone(), || {
-            crate::local_execution::IPC_PROMPT
-                .sync_scope(confirmed, || self.local_request(&root, BackendKind::Qwen, request))
+        let guard =
+            confirmed.as_ref().and_then(|c| c.launch_guard(task, &rules, call.check.clone()));
+        let result = crate::local_execution::IPC_GATE.sync_scope(guard, || {
+            IPC_START.sync_scope(key.clone(), || {
+                crate::local_execution::IPC_PROMPT.sync_scope(confirmed.map(|c| c.prompt), || {
+                    self.local_request(&root, BackendKind::Qwen, request)
+                })
+            })
         });
         let entry = service.operation(physical, &key.id).map_err(|_| Kind::OutcomeUnknown)?;
         if let Some(entry) = entry {

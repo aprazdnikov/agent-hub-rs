@@ -25,7 +25,7 @@ fn paused(t: &Task, inherited: bool) -> bool {
 pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<String> {
     let mut actions = vec![];
     if fixture::mode().is_some()
-        || t.isolated
+        || (t.isolated && t.git.is_none())
         || t.repository.is_some()
         || t.agent_worktrees
         || t.archived
@@ -313,6 +313,12 @@ impl<C: Connector> Supervisor<C> {
                 let mut apply = |r| apply_pending(b, root, r).map_err(|_| Kind::Unsupported);
                 match method {
                     "queue.dequeue" => apply(Request::Unqueue { id, revision })?,
+                    "queue.enqueue"
+                        if task.isolated && call.confirm.is_some() && task.git.is_some() =>
+                    {
+                        // The confirmed copy is already bound. Never infer a different repository.
+                        b.enqueue(id, revision, None, true, None).map_err(|_| Kind::Unsupported)?;
+                    }
                     "queue.enqueue" | "queue.resume" => {
                         let revision = if method == "queue.resume" {
                             apply(Request::Unqueue { id, revision })?;
@@ -323,7 +329,7 @@ impl<C: Connector> Supervisor<C> {
                         apply(Request::Queue {
                             id,
                             revision,
-                            isolated: false,
+                            isolated: task.isolated,
                             next,
                             origin: None,
                         })?;
@@ -380,23 +386,28 @@ impl<C: Connector> Supervisor<C> {
         guard().map_err(|_| "access_denied")?;
         let book = service.read()?;
         let task = book.get(id)?;
-        if book.rules(&pending.project) != ProjectRules::default() {
+        if !snapshot.prepared && book.rules(&pending.project) != ProjectRules::default() {
             return Err("stale_rules".into());
         }
         if !self.isolated
-            || !self.fixture_project(&pending.project)
+            || pending.project != self.home.join("repo")
+            || (!snapshot.prepared && !self.fixture_project(&pending.project))
             || !self.matches_fixture(&book, id)
             || task.queue.as_ref().is_none_or(|q| !q.context || q.revision != pending.revision)
         {
             return Err("stale_result".into());
         }
-        (snapshot.validate)(task, &book.rules(&pending.project))
+        (snapshot.validate)(task, &book.rules(&pending.project), true, None)
             .map_err(|e| if e == Kind::StaleRules { "stale_rules" } else { "stale_result" })?;
         guard().map_err(|_| "access_denied")?;
         let request = Request::RunQueued { id, revision: pending.revision };
-        crate::local_execution::IPC_PROMPT.sync_scope(Some(snapshot.prompt.clone()), || {
-            self.local_request(&pending.project, hub_core::domain::BackendKind::Qwen, request)
-                .map(|_| ())
+        let gate = snapshot.launch_guard(task, &book.rules(&pending.project), guard.clone());
+        let prompt = snapshot.prompt.clone();
+        crate::local_execution::IPC_GATE.sync_scope(gate, || {
+            crate::local_execution::IPC_PROMPT.sync_scope(Some(prompt), || {
+                self.local_request(&pending.project, hub_core::domain::BackendKind::Qwen, request)
+                    .map(|_| ())
+            })
         })
     }
 }

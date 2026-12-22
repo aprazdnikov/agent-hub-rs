@@ -1,0 +1,75 @@
+//! A ticket holds the original directories, not just their path names.
+use super::{CancellationToken, Request, identity, run};
+use hub_core::tasks::Task;
+use hub_protocol::Kind;
+use std::path::Path;
+
+pub(crate) struct ReadyPin {
+    source: identity::Identity,
+    target: identity::Identity,
+    preparation: hub_core::tasks::git::Preparation,
+}
+
+// The owner admits commands synchronously. Run the bounded local verification
+// on an independent driver, outside all task-book and grant locks.
+fn inspect<T: Send>(future: impl Future<Output = Result<T, String>> + Send) -> Result<T, Kind> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| Kind::Unavailable)?
+                .block_on(future)
+                .map_err(|_| Kind::StaleResult)
+        })
+        .join()
+        .map_err(|_| Kind::Unavailable)?
+    })
+}
+impl ReadyPin {
+    pub(crate) fn open(task: &Task) -> Result<Self, Kind> {
+        let preparation = task.git.clone().ok_or(Kind::Unsupported)?;
+        inspect(async {
+            let cancel = CancellationToken::new();
+            let pin = Self {
+                source: identity::Identity::open(&task.project, &cancel).await?,
+                target: identity::Identity::open(&task.execution_dir(), &cancel).await?,
+                preparation,
+            };
+            pin.verify(task, None).await?;
+            Ok(pin)
+        })
+    }
+    pub(crate) fn check(&self, task: &Task, cwd: Option<&Path>) -> Result<(), Kind> {
+        inspect(self.verify(task, cwd))
+    }
+    async fn verify(&self, task: &Task, cwd: Option<&Path>) -> Result<(), String> {
+        let cancel = CancellationToken::new();
+        let dir = task.execution_dir();
+        if task.git.as_ref() != Some(&self.preparation)
+            || dir.canonicalize().ok().as_ref() != Some(&dir)
+            || cwd.is_some_and(|path| !same_file::is_same_file(path, &dir).unwrap_or(false))
+        {
+            return Err("Рабочая копия изменилась".into());
+        }
+        self.source.verify(&task.project, &cancel).await?;
+        self.target.verify(&dir, &cancel).await?;
+        if task.isolated {
+            let file = std::fs::File::open(&dir).map_err(|e| e.to_string())?;
+            super::check_pinned(task, &file, &cancel).await?;
+        }
+        run(
+            Request {
+                project: task.project.clone(),
+                worktree_id: task.isolated.then_some(task.id),
+                preparation: self.preparation.clone(),
+                verify_only: true,
+                continuation: false,
+            },
+            cancel.clone(),
+        )
+        .await?;
+        self.source.verify(&task.project, &cancel).await?;
+        self.target.verify(&dir, &cancel).await
+    }
+}

@@ -796,6 +796,13 @@ impl<C: Connector> Supervisor<C> {
         if let Err(error) = service.dispatch_pending(false, |pending| {
             #[cfg(target_os = "linux")]
             if self.context_queue.contains_key(&pending.id) {
+                #[cfg(feature = "git-context")]
+                if self.isolated
+                    && self.home.join("git-stand").is_file()
+                    && self.home.join("hold-slot").exists()
+                {
+                    return None;
+                }
                 if !runtime.capacity_for(&hub_telegram::execution::Workspace::from(pending)) {
                     return None;
                 }

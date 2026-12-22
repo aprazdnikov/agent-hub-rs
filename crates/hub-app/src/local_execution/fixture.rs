@@ -22,6 +22,10 @@ impl Executor for Fixture {
                     .unwrap()
                     .push((session.cwd.as_path().to_path_buf(), prompt.text().to_owned()));
             }
+            #[cfg(all(feature = "git-context", target_os = "linux"))]
+            if super::IPC_GATE.try_with(Option::is_some).unwrap_or_default() {
+                let _ = trace_input(session.cwd.as_path(), prompt.text());
+            }
             let _ = prompt;
             let text = if session.cwd.as_path().join(".fixture-questions").exists() {
                 use hub_core::domain::{Question, QuestionOption, QuestionsOutcome, Selection};
@@ -230,3 +234,21 @@ fn large_questions(root: &std::path::Path) -> Option<Vec<hub_core::domain::Quest
 #[cfg(test)]
 pub(crate) static RECEIVED: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> =
     std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(feature = "git-context", target_os = "linux"))]
+fn trace_input(cwd: &std::path::Path, prompt: &str) -> Option<()> {
+    let home = std::path::PathBuf::from(std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")?);
+    if !home.join("git-stand").is_file() {
+        return None;
+    }
+    let socket = std::os::unix::net::UnixDatagram::unbound().ok()?;
+    socket.set_nonblocking(true).ok()?;
+    socket.connect(home.join("git-input.sock")).ok()?;
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(cwd).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let data = serde_json::json!({"cwd":cwd.canonicalize().ok()?,"prompt":prompt,"sha":git(&["rev-parse","HEAD"])?,"branch":git(&["branch","--show-current"])?});
+    socket.send(data.to_string().as_bytes()).ok()?;
+    Some(())
+}

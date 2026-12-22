@@ -205,11 +205,13 @@ impl TaskBook {
         Ok(())
     }
     pub fn bind_queue_context(&mut self, id: u64) -> Result<(), String> {
-        let q = self
-            .get_mut(id)?
+        let task = self.get_mut(id)?;
+        let isolated = task.isolated
+            && task.git.as_ref().is_some_and(|g| g.state == super::git::PreparationState::Ready);
+        let q = task
             .queue
             .as_mut()
-            .filter(|q| !q.chat && q.next.is_none() && !q.isolated && q.origin.is_none())
+            .filter(|q| !q.chat && q.next.is_none() && q.isolated == isolated && q.origin.is_none())
             .ok_or("Недопустимая очередь")?;
         q.context = true;
         Ok(())

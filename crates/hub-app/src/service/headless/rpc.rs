@@ -72,7 +72,7 @@ impl Connection {
         let mut version = if cfg!(feature = "git-ipc")
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
-            && q.supports_git()
+            && (q.supports_git() || (cfg!(feature = "git-context") && q.supports_minor(5)))
         {
             if cfg!(feature = "git-context") && q.supports_minor(5) { "1.5" } else { "1.4" }
         } else {
@@ -149,6 +149,13 @@ impl Connection {
             }
             _ => return Err(Kind::Unsupported),
         };
+        let prepared = p.pointer("/target/base").is_some_and(|v| v == "prepared");
+        if prepared {
+            if !self.source.prepared {
+                return Err(Kind::Unsupported);
+            }
+            self.session.check(Right::Git)()?;
+        }
         let root = self.session.checkout_pin()?;
         if confirm.is_some() && self.subscription.is_none() {
             return Err(Kind::Unavailable);
@@ -164,7 +171,13 @@ impl Connection {
         if let Some(ticket) = ticket {
             // Ask the owner for the same live admission decision as plain
             // preview. No context or generated prompt crosses this channel.
-            let admission = self.write(scope, "tasks.preview", ticket.admission()).await?;
+            let admission = self
+                .write(
+                    scope,
+                    if prepared { "prepared.preview" } else { "tasks.preview" },
+                    ticket.admission(),
+                )
+                .await?;
             if admission.get("allowed_actions") != Some(&json!([ticket.method])) {
                 return Err(Kind::Busy);
             }
@@ -344,7 +357,8 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let prepared = p.get("git_mode").is_some()
+        let prepared = method == "prepared.preview"
+            || p.get("git_mode").is_some()
             || (method == "tasks.create" && p.get("rules_revision").is_some())
             || p.get("preview_id")
                 .and_then(Value::as_str)
@@ -398,6 +412,7 @@ impl Connection {
             #[cfg(feature = "git-ipc")]
             admission,
             prepared: self.source.prepared,
+            admission_preview: method == "prepared.preview",
             git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
             confirm,
             snapshot: self.source.snapshot.clone(),
@@ -409,7 +424,11 @@ impl Connection {
             messages: self.session.check(Right::Messages)().is_ok(),
             scope,
             nonce: self.source.namespace,
-            method: method.to_owned(),
+            method: if method == "prepared.preview" {
+                "tasks.preview".into()
+            } else {
+                method.to_owned()
+            },
             params: p,
             reply,
         };

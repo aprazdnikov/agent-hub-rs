@@ -133,9 +133,10 @@ fn validate(q: &ContextPreview, scope: &Resolved) -> Result<()> {
     if q.target.repository_id != scope.repository_id {
         return Err(Kind::WrongProject);
     }
-    if q.target.mode != "shared"
-        || q.target.base != "workspace"
-        || q.action != "start"
+    if !matches!(
+        (q.target.mode.as_str(), q.target.base.as_str()),
+        ("shared", "workspace" | "prepared") | ("isolated", "prepared")
+    ) || q.action != "start"
         || q.sources.is_empty()
     {
         return Err(Kind::Unsupported);
@@ -196,33 +197,52 @@ pub(super) fn read(
     if !task.runs.is_empty() || policy.isolate_new_tasks {
         return Err(Kind::Unsupported);
     }
+    let prepared = q.target.base == "prepared";
+    if policy.git.is_some() && !prepared {
+        return Err(Kind::Unsupported);
+    }
+    if prepared
+        && (!source.prepared
+            || intent.is_none()
+            || policy.git.is_none()
+            || task.isolated != (q.target.mode == "isolated"))
+    {
+        return Err(Kind::Unsupported);
+    }
     let confirm = intent.is_some();
     if confirm {
         check_launch(task, &policy)?;
     }
+    let pin = if prepared { Some(crate::git::ready::ReadyPin::open(task)?) } else { None };
     let before = if confirm { stamps(root, &q)? } else { vec![] };
     let mut base = String::new();
     if policy.enabled || policy.git.is_some() || policy.workflow.is_some() {
         base.push_str(&policy.describe());
         base.push_str("\n\n");
     }
+    let prefix = base.clone();
     base.push_str(&task.prompt);
     let (prompt, sources, total) = build(root, &q, base)?;
     let mut warnings = vec!["git_unknown", "preview_only"];
     if q.sources.iter().any(|s| s.unsaved) {
         warnings.insert(0, "unsaved_context");
     }
+    if prepared {
+        warnings.retain(|w| *w != "git_unknown");
+    }
+    let checkout = if prepared { task.git.as_ref() } else { None };
+    let execution = if prepared { task.execution_dir() } else { path.to_owned() };
     let check = policy.workflow.as_ref().map(hub_core::tasks::workflow::WorkflowChoice::command);
     let verification = json!({"mode":if check.is_some(){"configured"}else{"disabled"},"checks":check.into_iter().collect::<Vec<_>>(),"reviewer":null});
     let hash = text_hash(&prompt);
     let preview_id = format!("context:{}", uuid::Uuid::new_v4());
     let answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
-        "preview_id":preview_id,"prompt":prompt,"agent":"fixture","model":"scripted","provider":null,"policy":"offline","base":"workspace",
+        "preview_id":preview_id,"prompt":prompt,"agent":"fixture","model":"scripted","provider":null,"policy":"offline","base":q.target.base,
         "allowed_actions":[],"wait_reason":null,"occupied_by":null,"last_run":null,
         "context":{"prompt_bytes":prompt.len(),"prompt_sha256":hash,"sources_bytes":total,"sources":sources,"rules":applied,
         "options":{"model":"scripted","mode":"offline","effort":null},"access":{"profile":"offline","network":false,"approval":"ask"},
-        "verification":verification,"target":{"repository_id":scope.repository_id,"actual_root":scope.actual_root,
-        "mode":"shared","base":"workspace","branch":null,"sha":null,"dirty":null,"includes":null,"excludes":["unsaved_buffers"]},
+        "verification":verification,"target":{"repository_id":scope.repository_id,"actual_root":execution,
+        "mode":q.target.mode,"base":q.target.base,"branch":checkout.map(|g|&g.branch),"sha":checkout.map(|g|&g.sha),"dirty":checkout.map(|_|false),"includes":null,"excludes":["unsaved_buffers"]},
         "limits":{"prompt_bytes":MAX_PROMPT,"frame_bytes":wire::MAX},"warnings":warnings}});
     if scope_key(path)? != physical {
         return Err(Kind::WrongProject);
@@ -234,7 +254,8 @@ pub(super) fn read(
         return Err(Kind::StaleResult);
     }
     let mut plan: wire::context::ContextPlan = parse(answer)?;
-    plan.plan.preview_id = format!("context:confirm:{}", uuid::Uuid::new_v4());
+    plan.plan.preview_id =
+        format!("context:confirm:{}{}", if prepared { "git:" } else { "" }, uuid::Uuid::new_v4());
     plan.plan.allowed_actions = Some(vec![method.into()]);
     plan.context.warnings.retain(|w| w != "preview_only");
     let snapshot_sha256 = q.snapshot_hash_for(&plan, method)?;
@@ -243,6 +264,9 @@ pub(super) fn read(
         json!({"method":method,"ttl_ms":300_000,"snapshot_sha256":snapshot_sha256});
     let ticket = Ticket {
         method,
+        pin,
+        policy,
+        prefix,
         physical,
         backend: task.backend.clone(),
         snapshot_sha256,
@@ -276,6 +300,9 @@ fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
 // Owned by one connection. No task, event or receipt stores the source bytes.
 pub(super) struct Ticket {
     pub method: &'static str,
+    pin: Option<crate::git::ready::ReadyPin>,
+    policy: ProjectRules,
+    prefix: String,
     physical: String,
     backend: String,
     pub token: String,
@@ -320,32 +347,39 @@ impl Ticket {
         let prompt = self.prompt.clone();
         Ok(crate::supervisor::writes::Confirmed {
             prompt,
-            validate: Box::new(move |task, policy| {
-                if *policy != ProjectRules::default() {
+            prepared: self.pin.is_some(),
+            validate: std::sync::Arc::new(move |task, policy, queued, cwd| {
+                if *policy != self.policy {
                     return Err(Kind::StaleRules);
                 }
                 check_launch(task, policy)?;
-                if self.query.expected_revision.0.checked_add(1) != Some(task.revision)
+                if let Some(pin) = &self.pin {
+                    pin.check(task, cwd)?;
+                }
+                if self.query.expected_revision.0.checked_add(u64::from(queued))
+                    != Some(task.revision)
                     || task.backend != self.backend
                     || task.archived
                     || task.active()
                     || !task.messages.is_empty()
-                    || task.queue.as_ref().is_none_or(|entry| {
-                        !entry.context
-                            || entry.error.is_some()
-                            || entry.rules_revision != policy.revision
-                            || entry.next.is_some()
-                            || entry.isolated
-                            || entry.chat
-                            || entry.origin.is_some()
-                    })
+                    || (queued
+                        && task.queue.as_ref().is_none_or(|entry| {
+                            !entry.context
+                                || entry.error.is_some()
+                                || entry.rules_revision != policy.revision
+                                || entry.next.is_some()
+                                || entry.isolated != task.isolated
+                                || entry.chat
+                                || entry.origin.is_some()
+                        }))
                     || !task.runs.is_empty()
-                    || task.isolated
+                    || task.isolated != (self.query.target.mode == "isolated")
                     || task.agent_worktrees
                     || task.repository.is_some()
                     || scope_key(&task.project)? != self.physical
                     || stamps(&self.root, &self.query)? != self.before
-                    || build(&self.root, &self.query, task.prompt.clone())?.0 != self.prompt
+                    || build(&self.root, &self.query, format!("{}{}", self.prefix, task.prompt))?.0
+                        != self.prompt
                 {
                     return Err(Kind::StaleResult);
                 }
@@ -355,9 +389,23 @@ impl Ticket {
     }
 }
 
-fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) -> Result<()> {
-    if *policy != ProjectRules::default()
-        || task.git.is_some()
+pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) -> Result<()> {
+    let valid = match &policy.git {
+        None => *policy == ProjectRules::default() && task.git.is_none() && !task.isolated,
+        Some(base) => {
+            cfg!(feature = "git-context")
+                && !policy.enabled
+                && !policy.isolate_new_tasks
+                && policy.workflow.is_none()
+                && base.remote == "origin"
+                && base.base == "main"
+                && task.git.as_ref().is_some_and(|g| {
+                    g.policy == *base && g.state == hub_core::tasks::git::PreparationState::Ready
+                })
+        }
+    };
+    if !valid
+        || (policy.git.is_some() && task.backend != "qwen")
         || task.team.is_some()
         || task.memory == Some(true)
         || !task.options.is_empty()

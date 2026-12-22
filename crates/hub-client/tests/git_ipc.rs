@@ -47,3 +47,35 @@ fn legacy_owner_never_gets_a_downgraded_create() {
     assert!(matches!(client.call(q), Err(hub_client::Error::Protocol(Kind::Unsupported))));
     assert_eq!(output.iter().filter(|b| **b == b'\n').count(), 1);
 }
+
+#[test]
+fn prepared_snapshots_cover_target_and_consent() {
+    use hub_protocol::context::{ConfirmPreview, ContextPlan, EnqueuePreview};
+    for text in [
+        include_str!("../../../protocol/ferron/git-1.5/shared.jsonl"),
+        include_str!("../../../protocol/ferron/git-1.5/isolated.jsonl"),
+    ] {
+        let rows: Vec<Value> =
+            text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let create: Create = from_value(rows[0]["params"].clone()).unwrap();
+        create.check(&from_value(rows[1]["result"].clone()).unwrap()).unwrap();
+        let check = |p: &ContextPlan| {
+            let params = rows[2]["params"].clone();
+            let id = from_value(rows[4]["params"]["operation_id"].clone()).unwrap();
+            if rows[4]["method"] == "tasks.start" {
+                let q: ConfirmPreview = from_value(params).unwrap();
+                q.confirm(p, id).map(|cmd| serde_json::to_value(cmd).unwrap())
+            } else {
+                let q: EnqueuePreview = from_value(params).unwrap();
+                q.confirm(p, id).map(|cmd| serde_json::to_value(cmd).unwrap())
+            }
+        };
+        let plan: ContextPlan = from_value(rows[3]["result"].clone()).unwrap();
+        assert_eq!(check(&plan).unwrap(), rows[4]["params"]);
+        for key in ["actual_root", "branch", "sha", "mode", "base"] {
+            let mut changed = rows[3]["result"].clone();
+            changed["context"]["target"][key] = Value::String("b".repeat(40));
+            assert!(check(&from_value(changed).unwrap()).is_err());
+        }
+    }
+}
