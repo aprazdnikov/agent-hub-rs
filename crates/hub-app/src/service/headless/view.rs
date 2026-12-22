@@ -265,7 +265,7 @@ impl Source {
                             (wire::QueueState::Paused, "paused", None)
                         } else {
                             let (wait, owner) = crate::supervisor::writes::wait_for(
-                                t, book, &physical, &all_jobs, full,
+                                t, book, &physical, &all_jobs, full, busy,
                             );
                             (wire::QueueState::Waiting, wait.unwrap_or_default(), owner)
                         };

@@ -62,6 +62,12 @@ async fn context_queue_lost_ack_once() {
     rig.auto(true).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_no_effect(&rig, &book, &marker).await;
+    for method in ["queue.list", "events.subscribe"] {
+        let view = c.ok(method, json!({"project_id":g["project_id"]})).await;
+        assert_eq!(view["queue"][0]["state"], "waiting");
+        assert_eq!(view["queue"][0]["reason"], "workspace_busy");
+        assert!(view["queue"][0]["occupied_by"].is_null());
+    }
     drop(hold);
     rig.finish().await;
     assert_eq!(receipt, c.ok("queue.enqueue", retry).await);
@@ -145,7 +151,9 @@ async fn context_queue_rechecks_and_never_resumes() {
             );
             assert!(c.rpc("tasks.preview",json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"action":"queue.resume"})).await.get("error").is_some());
         }
-        c.ok("queue.dequeue",json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"operation_id":fresh()})).await;
+        let remove = json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"operation_id":fresh()});
+        let removed = c.ok("queue.dequeue", remove.clone()).await;
+        assert_eq!(removed, c.ok("queue.dequeue", remove).await);
         rig.auto(true).await;
         let book = rig.source.tasks.read().unwrap();
         assert!(book.get(1).unwrap().queue.is_none());

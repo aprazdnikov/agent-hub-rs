@@ -25,7 +25,11 @@ pub(crate) fn wait_for(
     physical: &str,
     jobs: &[crate::local_execution::Live],
     slots_full: bool,
+    reserved: bool,
 ) -> (Option<&'static str>, Option<String>) {
+    if reserved {
+        return (Some("workspace_busy"), None);
+    }
     let workspace = hub_telegram::execution::Workspace::from(task);
     if let Some(job) = jobs.iter().find(|j| j.active && !workspace.can_start([&j.workspace])) {
         let visible = job.project == task.project && book.created_here(physical, job.id);
@@ -392,13 +396,13 @@ impl<C: Connector> Supervisor<C> {
         if matches!(method, "tasks.stop" | "tasks.archive") {
             return self.control_call(call, &book, key.ok_or(Kind::Unsupported)?);
         }
-        if let Some(task) = p
+        let target = p
             .get("task_id")
             .and_then(Value::as_str)
             .and_then(|v| v.parse().ok())
             .and_then(|id| book.get(id).ok())
-            && task.project == root
-            && book.created_here(&physical, task.id)
+            .filter(|task| task.project == root && book.created_here(&physical, task.id));
+        if let Some(task) = target
             && method != "messages.list"
             && self.preparing(call, task, service.inherited(task.id))
         {
@@ -415,10 +419,9 @@ impl<C: Connector> Supervisor<C> {
         } else {
             ProjectRules::default()
         };
-        if method != "queue.dequeue"
-            && rules != expected
-            && !(create && rules == ProjectRules::default())
-        {
+        let remove_context = method == "queue.dequeue"
+            && target.and_then(|t| t.queue.as_ref()).is_some_and(|q| q.context);
+        if !remove_context && rules != expected && !(create && rules == ProjectRules::default()) {
             return Err(Kind::StaleRules);
         }
         let action = if method == "tasks.preview" {
@@ -519,12 +522,9 @@ impl<C: Connector> Supervisor<C> {
             .map_err(|_| Kind::Unavailable)?
             .admission_snapshot()
             .map_err(|_| Kind::Unavailable)?;
-        let (wait, visible_owner) =
-            if service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)? {
-                (Some("workspace_busy"), None)
-            } else {
-                wait_for(task, book, physical, &jobs, full)
-            };
+        let reserved =
+            service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)?;
+        let (wait, visible_owner) = wait_for(task, book, physical, &jobs, full, reserved);
         if method == "tasks.preview" {
             if let StepAction::Next(next) = step {
                 self.local_request(&root, BackendKind::Qwen, Request::Preview { id, next })

@@ -6,6 +6,15 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 
 
+entries = (root / "SHA256SUMS").read_text().splitlines()
+listed = [line.split("  ", 1)[1] for line in entries]
+expected = {p.name for p in root.iterdir() if p.suffix in {".jsonl", ".md", ".py", ".json"}}
+assert len(listed) == len(expected) and set(listed) == expected, "incomplete draft manifest"
+for line in entries:
+    digest, filename = line.split("  ", 1)
+    assert hashlib.sha256((root / filename).read_bytes()).hexdigest() == digest, filename
+
+
 def read(name):
     lines = (root / (name + ".jsonl")).read_bytes().splitlines()
     assert all(len(line) <= 1048576 for line in lines)

@@ -178,7 +178,9 @@ impl<C: Connector> Supervisor<C> {
         let rules = book.rules(&root);
         let inherited = service.inherited(id);
         let mut actions = pending_actions(task, inherited, call.messages);
-        if service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)? {
+        let reserved =
+            service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)?;
+        if reserved {
             actions.retain(|a| a == "messages.list");
             if call.method != "messages.list" {
                 return Err(Kind::Busy);
@@ -242,8 +244,9 @@ impl<C: Connector> Supervisor<C> {
                     .map_err(|_| Kind::Unavailable)?
                     .admission_snapshot()
                     .map_err(|_| Kind::Unavailable)?;
-                let (wait, visible_owner) =
-                    crate::supervisor::writes::wait_for(task, book, physical, &jobs, full);
+                let (wait, visible_owner) = crate::supervisor::writes::wait_for(
+                    task, book, physical, &jobs, full, reserved,
+                );
                 return Ok(Answer::Plan(
                     json!({"project_id":project,"task_id":task_id,"revision":revision.to_string(),
                 "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":"fixture",

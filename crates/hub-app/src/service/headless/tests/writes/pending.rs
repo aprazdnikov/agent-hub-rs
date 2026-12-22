@@ -621,6 +621,12 @@ async fn capacity_events_without_task_writes() {
     client.ok("queue.enqueue", body).await;
     let view = client.ok("events.subscribe", scope.clone()).await;
     let original = rig.source.tasks.read().unwrap();
+    let hold = rig.source.tasks.reserve_project(&rig.root).unwrap();
+    let event = client.next().await;
+    assert_eq!(event["params"]["queue"][0]["reason"], "workspace_busy");
+    assert!(event["params"]["queue"][0]["occupied_by"].is_null());
+    drop(hold);
+    assert_eq!(client.next().await["params"]["queue"], view["queue"]);
     let job = Live {
         token: uuid::Uuid::new_v4(),
         project: rig.root.clone(),
@@ -804,4 +810,36 @@ async fn persisted_claim_after_crash_requires_explicit_resume() {
         rig.finish().await;
         rig.stop(owner).await;
     }
+}
+
+#[tokio::test]
+async fn ordinary_dequeue_rejects_changed_rules_without_effect() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    rig.auto(false).await;
+    let (mut client, g) = rig.writer().await;
+    let project = &g["project_id"];
+    draft_plan(&mut client, project).await;
+    let task = json!({"project_id":project,"task_id":"1"});
+    let q = planned(&mut client, &task, "queue.enqueue", None).await;
+    let receipt = client.ok("queue.enqueue", q).await;
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            let mut policy = book.rules(&rig.root);
+            policy.enabled = true;
+            policy.text = "new".into();
+            book.configure_rules(rig.root.clone(), 0, policy)
+        })
+        .unwrap();
+    let before = rig.source.tasks.read().unwrap();
+    let op = fresh();
+    client.error("queue.dequeue",json!({"project_id":project,"task_id":"1","expected_revision":receipt["task"]["revision"],"operation_id":op}),"stale_rules").await;
+    client
+        .error("operations.get", json!({"project_id":project,"operation_id":op}), "outcome_unknown")
+        .await;
+    assert_eq!(before, rig.source.tasks.read().unwrap());
+    assert!(before.get(1).unwrap().queue.is_some());
+    assert!(before.get(1).unwrap().runs.is_empty());
+    rig.stop(owner).await;
 }

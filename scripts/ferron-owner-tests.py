@@ -78,6 +78,8 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     rpc.last_event = None
     version = "1.3" if confirm else "1.2" if context else "1.1"
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
+    rpc.enqueue = "context.enqueue" in hello["capabilities"]
+    assert not rpc.enqueue or confirm
     assert ("context" in hello["capabilities"]) == (context or confirm)
     assert ("context.confirm" in hello["capabilities"]) == confirm
     assert ("context.snapshot" in hello["capabilities"]) == confirm
@@ -181,7 +183,8 @@ def confirmation_body(q, plan):
     ctx = plan["context"]
     digest = hashlib.sha256(plan["prompt"].encode()).hexdigest()
     assert digest == ctx["prompt_sha256"]
-    binding = ["hub.snapshot.v1", plan["preview_id"], "tasks.start", q["project_id"], q["task_id"],
+    assert ctx["confirmation"]["method"] == q["confirm_method"]
+    binding = ["hub.snapshot.v1", plan["preview_id"], q["confirm_method"], q["project_id"], q["task_id"],
                q["expected_revision"], q["rules_revision"], q["action"], q["agent"],
                *[q["options"].get(k) for k in ("model", "mode", "effort")],
                *[q["target"][k] for k in ("repository_id", "mode", "base")],
@@ -439,6 +442,16 @@ def run(root, case):
                 rpc("operations.get", dict(**scope, operation_id=bad["operation_id"]), expected="outcome_unknown")
             assert book.read_bytes() == original and not task()["runs"]
             print("equal prompt, both swapped snapshots rejected, no effect")
+            # A failed confirmation can consume its ticket. Never reuse these for R6.
+            transfers = [(q, "queue.enqueue")]
+            if rpc.enqueue:
+                transfers.append((dict(q, confirm_method="queue.enqueue"), "tasks.start"))
+            for query, wrong in transfers:
+                rejected = confirmation_body(query, rpc("tasks.preview", query))
+                rpc(wrong, rejected, expected="stale_result")
+                rpc("operations.get", dict(**scope, operation_id=rejected["operation_id"]), expected="outcome_unknown")
+                assert original == book.read_bytes() and not task()["runs"]
+                print(query["confirm_method"], "rejected as", wrong)
             plan = rpc("tasks.preview", q)
             assert plan["allowed_actions"] == ["tasks.start"] and not plan["context"]["rules"]["enabled"]
             body = confirmation_body(q, plan)
@@ -452,7 +465,6 @@ def run(root, case):
             assert peer("tasks.preview", readonly)["allowed_actions"] == []
             assert original == book.read_bytes() and not task()["runs"]
             print("16 unsubscribed previews refused, original ticket retained")
-            rpc("queue.enqueue", body, expected="stale_result")
             rpc("tasks.start", body, drop=True)
             until(lambda: task()["runs"], "confirmed admission")
             rpc, project = write_session(root, home, decisions=True, confirm=True)
