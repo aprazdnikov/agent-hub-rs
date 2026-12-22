@@ -654,3 +654,4 @@ async fn matching_foreign_checkout_is_not_an_interrupted_preparation() {
         assert_eq!(snapshot(), before);
     }
 }
+mod ownership;

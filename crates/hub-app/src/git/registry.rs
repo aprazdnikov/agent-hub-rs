@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub(super) struct Entry {
     pub path: PathBuf,
     pub branch: Option<Vec<u8>>,
+    bare: bool,
 }
 
 #[derive(Default)]
@@ -45,9 +46,13 @@ impl Registry {
                         PathBuf::new()
                     }
                 };
-                self.current = Some(Entry { path, branch: None });
+                self.current = Some(Entry { path, branch: None, bare: false });
             } else if let Some(entry) = self.current.as_mut() {
-                if let Some(branch) = field.strip_prefix(b"branch ") {
+                if field == b"bare" {
+                    self.invalid |= entry.bare || entry.branch.is_some();
+                    entry.bare = true;
+                } else if let Some(branch) = field.strip_prefix(b"branch ") {
+                    self.invalid |= entry.bare;
                     self.invalid |=
                         branch.is_empty() || entry.branch.replace(branch.to_vec()).is_some();
                 }
@@ -143,6 +148,19 @@ pub(super) async fn checked(
             .map_err(|_| error)?;
         if !pending.remove(&admin) {
             return Err(error.into());
+        }
+        if entry.bare {
+            // A bare common directory is metadata, never a runnable checkout.
+            if entry.path != common
+                || admin != common
+                || cwd == common
+                || super::required(&common, &["rev-parse", "--is-bare-repository"], cancel, error)
+                    .await?
+                    != "true"
+            {
+                return Err(error.into());
+            }
+            continue;
         }
         if admin == common {
             if entry.path.join(".git") != common {

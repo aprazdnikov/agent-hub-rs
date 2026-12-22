@@ -14,6 +14,59 @@ fn trace(name: &str) -> Vec<Value> {
         .collect()
 }
 
+// The symbolic commit names are fixture data, not a wire-format constraint.
+fn matches_snapshot(
+    rows: &[Value],
+    plan: &Preview,
+    initial: &str,
+    cached: &str,
+    local: Option<&str>,
+) -> bool {
+    let view = &rows[1]["result"];
+    let head = "a".repeat(40);
+    let base = "b".repeat(40);
+    let local = match local {
+        None => Value::Null,
+        Some(sha) if sha == initial => json!(head),
+        Some(sha) if sha == cached => json!(base),
+        _ => return false,
+    };
+    initial != cached
+        && plan.head == initial
+        && plan.base_sha == cached
+        && view["head"] == head
+        && view["base"]["local_sha"] == local
+        && view["base"]["cached_sha"] == base
+        && rows.get(2).is_none_or(|confirm| confirm["params"]["expected_sha"] == base)
+}
+
+#[tokio::test]
+async fn early_rejections_still_bind_every_sha() {
+    for name in ["dirty_shared", "dirty_changed", "branch_busy", "root_changed"] {
+        let mut rows = trace(name);
+        let repo = Fixture::new(name == "branch_busy", false);
+        let initial = git(&repo.work, &["rev-parse", "HEAD"]);
+        Fixture::publish(&repo.seed, "remote");
+        git(&repo.work, &["fetch", "origin", "main"]);
+        let cached = git(&repo.work, &["rev-parse", "origin/main"]);
+        let plan = repo.preview().await.unwrap();
+        let check =
+            |rows: &[Value]| matches_snapshot(rows, &plan, &initial, &cached, Some(&initial));
+        assert!(check(&rows), "{name}");
+        let mut absent = rows.clone();
+        absent[1]["result"]["base"]["local_sha"] = Value::Null;
+        assert!(!check(&absent));
+        assert!(matches_snapshot(&absent, &plan, &initial, &cached, None));
+        rows[1]["result"]["head"] = json!("e".repeat(40));
+        rows[1]["result"]["base"]["local_sha"] = json!("e".repeat(40));
+        rows[1]["result"]["base"]["cached_sha"] = json!("f".repeat(40));
+        if let Some(frame) = rows.get_mut(2) {
+            frame["params"]["expected_sha"] = json!("f".repeat(40));
+        }
+        assert!(!check(&rows), "{name}");
+    }
+}
+
 fn matches_policy(view: &Value, plan: &Preview, real: &GitPolicy) -> bool {
     &plan.policy == real
         && view["base"]["remote"] == real.remote
@@ -135,8 +188,17 @@ async fn draft_matches_checked_preparation() {
             repo.service.read().unwrap().rules(work).revision.to_string()
         );
         assert_eq!(view["current_branch"], before.0);
-        assert_eq!(plan.head, initial);
-        assert_eq!(plan.base_sha, cached);
+        let local = git(work, &["branch", "--list", "--format=%(objectname)", &policy.base]);
+        assert!(
+            matches_snapshot(
+                &rows,
+                &plan,
+                &initial,
+                &cached,
+                (!local.is_empty()).then_some(local.as_str())
+            ),
+            "{name}: snapshot mismatch"
+        );
         for (key, summary) in [("changes", &plan.local_changes), ("tree", &plan.tracked_at_base)] {
             assert_eq!(view[key]["total"], summary.total);
             let records: Vec<_> =
@@ -210,8 +272,6 @@ async fn draft_matches_checked_preparation() {
                 "c".repeat(40)
             }
         };
-        assert_eq!(view["head"], symbolic(&initial));
-        assert_eq!(confirm["expected_sha"], symbolic(&cached));
         let runtime = SharedRuntime::new(Runtime::new(
             repo.service.clone(),
             Arc::new(MustNotRun),

@@ -12,7 +12,8 @@ pub(crate) async fn worktree(task: &Task, cancel: &CancellationToken) -> Result<
     let branch =
         task.git.as_ref().map_or_else(|| format!("hub/task-{}", task.id), |git| git.branch.clone());
     let base = (task.runs.is_empty() && task.git.is_none()).then_some("HEAD");
-    resolve(&task.checked_workspace_project()?, task.id, &branch, base, cancel).await
+    resolve(&task.checked_workspace_project()?, task.id, &branch, base, task.git.as_ref(), cancel)
+        .await
 }
 
 // A failed checkout can leave a newly visible ref. Its name and SHA alone
@@ -68,8 +69,12 @@ pub(super) async fn resolve(
     id: u64,
     branch: &str,
     base: Option<&str>,
+    preparation: Option<&hub_core::tasks::git::Preparation>,
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
+    const LEGACY: &str = "Нет идентификатора подготовки Git. Проверьте прежнюю копию вручную и создайте новую задачу.";
+    let checkout =
+        preparation.map(|git| git.checkout_id.filter(|v| !v.is_nil()).ok_or(LEGACY)).transpose()?;
     root(project, cancel).await?;
     let dir = hub_core::tasks::queue::execution_dir(project, id, true);
     let home = dir.parent().ok_or("Не удалось определить каталог worktree")?;
@@ -91,7 +96,7 @@ pub(super) async fn resolve(
     };
     let mut resume = false;
     if let Some(sha) = &base {
-        let target = super::ownership::inspect(project, id, branch, sha, cancel).await?;
+        let target = super::ownership::inspect(project, id, branch, sha, checkout, cancel).await?;
         target.check()?;
         resume = matches!(target, super::ownership::Target::Owned(_));
     }
@@ -133,6 +138,19 @@ pub(super) async fn resolve(
             return Err("Рабочий каталог задачи изменился.".into());
         }
         registered(project, &expected, cancel).await?;
+        if base.is_none()
+            && let Some(git) = preparation
+        {
+            if !matches!(
+                super::ownership::inspect(project, id, branch, &git.sha, checkout, cancel).await?,
+                super::ownership::Target::Owned(_)
+            ) {
+                return Err(
+                    "Не подтверждена принадлежность подготовленного worktree. Запуск остановлен."
+                        .into(),
+                );
+            }
+        }
         if let Some(sha) = base {
             super::verify_worktree_branch(&dir, branch, cancel).await?;
             let actual = required(
@@ -149,9 +167,9 @@ pub(super) async fn resolve(
                 );
             }
             if created {
-                super::ownership::record(project, &dir, id, branch, &sha, cancel).await?;
+                super::ownership::record(project, &dir, id, branch, &sha, checkout, cancel).await?;
             } else if !matches!(
-                super::ownership::inspect(project, id, branch, &sha, cancel).await?,
+                super::ownership::inspect(project, id, branch, &sha, checkout, cancel).await?,
                 super::ownership::Target::Owned(_)
             ) {
                 return Err("Принадлежность worktree изменилась. Требуется новый просмотр.".into());

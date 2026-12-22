@@ -38,13 +38,15 @@ async fn evidence(
     id: u64,
     branch: &str,
     sha: &str,
+    checkout: Option<uuid::Uuid>,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String), String> {
     let admin = marker_directory(dir, cancel).await?;
     let common = isolated::common(project, cancel).await?;
     super::registry::verify_link(&common, dir, &admin)?;
+    let version = checkout.map_or_else(|| "v1".to_string(), |value| format!("v2:{value}"));
     let stamp = format!(
-        "v1\n{id}\n{branch}\n{sha}\n{}\n{}\n{}\n{}\n",
+        "{version}\n{id}\n{branch}\n{sha}\n{}\n{}\n{}\n{}\n",
         physical(project)?,
         physical(&common)?,
         physical(&admin)?,
@@ -58,6 +60,7 @@ pub(super) async fn inspect(
     id: u64,
     branch: &str,
     sha: &str,
+    checkout: Option<uuid::Uuid>,
     cancel: &CancellationToken,
 ) -> Result<Target, String> {
     let dir = hub_core::tasks::queue::execution_dir(project, id, true);
@@ -66,7 +69,10 @@ pub(super) async fn inspect(
         Ok(m) if m.is_dir() => (),
         _ => return Ok(Target::Foreign),
     }
-    let Ok((file, stamp)) = evidence(project, &dir, id, branch, sha, cancel).await else {
+    if checkout.is_some_and(|id| id.is_nil()) {
+        return Ok(Target::Foreign);
+    }
+    let Ok((file, stamp)) = evidence(project, &dir, id, branch, sha, checkout, cancel).await else {
         return Ok(Target::Foreign);
     };
     if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() == stamp.len() as u64)
@@ -100,9 +106,10 @@ pub(super) async fn record(
     id: u64,
     branch: &str,
     sha: &str,
+    checkout: Option<uuid::Uuid>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let (path, stamp) = evidence(project, dir, id, branch, sha, cancel).await?;
+    let (path, stamp) = evidence(project, dir, id, branch, sha, checkout, cancel).await?;
     let mut file = fs::File::create_new(path).map_err(|e| e.to_string())?;
     file.write_all(stamp.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
 }

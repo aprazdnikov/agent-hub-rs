@@ -593,7 +593,7 @@ impl Worker {
                 return Err(error);
             }
         }
-        let session = self.prepare_session(task, session, policy, verify_preparation).await?;
+        let session = self.prepare_session(task, session, policy).await?;
         #[cfg(target_os = "linux")]
         let (session, workspace) = {
             let mut session = session;
@@ -680,7 +680,6 @@ impl Worker {
         task: &Task,
         session: TopicSession,
         policy: Option<hub_core::tasks::git::GitPolicy>,
-        verify_preparation: bool,
     ) -> Result<TopicSession, String> {
         let mut session = session;
         if task.isolated {
@@ -693,8 +692,6 @@ impl Worker {
                     .set(workspace.clone())
                     .map_err(|_| "Повторная привязка рабочей области задачи.")?;
                 workspace
-            } else if verify_preparation {
-                task.execution_dir()
             } else {
                 crate::git::worktree(task, &self.cancel).await?
             };

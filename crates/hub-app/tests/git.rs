@@ -43,6 +43,7 @@ mod tests {
                 project: self.work.clone(),
                 worktree_id: None,
                 preparation: Preparation {
+                    checkout_id: Some(uuid::Uuid::new_v4()),
                     policy: GitPolicy { remote: "origin".into(), base: "Dev".into() },
                     branch: "feat/task".into(),
                     state: PreparationState::Preparing,

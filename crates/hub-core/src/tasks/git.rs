@@ -64,6 +64,9 @@ impl PreparationState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
+    /// A legacy preparation can still be read, but cannot prove checkout ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<uuid::Uuid>,
     pub policy: GitPolicy,
     pub branch: String,
     pub state: PreparationState,
@@ -73,7 +76,8 @@ pub struct Preparation {
 impl Preparation {
     pub fn validate(&self) -> Result<(), String> {
         self.policy.validate()?;
-        if !valid_branch(&self.branch)
+        if self.checkout_id.is_some_and(|id| id.is_nil())
+            || !valid_branch(&self.branch)
             || self.branch == self.policy.base
             || self.message.len() > 512
             || (self.state == PreparationState::Ready && !valid_sha(&self.sha))
@@ -137,7 +141,24 @@ impl TaskBook {
             .rules(&self.get(id)?.project)
             .git
             .ok_or("Сначала включите подготовку Git в правилах проекта.")?;
+        // Persist the nonce in the same commit as Preparing, before any Git command.
+        let task = self.get(id)?;
+        let checkout_id = task.isolated.then(|| {
+            task.git
+                .as_ref()
+                .filter(|old| {
+                    old.policy == policy
+                        && old.branch == branch
+                        && matches!(
+                            old.state,
+                            PreparationState::Interrupted | PreparationState::Failed
+                        )
+                })
+                .and_then(|old| old.checkout_id)
+                .unwrap_or_else(uuid::Uuid::new_v4)
+        });
         let preparation = Preparation {
+            checkout_id,
             policy,
             branch: branch.into(),
             state: PreparationState::Preparing,

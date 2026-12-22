@@ -331,7 +331,8 @@ async fn execute(
             validate_names(cwd, &git.policy, &git.branch, cancel).await?;
             Some(checked_base().await?)
         };
-        let dir = isolated::resolve(cwd, id, &git.branch, base.as_deref(), cancel).await?;
+        let dir =
+            isolated::resolve(cwd, id, &git.branch, base.as_deref(), Some(git), cancel).await?;
         if let Some(sha) = base {
             return Ok(sha);
         }

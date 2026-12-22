@@ -12,6 +12,7 @@ pub(crate) struct Preview {
     rules_revision: u64,
     pub(crate) policy: GitPolicy,
     target: Option<ownership::Target>,
+    checkout: Option<uuid::Uuid>,
     pub branch: String,
     pub isolated: bool,
     pub head: String,
@@ -55,8 +56,23 @@ impl Preview {
         }
         let local_changes = paths::status(&cwd, true, cancel).await?;
         let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
+        let checkout = task
+            .git
+            .as_ref()
+            .filter(|g| g.policy == policy && g.branch == branch)
+            .and_then(|g| g.checkout_id);
         let target = if task.isolated {
-            Some(ownership::inspect(&cwd, task.id, branch, &base_sha, cancel).await?)
+            Some(
+                ownership::inspect(
+                    &cwd,
+                    task.id,
+                    branch,
+                    &base_sha,
+                    Some(checkout.unwrap_or_default()),
+                    cancel,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -64,6 +80,7 @@ impl Preview {
         Ok(Self {
             identity: identity.into(),
             target,
+            checkout,
             root: cwd,
             id: task.id,
             revision: task.revision,
@@ -83,10 +100,16 @@ impl Preview {
     pub async fn preflight(&self, cancel: &CancellationToken) -> Result<(), &'static str> {
         self.identity.verify(&self.root, cancel).await.map_err(|_| "root_changed")?;
         if let Some(expected) = &self.target {
-            let actual =
-                ownership::inspect(&self.root, self.id, &self.branch, &self.base_sha, cancel)
-                    .await
-                    .map_err(|_| "unavailable")?;
+            let actual = ownership::inspect(
+                &self.root,
+                self.id,
+                &self.branch,
+                &self.base_sha,
+                Some(self.checkout.unwrap_or_default()),
+                cancel,
+            )
+            .await
+            .map_err(|_| "unavailable")?;
             if &actual != expected || actual.check().is_err() {
                 return Err("worktree_changed");
             }
@@ -146,9 +169,15 @@ impl GitRunner for Preview {
         Box::pin(async move {
             plan.identity.verify(&plan.root, &cancel).await?;
             if let Some(expected) = &plan.target {
-                let actual =
-                    ownership::inspect(&plan.root, plan.id, &plan.branch, &plan.base_sha, &cancel)
-                        .await?;
+                let actual = ownership::inspect(
+                    &plan.root,
+                    plan.id,
+                    &plan.branch,
+                    &plan.base_sha,
+                    request.preparation.checkout_id,
+                    &cancel,
+                )
+                .await?;
                 actual.check()?;
                 if &actual != expected {
                     return Err("Состояние worktree изменилось. Требуется новый просмотр.".into());
