@@ -14,6 +14,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(isolated: bool, empty: bool) -> Self {
+        Self::with_remote(isolated, empty, "origin")
+    }
+    fn with_remote(isolated: bool, empty: bool, remote: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         git(base, &["init", "--bare", "--initial-branch=main", "origin.git"]);
@@ -24,11 +27,11 @@ impl Fixture {
         if !empty {
             Self::publish(&seed, "initial");
         }
-        git(base, &["clone", "origin.git", "work"]);
+        git(base, &["clone", "--origin", remote, "origin.git", "work"]);
         let work = base.join("work").canonicalize().unwrap();
         let mut book = TaskBook::default();
         let mut rules = book.rules(&work);
-        rules.git = Some(GitPolicy { remote: "origin".into(), base: "main".into() });
+        rules.git = Some(GitPolicy { remote: remote.into(), base: "main".into() });
         book.configure_rules(work.clone(), 0, rules).unwrap();
         let id = book.create(work.clone(), "qwen", "Draft", "Keep this instruction").unwrap();
         book.set_workspace(id, 1, isolated).unwrap();
@@ -427,6 +430,7 @@ async fn late_worktree_failure_reuses_checkout_without_losing_files() {
     assert_eq!(git(&copy, &["rev-parse", "HEAD"]), plan.base_sha);
     assert!(repo.prepare(&repo.preview().await.unwrap()).await.is_err());
     assert_eq!(fs::read(&local).unwrap(), b"private");
+    assert!(repo.preview().await.unwrap().describe().contains("копией Hub"));
     let saved = repo.dir.path().join("saved");
     fs::rename(local, &saved).unwrap();
     repo.prepare(&repo.preview().await.unwrap()).await.unwrap();
@@ -560,3 +564,93 @@ async fn dangling_operation_markers_never_mean_idle() {
     }
 }
 mod exchange;
+
+#[tokio::test]
+async fn displaced_bisect_registration_never_releases_base() {
+    for sibling in [false, true] {
+        let repo = Fixture::new(false, false);
+        for n in 1..5 {
+            Fixture::publish(&repo.seed, &format!("commit-{n}"));
+        }
+        let work = &repo.work;
+        git(work, &["pull", "--ff-only"]);
+        git(work, &["switch", "-c", "feature"]);
+        let linked = repo.dir.path().join("linked-y");
+        let moved = repo.dir.path().join("moved");
+        let other = repo.dir.path().join("other");
+        git(work, &["worktree", "add", linked.to_str().unwrap(), "main"]);
+        git(&linked, &["bisect", "start", "HEAD", "HEAD~4"]);
+        let marker = work.join(".git/worktrees/linked-y/BISECT_START");
+        fs::rename(&linked, &moved).unwrap();
+        if sibling {
+            git(work, &["worktree", "add", "--detach", other.to_str().unwrap(), "HEAD"]);
+            fs::rename(&other, &linked).unwrap();
+            git(repo.dir.path(), &["init", other.to_str().unwrap()]);
+        } else {
+            git(repo.dir.path(), &["init", linked.to_str().unwrap()]);
+        }
+        fs::write(linked.join("private"), "keep").unwrap();
+        Fixture::publish(&repo.seed, "advance");
+        git(work, &["fetch", "origin", "main"]);
+        let plan = repo.preview().await.unwrap();
+        let snapshot = || {
+            (
+                repo.original(),
+                git(work, &["show-ref"]),
+                fs::read(&marker).unwrap(),
+                git(&moved, &["rev-parse", "HEAD"]),
+                git(&moved, &["ls-files", "--stage"]),
+                fs::read(moved.join("tracked")).unwrap(),
+                git(&linked, &["ls-files", "--stage"]),
+                fs::read(linked.join("private")).unwrap(),
+                git(&linked, &["status", "--porcelain"]),
+            )
+        };
+        let before = snapshot();
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "main");
+        assert!(repo.prepare(&plan).await.is_err());
+        assert_eq!(snapshot(), before);
+        if sibling {
+            fs::rename(&other, repo.dir.path().join("placeholder")).unwrap();
+        }
+        fs::rename(&linked, &other).unwrap();
+        fs::rename(&moved, &linked).unwrap();
+        git(&linked, &["bisect", "reset"]);
+        git(&linked, &["switch", "--detach"]);
+        repo.prepare(&repo.preview().await.unwrap()).await.unwrap();
+        assert_eq!(git(work, &["rev-parse", "main"]), plan.base_sha);
+    }
+}
+
+#[tokio::test]
+async fn matching_foreign_checkout_is_not_an_interrupted_preparation() {
+    for dirty in [false, true] {
+        let repo = Fixture::new(true, false);
+        let work = &repo.work;
+        let plan = repo.preview().await.unwrap();
+        let home = work.join(".agent-hub-worktrees");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join(".gitignore"), "*\n").unwrap();
+        let dir = repo.task().execution_dir();
+        git(work, &["worktree", "add", "-b", &plan.branch, dir.to_str().unwrap(), &plan.base_sha]);
+        if dirty {
+            fs::write(dir.join("private"), "keep").unwrap();
+        }
+        let snapshot = || {
+            (
+                repo.original(),
+                git(work, &["show-ref"]),
+                git(work, &["worktree", "list", "--porcelain"]),
+                git(&dir, &["ls-files", "--stage"]),
+                fs::read(dir.join("tracked")).unwrap(),
+                fs::read(dir.join("private")).ok(),
+            )
+        };
+        let before = snapshot();
+        assert!(repo.prepare(&plan).await.is_err());
+        let fresh = repo.preview().await.unwrap();
+        assert!(fresh.describe().contains("принадлежность не подтверждена"));
+        assert!(repo.prepare(&fresh).await.is_err());
+        assert_eq!(snapshot(), before);
+    }
+}

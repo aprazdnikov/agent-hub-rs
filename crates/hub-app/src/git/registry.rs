@@ -83,6 +83,82 @@ pub(super) async fn list(cwd: &Path, cancel: &CancellationToken) -> Result<Vec<E
     }
 }
 
+// Resolve both halves of a linked worktree registration without decoding
+// Unix filenames. The registry alone only tells us where Git expects it.
+fn pointer(file: &Path, prefix: &[u8]) -> Result<PathBuf, String> {
+    let error = "Не удалось проверить регистрацию worktree.";
+    let meta = std::fs::symlink_metadata(file).map_err(|_| error)?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return Err(error.into());
+    }
+    let bytes = std::fs::read(file).map_err(|_| error)?;
+    let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes).strip_prefix(prefix).ok_or(error)?;
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(raw).map_err(|_| error)?);
+    std::fs::canonicalize(file.parent().ok_or(error)?.join(path)).map_err(|_| error.into())
+}
+
+pub(super) fn verify_link(common: &Path, location: &Path, admin: &Path) -> Result<(), String> {
+    let direct = location.join(".git");
+    if admin.parent() != Some(common.join("worktrees").as_path())
+        || pointer(&direct, b"gitdir: ")? != admin
+        || pointer(&admin.join("gitdir"), b"")? != direct
+        || pointer(&admin.join("commondir"), b"")? != common
+    {
+        return Err("Регистрация Git указывает на другую рабочую копию.".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn checked(
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<(Entry, PathBuf)>, String> {
+    use std::{collections::HashSet, fs};
+    let error = "Не удалось подтвердить принадлежность worktree. Проверьте git worktree list.";
+    let common = super::isolated::common(cwd, cancel).await?;
+    let mut pending = HashSet::from([common.clone()]);
+    match fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => {
+            for item in entries {
+                let item = item.map_err(|_| error)?;
+                if !item.file_type().map_err(|_| error)?.is_dir() {
+                    return Err(error.into());
+                }
+                pending.insert(item.path());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err(error.into()),
+    }
+    let mut result = Vec::new();
+    for mut entry in list(cwd, cancel).await? {
+        entry.path = fs::canonicalize(&entry.path).map_err(|_| error)?;
+        let admin = fs::canonicalize(super::marker_directory(&entry.path, cancel).await?)
+            .map_err(|_| error)?;
+        if !pending.remove(&admin) {
+            return Err(error.into());
+        }
+        if admin == common {
+            if entry.path.join(".git") != common {
+                return Err(error.into());
+            }
+        } else {
+            verify_link(&common, &entry.path, &admin)?;
+        }
+        result.push((entry, admin));
+    }
+    if !pending.is_empty() {
+        return Err(error.into());
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

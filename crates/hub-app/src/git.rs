@@ -130,7 +130,9 @@ async fn marker_directory(
     Ok(path)
 }
 pub(crate) async fn no_operation(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
-    let admin = marker_directory(cwd, cancel).await?;
+    check_markers(&marker_directory(cwd, cancel).await?)
+}
+fn check_markers(admin: &Path) -> Result<(), String> {
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -155,17 +157,16 @@ async fn branch_available(request: &Request, cancel: &CancellationToken) -> Resu
     if command(&request.project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
         return Err("Рабочая ветка уже существует. Укажите новое имя; существующая ветка не перезаписывается.".into());
     }
-    let trees = registry::list(&request.project, cancel).await?;
+    let trees = registry::checked(&request.project, cancel).await?;
     let base = format!("refs/heads/{}", git.policy.base);
     let root = std::fs::canonicalize(&request.project).map_err(|_| "Каталог проекта недоступен")?;
-    for record in trees {
-        let location = std::fs::canonicalize(record.path)
-            .map_err(|_| "Один из worktree недоступен. Проверьте git worktree list.")?;
+    for (record, admin) in trees {
+        let location = record.path;
         if location == root {
             continue;
         }
         // A detached worktree may still reserve its original branch during rebase/bisect.
-        no_operation(&location, cancel).await.map_err(|_| "В другом worktree не завершена операция Git или его состояние недоступно. Проверьте worktree перед подготовкой.".to_owned())?;
+        check_markers(&admin).map_err(|_| "В другом worktree не завершена операция Git или его состояние недоступно. Проверьте worktree перед подготовкой.".to_owned())?;
         if record.branch.as_deref() == Some(base.as_bytes()) {
             return Err(
                 "Базовая ветка открыта в другом worktree. Освободите её самостоятельно.".into()
@@ -442,6 +443,7 @@ async fn run_checked(
 pub mod collection;
 mod identity;
 mod isolated;
+mod ownership;
 pub(crate) mod parallel;
 mod paths;
 mod registry;

@@ -14,11 +14,39 @@ fn trace(name: &str) -> Vec<Value> {
         .collect()
 }
 
+fn matches_policy(view: &Value, plan: &Preview, real: &GitPolicy) -> bool {
+    &plan.policy == real
+        && view["base"]["remote"] == real.remote
+        && view["base"]["branch"] == real.base
+}
+
+#[tokio::test]
+async fn unchanged_hashes_do_not_authorize_another_source() {
+    let repo = Fixture::new(true, false);
+    let plan = repo.preview().await.unwrap();
+    let policy = repo.service.read().unwrap().rules(&repo.work).git.unwrap();
+    let rows = trace("isolated");
+    let view = &rows[1]["result"];
+    assert!(matches_policy(view, &plan, &policy));
+    for field in ["remote", "branch"] {
+        let mut changed = view.clone();
+        changed["base"][field] = json!("different");
+        assert!(!matches_policy(&changed, &plan, &policy));
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn draft_matches_checked_preparation() {
-    for name in
-        ["shared", "isolated", "fetch_failed", "stale_base", "lost_ack", "busy", "partial_add"]
-    {
+    for name in [
+        "shared",
+        "isolated",
+        "fetch_failed",
+        "stale_base",
+        "lost_ack",
+        "busy",
+        "partial_add",
+        "upstream",
+    ] {
         if cfg!(not(unix)) && name == "partial_add" {
             continue;
         }
@@ -26,12 +54,14 @@ async fn draft_matches_checked_preparation() {
         let view = &rows[1]["result"];
         let confirm = &rows[2]["params"];
         let isolated = view["mode"] == "isolated";
-        let repo = Fixture::new(isolated, false);
+        let remote = if name == "upstream" { "upstream" } else { "origin" };
+        let repo = Fixture::with_remote(isolated, false, remote);
+        let reference = format!("{remote}/main");
         let work = &repo.work;
         let initial = git(work, &["rev-parse", "HEAD"]);
         Fixture::publish(&repo.seed, "remote");
-        git(work, &["fetch", "origin", "main"]);
-        let cached = git(work, &["rev-parse", "origin/main"]);
+        git(work, &["fetch", remote, "main"]);
+        let cached = git(work, &["rev-parse", &reference]);
         assert_ne!(initial, cached);
         if isolated {
             fs::write(work.join("tracked"), "staged").unwrap();
@@ -42,6 +72,8 @@ async fn draft_matches_checked_preparation() {
         let before = repo.original();
         let draft = repo.task();
         let plan = repo.preview().await.unwrap();
+        let policy = repo.service.read().unwrap().rules(work).git.unwrap();
+        assert!(matches_policy(view, &plan, &policy), "{name}: policy mismatch");
         assert_eq!(view["task_id"], draft.id.to_string());
         assert_eq!(view["expected_revision"], draft.revision.to_string());
         assert_eq!(
@@ -150,7 +182,7 @@ async fn draft_matches_checked_preparation() {
             }
             _ => panic!("{name}: {preparation:?}"),
         };
-        let tracking = git(work, &["rev-parse", "origin/main"]);
+        let tracking = git(work, &["rev-parse", &reference]);
         assert_eq!(tracking, latest);
         let fetched = (reason != Some("fetch_failed")).then(|| symbolic(&tracking));
         let dir = task.execution_dir();

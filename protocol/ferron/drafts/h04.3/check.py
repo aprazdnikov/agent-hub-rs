@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 CASES = ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base",
-         "dirty_shared", "root_changed", "lost_ack", "partial_add")
+         "dirty_shared", "root_changed", "lost_ack", "partial_add", "upstream")
 
 
 def require(ok, label):
@@ -110,7 +110,7 @@ def check(name, rows):
         equal(base["local_sha"], v["head"])
     for key in ("tree", "changes"):
         listing(v[key])
-    isolated = name in ("isolated", "conflict", "lost_ack", "partial_add")
+    isolated = name in ("isolated", "conflict", "lost_ack", "partial_add", "upstream")
     equal(v["mode"], "isolated" if isolated else "shared")
     equal(v["may_switch_shared_branch"], not isolated)
     root = PurePosixPath(text(v["actual_root"]))
@@ -151,7 +151,7 @@ def check(name, rows):
     end = frame(number, "result")
     equal(list(frames), [])
     counter(end["revision"])
-    ready = name in ("shared", "isolated", "lost_ack")
+    ready = name in ("shared", "isolated", "lost_ack", "upstream")
     moved = ready and not isolated
     fetched = None if name == "fetch_failed" else expected
     if name == "stale_base":

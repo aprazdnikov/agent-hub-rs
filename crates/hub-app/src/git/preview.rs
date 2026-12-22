@@ -10,7 +10,8 @@ pub(crate) struct Preview {
     id: u64,
     revision: u64,
     rules_revision: u64,
-    policy: GitPolicy,
+    pub(crate) policy: GitPolicy,
+    target: Option<ownership::Target>,
     pub branch: String,
     pub isolated: bool,
     pub head: String,
@@ -54,9 +55,15 @@ impl Preview {
         }
         let local_changes = paths::status(&cwd, true, cancel).await?;
         let tracked_at_base = paths::tree(&cwd, &base_sha, cancel).await?;
+        let target = if task.isolated {
+            Some(ownership::inspect(&cwd, task.id, branch, &base_sha, cancel).await?)
+        } else {
+            None
+        };
         identity.verify(&cwd, cancel).await?;
         Ok(Self {
             identity: identity.into(),
+            target,
             root: cwd,
             id: task.id,
             revision: task.revision,
@@ -88,8 +95,9 @@ impl Preview {
         } else {
             "Общая копия переключится на рабочую ветку. При локальных изменениях подготовка запрещена."
         };
+        let occupancy = self.target.as_ref().map_or("", ownership::Target::description);
         format!(
-            "{mode} · {} @ {} → {} · {}/{} @ {}\nФайлы базы: {}\nЛокальные изменения: {}\n{effect} Несохранённые буферы IDE исключены.",
+            "{mode} · {} @ {} → {} · {}/{} @ {}\nФайлы базы: {}\nЛокальные изменения: {}\n{effect} Несохранённые буферы IDE исключены. {occupancy}",
             self.current_branch,
             self.head,
             self.branch,
@@ -111,6 +119,15 @@ impl GitRunner for Preview {
         let plan = self.clone();
         Box::pin(async move {
             plan.identity.verify(&plan.root, &cancel).await?;
+            if let Some(expected) = &plan.target {
+                let actual =
+                    ownership::inspect(&plan.root, plan.id, &plan.branch, &plan.base_sha, &cancel)
+                        .await?;
+                actual.check()?;
+                if &actual != expected {
+                    return Err("Состояние worktree изменилось. Требуется новый просмотр.".into());
+                }
+            }
             if request.verify_only
                 || request.continuation
                 || request.project != plan.root

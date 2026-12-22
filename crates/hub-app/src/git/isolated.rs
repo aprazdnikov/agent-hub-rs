@@ -89,6 +89,12 @@ pub(super) async fn resolve(
         ),
         None => None,
     };
+    let mut resume = false;
+    if let Some(sha) = &base {
+        let target = super::ownership::inspect(project, id, branch, sha, cancel).await?;
+        target.check()?;
+        resume = matches!(target, super::ownership::Target::Owned(_));
+    }
     // A previous worktree may be a valid interrupted preparation. For a new
     // checkout reject an occupied branch before writing even the home marker.
     if base.is_some() && !dir.try_exists().map_err(|e| e.to_string())? {
@@ -102,7 +108,13 @@ pub(super) async fn resolve(
     let mut created = false;
     if let Some(sha) = &base {
         match fs::symlink_metadata(&dir) {
-            Ok(_) => (), // A previous attempt can stop just after worktree add.
+            Ok(_) if resume => (),
+            Ok(_) => {
+                return Err(
+                    "Каталог worktree появился при подготовке. Требуется новый просмотр.".into()
+                );
+            }
+            Err(_) if resume => return Err("Копия Hub исчезла. Требуется новый просмотр.".into()),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
                 let add = ["worktree", "add", "-b", branch, "--", path, sha];
@@ -135,6 +147,14 @@ pub(super) async fn resolve(
                     "Worktree уже существует и указывает на другой коммит. Проверьте ветку задачи."
                         .into(),
                 );
+            }
+            if created {
+                super::ownership::record(project, &dir, id, branch, &sha, cancel).await?;
+            } else if !matches!(
+                super::ownership::inspect(project, id, branch, &sha, cancel).await?,
+                super::ownership::Target::Owned(_)
+            ) {
+                return Err("Принадлежность worktree изменилась. Требуется новый просмотр.".into());
             }
             clean(&dir, cancel).await?;
         }
@@ -218,26 +238,10 @@ pub(super) async fn registered(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     root(expected, cancel).await?;
-    if common(project, cancel).await? != common(expected, cancel).await? {
-        return Err("Worktree относится к другому репозиторию.".into());
-    }
-    // A copied .git pointer can resolve into a sibling worktree's index.
-    // Verify the reverse link before accepting the registered path.
-    let admin = required(
-        expected,
-        &["rev-parse", "--absolute-git-dir"],
-        cancel,
-        "Не удалось определить служебный каталог worktree.",
-    )
-    .await?;
-    let admin = Path::new(&admin);
-    let backlink = fs::read_to_string(admin.join("gitdir"))
-        .map_err(|_| "Нет регистрации связанной рабочей копии.")?;
-    if fs::canonicalize(admin.join(backlink.trim_end_matches(['\r', '\n']))).ok()
-        != Some(expected.join(".git"))
-    {
-        return Err("Регистрация Git указывает на другую рабочую копию.".into());
-    }
+    let common = common(project, cancel).await?;
+    let admin = fs::canonicalize(super::marker_directory(expected, cancel).await?)
+        .map_err(|e| e.to_string())?;
+    super::registry::verify_link(&common, expected, &admin)?;
     if !super::registry::list(project, cancel)
         .await?
         .iter()
