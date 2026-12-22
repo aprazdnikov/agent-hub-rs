@@ -948,10 +948,29 @@ fn typed_enqueue_requires_capability_subscription_and_exact_method() {
         let mut altered = plan.clone();
         altered.context.confirmation.as_mut().unwrap().method = ConfirmMethod::Start;
         assert_eq!(query.check(&altered), Err(Kind::StaleResult));
-        let mut altered = plan.clone();
-        altered.plan.wait_reason = Some("slots_full".into());
-        altered.plan.occupied_by = Some("5".into());
-        assert_eq!(query.check(&altered), Err(Kind::StaleResult));
+        for (reason, owner, valid) in [
+            (None, None, true),
+            (Some("workspace_busy"), None, true),
+            (Some("workspace_busy"), Some("5"), true),
+            (Some("slots_full"), None, true),
+            (Some("slots_full"), Some("5"), false),
+            (None, Some("5"), false),
+            (Some("unknown"), None, false),
+        ] {
+            let mut altered = plan.clone();
+            altered.plan.wait_reason = reason.map(str::to_owned);
+            altered.plan.occupied_by = owner.map(str::to_owned);
+            assert_eq!(query.check(&altered), if valid { Ok(()) } else { Err(Kind::StaleResult) });
+        }
+        let replay: Receipt = serde_json::from_value(line(file, 10)["result"].clone()).unwrap();
+        assert_eq!(expected.check(&replay), Ok(()));
+        assert_eq!(json!(replay), line(file, 6)["result"]);
+        let mut invalid = json!(replay);
+        invalid["active"] =
+            line(include_str!("../../../protocol/ferron/v1/confirm.jsonl"), 8)["result"]["active"]
+                .clone();
+        invalid["active"]["task_id"] = invalid["task"]["task_id"].clone();
+        assert_eq!(expected.check(&serde_json::from_value(invalid).unwrap()), Err(Kind::StaleRun));
         let enqueue = query.confirm(&plan, operation.clone()).unwrap();
         assert_eq!(json!(enqueue), json!(expected));
         let mut receipt = c.call(enqueue).unwrap();

@@ -4742,6 +4742,7 @@
             "Receipt": {
               "properties": {
                 "active": {
+                  "default": null,
                   "type": "null"
                 },
                 "operation_id": {
@@ -8832,6 +8833,16 @@
               "type": "object"
             },
             "ContextPlan": {
+              "if": {
+                "properties": {
+                  "occupied_by": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "occupied_by"
+                ]
+              },
               "properties": {
                 "agent": {
                   "type": "string"
@@ -8903,9 +8914,10 @@
                   "type": "string"
                 },
                 "wait_reason": {
-                  "type": [
-                    "string",
-                    "null"
+                  "enum": [
+                    null,
+                    "workspace_busy",
+                    "slots_full"
                   ]
                 }
               },
@@ -8921,6 +8933,16 @@
                 "context",
                 "allowed_actions"
               ],
+              "then": {
+                "properties": {
+                  "wait_reason": {
+                    "const": "workspace_busy"
+                  }
+                },
+                "required": [
+                  "wait_reason"
+                ]
+              },
               "type": "object"
             },
             "Counter": {

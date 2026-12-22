@@ -437,6 +437,14 @@ pub(crate) fn constrain_schema(method: &mut serde_json::Value) {
         json!(r"^context:\S+$"),
     );
     let queue = method.pointer("/request/$defs/EnqueuePreview").is_some();
+    if queue {
+        // The owner is optional even for a busy workspace (e.g. a reservation).
+        let plan = &mut method["response"]["$defs"]["ContextPlan"];
+        plan["properties"]["wait_reason"] = json!({"enum":[null,"workspace_busy","slots_full"]});
+        plan["if"] =
+            json!({"required":["occupied_by"],"properties":{"occupied_by":{"type":"string"}}});
+        plan["then"] = json!({"required":["wait_reason"],"properties":{"wait_reason":{"const":"workspace_busy"}}});
+    }
     if queue || method.pointer("/request/$defs/ConfirmPreview").is_some() {
         let intent = if queue { "queue.enqueue" } else { "tasks.start" };
         let def = if queue { "EnqueuePreview" } else { "ConfirmPreview" };

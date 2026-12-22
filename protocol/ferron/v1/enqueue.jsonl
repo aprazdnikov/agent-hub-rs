@@ -7,7 +7,7 @@
 {"jsonrpc":"2.0","id":"4","method":"queue.list","params":{"project_id":"p1"}}
 {"jsonrpc":"2.0","id":"4","result":{"project_id":"p1","queue":[{"task_id":"6","state":"waiting","reason":"workspace_busy"}]}}
 {"jsonrpc":"2.0","id":"5","method":"queue.enqueue","params":{"project_id":"p1","task_id":"6","operation_id":"00000000-0000-4000-8000-000000000012","expected_revision":"2","rules_revision":"0","preview_id":"context:confirm:00000000-0000-4000-8000-000000000002","prompt_sha256":"d14b939b66124344c2e20fe9dea8074e87b882b698a6f651a2b7f6f16a2da252","snapshot_sha256":"266e61f2b35bd579d3118842e2df2565e71ceee2898b128f01dcafaadfcef5cd"}}
-{"jsonrpc":"2.0","id":"5","result":{"project_id":"p1","operation_id":"00000000-0000-4000-8000-000000000012","task":{"task_id":"6","title":"Edit","revision":"3","status":"planned","archived":false,"allowed_actions":[]},"active":null}}
+{"jsonrpc":"2.0","id":"5","result":{"project_id":"p1","operation_id":"00000000-0000-4000-8000-000000000012","task":{"task_id":"6","title":"Edit","revision":"3","status":"planned","archived":false,"allowed_actions":[]}}}
 {"jsonrpc":"2.0","id":"6","method":"queue.list","params":{"project_id":"p1"}}
 {"jsonrpc":"2.0","id":"6","result":{"project_id":"p1","queue":[{"task_id":"6","state":"paused","reason":"stale_rules"}]}}
 {"jsonrpc":"2.0","id":"7","method":"queue.enqueue","params":{"project_id":"p1","task_id":"6","operation_id":"00000000-0000-4000-8000-000000000012","expected_revision":"2","rules_revision":"0","preview_id":"context:confirm:00000000-0000-4000-8000-000000000002","prompt_sha256":"0000000000000000000000000000000000000000000000000000000000000000","snapshot_sha256":"266e61f2b35bd579d3118842e2df2565e71ceee2898b128f01dcafaadfcef5cd"}}

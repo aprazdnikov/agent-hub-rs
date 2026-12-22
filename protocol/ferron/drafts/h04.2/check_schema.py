@@ -61,3 +61,22 @@ check(5, "queue.enqueue", "response", [
     ("result.active", {"task_id": "6", "role": "agent", "run_token": "token"}),
 ], "enqueue")
 print("IPC 1.3 confirmation and enqueue schemas OK")
+
+preview = Draft202012Validator(methods["tasks.preview"]["enqueue"]["response"])
+for reason, owner, valid in [
+    (None, None, True), ("slots_full", None, True),
+    ("workspace_busy", None, True), ("workspace_busy", "5", True),
+    (None, "5", False), ("slots_full", "5", False), ("unknown", None, False),
+]:
+    frame = deepcopy(frames[3])
+    frame["result"].update(wait_reason=reason, occupied_by=owner)
+    assert preview.is_valid(frame) == valid, (reason, owner)
+    if reason is None:
+        del frame["result"]["wait_reason"]
+        assert preview.is_valid(frame) == valid, ("omitted", owner)
+receipt = Draft202012Validator(methods["queue.enqueue"]["enqueue"]["response"])
+receipt.validate(frames[5])
+receipt.validate(frames[9])
+assert frames[5]["result"]["active"] is None and "active" not in frames[9]["result"]
+assert frames[5]["result"] == dict(frames[9]["result"], active=None)
+print("Queue waiting and receipt variants OK")

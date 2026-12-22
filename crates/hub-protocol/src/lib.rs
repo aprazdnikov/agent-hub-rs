@@ -707,8 +707,9 @@ fn schema<M: Method>() -> serde_json::Value {
         }
     }
     if M::CAPABILITY == "context.enqueue" && M::NAME == "queue.enqueue" {
+        // An omitted Option and explicit null both mean no attempt was admitted.
         method["response"]["$defs"]["Receipt"]["properties"]["active"] =
-            serde_json::json!({"type":"null"});
+            serde_json::json!({"type":"null","default":null});
     }
     if M::NAME == "operations.get"
         && let Some(map) = method.as_object_mut()
