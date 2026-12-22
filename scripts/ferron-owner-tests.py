@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False, confirm=False, binding=None):
+def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -61,14 +61,17 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
             conn.close()
             return
         while True:
-            response = json.loads(stream.readline())
+            line = stream.readline()
+            if not line:
+                raise EOFError(method)
+            response = json.loads(line)
             if response.get("method") == "events.changed":
                 rpc.last_event = response["params"]
                 continue
             assert response.get("id") == key, response
             if expected:
                 assert response["error"]["data"]["kind"] == expected, response
-                return
+                return response["error"]["data"]
             if race and "error" in response:
                 assert response["error"]["data"]["kind"] == "already_resolved", response
                 return None
@@ -76,7 +79,8 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
             return response["result"]
 
     rpc.last_event = None
-    version = "1.3" if confirm else "1.2" if context else "1.1"
+    confirm |= git
+    version = "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
     rpc.enqueue = "context.enqueue" in hello["capabilities"]
     assert not rpc.enqueue or confirm
@@ -91,9 +95,25 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     if decisions:
         assert "interactions" in hello["capabilities"]
         actions += ["messages", "interactions"]
+    if git:
+        assert "git.prepare" in hello["capabilities"]
+        actions.append("git.prepare")
     request = rpc("access.request", dict(root=str(home / "repo"), operation_id=str(uuid.uuid4()),
                                          actions=actions))
     assert request["state"] == "pending", request
+    approve(root)
+    grant = rpc("access.status", dict(request_id=request["request_id"]))
+    assert grant["state"] == "granted" and "tasks.write" in grant["actions"], grant
+    assert grant["actions"] == actions
+    rpc.binding = grant["binding_id"]
+    project = grant["project_id"]
+    if subscribe:
+        rpc("events.subscribe", dict(project_id=project))
+    return rpc, project
+
+
+def approve(root):
+    x("mousemove", 10, 10)
     time.sleep(.8)
     # The report changes the vertical position. Locate the paired horizontal
     # edges of the wide grant button on the private Xvfb display.
@@ -109,13 +129,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     top = (tops[0] + tops[-1]) // 2
     click(180, top + 16)
     time.sleep(.5)
-    grant = rpc("access.status", dict(request_id=request["request_id"]))
-    assert grant["state"] == "granted" and "tasks.write" in grant["actions"], grant
-    assert grant["actions"] == actions
-    rpc.binding = grant["binding_id"]
-    project = grant["project_id"]
-    rpc("events.subscribe", dict(project_id=project))
-    return rpc, project
+
 
 
 def lose_ack(root, home, marker="committed"):
@@ -968,7 +982,7 @@ def run(root, case):
                 raise
 
 
-def isolated(case):
+def isolated(case, scenario_runner=run):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         r, w = os.pipe()
@@ -980,7 +994,7 @@ def isolated(case):
                 number = display.readline().strip()
             assert number.isdecimal()
             os.environ["DISPLAY"] = ":" + number
-            run(root, case)
+            scenario_runner(root, case)
         except Exception:
             path = root / "fixture/data/agent-hub/topics.tasks.json"
             if path.exists():
@@ -991,5 +1005,6 @@ def isolated(case):
             server.wait(timeout=4)
 
 
-for scenario in sys.argv[2:]:
-    isolated(scenario)
+if __name__ == "__main__":
+    for scenario in sys.argv[2:]:
+        isolated(scenario)

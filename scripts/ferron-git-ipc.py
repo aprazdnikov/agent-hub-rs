@@ -1,0 +1,242 @@
+"""Private Linux Git IPC acceptance. Local files and private Xvfb only."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess as sp
+import sys
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("owner", Path(__file__).with_name("ferron-owner-tests.py"))
+owner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(owner)
+
+
+def uid():
+    return str(uuid.uuid4())
+
+
+def run(root, case):
+    home = root / "fixture"
+    repo = home / "repo"
+    remote = root / "origin.git"
+    owner.fixture.prepare(home, "run")
+    env = owner.fixture.environment(home, "run")
+    del env["AGENT_HUB_FIXTURE"]
+    (home / "git-stand").touch()
+    book = home / "data/agent-hub/topics.tasks.json"
+
+    def git(*args):
+        return sp.check_output(["git", *args], cwd=repo, env=env, text=True, timeout=6).strip()
+
+    git("branch", "-M", "main")
+    git("clone", "--bare", "-q", ".", remote)
+    git("remote", "add", "origin", remote)
+    git("fetch", "-q", "origin")
+    head = git("rev-parse", "HEAD")
+    gui = pid = None
+
+    def start():
+        nonlocal gui, pid
+        pid = int(sp.check_output([owner.binary, "--start-service"], cwd=home, env=env, timeout=10))
+        gui = sp.Popen([owner.binary], cwd=home, env=env)
+        owner.until(lambda: sp.run(["xdotool", "search", "--onlyvisible", "--name", f"isolated {pid}$"],
+                                   capture_output=True).returncode == 0, "desktop")
+        time.sleep(.6)
+
+    def stop():
+        if gui and gui.poll() is None:
+            gui.terminate()
+            gui.wait(timeout=5)
+        if pid and not owner.gone(pid):
+            os.kill(pid, signal.SIGKILL)
+            owner.until(lambda: owner.gone(pid), "owner exit")
+
+    def query(task=1):
+        row = json.loads(book.read_bytes())["tasks"][task-1]
+        assert not row.get("runs")
+        return dict(project_id=project, task_id=str(task), expected_revision=str(row["revision"]),
+                    rules_revision="1", branch=f"review/task-{task}")
+
+    def prepare(task=1):
+        q = query(task)
+        view = rpc("git.preview", q)
+        assert view["allowed_actions"] == ["git.prepare"], view
+        return dict(q, preview_id=view["preview_id"], expected_sha=view["base"]["cached_sha"],
+                    confirmed=True, operation_id=uid())
+
+    def lookup(q):
+        return dict(project_id=project, operation_id=q["operation_id"])
+
+    def result(q):
+        def terminal():
+            status = rpc("git.status", lookup(q))
+            return status if status["state"] != "Preparing" else None
+        status = owner.until(terminal, "git.status")
+        print(status)
+        return status
+
+    try:
+        start()
+        typed = Path(sys.argv[2]).resolve()
+        socket_root = str(home)
+        if case == "typed":
+            before = (head, git("write-tree"), (repo / "sample.txt").read_bytes())
+            with sp.Popen([typed, socket_root, uid(), uid()], env=env, stdin=sp.PIPE,
+                          stdout=sp.PIPE, text=True) as proc:
+                assert select.select([proc.stdout], [], [], 10)[0]
+                assert proc.stdout.readline().strip() == "pending"
+                owner.approve(root)
+                assert select.select([proc.stdout], [], [], 10)[0]
+                view = json.loads(proc.stdout.readline())
+                assert view["head"] == head and view["mode"] == "isolated"
+                output, _ = proc.communicate("prepare\n", timeout=15)
+                print(output)
+                assert proc.returncode == 0
+            assert git("-C", view["execution_dir"], "rev-parse", "HEAD") == head
+            assert before == (git("rev-parse", "HEAD"), git("write-tree"), (repo / "sample.txt").read_bytes())
+            assert git("branch", "--show-current") == "main"
+            assert not json.loads(book.read_bytes())["tasks"][1].get("runs")
+            return
+        rpc, project = owner.write_session(root, home, git=True, subscribe=False)
+        rpc("git.preview", query(), expected="unavailable")
+        rpc("events.subscribe", dict(project_id=project))
+        rpc("git.preview", dict(query(), project_id=uid()), expected="wrong_project")
+        rpc("git.preview", dict(query(), rules_revision="2"), expected="stale_rules")
+        rpc("git.preview", dict(query(), expected_revision="8"), expected="stale_revision")
+        git("symbolic-ref", "HEAD", "refs/heads/unborn")
+        assert rpc("git.preview", query(), expected="unavailable")["reason"] == "missing_head"
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+        git("update-ref", "-d", "refs/remotes/origin/main")
+        assert rpc("git.preview", query(), expected="unavailable")["reason"] == "missing_base"
+        git("fetch", "-q", "origin")
+        git("branch", "collision")
+        rpc("git.preview", dict(query(), branch="collision"), expected="stale_result")
+        (repo / "dirty").touch()
+        assert not rpc("git.preview", query())["allowed_actions"]
+        (repo / "dirty").unlink()
+        for task in (1, 2):
+            q = prepare(task)
+            rpc("git.prepare", dict(q, expected_sha="a"*40), expected="stale_result")
+            rpc("git.prepare", q, expected="stale_result")
+            rpc("git.status", lookup(q), expected="outcome_unknown")
+        assert not (repo / ".agent-hub-worktrees").exists()
+        print("scope, subscription, revisions, dirty, HEAD, base, conflict, one-use OK")
+        a = prepare()
+        remote.rename(root / "hidden")
+        receipt = rpc("git.prepare", a)
+        assert result(a)["reason"] == "fetch_failed"
+        (root / "hidden").rename(remote)
+        marker = root / "fetch"
+        release = root / "release"
+        delay = root / "delay"
+        delay.write_text(f'''#!/bin/sh
+echo fetch >>{marker}
+for i in $(seq 1 200); do test -e {release} && break; sleep .05; done
+exec git-upload-pack "$@"
+''')
+        delay.chmod(0o700)
+        git("config", "remote.origin.uploadpack", delay)
+        if case == "races":
+            original = (git("write-tree"), (repo / "sample.txt").read_bytes())
+            for task in (1, 2):
+                q = prepare(task)
+                rpc("git.prepare", q)
+                owner.until(marker.exists, "upload-pack")
+                git("switch", "-q", "collision")
+                release.touch()
+                status = result(q)
+                assert status["reason"] == "branch_changed"
+                assert git("branch", "--show-current") == "collision"
+                assert git("rev-parse", "main") == head
+                assert not git("branch", "--list", q["branch"])
+                assert not (repo / ".agent-hub-worktrees/2").exists()
+                git("switch", "-q", "main")
+                marker.unlink()
+                release.unlink()
+            git("config", "--unset", "remote.origin.uploadpack")
+            q = prepare()
+            fresh = git("-C", remote, "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                        "commit-tree", "HEAD^{tree}", "-p", head, "-m", "remote")
+            git("-C", remote, "update-ref", "refs/heads/main", fresh)
+            rpc("git.prepare", q)
+            stale = result(q)
+            assert stale["reason"] == "stale_base" and stale["fetched_sha"] == fresh
+            assert git("rev-parse", "main") == head
+            assert not git("branch", "--list", q["branch"])
+            assert original == (git("write-tree"), (repo / "sample.txt").read_bytes())
+            assert not any(t.get("runs") for t in json.loads(book.read_bytes())["tasks"])
+            print("shared and isolated branch race, stale_base, unchanged index and files OK")
+            return
+        other = prepare(2)
+        peer, peer_id = owner.write_session(root, home, git=True, binding=rpc.binding)
+        peer("events.subscribe", dict(project_id=peer_id))
+        rpc, peer = peer, rpc
+        b = prepare()
+        rpc("git.prepare", b, drop=True)
+        owner.until(marker.exists, "fetch")
+        rpc, project = peer, peer_id
+        assert rpc("git.status", lookup(b))["state"] == "Preparing"
+        rpc("git.prepare", other, expected="busy")
+        assert rpc("git.status", lookup(a), expected="outcome_unknown")["reason"] == "result_evicted"
+        assert rpc("operations.get", lookup(a)) == receipt
+        assert rpc("git.prepare", b)["git_state"] == "Preparing"
+        rpc("git.prepare", dict(b, branch="other"), expected="operation_conflict")
+        release.touch()
+        assert result(b)["prepared_sha"] == head
+        assert git("branch", "--show-current") == b["branch"]
+        assert git("rev-parse", "main") == head
+        assert marker.read_text().splitlines() == ["fetch"]
+        stop()
+        start()
+        old, old_id = owner.write_session(root, home, confirm=True)
+        old("operations.get", dict(lookup(b), project_id=old_id), expected="access_denied")
+        old("git.status", dict(lookup(b), project_id=old_id), expected="unsupported")
+        limited, limited_id = owner.write_session(root, home, git=True, binding=old.binding)
+        limited("events.subscribe", dict(project_id=limited_id))
+        for method in ("git.status", "operations.get"):
+            limited(method, dict(lookup(b), project_id=limited_id), expected="access_denied")
+        limited("git.preview", dict(query(), project_id=limited_id), expected="access_denied")
+        old("access.revoke", dict(project_id=old_id, operation_id=uid(), binding_id=old.binding))
+        time.sleep(.5)
+        rpc, project = owner.write_session(root, home, git=True)
+        assert rpc("git.status", lookup(a), expected="outcome_unknown")["reason"] == "result_evicted"
+        assert result(b)["state"] == "Ready"
+        for item in (a, b):
+            assert rpc("git.prepare", dict(item, project_id=project)) == rpc("operations.get", lookup(item))
+        assert marker.read_text().splitlines() == ["fetch"]
+        print("A/B, loss, rebind, old writer, replay, conflict, restart OK")
+        marker.unlink()
+        release.unlink()
+        c = prepare(2)
+        rpc("git.prepare", c)
+        owner.until(marker.exists, "fetch")
+        stop()
+        release.touch()
+        start()
+        rpc, project = owner.write_session(root, home, git=True)
+        assert result(c)["state"] == "Interrupted"
+        assert rpc("git.prepare", dict(c, project_id=project))["git_state"] == "Preparing"
+        assert marker.read_text().splitlines() == ["fetch"]
+        assert not (repo / ".agent-hub-worktrees/2").exists()
+        rpc("access.revoke", dict(project_id=project, operation_id=uid(), binding_id=rpc.binding))
+        rpc("git.status", lookup(b), expected="access_denied")
+        rpc, project = owner.write_session(root, home, git=True)
+        repo.rename(root / "saved")
+        repo.mkdir()
+        try:
+            rpc("git.status", lookup(b), expected="access_denied")
+        except (BrokenPipeError, ConnectionResetError, EOFError):
+            pass  # The subscription can close before the next request.
+        assert not any(t.get("runs") for t in json.loads(book.read_bytes())["tasks"])
+        print("interrupted, revoke, replacement OK, no runs")
+    finally:
+        stop()
+
+
+for scenario in sys.argv[3:] or ["typed", "races", "git"]:
+    owner.isolated(scenario, run)
