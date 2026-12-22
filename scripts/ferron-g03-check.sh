@@ -4,6 +4,8 @@ set -euo pipefail
 package=$(cd "$(dirname "$0")/.." && pwd -P)
 case "${1:-g03}" in
     context|confirm) binary=agent-hub ;;
+    enqueue) binary=agent-hub-context-queue ;;
+    confirm-queue) binary=agent-hub-context-queue; set -- confirm ;;
     g03) binary=agent-hub-g03 ;;
     *) exit 2 ;;
 esac

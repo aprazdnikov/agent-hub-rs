@@ -95,6 +95,9 @@ impl Input {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Dashboard {
+    #[cfg(all(test, target_os = "linux", feature = "context-queue"))]
+    #[serde(skip)]
+    pub context_snapshots: usize,
     pub tasks: Vec<Row>,
     pub mode: Option<String>,
     pub report: Option<String>,
@@ -199,6 +202,8 @@ impl<C: Connector> Supervisor<C> {
             (tasks, report)
         })?;
         Ok(Dashboard {
+            #[cfg(all(test, target_os = "linux", feature = "context-queue"))]
+            context_snapshots: self.context_queue.len(),
             shutdown_blocked: total != live.len(),
             mode,
             report,
@@ -300,7 +305,16 @@ impl<C: Connector> Supervisor<C> {
             self.fixture_tasks.insert(snapshot.tasks.first().ok_or("Нет новой задачи")?.id);
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        let removed = match &request {
+            Request::Unqueue { id, .. } => Some(*id),
+            _ => None,
+        };
         let snapshot = self.local_request(&project, BackendKind::Qwen, request)?;
+        #[cfg(target_os = "linux")]
+        if let Some(id) = removed {
+            self.context_queue.remove(&id);
+        }
         if target.is_none() {
             self.fixture_tasks.insert(snapshot.tasks.first().ok_or("Нет новой задачи")?.id);
         }

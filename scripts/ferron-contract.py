@@ -36,7 +36,9 @@ for path in sorted(root.glob("*.jsonl")):
             method = obj["method"]
             pending = obj["id"]
             spec = index["methods"][method]
-            if method in ("tasks.start", "tasks.preview") and ("confirm_method" in obj["params"] or "prompt_sha256" in obj["params"]):
+            if (method == "tasks.preview" and obj["params"].get("confirm_method") == "queue.enqueue") or (method == "queue.enqueue" and "prompt_sha256" in obj["params"]):
+                spec = spec["enqueue"]
+            elif method in ("tasks.start", "tasks.preview") and ("confirm_method" in obj["params"] or "prompt_sha256" in obj["params"]):
                 spec = spec["confirm"]
             elif method == "tasks.preview" and "sources" in obj["params"]:
                 spec = spec["context"]

@@ -350,7 +350,7 @@ def run(root, case):
     global binary
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context", "confirm") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context", "confirm", "enqueue") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -360,7 +360,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context", "confirm"):
+    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context", "confirm", "enqueue"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -416,6 +416,62 @@ def run(root, case):
             panel = Panel(stand)
             panel.wait("ready")
         open_gui()
+        if case == "enqueue":
+            import uuid
+            rpc, project = write_session(root, home, decisions=True, confirm=True)
+            assert rpc.enqueue
+            scope = dict(project_id=project)
+
+            def draft(title):
+                saved = rpc("tasks.create", dict(**scope, operation_id=str(uuid.uuid4()), title=title, prompt="Original"))
+                return dict(**scope, task_id=saved["task"]["task_id"], expected_revision=saved["task"]["revision"])
+
+            first = draft("Blocker")
+            plan = rpc("tasks.preview", first)
+            rpc("tasks.start", dict(**first, operation_id=str(uuid.uuid4()), preview_id=plan["preview_id"],
+                                    rules_revision=plan["rules_revision"]))
+            until(lambda: rpc("approvals.list", scope)["pending"], "slot occupied")
+            second = draft("Queued")
+            q = confirmation_query(rpc, home, second)
+            q["sources"][-1]["command"] = "touch QUEUED_PRIVATE_MARKER"
+            rpc("tasks.preview", q, expected="busy")
+            assert not rpc("queue.list", scope)["queue"]
+            q["confirm_method"] = "queue.enqueue"
+            plan = rpc("tasks.preview", q)
+            assert plan["allowed_actions"] == ["queue.enqueue"] and plan["wait_reason"] == "workspace_busy"
+            body = confirmation_body(q, plan)
+            rpc("queue.enqueue", body, drop=True)
+
+            def queued():
+                return next(t for t in json.loads(book.read_bytes())["tasks"] if str(t["id"]) == second["task_id"])
+
+            until(lambda: queued().get("queue"), "durable queue")
+            assert not queued()["runs"] and b"QUEUED_PRIVATE_MARKER" not in book.read_bytes()
+            old = pid
+            close_gui()
+            os.kill(old, signal.SIGKILL)
+            until(lambda: gone(old), "owner exit")
+            pid = owner()
+            open_gui()
+            rpc, project = write_session(root, home, confirm=True)
+            assert project != body["project_id"]
+            body["project_id"] = project
+            scope = dict(project_id=project)
+            receipt = rpc("operations.get", dict(**scope, operation_id=body["operation_id"]))
+            assert receipt["active"] is None and receipt == rpc("queue.enqueue", body)
+            rpc("queue.enqueue", dict(body, snapshot_sha256="0"*64), expected="operation_conflict")
+            row, = rpc("queue.list", scope)["queue"]
+            assert row["state"] == "paused" and row["reason"] == "stale_result"
+            target = dict(**scope, task_id=second["task_id"], expected_revision=receipt["task"]["revision"])
+            rpc("tasks.preview", dict(**target, action="queue.resume"), expected="busy")
+            remove = dict(**target, operation_id=str(uuid.uuid4()))
+            assert rpc("queue.dequeue", remove) == rpc("queue.dequeue", remove)
+            assert rpc("queue.enqueue", body) == receipt and not rpc("queue.list", scope)["queue"]
+            assert not queued()["runs"] and b"QUEUED_PRIVATE_MARKER" not in book.read_bytes()
+            assert not (home / "repo/QUEUED_PRIVATE_MARKER").exists()
+            close_gui()
+            print("context.enqueue lost ack, owner SIGKILL, receipt replay, stale pause, removal, zero attempts")
+            return
         if case == "confirm":
             import hashlib
             import uuid

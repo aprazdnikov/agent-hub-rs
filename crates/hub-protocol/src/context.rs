@@ -307,8 +307,6 @@ impl ContextPreview {
             && t.includes.is_none()
             && t.excludes == ["unsaved_buffers"]
             && p.last_run.is_none()
-            && p.wait_reason.is_none()
-            && p.occupied_by.is_none()
     }
 }
 impl Method for ContextPreview {
@@ -319,7 +317,7 @@ impl Method for ContextPreview {
         Some(&self.project_id)
     }
     fn check(&self, r: &ContextPlan) -> Result<(), Kind> {
-        self.check_plan(r, false)
+        self.check_plan(r, None)
     }
 }
 impl ContextPreview {
@@ -357,7 +355,7 @@ impl ContextPreview {
         Ok(text_hash(&serde_json::to_string(&tuple).map_err(|_| Kind::Unsupported)?))
     }
 
-    fn check_plan(&self, r: &ContextPlan, confirm: bool) -> Result<(), Kind> {
+    fn check_plan(&self, r: &ContextPlan, intent: Option<ConfirmMethod>) -> Result<(), Kind> {
         let p = &r.plan;
         let ctx = &r.context;
         self.project_id.check(&p.project_id)?;
@@ -370,9 +368,20 @@ impl ContextPreview {
         {
             return Err(Kind::StaleRules);
         }
-        if confirm {
+        let waiting = match (p.wait_reason.as_deref(), &p.occupied_by) {
+            (None, None) => true,
+            (Some("workspace_busy"), _) | (Some("slots_full"), None) => {
+                intent == Some(ConfirmMethod::Enqueue)
+            }
+            _ => false,
+        };
+        if !waiting {
+            return Err(Kind::StaleResult);
+        }
+        if let Some(method) = intent {
             let proof = ctx.confirmation.as_ref().ok_or(Kind::StaleResult)?;
-            if proof.snapshot_sha256 != self.snapshot_hash(r)?
+            if proof.method != method
+                || proof.snapshot_sha256 != self.snapshot_hash_for(r, method.name())?
                 || ctx.sources.iter().any(|m| {
                     !matches!(
                         m.disk.as_str(),
@@ -386,7 +395,7 @@ impl ContextPreview {
         if !self.matches_profile(r)
             || p.prompt.len() > 16_384
             || !self.source_suffix().is_ok_and(|suffix| p.prompt.ends_with(&suffix))
-            || !r.valid_intent(confirm)
+            || !r.valid_intent(intent)
             || p.agent != self.agent
             || self.target.repository_id != ctx.target.target.repository_id
             || self.target.mode != ctx.target.target.mode
@@ -427,7 +436,18 @@ pub(crate) fn constrain_schema(method: &mut serde_json::Value) {
         "pattern",
         json!(r"^context:\S+$"),
     );
-    if method.pointer("/request/$defs/ConfirmPreview").is_some() {
+    let queue = method.pointer("/request/$defs/EnqueuePreview").is_some();
+    if queue || method.pointer("/request/$defs/ConfirmPreview").is_some() {
+        let intent = if queue { "queue.enqueue" } else { "tasks.start" };
+        let def = if queue { "EnqueuePreview" } else { "ConfirmPreview" };
+        set(
+            method,
+            &format!("/request/$defs/{def}/properties"),
+            "confirm_method",
+            json!({"const":intent}),
+        );
+        set(method, "/request/$defs/EnqueuePreview/properties/sources", "minItems", json!(1));
+        set(method, "/response/$defs/Confirmation/properties", "method", json!({"const":intent}));
         set(
             method,
             "/response/$defs/ContextPlan/properties/preview_id",
@@ -438,7 +458,7 @@ pub(crate) fn constrain_schema(method: &mut serde_json::Value) {
             method,
             "/response/$defs/ContextPlan/properties",
             "allowed_actions",
-            json!({"const":["tasks.start"]}),
+            json!({"const":[intent]}),
         );
         set(
             method,
@@ -513,10 +533,20 @@ pub struct Confirmation {
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub snapshot_sha256: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Copy, PartialEq, Eq)]
 pub enum ConfirmMethod {
     #[serde(rename = "tasks.start")]
     Start,
+    #[serde(rename = "queue.enqueue")]
+    Enqueue,
+}
+impl ConfirmMethod {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start => "tasks.start",
+            Self::Enqueue => "queue.enqueue",
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfirmPreview {
@@ -535,17 +565,17 @@ pub struct ConfirmStart {
     pub snapshot_sha256: String,
 }
 impl ContextPlan {
-    fn valid_intent(&self, confirm: bool) -> bool {
+    fn valid_intent(&self, intent: Option<ConfirmMethod>) -> bool {
         let Some(actions) = &self.plan.allowed_actions else {
             return false;
         };
         let only = self.context.warnings.iter().any(|w| w == "preview_only");
-        if !confirm {
+        let Some(method) = intent else {
             return only && actions.is_empty() && self.context.confirmation.is_none();
-        }
+        };
         let rules = &self.context.rules;
         !only
-            && actions == &["tasks.start"]
+            && actions == &[method.name()]
             && self.plan.preview_id.strip_prefix("context:confirm:").is_some_and(|s| !s.is_empty())
             && self.context.confirmation.as_ref().is_some_and(|c| c.ttl_ms == 300_000)
             && !rules.enabled
@@ -585,7 +615,10 @@ impl Method for ConfirmPreview {
         Some(&self.preview.project_id)
     }
     fn check(&self, r: &ContextPlan) -> Result<(), Kind> {
-        self.preview.check_plan(r, true)
+        if self.confirm_method != ConfirmMethod::Start {
+            return Err(Kind::Unsupported);
+        }
+        self.preview.check_plan(r, Some(ConfirmMethod::Start))
     }
 }
 impl Method for ConfirmStart {
@@ -597,5 +630,85 @@ impl Method for ConfirmStart {
     }
     fn check(&self, r: &super::Receipt) -> Result<(), Kind> {
         self.start.check(r)
+    }
+}
+
+/// Explicit queue intent, negotiated independently of direct start.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EnqueuePreview {
+    #[serde(flatten)]
+    pub preview: ContextPreview,
+    pub confirm_method: ConfirmMethod,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmEnqueue {
+    #[serde(flatten)]
+    pub enqueue: super::Start,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub prompt_sha256: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub snapshot_sha256: String,
+}
+
+impl EnqueuePreview {
+    #[must_use]
+    pub fn new(preview: ContextPreview) -> Self {
+        Self { preview, confirm_method: ConfirmMethod::Enqueue }
+    }
+    pub fn confirm(
+        &self,
+        plan: &ContextPlan,
+        operation_id: super::OperationId,
+    ) -> Result<ConfirmEnqueue, Kind> {
+        self.check(plan)?;
+        let q = &self.preview;
+        Ok(ConfirmEnqueue {
+            enqueue: super::Start {
+                project_id: q.project_id.clone(),
+                operation_id,
+                task_id: q.task_id.clone(),
+                expected_revision: q.expected_revision,
+                rules_revision: q.rules_revision,
+                preview_id: plan.plan.preview_id.clone(),
+            },
+            prompt_sha256: text_hash(&plan.plan.prompt),
+            snapshot_sha256: q.snapshot_hash_for(plan, ConfirmEnqueue::NAME)?,
+        })
+    }
+}
+impl Method for EnqueuePreview {
+    type Output = ContextPlan;
+    const NAME: &'static str = "tasks.preview";
+    const CAPABILITY: &'static str = "context.enqueue";
+    fn project(&self) -> Option<&ProjectId> {
+        Some(&self.preview.project_id)
+    }
+    fn check(&self, r: &ContextPlan) -> Result<(), Kind> {
+        if self.confirm_method != ConfirmMethod::Enqueue {
+            return Err(Kind::Unsupported);
+        }
+        self.preview.check_plan(r, Some(ConfirmMethod::Enqueue))
+    }
+}
+impl Method for ConfirmEnqueue {
+    type Output = super::Receipt;
+    const NAME: &'static str = "queue.enqueue";
+    const CAPABILITY: &'static str = "context.enqueue";
+    fn project(&self) -> Option<&ProjectId> {
+        Some(&self.enqueue.project_id)
+    }
+    fn check(&self, r: &super::Receipt) -> Result<(), Kind> {
+        let q = &self.enqueue;
+        q.project_id.check(&r.project_id)?;
+        r.verify(&q.operation_id, Some(&q.task_id), None)?;
+        if r.active.is_some() {
+            return Err(Kind::StaleRun);
+        }
+        if q.expected_revision.0.checked_add(1) != Some(r.task.revision.0) {
+            return Err(Kind::StaleRevision);
+        }
+        Ok(())
     }
 }

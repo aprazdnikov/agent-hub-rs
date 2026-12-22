@@ -55,6 +55,7 @@ async fn context_queue_lost_ack_once() {
         .await;
     assert!(receipt["active"].is_null());
     assert_eq!(receipt, c.ok("queue.enqueue", retry.clone()).await);
+    assert_eq!(rig.dashboard().await.context_snapshots, 1);
     let book = rig.source.tasks.read().unwrap();
     assert!(!serde_json::to_string(&book).unwrap().contains(&marker));
     assert_no_effect(&rig, &book, &marker).await;
@@ -70,6 +71,7 @@ async fn context_queue_lost_ack_once() {
     }
     drop(hold);
     rig.finish().await;
+    assert_eq!(rig.dashboard().await.context_snapshots, 0);
     assert_eq!(receipt, c.ok("queue.enqueue", retry).await);
     assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1);
     {
@@ -89,7 +91,11 @@ async fn context_queue_rechecks_and_never_resumes() {
         let (mut c, mut g) = rig.writer().await;
         let marker = fresh();
         let plan = preview(&rig, &mut c, &g, &marker).await;
-        let receipt = c.ok("queue.enqueue", confirmation(&plan)).await;
+        let mut command = confirmation(&plan);
+        let receipt = c.ok("queue.enqueue", command.clone()).await;
+        assert_eq!(rig.dashboard().await.context_snapshots, 1);
+        let mut probe = rig.source.tasks.read().unwrap();
+        assert!(probe.claim_queue(1, probe.get(1).unwrap().revision).is_err());
         let reason = match case {
             "source" => {
                 fs::create_dir(rig.root.join("src")).unwrap();
@@ -142,6 +148,14 @@ async fn context_queue_rechecks_and_never_resumes() {
             })
             .await
             .unwrap();
+            assert_eq!(rig.dashboard().await.context_snapshots, 0);
+            command["project_id"] = id.clone();
+            let lookup = json!({"project_id":id,"operation_id":command["operation_id"]});
+            let recovered = c.ok("operations.get", lookup).await;
+            assert_eq!(recovered["task"], receipt["task"]);
+            assert_eq!(recovered, c.ok("queue.enqueue", command.clone()).await);
+            command["operation_id"] = json!(fresh());
+            c.error("queue.enqueue", command.clone(), "stale_result").await;
             let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
             assert!(
                 !card["task"]["allowed_actions"]
@@ -154,6 +168,7 @@ async fn context_queue_rechecks_and_never_resumes() {
         let remove = json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"operation_id":fresh()});
         let removed = c.ok("queue.dequeue", remove.clone()).await;
         assert_eq!(removed, c.ok("queue.dequeue", remove).await);
+        assert_eq!(rig.dashboard().await.context_snapshots, 0);
         rig.auto(true).await;
         let book = rig.source.tasks.read().unwrap();
         assert!(book.get(1).unwrap().queue.is_none());

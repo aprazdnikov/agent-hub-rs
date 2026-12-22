@@ -298,19 +298,25 @@ impl Ticket {
         if p.get("snapshot_sha256").and_then(Value::as_str) != Some(self.snapshot_sha256.as_str()) {
             return Err(Kind::StaleResult);
         }
-        let c: wire::context::ConfirmStart = parse(p.clone())?;
+        let (command, prompt_hash) = if method == "queue.enqueue" {
+            let c: wire::context::ConfirmEnqueue = parse(p.clone())?;
+            (c.enqueue, c.prompt_sha256)
+        } else {
+            let c: wire::context::ConfirmStart = parse(p.clone())?;
+            (c.start, c.prompt_sha256)
+        };
         let q = &self.query;
         if tokio::time::Instant::now() >= self.expires
-            || c.start.preview_id != self.token
-            || c.start.task_id != q.task_id
-            || c.start.expected_revision.0 != q.expected_revision.0
-            || c.start.rules_revision.0 != q.rules_revision.0
-            || c.prompt_sha256 != text_hash(&self.prompt)
+            || command.preview_id != self.token
+            || command.task_id != q.task_id
+            || command.expected_revision.0 != q.expected_revision.0
+            || command.rules_revision.0 != q.rules_revision.0
+            || prompt_hash != text_hash(&self.prompt)
             || stamps(&self.root, q)? != self.before
         {
             return Err(Kind::StaleResult);
         }
-        q.project_id.check(&c.start.project_id)?;
+        q.project_id.check(&command.project_id)?;
         let prompt = self.prompt.clone();
         Ok(crate::supervisor::writes::Confirmed {
             prompt,
@@ -321,6 +327,18 @@ impl Ticket {
                 check_launch(task, policy)?;
                 if self.query.expected_revision.0.checked_add(1) != Some(task.revision)
                     || task.backend != self.backend
+                    || task.archived
+                    || task.active()
+                    || !task.messages.is_empty()
+                    || task.queue.as_ref().is_none_or(|entry| {
+                        !entry.context
+                            || entry.error.is_some()
+                            || entry.rules_revision != policy.revision
+                            || entry.next.is_some()
+                            || entry.isolated
+                            || entry.chat
+                            || entry.origin.is_some()
+                    })
                     || !task.runs.is_empty()
                     || task.isolated
                     || task.agent_worktrees

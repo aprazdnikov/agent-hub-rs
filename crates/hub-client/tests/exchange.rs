@@ -895,3 +895,67 @@ fn confirmation_binds_disk_even_with_equal_prompt() {
         assert_eq!(query.check(&changed), Err(Kind::StaleResult));
     }
 }
+
+#[test]
+fn typed_enqueue_requires_capability_subscription_and_exact_method() {
+    use hub_protocol::context::{ConfirmEnqueue, ConfirmMethod, ConfirmPreview, EnqueuePreview};
+    let file = include_str!("../../../protocol/ferron/v1/enqueue.jsonl");
+    let query: EnqueuePreview = serde_json::from_value(line(file, 3)["params"].clone()).unwrap();
+    let expected: ConfirmEnqueue = serde_json::from_value(line(file, 5)["params"].clone()).unwrap();
+    let operation = expected.enqueue.operation_id.clone();
+    for missing in [
+        Some("context.enqueue"),
+        Some("context.confirm"),
+        Some("context.snapshot"),
+        Some("context"),
+        None,
+    ] {
+        let mut frames = [
+            line(file, 2),
+            line(ACCESS, 12),
+            grant(),
+            line(EVENTS, 2),
+            line(file, 4),
+            line(file, 6),
+        ];
+        if let Some(cap) = missing {
+            frames[0]["result"]["capabilities"].as_array_mut().unwrap().retain(|v| v != cap);
+        }
+        frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+        let mut input = vec![];
+        for (i, mut frame) in frames.into_iter().enumerate() {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut input, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello_confirm().unwrap();
+        let mut access = request();
+        access.actions.truncate(2);
+        c.call(access).unwrap();
+        c.call(status()).unwrap();
+        if missing.is_some() {
+            assert!(matches!(c.call(query.clone()), Err(Error::Protocol(Kind::Unsupported))));
+            assert!(matches!(c.call(expected.clone()), Err(Error::Protocol(Kind::Unsupported))));
+            continue;
+        }
+        assert!(matches!(c.call(query.clone()), Err(Error::Protocol(Kind::Unavailable))));
+        c.subscribe(project()).unwrap();
+        let plan = c.call(EnqueuePreview::new(query.preview.clone())).unwrap();
+        let start =
+            ConfirmPreview { preview: query.preview.clone(), confirm_method: ConfirmMethod::Start };
+        assert_eq!(start.check(&plan), Err(Kind::StaleResult));
+        let mut altered = plan.clone();
+        altered.context.confirmation.as_mut().unwrap().method = ConfirmMethod::Start;
+        assert_eq!(query.check(&altered), Err(Kind::StaleResult));
+        let mut altered = plan.clone();
+        altered.plan.wait_reason = Some("slots_full".into());
+        altered.plan.occupied_by = Some("5".into());
+        assert_eq!(query.check(&altered), Err(Kind::StaleResult));
+        let enqueue = query.confirm(&plan, operation.clone()).unwrap();
+        assert_eq!(json!(enqueue), json!(expected));
+        let mut receipt = c.call(enqueue).unwrap();
+        receipt.task.revision = Counter(99);
+        assert_eq!(expected.check(&receipt), Err(Kind::StaleRevision));
+    }
+}
