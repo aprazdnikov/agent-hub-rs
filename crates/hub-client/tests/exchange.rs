@@ -848,8 +848,9 @@ fn typed_confirm_requires_explicit_intent() {
     access.actions.truncate(2);
     c.call(access).unwrap();
     c.call(status()).unwrap();
-    c.subscribe(project()).unwrap();
     let query: ConfirmPreview = serde_json::from_value(line(file, 5)["params"].clone()).unwrap();
+    assert!(matches!(c.call(query.clone()), Err(Error::Protocol(Kind::Unavailable))));
+    c.subscribe(project()).unwrap();
     let plan = c.call(query.clone()).unwrap();
     assert_eq!(query.preview.check(&plan), Err(Kind::StaleResult));
     let expected: ConfirmStart = serde_json::from_value(line(file, 7)["params"].clone()).unwrap();

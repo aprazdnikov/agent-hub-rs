@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False, confirm=False):
+def write_session(root, home, decisions=False, context=False, confirm=False, binding=None):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -82,6 +82,9 @@ def write_session(root, home, decisions=False, context=False, confirm=False):
     assert ("context.confirm" in hello["capabilities"]) == confirm
     assert ("context.snapshot" in hello["capabilities"]) == confirm
     assert hello["version"] == version and "tasks.write" in hello["capabilities"]
+    if binding:
+        grant = rpc("access.bind", dict(root=str(home / "repo"), operation_id=str(uuid.uuid4()), binding_id=binding))
+        return rpc, grant["project_id"]
     actions = ["tasks.read", "tasks.write"]
     if decisions:
         assert "interactions" in hello["capabilities"]
@@ -107,6 +110,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False):
     grant = rpc("access.status", dict(request_id=request["request_id"]))
     assert grant["state"] == "granted" and "tasks.write" in grant["actions"], grant
     assert grant["actions"] == actions
+    rpc.binding = grant["binding_id"]
     project = grant["project_id"]
     rpc("events.subscribe", dict(project_id=project))
     return rpc, project
@@ -438,6 +442,16 @@ def run(root, case):
             plan = rpc("tasks.preview", q)
             assert plan["allowed_actions"] == ["tasks.start"] and not plan["context"]["rules"]["enabled"]
             body = confirmation_body(q, plan)
+            peer, bound = write_session(root, home, confirm=True, binding=rpc.binding)
+            assert bound == project
+            for _ in range(16):
+                peer("tasks.preview", q, expected="unavailable")
+            peer("tasks.start", body, expected="unavailable")
+            readonly = dict(q)
+            del readonly["confirm_method"]
+            assert peer("tasks.preview", readonly)["allowed_actions"] == []
+            assert original == book.read_bytes() and not task()["runs"]
+            print("16 unsubscribed previews refused, original ticket retained")
             rpc("queue.enqueue", body, expected="stale_result")
             rpc("tasks.start", body, drop=True)
             until(lambda: task()["runs"], "confirmed admission")

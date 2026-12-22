@@ -112,6 +112,9 @@ impl Connection {
             _ => return Err(Kind::Unsupported),
         };
         let root = self.session.checkout_pin()?;
+        if confirm && self.subscription.is_none() {
+            return Err(Kind::Unavailable);
+        }
         let source = self.source.clone();
         let only_rules = method == "projects.rules";
         let checkout = scope.clone();
@@ -123,7 +126,7 @@ impl Connection {
         if let Some(ticket) = ticket {
             // Ask the owner for the same live admission decision as plain
             // preview. No context or generated prompt crosses this channel.
-            let admission = self.write(scope, "tasks.preview", ticket.admission(), true).await?;
+            let admission = self.write(scope, "tasks.preview", ticket.admission()).await?;
             if admission.get("allowed_actions") != Some(&json!(["tasks.start"])) {
                 return Err(Kind::Busy);
             }
@@ -218,7 +221,7 @@ impl Connection {
             | "queue.enqueue" | "queue.dequeue" | "queue.resume" | "messages.list"
             | "messages.enqueue" | "messages.edit" | "messages.move" | "messages.remove"
             | "messages.resume" | "tasks.resume" | "operations.get" => {
-                self.write(scope, method, p, false).await
+                self.write(scope, method, p).await
             }
             "agents.list" => {
                 let agents = agent_list(&self.source.snapshot.borrow());
@@ -254,7 +257,6 @@ impl Connection {
         scope: wire::Resolved,
         method: &str,
         p: Value,
-        admission_only: bool,
     ) -> Result<Value, Kind> {
         if !self.session.extended {
             return Err(Kind::Unsupported);
@@ -277,7 +279,7 @@ impl Connection {
         };
         let check = self.session.check(right);
         check()?;
-        if !admission_only && self.subscription.is_none() {
+        if self.subscription.is_none() {
             return Err(Kind::Unavailable);
         }
         let decision_error = if matches!(method, "approvals.respond" | "questions.respond") {

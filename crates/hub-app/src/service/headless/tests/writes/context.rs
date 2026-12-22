@@ -472,12 +472,77 @@ async fn confirmed_context_same_prompt_disk_swap() {
     rig.stop(owner).await;
 }
 
+async fn assert_no_effect(rig: &Rig, book: &hub_core::tasks::TaskBook, marker: &str) {
+    assert_eq!(&rig.source.tasks.read().unwrap(), book);
+    assert!(book.get(1).unwrap().runs.is_empty());
+    assert!(rig.dashboard().await.live.is_empty());
+    assert!(
+        !crate::local_execution::fixture::RECEIVED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, text)| text.contains(marker))
+    );
+}
+
+async fn control_start(rig: &Rig, client: &mut Client, plan: &Value, marker: &str) {
+    client.ok("tasks.start", confirmation(plan)).await;
+    rig.finish().await;
+    assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1);
+    let mut inputs = crate::local_execution::fixture::RECEIVED.lock().unwrap();
+    assert_eq!(inputs.iter().filter(|(_, text)| text.contains(marker)).count(), 1);
+    let pos = inputs.iter().position(|(_, text)| text.contains(marker)).unwrap();
+    assert_eq!(inputs.remove(pos).1, plan["prompt"]);
+}
+
+#[tokio::test]
+async fn confirmed_context_requires_own_subscription() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut client, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut client, &grant).await;
+    let marker = fresh();
+    query["sources"][4]["command"] = json!(marker);
+    let readonly = query.clone();
+    query["confirm_method"] = json!("tasks.start");
+    let plan = client.ok("tasks.preview", query.clone()).await;
+    let before = rig.source.tasks.read().unwrap();
+    for version in ["1.2", "1.3", "1.3"] {
+        let mut peer = rig.connect_version("ferron", version).await;
+        peer.ok(
+            "access.bind",
+            json!({"root":rig.root,"operation_id":fresh(),"binding_id":grant["binding_id"]}),
+        )
+        .await;
+        let view = peer.ok("tasks.preview", readonly.clone()).await;
+        assert_eq!(view["allowed_actions"], json!([]));
+        assert!(view["context"].get("confirmation").is_none());
+        if version == "1.3" {
+            for _ in 0..16 {
+                peer.error("tasks.preview", query.clone(), "unavailable").await;
+            }
+            peer.error("tasks.start", confirmation(&plan), "unavailable").await;
+            assert_eq!(
+                rig.registry.lock().unwrap().ticket_count(grant["request_id"].as_str().unwrap()),
+                1
+            );
+            assert_no_effect(&rig, &before, &marker).await;
+            peer.ok("events.subscribe", json!({"project_id":grant["project_id"]})).await;
+        }
+    }
+    control_start(&rig, &mut client, &plan, &marker).await;
+    rig.stop(owner).await;
+}
+
 #[tokio::test]
 async fn confirmed_context_busy_before_and_after_preview() {
     let mut rig = Rig::new();
     let owner = rig.open_writer();
     let (mut client, grant) = rig.writer().await;
     let mut query = prepare(&rig, &mut client, &grant).await;
+    let marker = fresh();
+    query["sources"][4]["command"] = json!(marker);
+    let before = rig.source.tasks.read().unwrap();
     query["confirm_method"] = json!("tasks.start");
     let plan = client.ok("tasks.preview", query.clone()).await;
     let lease = rig.source.tasks.reserve_project(&rig.root).unwrap();
@@ -485,9 +550,10 @@ async fn confirmed_context_busy_before_and_after_preview() {
     rejected(&mut client, confirmation(&plan), "busy").await;
     drop(lease);
     rejected(&mut client, confirmation(&plan), "stale_result").await;
-    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
+    assert_no_effect(&rig, &before, &marker).await;
     let new = client.ok("tasks.preview", query).await;
     assert_ne!(plan["preview_id"], new["preview_id"]);
+    control_start(&rig, &mut client, &new, &marker).await;
     rig.stop(owner).await;
 }
 
@@ -497,6 +563,9 @@ async fn confirmed_context_grant_fifo_and_channel_isolation() {
     let owner = rig.open_writer();
     let (mut client, grant) = rig.writer().await;
     let mut query = prepare(&rig, &mut client, &grant).await;
+    let marker = fresh();
+    query["sources"][4]["command"] = json!(marker);
+    let before = rig.source.tasks.read().unwrap();
     query["confirm_method"] = json!("tasks.start");
     let first = client.ok("tasks.preview", query.clone()).await;
     let survivor = client.ok("tasks.preview", query.clone()).await;
@@ -530,9 +599,8 @@ async fn confirmed_context_grant_fifo_and_channel_isolation() {
     })
     .await
     .unwrap();
-    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
-    client.ok("tasks.start", confirmation(&survivor)).await;
-    rig.finish().await;
+    assert_no_effect(&rig, &before, &marker).await;
+    control_start(&rig, &mut client, &survivor, &marker).await;
     assert_eq!(count(), 0);
     rig.stop(owner).await;
 }
