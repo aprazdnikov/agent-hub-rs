@@ -120,4 +120,79 @@ pub(crate) mod git {
         value["git_state"] = json!("Preparing");
         Ok(value)
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Missing {
+        NotFound,
+        Evicted,
+    }
+    impl Missing {
+        pub(crate) fn data(&self) -> Value {
+            match self {
+                Self::NotFound => json!({"kind":"not_found"}),
+                Self::Evicted => json!({"kind":"outcome_unknown","reason":"result_evicted"}),
+            }
+        }
+    }
+
+    // The caller resolves the wire project to a physical scope first. Never search
+    // by task number or interpret an unrelated mutation as a Git preparation.
+    pub(crate) fn status(
+        book: &hub_core::tasks::TaskBook,
+        scope: &str,
+        project: &wire::ProjectId,
+        id: &str,
+    ) -> std::result::Result<Value, Missing> {
+        use hub_core::tasks::git::PreparationState;
+        let entry = book
+            .operation(scope, id)
+            .filter(|e| e.key.digest.starts_with(TAG) && !e.created)
+            .ok_or(Missing::NotFound)?;
+        let effect = entry.effect.as_ref().ok_or(Missing::Evicted)?;
+        if effect.token.is_some()
+            || effect.run.is_some()
+            || book.project_key(entry.task).is_some_and(|p| p != scope)
+        {
+            return Err(Missing::NotFound);
+        }
+        let task = book.get(entry.task).map_err(|_| Missing::Evicted)?;
+        let git = task.git.as_ref().ok_or(Missing::Evicted)?;
+        let valid = match git.state {
+            PreparationState::Preparing => task.revision == effect.revision,
+            PreparationState::Failed | PreparationState::Interrupted | PreparationState::Ready => {
+                effect.revision.checked_add(1) == Some(task.revision)
+            }
+        };
+        if !valid {
+            return Err(Missing::Evicted);
+        }
+        let reason = match git.state {
+            PreparationState::Interrupted => Some("interrupted"),
+            PreparationState::Failed => Some(failure_reason(&git.message)),
+            _ => None,
+        };
+        Ok(
+            json!({"project_id":project,"operation_id":entry.key.id,"task_id":entry.task.to_string(),
+        "revision":task.revision.to_string(),"state":format!("{:?}",git.state),"reason":reason,
+        "prepared_sha":(git.state==PreparationState::Ready).then_some(&git.sha),"fetched_sha":null}),
+        )
+    }
+
+    // Diagnostic mapping belongs to the draft adapter, not to the storage format.
+    fn failure_reason(message: &str) -> &'static str {
+        [
+            ("получить базовую ветку", "fetch_failed"),
+            ("База Git изменилась", "stale_base"),
+            ("После ошибки worktree add", "partial_add"),
+            ("уже существует", "conflict"),
+            ("незакоммиченные", "dirty_shared"),
+            ("репозиторий изменились", "root_changed"),
+            ("Текущая ветка изменилась", "branch_changed"),
+            ("Коммит HEAD изменился", "head_changed"),
+            ("Базовая ветка открыта", "base_busy"),
+        ]
+        .into_iter()
+        .find_map(|(text, code)| message.contains(text).then_some(code))
+        .unwrap_or("preparation_failed")
+    }
 }

@@ -123,7 +123,7 @@ fn interfere(repo: &Fixture, name: &str, plan: &Preview) {
             git(&repo.work, &["branch", &plan.branch, &plan.base_sha]);
         }
         "dirty_changed" | "dirty_late" => {
-            fs::write(repo.work.join("tracked"), "private edit").unwrap()
+            fs::write(repo.work.join("tracked"), "private edit").unwrap();
         }
         _ => unreachable!(),
     }
@@ -268,7 +268,7 @@ async fn draft_matches_checked_preparation() {
             interfere(&repo, name, &plan);
         }
         let snapshot = evidence(&repo);
-        let _hold = (name == "busy").then(|| repo.service.reserve_project(work).unwrap());
+        let hold = (name == "busy").then(|| repo.service.reserve_project(work).unwrap());
         let admission = Admission::check(&repo, &plan, &cancel).await;
         if refused || name == "busy" {
             let rejection = admission.err().expect("expected refusal");
@@ -276,7 +276,7 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(repo.task(), draft);
             assert_eq!(evidence(&repo), snapshot);
             assert_eq!(initial_book, repo.service.read().unwrap());
-            drop(_hold);
+            drop(hold);
             assert!(repo.service.reserve_project(work).is_ok());
             println!("{name}: rejected before Preparing, no receipt");
             continue;
@@ -297,7 +297,7 @@ async fn draft_matches_checked_preparation() {
                 git(work, &["config", "filter.fixture.smudge", "false"]);
             }
             _ => (),
-        };
+        }
         let latest = git(&repo.seed, &["rev-parse", "HEAD"]);
         let symbolic = |sha: &str| {
             if sha == initial {
@@ -353,58 +353,20 @@ async fn draft_matches_checked_preparation() {
         assert_eq!(task.prompt, draft.prompt);
         assert!(task.runs.is_empty());
         let ready = preparation.state == PreparationState::Ready;
-        let reason = match preparation.state {
-            PreparationState::Ready => None,
-            PreparationState::Failed if preparation.message.contains("получить базовую ветку") => {
-                Some("fetch_failed")
-            }
-            PreparationState::Failed if preparation.message.contains("База Git изменилась") => {
-                Some("stale_base")
-            }
-            PreparationState::Failed
-                if preparation.message.contains("После ошибки worktree add") =>
-            {
-                Some("partial_add")
-            }
-            PreparationState::Failed if preparation.message.contains("уже существует") => {
-                Some("conflict")
-            }
-            PreparationState::Failed if preparation.message.contains("незакоммиченные") => {
-                Some("dirty_shared")
-            }
-            PreparationState::Failed if preparation.message.contains("репозиторий изменились") => {
-                Some("root_changed")
-            }
-            PreparationState::Failed
-                if preparation.message.contains("Текущая ветка изменилась") =>
-            {
-                Some("branch_changed")
-            }
-            PreparationState::Failed if preparation.message.contains("Коммит HEAD изменился") => {
-                Some("head_changed")
-            }
-            PreparationState::Failed if preparation.message.contains("Базовая ветка открыта") => {
-                Some("base_busy")
-            }
-            _ => panic!("{name}: {preparation:?}"),
-        };
+        let mut status = crate::supervisor::operations::git::status(
+            &repo.service.read().unwrap(),
+            &scope,
+            &hub_protocol::ProjectId(project.into()),
+            query_id,
+        )
+        .unwrap();
+        let reason = status["reason"].as_str().map(str::to_owned);
         // Never derive status for the original project from the replacement clone.
         let previous = repo.dir.path().join("previous");
         let work = if name == "root_late" { &previous } else { work };
         let tracking = git(work, &["rev-parse", &reference]);
         assert_eq!(tracking, latest);
-        let fetched = (!matches!(
-            reason,
-            Some(
-                "fetch_failed"
-                    | "dirty_shared"
-                    | "root_changed"
-                    | "base_busy"
-                    | "branch_changed"
-                    | "head_changed"
-            )
-        ))
-        .then(|| symbolic(&tracking));
+        let fetched = plan.observed.lock().unwrap().as_deref().map(symbolic);
         let dir = task.execution_dir();
         let dest = ready.then(|| {
             assert_eq!(git(&dir, &["branch", "--show-current"]), plan.branch);
@@ -420,15 +382,17 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(fs::read(work.join("private")).unwrap(), b"private");
             assert_eq!(fs::read(work.join("tracked")).unwrap(), b"local");
         }
-        let mut status = json!({"project_id":project,"operation_id":op,"task_id":task.id.to_string(),
-            "revision":task.revision.to_string(),"state":format!("{:?}",preparation.state),"reason":reason,
-            "fetched_sha":fetched,"primary_branch":git(work,&["branch","--show-current"]),
-            "primary_head":symbolic(&git(work,&["rev-parse","HEAD"])),
-            "local_base_sha":symbolic(&git(work,&["rev-parse","main"])),
-            "execution_dir":dest,"prepared_sha":ready.then(||symbolic(&preparation.sha)),
-            "attempts_created":task.runs.len()-draft.runs.len()});
+        // A live trace also records observations made by this worker. They are
+        // not available from the persisted operation after a restart.
+        status["fetched_sha"] = json!(fetched);
+        status["primary_branch"] = json!(git(work, &["branch", "--show-current"]));
+        status["primary_head"] = json!(symbolic(&git(work, &["rev-parse", "HEAD"])));
+        status["local_base_sha"] = json!(symbolic(&git(work, &["rev-parse", "main"])));
+        status["execution_dir"] = json!(dest);
+        status["attempts_created"] = json!(task.runs.len() - draft.runs.len());
+        status["prepared_sha"] = json!(status["prepared_sha"].as_str().map(symbolic));
         let branch_present = !git(work, &["branch", "--list", &plan.branch]).is_empty();
-        if reason == Some("partial_add") {
+        if reason.as_deref() == Some("partial_add") {
             let list = git(work, &["worktree", "list", "--porcelain"]);
             status["observed"] = json!({"branch_present":branch_present,"registered":list.lines().any(|line|line==format!("worktree {}",dir.display())),"directory_present":dir.try_exists().unwrap()});
         } else {

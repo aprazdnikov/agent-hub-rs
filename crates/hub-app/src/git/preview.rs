@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Preview {
-    pub(crate) preview_id: uuid::Uuid,
+    pub(crate) handle: uuid::Uuid,
+    pub(crate) observed: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub(crate) calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     root: PathBuf,
     identity: std::sync::Arc<identity::Identity>,
@@ -80,8 +81,9 @@ impl Preview {
         };
         identity.verify(&cwd, cancel).await?;
         Ok(Self {
-            preview_id: uuid::Uuid::new_v4(),
-            calls: Default::default(),
+            handle: uuid::Uuid::new_v4(),
+            calls: std::sync::Arc::default(),
+            observed: std::sync::Arc::default(),
             identity: identity.into(),
             target,
             checkout,
@@ -195,7 +197,9 @@ impl GitRunner for Preview {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let plan = self.clone();
         Box::pin(async move {
+            *plan.observed.lock().unwrap() = None;
             let confirmed = Confirmation {
+                observed: &plan.observed,
                 base: &plan.base_sha,
                 identity: &plan.identity,
                 branch: &plan.current_branch,

@@ -1,5 +1,6 @@
 //! Internal only. The session maps p1 to a previously resolved physical project.
 //! A replay needs no live preview, lease, or Git worker.
+mod status;
 use super::*;
 use crate::{supervisor::operations, topics::FileTopics};
 use hub_core::tasks::operations::Key;
@@ -55,11 +56,11 @@ async fn submit(
     if params["confirmed"] != true
         || params["expected_sha"] != plan.base_sha
         || params["branch"] != plan.branch
-        || params["preview_id"] != plan.preview_id.to_string()
-        || params["task_id"] != repo.id.to_string()
-        || params["expected_revision"] != repo.task().revision.to_string()
-        || params["rules_revision"]
-            != repo.service.read().unwrap().rules(&repo.work).revision.to_string()
+        || params["preview_id"] != plan.handle.to_string()
+        || params["task_id"].as_str() != Some(repo.id.to_string().as_str())
+        || params["expected_revision"].as_str() != Some(repo.task().revision.to_string().as_str())
+        || params["rules_revision"].as_str()
+            != Some(repo.service.read().unwrap().rules(&repo.work).revision.to_string().as_str())
     {
         return Err("stale_preview");
     }
@@ -85,7 +86,7 @@ async fn lost_ack_same_operation_across_restart() {
     let rows = trace("lost_ack");
     let mut body = rows[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
-    body["preview_id"] = json!(plan.preview_id);
+    body["preview_id"] = json!(plan.handle);
     let scope = operations::scope_key(&repo.work).unwrap();
     let id = rows[3]["params"]["operation_id"].as_str().unwrap();
     let expected = &rows[4]["result"];
@@ -130,6 +131,10 @@ async fn lost_ack_same_operation_across_restart() {
     for _ in 0..2 {
         repo.service = Arc::new(TaskService::new(Box::new(FileTopics::new(crash.clone()))));
         assert_eq!(repo.task().git.unwrap().state, PreparationState::Interrupted);
+        let recovered = status::query(&repo, &repo.work, id).unwrap();
+        assert_eq!(recovered["state"], "Interrupted");
+        assert!(recovered["prepared_sha"].is_null());
+        assert!(recovered["fetched_sha"].is_null());
         assert_eq!(&submit(&repo, &body, None).await.unwrap(), expected);
         assert_eq!(submit(&repo, &changed, None).await, Err("operation_conflict"));
     }
@@ -141,6 +146,7 @@ async fn lost_ack_same_operation_across_restart() {
     }
     repo.service = Arc::new(TaskService::new(Box::new(Store(evicted))));
     assert_eq!(submit(&repo, &body, None).await, Err("outcome_unknown"));
+    assert_eq!(status::query(&repo, &repo.work, id), Err(operations::git::Missing::Evicted));
     assert_eq!(submit(&repo, &changed, None).await, Err("operation_conflict"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(evidence(&repo), after);
@@ -172,7 +178,7 @@ async fn failed_admission_save_publishes_neither_effect_nor_receipt() {
     let plan = repo.preview().await.unwrap();
     let mut body = trace("lost_ack")[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
-    body["preview_id"] = json!(plan.preview_id);
+    body["preview_id"] = json!(plan.handle);
     let k = key(&operations::scope_key(&repo.work).unwrap(), &body).unwrap();
     repo.service = Arc::new(TaskService::new(Box::new(Refuse(store, k))));
     let calls = plan.calls.clone();
@@ -196,7 +202,7 @@ async fn failed_admission_save_publishes_neither_effect_nor_receipt() {
 fn confirmation(repo: &Fixture, plan: &Preview) -> Value {
     let mut body = trace("lost_ack")[2]["params"].clone();
     body["expected_sha"] = json!(plan.base_sha);
-    body["preview_id"] = json!(plan.preview_id);
+    body["preview_id"] = json!(plan.handle);
     body["expected_revision"] = json!(repo.task().revision.to_string());
     body
 }
@@ -231,6 +237,10 @@ async fn admitted_snapshot_overrides_another_runtime_plan() {
         println!("isolated={isolated} A={} B={} result={result:?}", a.base_sha, b.base_sha);
         assert_eq!(result.state, PreparationState::Failed);
         assert!(result.message.contains("База Git изменилась"));
+        let stale =
+            status::query(&repo, &repo.work, body["operation_id"].as_str().unwrap()).unwrap();
+        assert_eq!(stale["reason"], "stale_base");
+        assert!(stale["fetched_sha"].is_null());
         assert_eq!(a.calls.load(Ordering::SeqCst), 1);
         assert_eq!(b.calls.load(Ordering::SeqCst), 0);
         assert_eq!(submit(&repo, &body, None).await.unwrap(), receipt);

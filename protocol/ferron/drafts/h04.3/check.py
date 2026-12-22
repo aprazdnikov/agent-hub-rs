@@ -7,7 +7,7 @@ from uuid import UUID
 CASES = ("shared", "isolated", "busy", "conflict", "fetch_failed", "stale_base",
          "dirty_shared", "root_changed", "lost_ack", "partial_add", "upstream",
          "branch_busy", "dirty_changed", "root_late", "dirty_late", "branch_late", "head_late", "base_late",
-         "branch_changed", "head_changed", "base_busy")
+         "branch_changed", "head_changed", "base_busy", "status-restart")
 
 
 def require(ok, label):
@@ -73,7 +73,35 @@ def read(name):
     return [json.loads(line, object_pairs_hook=unique) for line in lines.splitlines()]
 
 
+def check_restart(rows):
+    # This fixture starts with a failed fetch and a new preview on the same task.
+    a = "00000000-0000-4000-8000-000000000003"
+    b = "00000000-0000-4000-8000-000000000004"
+    steps = [(a, "Preparing", 3), (a, "Failed", 4), (a, None, None),
+             (b, "Preparing", 5), (a, None, None), (b, "Ready", 6),
+             (a, "receipt", 3), (a, None, None), (b, None, None)]
+    equal(len(rows), len(steps) * 2)
+    for index, (operation, state, rev) in enumerate(steps):
+        frame = dict(jsonrpc="2.0", id=str(index+1))
+        query = dict(project_id="p1", operation_id=operation)
+        method = "operations.get" if state == "receipt" else "git.status"
+        equal(rows[2*index], dict(frame, method=method, params=query))
+        if state is None:
+            data = dict(kind="outcome_unknown", reason="result_evicted")
+            frame["error"] = dict(code=-32000, message="Result unavailable", data=data)
+        elif state == "receipt":
+            frame["result"] = read("lost_ack")[4]["result"]
+        else:
+            frame["result"] = dict(query, task_id="1", revision=str(rev), state=state,
+                                   reason="fetch_failed" if state == "Failed" else None,
+                                   prepared_sha="a"*40 if state == "Ready" else None,
+                                   fetched_sha=None)
+        equal(rows[2*index+1], frame)
+
+
 def check(name, rows):
+    if name == "status-restart":
+        return check_restart(rows)
     frames = iter(rows)
 
     def frame(number, kind, method=None):

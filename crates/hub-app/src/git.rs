@@ -313,6 +313,8 @@ struct Confirmation<'a> {
     branch: &'a str,
     head: &'a str,
     base: &'a str,
+    #[cfg(test)]
+    observed: &'a std::sync::Mutex<Option<String>>,
 }
 impl Confirmation<'_> {
     async fn verify(&self, cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
@@ -351,6 +353,10 @@ async fn execute(
     let checked_base = async || {
         check_copy().await?;
         let sha = fetch_base(cwd, &git.policy, cancel).await?;
+        #[cfg(test)]
+        if let Some(snapshot) = &confirmation {
+            *snapshot.observed.lock().unwrap() = Some(sha.clone());
+        }
         check_copy().await?;
         if confirmation.as_ref().is_some_and(|snapshot| snapshot.base != sha) {
             return Err("База Git изменилась. Требуется новый просмотр.".to_owned());
