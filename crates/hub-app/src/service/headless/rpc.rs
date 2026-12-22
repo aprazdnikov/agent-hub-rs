@@ -52,6 +52,8 @@ impl Subscription {
 }
 struct Connection {
     context: bool,
+    confirm: bool,
+    tickets: std::collections::VecDeque<super::context::Ticket>,
     session: Session,
     source: Source,
     subscription: Option<Subscription>,
@@ -60,7 +62,7 @@ impl Connection {
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
         let mut version = q.negotiate()?;
-        if version == "1.2" && crate::local_execution::fixture::mode().is_some() {
+        if matches!(version, "1.2" | "1.3") && crate::local_execution::fixture::mode().is_some() {
             let mut legacy = q.clone();
             legacy.max_version = "1.1".into();
             version = legacy.negotiate()?;
@@ -71,12 +73,16 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = version == "1.2";
+        self.context = matches!(version, "1.2" | "1.3");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
+        self.confirm = version == "1.3";
+        if self.confirm {
+            capabilities.push("context.confirm");
+        }
         if self.context {
             capabilities.push("context");
         }
@@ -92,7 +98,7 @@ impl Connection {
         )
     }
     async fn preview_context(
-        &self,
+        &mut self,
         method: &str,
         scope: wire::Resolved,
         p: Value,
@@ -100,14 +106,63 @@ impl Connection {
         if !self.context {
             return Err(Kind::Unsupported);
         }
+        let mut p = p;
+        let confirm = match p.as_object_mut().and_then(|o| o.remove("confirm_method")) {
+            None => false,
+            Some(v) if self.confirm && method == "tasks.preview" && v == "tasks.start" => true,
+            _ => return Err(Kind::Unsupported),
+        };
         let root = self.session.checkout_pin()?;
         let source = self.source.clone();
         let only_rules = method == "projects.rules";
-        tokio::task::spawn_blocking(move || {
-            super::context::read(&source, &scope, &root, p, only_rules)
+        let (answer, ticket) = tokio::task::spawn_blocking(move || {
+            super::context::read(&source, &scope, &root, p, only_rules, confirm)
         })
         .await
-        .map_err(|_| Kind::Unavailable)?
+        .map_err(|_| Kind::Unavailable)??;
+        if let Some(ticket) = ticket {
+            if self.tickets.len() >= 16 {
+                self.tickets.pop_front();
+            }
+            self.tickets.push_back(ticket);
+        }
+        Ok(answer)
+    }
+    fn context_request(&self, method: &str, p: &Value) -> Result<bool, Kind> {
+        let contextual = [
+            "confirm_method",
+            "sources",
+            "target",
+            "context",
+            "agent",
+            "rules",
+            "actual_root",
+            "repository_id",
+        ]
+        .iter()
+        .any(|key| p.get(key).is_some());
+        if method == "projects.rules"
+            || (method == "tasks.preview" && (contextual || p.get("options").is_some()))
+        {
+            return Ok(true);
+        }
+        if contextual {
+            return Err(Kind::Unsupported);
+        }
+        if (p.get("prompt_sha256").is_some()
+            || p.get("preview_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("context:")))
+            && !(self.confirm
+                && method == "tasks.start"
+                && p.get("prompt_sha256").is_some()
+                && p.get("preview_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("context:confirm:")))
+        {
+            return Err(Kind::StaleResult);
+        }
+        Ok(false)
     }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
@@ -120,7 +175,11 @@ impl Connection {
             return Ok(json!({"ok":true}));
         }
         if method.starts_with("access.") {
+            let old = self.session.id.clone();
             let result = self.session.access(method, p, &self.source);
+            if self.session.id != old {
+                self.tickets.clear();
+            }
             if self.session.id.is_none() {
                 self.subscription = None;
             }
@@ -141,20 +200,8 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
-        let contextual =
-            ["sources", "target", "context", "agent", "rules", "actual_root", "repository_id"]
-                .iter()
-                .any(|key| p.get(key).is_some());
-        if method == "projects.rules"
-            || (method == "tasks.preview" && (contextual || p.get("options").is_some()))
-        {
+        if self.context_request(method, &p)? {
             return self.preview_context(method, scope, p).await;
-        }
-        if contextual {
-            return Err(Kind::Unsupported);
-        }
-        if p.get("preview_id").and_then(Value::as_str).is_some_and(|s| s.starts_with("context:")) {
-            return Err(Kind::StaleResult);
         }
         match method {
             "approvals.list" => {
@@ -202,7 +249,12 @@ impl Connection {
             _ => Err(Kind::Unsupported),
         }
     }
-    async fn write(&self, scope: wire::Resolved, method: &str, p: Value) -> Result<Value, Kind> {
+    async fn write(
+        &mut self,
+        scope: wire::Resolved,
+        method: &str,
+        p: Value,
+    ) -> Result<Value, Kind> {
         if !self.session.extended {
             return Err(Kind::Unsupported);
         }
@@ -249,7 +301,19 @@ impl Connection {
         };
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
+        let confirm = if p.get("prompt_sha256").is_some() {
+            let index = self.tickets.iter().position(|t| {
+                Some(t.token.as_str()) == p.get("preview_id").and_then(Value::as_str)
+            });
+            let ticket = index.and_then(|i| self.tickets.remove(i));
+            Some(Box::new(move |params: &Value| {
+                ticket.as_ref().ok_or(Kind::StaleResult)?.check(params)
+            }) as crate::supervisor::writes::Confirm)
+        } else {
+            None
+        };
         let call = crate::supervisor::writes::Call {
+            confirm,
             snapshot: self.source.snapshot.clone(),
             check: Arc::new(check),
             grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
@@ -316,18 +380,29 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         channel: Uuid::new_v4(),
         id: None,
     };
-    let mut c = Connection { context: false, session, source, subscription: None };
+    let mut c = Connection {
+        context: false,
+        confirm: false,
+        tickets: std::collections::VecDeque::new(),
+        session,
+        source,
+        subscription: None,
+    };
     let (input, mut out) = stream.into_split();
     let mut input = BufReader::new(input);
     let mut frame = vec![];
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
+        c.tickets.retain(|t| t.expires > tokio::time::Instant::now());
+        if !c.tickets.is_empty() && c.session.authorized().is_err() {
+            c.tickets.clear();
+        }
         let left = wire::MAX + 1 - frame.len();
         let mut bounded = (&mut input).take(left as u64);
         let active = c.subscription.is_some();
         let received = tokio::select! {
             n = bounded.read_until(b'\n', &mut frame) => Some(n?),
-            _ = tick.tick(), if active => None,
+            _ = tick.tick(), if active || !c.tickets.is_empty() => None,
             result = c.source.commits.changed(), if active => {result?; None},
             result = c.source.snapshot.changed(), if active => {result?; None},
         };

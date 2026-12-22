@@ -233,3 +233,175 @@ async fn context_matches_host_workflow_without_running_it() {
     }
     rig.stop(owner).await;
 }
+
+fn confirmation(plan: &Value) -> Value {
+    json!({"project_id":plan["project_id"],"task_id":plan["task_id"],"expected_revision":plan["revision"],"rules_revision":plan["rules_revision"],"preview_id":plan["preview_id"],"operation_id":fresh(),"prompt_sha256":text_hash(plan["prompt"].as_str().unwrap())})
+}
+
+#[tokio::test]
+async fn confirmed_context_swapped_lost_ack_restart() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut c, &grant).await;
+    query["confirm_method"] = json!("queue.enqueue");
+    c.error("tasks.preview", query.clone(), "unsupported").await;
+    query["confirm_method"] = json!("tasks.start");
+    let a = c.ok("tasks.preview", query.clone()).await;
+    let marker = rig.root.join("must-not-execute");
+    query["sources"][4]["command"] = json!(format!("touch {}", marker.display()));
+    let b = c.ok("tasks.preview", query.clone()).await;
+    let req: hub_protocol::context::ConfirmPreview = serde_json::from_value(query.clone()).unwrap();
+    hub_protocol::Method::check(&req, &serde_json::from_value(b.clone()).unwrap()).unwrap();
+    let mut bad = confirmation(&a);
+    bad["preview_id"] = b["preview_id"].clone();
+    c.error("tasks.start", bad.clone(), "stale_result").await;
+    c.error(
+        "operations.get",
+        json!({"project_id":grant["project_id"],"operation_id":bad["operation_id"]}),
+        "outcome_unknown",
+    )
+    .await;
+    c.error("queue.enqueue", confirmation(&a), "stale_result").await;
+    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
+    let shown = c.ok("tasks.preview", query).await;
+    let mut launch = confirmation(&shown);
+    let frame = json!({"jsonrpc":"2.0","id":"lost","method":"tasks.start","params":launch});
+    c.0.get_mut().write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+    drop(c);
+    rig.finish().await;
+    assert!(!marker.exists());
+    {
+        let mut received = crate::local_execution::fixture::RECEIVED.lock().unwrap();
+        let pos = received
+            .iter()
+            .position(|(_, text)| text == shown["prompt"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(received.remove(pos).1.as_bytes(), shown["prompt"].as_str().unwrap().as_bytes());
+    }
+    let book = rig.source.tasks.read().unwrap();
+    assert_eq!(book.get(1).unwrap().prompt, "First");
+    assert!(!serde_json::to_string(&book).unwrap().contains("must-not-execute"));
+    rig.stop(owner).await;
+    let owner = rig.open_writer();
+    let (mut c, g2) = rig.writer().await;
+    assert_ne!(grant["project_id"], g2["project_id"]);
+    launch["project_id"] = g2["project_id"].clone();
+    let lookup = json!({"project_id":g2["project_id"],"operation_id":launch["operation_id"]});
+    let receipt = c.ok("operations.get", lookup).await;
+    assert_eq!(receipt, c.ok("tasks.start", launch.clone()).await);
+    launch["prompt_sha256"] = json!("0".repeat(64));
+    c.error("tasks.start", launch, "operation_conflict").await;
+    let mut unused = confirmation(&a);
+    unused["project_id"] = g2["project_id"].clone();
+    c.error("tasks.start", unused, "stale_result").await;
+    assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1);
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn confirmed_context_rechecks_files_rules_and_grant() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut c, &grant).await;
+    query["confirm_method"] = json!("tasks.start");
+    let path = rig.root.join("src/lib.rs");
+    fs::create_dir(rig.root.join("src")).unwrap();
+    fs::write(&path, "old").unwrap();
+    let a = c.ok("tasks.preview", query.clone()).await;
+    fs::write(&path, "new").unwrap();
+    c.error("tasks.start", confirmation(&a), "stale_result").await;
+    let a = c.ok("tasks.preview", query.clone()).await;
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&rig.other, &path).unwrap();
+    c.error("tasks.start", confirmation(&a), "wrong_project").await;
+    fs::remove_file(&path).unwrap();
+    let a = c.ok("tasks.preview", query.clone()).await;
+    let b = c.ok("tasks.preview", query.clone()).await;
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            let mut policy = book.rules(&rig.root);
+            policy.enabled = true;
+            policy.text = "new".into();
+            book.configure_rules(rig.root.clone(), 0, policy)
+        })
+        .unwrap();
+    c.error("tasks.start", confirmation(&a), "stale_rules").await;
+    rig.registry
+        .lock()
+        .unwrap()
+        .manage(&Action::Revoke(grant["request_id"].as_str().unwrap().into()));
+    let response = c.rpc("tasks.start", confirmation(&b)).await;
+    assert!(response.is_null() || response["error"]["data"]["kind"] == "access_denied");
+    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn confirmed_context_expiry_eviction_and_root_replacement() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, grant) = rig.writer().await;
+    let mut query = prepare(&rig, &mut c, &grant).await;
+    query["confirm_method"] = json!("tasks.start");
+    let a = c.ok("tasks.preview", query.clone()).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    c.error("tasks.start", confirmation(&a), "stale_result").await;
+    let a = c.ok("tasks.preview", query.clone()).await;
+    for _ in 0..16 {
+        c.ok("tasks.preview", query.clone()).await;
+    }
+    c.error("tasks.start", confirmation(&a), "stale_result").await;
+    let a = c.ok("tasks.preview", query).await;
+    fs::rename(&rig.root, rig.root.with_extension("old")).unwrap();
+    fs::create_dir(&rig.root).unwrap();
+    let result = c.rpc("tasks.start", confirmation(&a)).await;
+    assert!(result.is_null() || result.get("error").is_some());
+    assert!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.is_empty());
+    rig.stop(owner).await;
+}
+
+#[tokio::test]
+async fn confirmed_context_concurrent_admission_and_utf8_limit() {
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let (mut c, grant) = rig.writer().await;
+    let (mut other, _) = rig.writer().await;
+    let mut query = prepare(&rig, &mut c, &grant).await;
+    query["confirm_method"] = json!("tasks.start");
+    let plan = c.ok("tasks.preview", query.clone()).await;
+    let extra = 16384 - plan["prompt"].as_str().unwrap().len();
+    let mut text = query["sources"][0]["text"].as_str().unwrap().to_string();
+    text.push_str(&"я".repeat(extra / 2));
+    if extra % 2 == 1 {
+        text.push('x');
+    }
+    query["sources"][0]["text"] = json!(text);
+    query["sources"][0]["sha256"] = json!(text_hash(&text));
+    let a = c.ok("tasks.preview", query.clone()).await;
+    assert_eq!(a["prompt"].as_str().unwrap().len(), 16384);
+    other.error("tasks.start", confirmation(&a), "stale_result").await;
+    let b = other.ok("tasks.preview", query.clone()).await;
+    text.push('x');
+    query["sources"][0]["text"] = json!(text);
+    query["sources"][0]["sha256"] = json!(text_hash(&text));
+    c.error("tasks.preview", query, "limit_exceeded").await;
+    let (first, second) = tokio::join!(
+        c.rpc("tasks.start", confirmation(&a)),
+        other.rpc("tasks.start", confirmation(&b))
+    );
+    assert_ne!(first.get("result").is_some(), second.get("result").is_some());
+    rig.finish().await;
+    assert_eq!(rig.source.tasks.read().unwrap().get(1).unwrap().runs.len(), 1);
+    {
+        let mut received = crate::local_execution::fixture::RECEIVED.lock().unwrap();
+        let pos =
+            received.iter().position(|(_, text)| text == a["prompt"].as_str().unwrap()).unwrap();
+        received.remove(pos);
+    }
+    rig.stop(owner).await;
+}

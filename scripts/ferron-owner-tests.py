@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False):
+def write_session(root, home, decisions=False, context=False, confirm=False):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -76,9 +76,10 @@ def write_session(root, home, decisions=False, context=False):
             return response["result"]
 
     rpc.last_event = None
-    version = "1.2" if context else "1.1"
+    version = "1.3" if confirm else "1.2" if context else "1.1"
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
-    assert ("context" in hello["capabilities"]) == context
+    assert ("context" in hello["capabilities"]) == (context or confirm)
+    assert ("context.confirm" in hello["capabilities"]) == confirm
     assert hello["version"] == version and "tasks.write" in hello["capabilities"]
     actions = ["tasks.read", "tasks.write"]
     if decisions:
@@ -307,7 +308,7 @@ def run(root, case):
     global binary
     home = root / "fixture"
     cancel = case.endswith("-cancel")
-    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context") else case.removesuffix("-cancel")
+    mode = "run" if case in ("crash", "cancel", "scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context", "confirm") else case.removesuffix("-cancel")
     if case in ("swap-committed", "swap-started"):
         mode = "before-cli"
     if case == "swap-check":
@@ -317,7 +318,7 @@ def run(root, case):
     outside.write_bytes(b"untouched")
     fixture.prepare(home, mode)
     env = fixture.environment(home, mode)
-    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context"):
+    if case in ("scope", "hidden-stop", "archive-rollback", "decisions", "g03", "context", "confirm"):
         del env["AGENT_HUB_FIXTURE"]
     book = home / "data/agent-hub/topics.tasks.json"
 
@@ -373,6 +374,52 @@ def run(root, case):
             panel = Panel(stand)
             panel.wait("ready")
         open_gui()
+        if case == "confirm":
+            import hashlib
+            import uuid
+            rpc, project = write_session(root, home, decisions=True, confirm=True)
+            scope = dict(project_id=project)
+            resolved = rpc("projects.resolve", dict(root=str(home / "repo")))
+            saved = rpc("tasks.create", dict(**scope, operation_id=str(uuid.uuid4()), title="IDE", prompt="Original"))
+            examples = Path(__file__).resolve().parents[1] / "protocol/ferron/v1/confirm.jsonl"
+            q = json.loads(examples.read_text().splitlines()[4])["params"]
+            q.update(**scope, task_id=saved["task"]["task_id"], expected_revision=saved["task"]["revision"])
+            q["target"]["repository_id"] = resolved["repository_id"]
+            q["sources"][-1]["command"] = "touch PRIVATE_CONTEXT_MARKER"
+            plan = rpc("tasks.preview", q)
+            assert plan["allowed_actions"] == ["tasks.start"] and not plan["context"]["rules"]["enabled"]
+            digest = hashlib.sha256(plan["prompt"].encode()).hexdigest()
+            assert digest == plan["context"]["prompt_sha256"]
+            body = dict(**scope, task_id=q["task_id"], expected_revision=q["expected_revision"],
+                        rules_revision=q["rules_revision"], preview_id=plan["preview_id"],
+                        operation_id=str(uuid.uuid4()), prompt_sha256=digest)
+            rpc("queue.enqueue", body, expected="stale_result")
+            rpc("tasks.start", body, drop=True)
+            until(lambda: task()["runs"], "confirmed admission")
+            rpc, project = write_session(root, home, decisions=True, confirm=True)
+            receipt = rpc("operations.get", dict(project_id=project, operation_id=body["operation_id"]))
+            assert receipt == rpc("tasks.start", body)
+            request = until(lambda: next(iter(rpc("approvals.list", scope)["pending"]), None), "approval")
+            rpc("approvals.respond", dict(**scope, task_id=q["task_id"], operation_id=str(uuid.uuid4()),
+                run_token=request["run_token"], request_id=request["request_id"],
+                expected_revision=request["revision"], allow=True))
+            until(lambda: attempt()["state"] == "completed", "completed")
+            assert task()["prompt"] == "Original" and b"PRIVATE_CONTEXT_MARKER" not in book.read_bytes()
+            assert "PRIVATE_CONTEXT_MARKER" not in json.dumps(rpc("events.subscribe", scope))
+            assert not (home / "repo/PRIVATE_CONTEXT_MARKER").exists()
+            close_gui()
+            hub("--stop-idle-service")
+            pid = owner()
+            open_gui()
+            rpc, project = write_session(root, home, confirm=True)
+            assert project != body["project_id"]
+            body["project_id"] = project
+            assert rpc("operations.get", dict(project_id=project, operation_id=body["operation_id"])) == dict(receipt, project_id=project)
+            assert rpc("tasks.start", body) == dict(receipt, project_id=project)
+            assert len(task()["runs"]) == 1
+            close_gui()
+            print("IPC 1.3 confirmed, lost ack, restart, one attempt, no source persisted")
+            return
         if case == "context":
             exercise_context(root, home, book)
             close_gui()

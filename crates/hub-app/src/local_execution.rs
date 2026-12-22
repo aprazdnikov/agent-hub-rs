@@ -148,6 +148,7 @@ impl Drop for Job {
 // Scoped only over the synchronous dispatcher admission. No implicit
 // inheritance by spawned jobs. The durable token identifies the worker.
 tokio::task_local! {
+    pub(crate) static IPC_PROMPT:Option<String>;
     pub(crate) static IPC_START: hub_core::tasks::operations::Key;
 }
 pub struct Runtime {
@@ -383,13 +384,16 @@ impl Runtime {
         });
         let starting = matches!(action, Action::Start(_));
         self.start_errors.send_modify(|errors| errors.retain(|e| e.id != id));
-        let job = tokio::spawn(async move {
+        // Only the admitted worker inherits the transient input. The persisted
+        // run and its history keep the original step, never the IDE sources.
+        let input = IPC_PROMPT.try_with(Clone::clone).unwrap_or_default();
+        let job = tokio::spawn(IPC_PROMPT.scope(input, async move {
             let _cleanup = cleanup;
             let mut task = task;
             let outcome =
                 worker.execute(&mut task, session, action, settings, rules_revision, lease).await;
             worker.finish(&task, outcome, queued.then_some(revision), starting);
-        });
+        }));
         self.job = Some(Job { token, activity: activity_tx, cancel, channel, task: job });
         Ok(())
     }
@@ -656,9 +660,14 @@ impl Worker {
             // the attempt marks it interrupted before any Git or CLI work.
             return Ok(RunState::Interrupted.label().into());
         }
-        let prompt =
-            self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
-        let prompt = worktree_prompt(task, session.cwd.as_path(), prompt)?;
+        let prompt = if let Some(displayed) = IPC_PROMPT.try_with(Clone::clone).unwrap_or_default()
+        {
+            Prompt::new(displayed, vec![]).ok_or("Пустой план")?
+        } else {
+            let prompt =
+                self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
+            worktree_prompt(task, session.cwd.as_path(), prompt)?
+        };
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 

@@ -31,14 +31,7 @@ fn rules(scope: &Resolved, r: &ProjectRules) -> Rules {
 
 // Resolve each component relative to an open directory, never by reopening the grant path.
 // O_PATH first avoids opening a FIFO or device while checking the file type.
-fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
-    let (Origin::File { path }
-    | Origin::Selection { path, .. }
-    | Origin::Diagnostic { path, .. }
-    | Origin::Test { path: Some(path), .. }) = &s.origin
-    else {
-        return Ok("not_applicable");
-    };
+fn open_source(root: &File, path: &str) -> Result<Option<File>> {
     let mut file = root.try_clone().map_err(|_| Kind::Unavailable)?;
     for part in path.split('/') {
         let path = format!("/proc/self/fd/{}/{part}", file.as_raw_fd());
@@ -48,7 +41,7 @@ fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
             .open(path)
         {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok("missing"),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Kind::WrongProject),
         };
         if file.metadata().map_err(|_| Kind::WrongProject)?.is_symlink() {
@@ -59,6 +52,26 @@ fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
     if !meta.is_file() {
         return Err(Kind::WrongProject);
     }
+    Ok(Some(file))
+}
+fn location(s: &wire::context::Source) -> Option<&str> {
+    let (Origin::File { path }
+    | Origin::Selection { path, .. }
+    | Origin::Diagnostic { path, .. }
+    | Origin::Test { path: Some(path), .. }) = &s.origin
+    else {
+        return None;
+    };
+    Some(path)
+}
+fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
+    let Some(path) = location(s) else {
+        return Ok("not_applicable");
+    };
+    let Some(file) = open_source(root, path)? else {
+        return Ok("missing");
+    };
+    let meta = file.metadata().map_err(|_| Kind::WrongProject)?;
     if !matches!(s.origin, Origin::File { .. } | Origin::Selection { .. })
         || meta.len() > wire::MAX as u64
     {
@@ -130,7 +143,8 @@ pub(super) fn read(
     root: &File,
     p: Value,
     only_rules: bool,
-) -> Result<Value> {
+    confirm: bool,
+) -> Result<(Value, Option<Ticket>)> {
     let path = Path::new(&scope.actual_root);
     if !scope.confirmed
         || scope.actual_root != scope.canonical_root
@@ -148,7 +162,7 @@ pub(super) fn read(
     if only_rules {
         let query: RulesQuery = parse(p)?;
         scope.project_id.check(&query.project_id)?;
-        return Ok(json!(applied));
+        return Ok((json!(applied), None));
     }
     if p.get("options")
         .and_then(Value::as_object)
@@ -173,6 +187,10 @@ pub(super) fn read(
     if !task.runs.is_empty() || policy.isolate_new_tasks {
         return Err(Kind::Unsupported);
     }
+    if confirm {
+        check_launch(task, &policy)?;
+    }
+    let before = if confirm { stamps(root, &q)? } else { vec![] };
     let mut base = String::new();
     if policy.enabled || policy.git.is_some() || policy.workflow.is_some() {
         base.push_str(&policy.describe());
@@ -199,5 +217,85 @@ pub(super) fn read(
     if scope_key(path)? != physical {
         return Err(Kind::WrongProject);
     }
-    Ok(answer)
+    if !confirm {
+        return Ok((answer, None));
+    }
+    if stamps(root, &q)? != before {
+        return Err(Kind::StaleResult);
+    }
+    let mut plan: wire::context::ContextPlan = parse(answer)?;
+    plan.plan.preview_id = format!("context:confirm:{}", uuid::Uuid::new_v4());
+    plan.plan.allowed_actions = Some(vec!["tasks.start".into()]);
+    plan.context.warnings.retain(|w| w != "preview_only");
+    plan.context.confirmation = Some(wire::context::Confirmation {
+        method: wire::context::ConfirmMethod::Start,
+        ttl_ms: 300_000,
+    });
+    let ticket = Ticket {
+        token: plan.plan.preview_id.clone(),
+        expires: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
+        query: q,
+        prompt: plan.plan.prompt.clone(),
+        root: root.try_clone().map_err(|_| Kind::Unavailable)?,
+        before,
+    };
+    Ok((json!(plan), Some(ticket)))
+}
+
+type Stamp = (u64, u64, i64, i64, u64);
+fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
+    use std::os::unix::fs::MetadataExt;
+    q.sources
+        .iter()
+        .filter_map(location)
+        .map(|path| {
+            open_source(root, path)?
+                .map(|file| {
+                    let m = file.metadata().map_err(|_| Kind::WrongProject)?;
+                    Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
+                })
+                .transpose()
+        })
+        .collect()
+}
+
+// Owned by one connection. No task, event or receipt stores the source bytes.
+pub(super) struct Ticket {
+    pub token: String,
+    pub expires: tokio::time::Instant,
+    query: ContextPreview,
+    prompt: String,
+    root: File,
+    before: Vec<Option<Stamp>>,
+}
+impl Ticket {
+    pub fn check(&self, p: &Value) -> Result<String> {
+        let c: wire::context::ConfirmStart = parse(p.clone())?;
+        let q = &self.query;
+        if tokio::time::Instant::now() >= self.expires
+            || c.start.preview_id != self.token
+            || c.start.task_id != q.task_id
+            || c.start.expected_revision.0 != q.expected_revision.0
+            || c.start.rules_revision.0 != q.rules_revision.0
+            || c.prompt_sha256 != text_hash(&self.prompt)
+            || stamps(&self.root, q)? != self.before
+        {
+            return Err(Kind::StaleResult);
+        }
+        q.project_id.check(&c.start.project_id)?;
+        Ok(self.prompt.clone())
+    }
+}
+
+fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) -> Result<()> {
+    if *policy != ProjectRules::default()
+        || task.git.is_some()
+        || task.team.is_some()
+        || task.memory == Some(true)
+        || !task.options.is_empty()
+        || !crate::chat_files::split(&task.prompt).1.is_empty()
+    {
+        return Err(Kind::Unsupported);
+    }
+    Ok(())
 }

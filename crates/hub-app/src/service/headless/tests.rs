@@ -66,8 +66,10 @@ impl Rig {
                 "1.0"
             } else if max == "1.1" {
                 "1.1"
-            } else {
+            } else if max == "1.2" {
                 "1.2"
+            } else {
+                "1.3"
             }
         );
         client

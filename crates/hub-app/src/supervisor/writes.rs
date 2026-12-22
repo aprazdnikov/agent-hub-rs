@@ -40,7 +40,9 @@ pub(crate) use control::archivable;
 pub(crate) use pending::pending_actions;
 pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
+pub(crate) type Confirm = Box<dyn Fn(&Value) -> Result<String> + Send + Sync>;
 pub struct Call {
+    pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
     pub(crate) nonce: uuid::Uuid,
     pub(crate) scope: wire::Resolved,
@@ -378,6 +380,7 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        let confirmed = call.confirm.as_ref().map(|check| check(p)).transpose()?;
         if matches!(method, "approvals.respond" | "questions.respond") {
             return self.decide(call, &book, key.ok_or(Kind::Unsupported)?);
         }
@@ -454,7 +457,7 @@ impl<C: Connector> Supervisor<C> {
             }
             return Ok(Answer::Saved(project, entry));
         }
-        self.preview_or_start(call, &book, key, &physical)
+        self.preview_or_start(call, &book, key, &physical, confirmed)
     }
 
     fn preview_or_start(
@@ -463,6 +466,7 @@ impl<C: Connector> Supervisor<C> {
         book: &TaskBook,
         key: Option<Key>,
         physical: &str,
+        confirmed: Option<String>,
     ) -> Result<Answer> {
         let p = &call.params;
         let method = call.method.as_str();
@@ -523,7 +527,17 @@ impl<C: Connector> Supervisor<C> {
         if start.rules_revision.0 != rules.revision {
             return Err(Kind::StaleRules);
         }
-        if start.preview_id != preview {
+        if confirmed.is_some() {
+            if kind != "start"
+                || fixture::mode().is_some()
+                || !task.options.is_empty()
+                || task.team.is_some()
+                || task.git.is_some()
+                || task.memory == Some(true)
+            {
+                return Err(Kind::Unsupported);
+            }
+        } else if start.preview_id != preview {
             return Err(Kind::StaleResult);
         }
         if wait.is_some() {
@@ -540,8 +554,10 @@ impl<C: Connector> Supervisor<C> {
             }
         };
         let key = key.ok_or(Kind::Unsupported)?;
-        let result = IPC_START
-            .sync_scope(key.clone(), || self.local_request(&root, BackendKind::Qwen, request));
+        let result = IPC_START.sync_scope(key.clone(), || {
+            crate::local_execution::IPC_PROMPT
+                .sync_scope(confirmed, || self.local_request(&root, BackendKind::Qwen, request))
+        });
         let entry = service.operation(physical, &key.id).map_err(|_| Kind::OutcomeUnknown)?;
         if let Some(entry) = entry {
             return Ok(Answer::Saved(project, entry));

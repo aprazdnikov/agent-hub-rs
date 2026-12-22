@@ -3,7 +3,7 @@
 set -euo pipefail
 package=$(cd "$(dirname "$0")/.." && pwd -P)
 case "${1:-g03}" in
-    context) binary=agent-hub ;;
+    context|confirm) binary=agent-hub ;;
     g03) binary=agent-hub-g03 ;;
     *) exit 2 ;;
 esac

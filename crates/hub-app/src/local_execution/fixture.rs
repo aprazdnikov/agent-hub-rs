@@ -10,11 +10,19 @@ impl Executor for Fixture {
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,
-        _prompt: Prompt,
+        prompt: Prompt,
         conversation: Conversation,
         _settings: Arc<ExecutionSettings>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            #[cfg(test)]
+            if super::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default() {
+                RECEIVED
+                    .lock()
+                    .unwrap()
+                    .push((session.cwd.as_path().to_path_buf(), prompt.text().to_owned()));
+            }
+            let _ = prompt;
             let text = if session.cwd.as_path().join(".fixture-questions").exists() {
                 use hub_core::domain::{Question, QuestionOption, QuestionsOutcome, Selection};
                 let questions = [("Profile?", Selection::Single), ("Names?", Selection::Multiple)]
@@ -218,3 +226,7 @@ fn large_questions(root: &std::path::Path) -> Option<Vec<hub_core::domain::Quest
             .collect(),
     )
 }
+
+#[cfg(test)]
+pub(crate) static RECEIVED: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());

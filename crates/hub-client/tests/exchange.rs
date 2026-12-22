@@ -828,3 +828,32 @@ fn call_context(pair: &Value) -> std::result::Result<hub_protocol::context::Cont
         serde_json::from_value(pair["params"].clone()).unwrap();
     c.call(query)
 }
+
+#[test]
+fn typed_confirm_requires_explicit_intent() {
+    use hub_protocol::context::{ConfirmPreview, ConfirmStart};
+    let file = include_str!("../../../protocol/ferron/v1/confirm.jsonl");
+    let mut frames =
+        [line(file, 2), line(ACCESS, 12), grant(), line(EVENTS, 2), line(file, 6), line(file, 8)];
+    frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+    let mut input = vec![];
+    for (i, mut frame) in frames.into_iter().enumerate() {
+        frame["id"] = json!((i + 1).to_string());
+        write(&mut input, &frame).unwrap();
+    }
+    let mut output = vec![];
+    let mut c = client(&input, &mut output);
+    assert_eq!(c.hello_confirm().unwrap().version, "1.3");
+    let mut access = request();
+    access.actions.truncate(2);
+    c.call(access).unwrap();
+    c.call(status()).unwrap();
+    c.subscribe(project()).unwrap();
+    let query: ConfirmPreview = serde_json::from_value(line(file, 5)["params"].clone()).unwrap();
+    let plan = c.call(query.clone()).unwrap();
+    assert_eq!(query.preview.check(&plan), Err(Kind::StaleResult));
+    let expected: ConfirmStart = serde_json::from_value(line(file, 7)["params"].clone()).unwrap();
+    let start = query.confirm(&plan, expected.start.operation_id.clone()).unwrap();
+    assert_eq!(json!(start), json!(expected));
+    c.call(start).unwrap();
+}
