@@ -107,7 +107,7 @@ pub(crate) fn draft_actions(exhausted: bool) -> Vec<String> {
     }
     actions
 }
-fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option<Value>> {
+pub(crate) fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option<Value>> {
     let effect = entry.effect.as_ref().ok_or(Kind::OutcomeUnknown)?;
     if effect.token.is_some() && effect.run.is_none() {
         return Ok(None);
@@ -156,7 +156,7 @@ fn digest(value: &Value) -> String {
     )
 }
 
-fn operation_digest(method: &str, p: &Value) -> Result<String> {
+pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
     let mut body = p.clone();
     body.as_object_mut().ok_or(Kind::Unsupported)?.remove("project_id");
     body.sort_all_objects();

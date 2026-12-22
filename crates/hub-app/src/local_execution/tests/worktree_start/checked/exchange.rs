@@ -1,5 +1,6 @@
 //! Exercise the real owner-side command against offline draft traces.
-//! Only the transport, IDs, operation lookup and display paths are simulated.
+//! Only the transport, IDs and display paths are simulated.
+mod receipts;
 use super::*;
 use serde_json::{Value, json};
 
@@ -236,7 +237,8 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(view[key]["sample"], json!(records));
         }
         let cancel = CancellationToken::new();
-        let mut lookup = std::collections::HashMap::new();
+        let scope = crate::supervisor::writes::scope_key(work).unwrap();
+        let initial_book = repo.service.read().unwrap();
         if name == "dirty_shared" {
             assert_eq!(rows.len(), 2);
             assert_eq!(view["allowed_actions"], json!([]));
@@ -245,7 +247,7 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(plan.preflight(&cancel).await, Err("dirty_changed"));
             assert_eq!(repo.original(), before);
             assert_eq!(repo.task(), draft);
-            assert!(lookup.is_empty());
+            assert_eq!(initial_book, repo.service.read().unwrap());
             continue;
         }
         let confirm = &rows[2]["params"];
@@ -272,7 +274,7 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(rows[3]["error"]["data"]["reason"], rejection);
             assert_eq!(repo.task(), draft);
             assert_eq!(evidence(&repo), snapshot);
-            assert!(lookup.is_empty());
+            assert_eq!(initial_book, repo.service.read().unwrap());
             drop(_hold);
             assert!(repo.service.reserve_project(work).is_ok());
             println!("{name}: rejected before Preparing, no receipt");
@@ -315,7 +317,7 @@ async fn draft_matches_checked_preparation() {
             Arc::new(MustNotRun),
             Arc::new(plan.clone()),
         ));
-        admission.accept(&runtime).unwrap();
+        receipts::commit(admission, &runtime, receipts::key(&scope, confirm).unwrap()).unwrap();
         // Dispatch persists Preparing synchronously. No yield until the snapshot is taken.
         let accepted = repo.task();
         assert_eq!(accepted.git.as_ref().unwrap().state, PreparationState::Preparing);
@@ -323,10 +325,6 @@ async fn draft_matches_checked_preparation() {
         let op = confirm["operation_id"].as_str().unwrap();
         let project = confirm["project_id"].as_str().unwrap();
         assert_eq!(accepted.status, hub_core::tasks::TaskStatus::Planned);
-        let receipt = json!({"project_id":project,"operation_id":op,"active":null,"git_state":"Preparing",
-            "task":{"task_id":accepted.id.to_string(),"revision":accepted.revision.to_string(),"title":accepted.title,
-            "archived":accepted.archived,"status":"planned","allowed_actions":[]}});
-        lookup.insert((project, op), receipt);
         let late = name.ends_with("_late") || name == "conflict";
         if late {
             interfere(&repo, name, &plan);
@@ -345,7 +343,9 @@ async fn draft_matches_checked_preparation() {
                 rows[i]["params"]["operation_id"].as_str().unwrap(),
             )
         };
-        let saved = &lookup[&key(if name == "lost_ack" { 3 } else { 2 })];
+        let (query_project, query_id) = key(if name == "lost_ack" { 3 } else { 2 });
+        assert_eq!(query_project, project);
+        let saved = &receipts::lookup(&repo, &scope, query_id, None).unwrap();
         assert_eq!(saved, &rows[rows.len() - 3]["result"]);
         let _: hub_protocol::Receipt = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(key(rows.len() - 2), (project, op));

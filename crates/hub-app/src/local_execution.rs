@@ -151,6 +151,10 @@ tokio::task_local! {
     pub(crate) static IPC_PROMPT:Option<String>;
     pub(crate) static IPC_START: hub_core::tasks::operations::Key;
 }
+#[cfg(test)]
+tokio::task_local! {
+    static GIT_OPERATION: hub_core::tasks::operations::Key;
+}
 pub struct Runtime {
     start_errors: watch::Sender<Vec<StartError>>,
     service: Arc<TaskService>,
@@ -347,6 +351,10 @@ impl Runtime {
             match &action {
                 Action::Prepare(branch) => {
                     book.prepare_git(id, revision, branch)?;
+                    #[cfg(test)]
+                    if let Ok(key) = GIT_OPERATION.try_with(Clone::clone) {
+                        book.record_operation(key, id, false, None)?;
+                    }
                 }
                 Action::Start(next) => {
                     let mut probe = book.clone();
