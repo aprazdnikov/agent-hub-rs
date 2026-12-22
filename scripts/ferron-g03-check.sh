@@ -5,6 +5,7 @@ package=$(cd "$(dirname "$0")/.." && pwd -P)
 script=scripts/ferron-owner-tests.py
 case "${1:-g03}" in
     git-ipc) binary=agent-hub-git; script=scripts/ferron-git-ipc.py; set -- /delivery/git_ipc ;;
+    git-context) binary=agent-hub-prepared; script=scripts/ferron-git-ipc.py; set -- /delivery/git_ipc rights start queue reject slot inherited ;;
     context|confirm) binary=agent-hub ;;
     enqueue) binary=agent-hub-context-queue ;;
     confirm-queue) binary=agent-hub-context-queue; set -- confirm ;;
@@ -20,6 +21,7 @@ if [[ -n ${G03_X11_PREFIX:-} ]]; then
     path=/x11/bin:$path
     libs=/x11/lib/x86_64-linux-gnu:/x11/lib
 fi
+if (( $# == 0 )); then set -- g03; fi
 exec bwrap --die-with-parent --unshare-net --unshare-pid --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /bin /bin \
     --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 \
@@ -27,4 +29,4 @@ exec bwrap --die-with-parent --unshare-net --unshare-pid --clearenv \
     --ro-bind "$package" /delivery --chdir /delivery "${deps[@]}" \
     --setenv HOME /tmp --setenv LANG C.UTF-8 --setenv PATH "$path" \
     --setenv LD_LIBRARY_PATH "$libs" \
-    /usr/bin/python3 -I -u "$script" "/delivery/$binary" "${1:-g03}"
+    /usr/bin/python3 -I -u "$script" "/delivery/$binary" "$@"

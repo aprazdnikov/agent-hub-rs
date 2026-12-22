@@ -1,4 +1,7 @@
 """Private Linux Git IPC acceptance. Local files and private Xvfb only."""
+import shutil
+import hashlib
+import socket
 import importlib.util
 import json
 import os
@@ -102,7 +105,17 @@ def run(root, case):
         start()
         typed = Path(sys.argv[2]).resolve()
         socket_root = str(home)
-        if case == "create":
+        if case == "rights":
+            rpc, project = owner.write_session(root, home, confirm=True, prepared=True)
+            rpc("tasks.create", dict(project_id=project, operation_id=uid(), git_mode="shared",
+                                     rules_revision="1", prompt="Test", title="Test"), expected="access_denied")
+            rpc("git.preview", query(), expected="access_denied")
+            assert all("git.preview" not in t["allowed_actions"]
+                       for t in rpc("events.subscribe", dict(project_id=project))["tasks"])
+            assert len(json.loads(book.read_bytes())["tasks"]) == 2
+            print("rights OK")
+            return
+        if case in ("create", "start", "queue", "reject", "slot", "inherited"):
             rpc, project = owner.write_session(root, home, git=True, prepared=True)
             scope = dict(project_id=project)
             rpc("tasks.create", dict(**scope, operation_id=uid(), git_mode="shared", prompt="Test", title="Test"), expected="unsupported")
@@ -116,6 +129,112 @@ def run(root, case):
                 rpc("tasks.create", dict(create, git_mode="isolated" if mode == "shared" else "shared"), expected="operation_conflict")
                 ids.append(int(saved["task"]["task_id"]))
             assert ids == [3, 4]
+            if case == "create":
+                return
+            method = "queue.enqueue" if case in ("queue", "slot", "inherited") else "tasks.start"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+                receiver.bind(str(home / "git-input.sock"))
+                receiver.settimeout(10)
+                for task, mode in zip(ids, ("shared", "isolated")):
+                    if mode == "isolated":
+                        (repo / "sample.txt").write_text("IDE disk\n")
+                    def primary():
+                        return git("rev-parse", "HEAD"), git("branch", "--show-current"), git("write-tree"), (repo / "sample.txt").read_text()
+
+                    before = primary()
+                    initial = query(task)
+                    initial.pop("branch")
+                    draft = owner.confirmation_query(rpc, home, initial)
+                    draft["target"].update(mode=mode, base="prepared")
+                    rpc("tasks.preview", draft, expected="unsupported")
+                    prep = prepare(task)
+                    rpc("git.prepare", prep)
+                    assert result(prep)["state"] == "Ready"
+                    time.sleep(.4)
+                    args = query(task)
+                    branch = args.pop("branch")
+                    text = "unsaved буфер\n"
+                    source = dict(kind="file", path="sample.txt", text=text, unsaved=True,
+                                  sha256=hashlib.sha256(text.encode()).hexdigest())
+                    q = owner.confirmation_query(rpc, home, args)
+                    q.update(sources=[source], confirm_method=method)
+                    q["target"].update(mode=mode, base="prepared")
+                    plan = rpc("tasks.preview", q)
+                    ctx = plan["context"]
+                    target = ctx["target"]
+                    cwd = Path(target["actual_root"])
+                    assert target["branch"] == branch and target["sha"] == head
+                    assert (cwd == repo) == (mode == "shared")
+                    print("preview", target, ctx["warnings"])
+                    assert "unsaved_context" in ctx["warnings"] and text.rstrip() in plan["prompt"]
+                    assert ctx["sources"][0]["disk"] == "differs"
+                    if mode == "isolated":
+                        assert (cwd / "sample.txt").read_bytes() != (repo / "sample.txt").read_bytes()
+                    if mode == "isolated" and case == "reject":
+                        saved = cwd.with_name("saved")
+                        cwd.rename(saved)
+                        shutil.copytree(saved, cwd, symlinks=True)
+                        rejected = owner.confirmation_body(q, plan)
+                        rpc(method, rejected, expected="stale_result")
+                        rpc("operations.get", lookup(rejected), expected="outcome_unknown")
+                        shutil.rmtree(cwd)
+                        saved.rename(cwd)
+                        plan = rpc("tasks.preview", q)
+                    command = owner.confirmation_body(q, plan)
+                    if case == "reject":
+                        git("-C", cwd, "switch", "-qc", f"changed-{task}")
+                        rpc(method, command, expected="stale_result")
+                        rpc("operations.get", lookup(command), expected="outcome_unknown")
+                        query(task)
+                        continue
+                    hold = home / "hold-slot"
+                    if case in ("slot", "inherited"):
+                        hold.touch()
+                        receipt = rpc(method, command)
+                        print("accepted", receipt)
+                        assert rpc(method, command) == receipt
+                        assert "unsaved буфер" not in book.read_text()
+                        if directory := os.getenv("H043_SNAPSHOT_DIR"):
+                            (Path(directory) / f"queue-{mode}.json").write_bytes(book.read_bytes())
+                        if case == "slot":
+                            git("-C", cwd, "-c", "user.name=Stand", "-c", "user.email=stand@example.invalid", "commit", "-q", "--allow-empty", "-m", "external")
+                        else:
+                            stop()
+                            start()
+                            rpc, project = owner.write_session(root, home, git=True, prepared=True)
+                            command.update(project_id=project)
+                            assert rpc(method, command) == dict(receipt, project_id=project)
+                        hold.unlink()
+
+                        def paused():
+                            rows = rpc("queue.list", dict(project_id=project))["queue"]
+                            return next((row for row in rows if row["state"] == "paused"), None)
+
+                        row = owner.until(paused, "stale queue")
+                        print(case, mode, row)
+                        assert row["reason"] == "stale_result"
+                        query(task)
+                        remove = dict(project_id=project, operation_id=uid(), task_id=str(task),
+                                      expected_revision=query(task)["expected_revision"])
+                        rpc("queue.dequeue", remove)
+                        continue
+                    observed = []
+                    rpc(method, command, drop=lambda: observed.append(json.loads(receiver.recv(65536))))
+                    trace, = observed
+                    print(method, mode, trace)
+                    assert trace == dict(cwd=str(cwd), branch=branch, sha=head, prompt=plan["prompt"])
+                    stop()
+                    start()
+                    rpc, project = owner.write_session(root, home, git=True, prepared=True)
+                    receipt = rpc("operations.get", lookup(command))
+                    assert rpc(method, dict(command, project_id=project)) == receipt
+                    rpc(method, dict(command, project_id=project, snapshot_sha256="0"*64), expected="operation_conflict")
+                    print("lost ack + restart, attempts=1", mode, "primary", before, primary())
+                    if mode == "isolated":
+                        assert before == primary()
+                    assert len(json.loads(book.read_bytes())["tasks"][task-1]["runs"]) == 1
+                assert not select.select([receiver], [], [], .4)[0]
+            print(case, "OK")
             return
         if case == "typed":
             before = (head, git("write-tree"), (repo / "sample.txt").read_bytes())
@@ -295,7 +414,7 @@ exec git-upload-pack "$@"
         cards("Preparing")
         rpc("git.prepare", other, expected="busy")
         assert rpc("git.status", lookup(a), expected="outcome_unknown")["reason"] == "result_evicted"
-        assert rpc("operations.get", lookup(a)) == receipt
+        assert rpc("operations.get", lookup(a)) == dict(receipt,project_id=project)
         assert rpc("git.prepare", b)["git_state"] == "Preparing"
         rpc("git.prepare", dict(b, branch="other"), expected="operation_conflict")
         release.touch()

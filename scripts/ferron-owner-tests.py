@@ -40,7 +40,7 @@ def gone(pid):
     path = Path("/proc", str(pid), "stat")
     try:
         return path.read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return True
 
 
@@ -209,6 +209,8 @@ def confirmation_body(q, plan):
                *[q["target"][k] for k in ("repository_id", "mode", "base")],
                ctx["target"]["actual_root"], digest,
                [[s[k] for k in ("index", "kind", "sha256", "disk")] for s in ctx["sources"]]]
+    if q["target"]["base"] == "prepared":
+        binding.extend([ctx["target"]["branch"], ctx["target"]["sha"]])
     snapshot = hashlib.sha256(json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     assert snapshot == ctx["confirmation"]["snapshot_sha256"]
     return dict(project_id=q["project_id"], task_id=q["task_id"], expected_revision=q["expected_revision"],
@@ -991,7 +993,7 @@ def isolated(case, scenario_runner=run):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         r, w = os.pipe()
-        server = sp.Popen(["Xvfb", "-displayfd", str(w), "-nolisten", "tcp", "-screen", "0",
+        server = sp.Popen(["Xvfb", "-noreset", "-displayfd", str(w), "-nolisten", "tcp", "-screen", "0",
                            "1200x900x24", "-fbdir", temp], pass_fds=(w,))
         os.close(w)
         try:
