@@ -596,6 +596,12 @@ impl Worker {
             }
         });
     }
+    fn verify_input(cwd: &std::path::Path) -> Result<(), String> {
+        if let Some(check) = IPC_GATE.try_with(Clone::clone).unwrap_or_default() {
+            check(cwd)?;
+        }
+        Ok(())
+    }
     async fn execute(
         &self,
         task: &mut Task,
@@ -634,9 +640,7 @@ impl Worker {
         if task.project.join(".fixture-hold-preflight").exists() {
             self.cancel.cancelled().await;
         }
-        if let Some(check) = IPC_GATE.try_with(Clone::clone).unwrap_or_default() {
-            check(session.cwd.as_path())?;
-        }
+        Self::verify_input(session.cwd.as_path())?;
         let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if self.cancel.is_cancelled() {
                 return Err("Запуск остановлен до начала работы агента.".into());
@@ -705,9 +709,7 @@ impl Worker {
                 self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
             worktree_prompt(task, session.cwd.as_path(), prompt)?
         };
-        if let Some(check) = IPC_GATE.try_with(Clone::clone).unwrap_or_default() {
-            check(session.cwd.as_path())?;
-        }
+        Self::verify_input(session.cwd.as_path())?;
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 

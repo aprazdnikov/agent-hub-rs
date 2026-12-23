@@ -110,7 +110,7 @@ impl TaskBook {
         Ok(())
     }
 
-    pub(super) fn check_capacity(&self, id: u64, directory: &Path) -> Result<(), String> {
+    pub fn check_capacity(&self, id: u64, directory: &Path) -> Result<(), String> {
         let mut active = self.tasks.iter().filter(|task| task.active());
         if active.any(|task| task.id == id || task.execution_dir() == directory) {
             return Err(CHECKOUT_BUSY.into());

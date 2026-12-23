@@ -177,7 +177,7 @@ impl<C: Connector> Supervisor<C> {
         }
         let rules = book.rules(&root);
         let inherited = service.inherited(id);
-        let mut actions = pending_actions(task, inherited, call.messages);
+        let mut actions = pending_actions(task, inherited, call.rights.messages);
         let reserved =
             service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)?;
         if reserved {

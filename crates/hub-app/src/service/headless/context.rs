@@ -147,6 +147,46 @@ fn validate(q: &ContextPreview, scope: &Resolved) -> Result<()> {
     Ok(())
 }
 
+fn preview_task<'a>(
+    p: Value,
+    scope: &Resolved,
+    book: &'a hub_core::tasks::TaskBook,
+    physical: &str,
+    policy: &ProjectRules,
+) -> Result<(ContextPreview, &'a hub_core::tasks::Task)> {
+    let path = Path::new(&scope.actual_root);
+    if p.get("options")
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "model" | "mode" | "effort")))
+    {
+        return Err(Kind::Unsupported);
+    }
+    let q: ContextPreview = parse(p)?;
+    validate(&q, scope)?;
+    let id = q.task_id.parse::<u64>().map_err(|_| Kind::WrongProject)?;
+    let task = book.get(id).map_err(|_| Kind::WrongProject)?;
+    if task.project != path || q.task_id != id.to_string() {
+        return Err(Kind::WrongProject);
+    }
+    eligible(book, task, physical)?;
+    if task.revision != q.expected_revision.0 {
+        return Err(Kind::StaleRevision);
+    }
+    if policy.revision != q.rules_revision.0 {
+        return Err(Kind::StaleRules);
+    }
+    if !task.runs.is_empty() || policy.isolate_new_tasks {
+        return Err(Kind::Unsupported);
+    }
+    Ok((q, task))
+}
+fn checked_root(path: &Path, root: &File) -> Result<String> {
+    let physical = metadata_key(path, &root.metadata().map_err(|_| Kind::WrongProject)?);
+    if scope_key(path)? != physical {
+        return Err(Kind::WrongProject);
+    }
+    Ok(physical)
+}
 pub(super) fn read(
     source: &Source,
     scope: &Resolved,
@@ -162,10 +202,7 @@ pub(super) fn read(
     {
         return Err(Kind::WrongProject);
     }
-    let physical = metadata_key(path, &root.metadata().map_err(|_| Kind::WrongProject)?);
-    if scope_key(path)? != physical {
-        return Err(Kind::WrongProject);
-    }
+    let physical = checked_root(path, root)?;
     let book = source.tasks.read().map_err(|_| Kind::Unavailable)?;
     let policy = book.rules(path);
     let applied = rules(scope, &policy);
@@ -174,29 +211,7 @@ pub(super) fn read(
         scope.project_id.check(&query.project_id)?;
         return Ok((json!(applied), None));
     }
-    if p.get("options")
-        .and_then(Value::as_object)
-        .is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "model" | "mode" | "effort")))
-    {
-        return Err(Kind::Unsupported);
-    }
-    let q: ContextPreview = parse(p)?;
-    validate(&q, scope)?;
-    let id = q.task_id.parse::<u64>().map_err(|_| Kind::WrongProject)?;
-    let task = book.get(id).map_err(|_| Kind::WrongProject)?;
-    if task.project != path || q.task_id != id.to_string() {
-        return Err(Kind::WrongProject);
-    }
-    eligible(&book, task, &physical)?;
-    if task.revision != q.expected_revision.0 {
-        return Err(Kind::StaleRevision);
-    }
-    if policy.revision != q.rules_revision.0 {
-        return Err(Kind::StaleRules);
-    }
-    if !task.runs.is_empty() || policy.isolate_new_tasks {
-        return Err(Kind::Unsupported);
-    }
+    let (q, task) = preview_task(p, scope, &book, &physical, &policy)?;
     let prepared = q.target.base == "prepared";
     if policy.git.is_some() && !prepared {
         return Err(Kind::Unsupported);
@@ -393,12 +408,7 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
     let valid = match &policy.git {
         None => *policy == ProjectRules::default() && task.git.is_none() && !task.isolated,
         Some(base) => {
-            cfg!(feature = "git-context")
-                && !policy.enabled
-                && !policy.isolate_new_tasks
-                && policy.workflow.is_none()
-                && base.remote == "origin"
-                && base.base == "main"
+            crate::supervisor::writes::supports_prepared(policy)
                 && task.git.as_ref().is_some_and(|g| {
                     g.policy == *base && g.state == hub_core::tasks::git::PreparationState::Ready
                 })

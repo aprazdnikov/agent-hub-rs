@@ -76,6 +76,20 @@ pub(crate) struct Admitted {
     pub request: Request,
     pub reservation: crate::local_execution::GitAdmission,
 }
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Rights {
+    pub write: bool,
+    pub messages: bool,
+    pub interactions: bool,
+}
+
+pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
+    cfg!(feature = "git-context")
+        && !policy.enabled
+        && !policy.isolate_new_tasks
+        && policy.workflow.is_none()
+        && policy.git.as_ref().is_some_and(|g| g.remote == "origin" && g.base == "main")
+}
 pub struct Call {
     #[cfg(feature = "git-ipc")]
     pub(crate) admission: Option<Admitted>,
@@ -90,10 +104,8 @@ pub struct Call {
     pub(crate) params: Value,
     pub(crate) check: Guard,
     pub(crate) grant: String,
-    pub(crate) messages: bool,
-    pub(crate) interactions: bool,
+    pub(crate) rights: Rights,
     pub(crate) decision_error: Option<Kind>,
-    pub(crate) write: bool,
     pub(crate) reply: oneshot::Sender<Result<Answer>>,
 }
 pub(crate) enum Answer {
@@ -301,9 +313,9 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             }
             if (old.key.digest.starts_with("g:")
                 && call.git.as_ref().is_none_or(|check| check().is_err()))
-                || (old.key.digest.starts_with("i:") && !call.interactions)
-                || (!old.key.digest.starts_with("i:") && !call.write)
-                || (old.key.digest.starts_with("m:") && !call.messages)
+                || (old.key.digest.starts_with("i:") && !call.rights.interactions)
+                || (!old.key.digest.starts_with("i:") && !call.rights.write)
+                || (old.key.digest.starts_with("m:") && !call.rights.messages)
             {
                 return Err(Kind::AccessDenied);
             }
@@ -441,6 +453,9 @@ impl<C: Connector> Supervisor<C> {
             if q.rules_revision.0 != rules.revision {
                 return Err(Kind::StaleRules);
             }
+            if !supports_prepared(&rules) {
+                return Err(Kind::Unsupported);
+            }
             if q.prompt.len() > 16384 || q.title.len() > 256 {
                 return Err(Kind::LimitExceeded);
             }
@@ -485,11 +500,8 @@ impl<C: Connector> Supervisor<C> {
             }
             return Err(Kind::Unsupported);
         }
-        if !prepared
-            && !remove_context
-            && rules != expected
-            && !(create && rules == ProjectRules::default())
-        {
+        let default_create = create && rules == ProjectRules::default();
+        if rules != expected && !default_create && !prepared && !remove_context {
             return Err(Kind::StaleRules);
         }
         let action = if method == "tasks.preview" {

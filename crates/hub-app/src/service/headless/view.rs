@@ -10,7 +10,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Kind>;
 
-use crate::supervisor::writes::{eligible, scope_key};
+use crate::supervisor::writes::{Rights, eligible, scope_key};
 impl Source {
     fn visible(&self, book: &tasks::TaskBook, t: &Task) -> bool {
         match book.project_key(t.id) {
@@ -135,7 +135,7 @@ impl Source {
     }
     #[cfg(test)]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
-        self.project_view(scope, false, false, false, false)
+        self.project_view(scope, Rights::default(), false)
     }
     pub fn task_detail(
         &self,
@@ -155,7 +155,14 @@ impl Source {
                     return Err(Kind::WrongProject);
                 }
                 let card = for_lease(
-                    self.card(book, task, &physical, write, messages, git, &self.live_jobs(root)),
+                    self.card(
+                        book,
+                        task,
+                        &physical,
+                        Rights { write, messages, ..Rights::default() },
+                        git,
+                        &self.live_jobs(root),
+                    ),
                     busy,
                 );
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
@@ -187,11 +194,11 @@ impl Source {
         book: &tasks::TaskBook,
         t: &Task,
         physical: &str,
-        write: bool,
-        messages: bool,
+        rights: Rights,
         git: bool,
         jobs: &[local_execution::Live],
     ) -> wire::Card {
+        let Rights { write, messages, .. } = rights;
         let inherited = self.tasks.inherited(t.id);
         let preparing = crate::supervisor::writes::preparing(t, inherited, jobs.iter());
         let managed = book.rules(&t.project).git.is_some();
@@ -200,6 +207,7 @@ impl Source {
         if write && book.created_here(physical, t.id) {
             if managed
                 && git
+                && book.check_capacity(t.id, &t.execution_dir()).is_ok()
                 && !preparing
                 && !t.active()
                 && !t.archived
@@ -216,7 +224,12 @@ impl Source {
             {
                 result.allowed_actions.push("git.preview".into());
             }
-            if managed
+            // Removal needs write access even if rules or the owner changed.
+            if managed && !preparing && t.queue.as_ref().is_some_and(|q| q.context) {
+                result
+                    .allowed_actions
+                    .extend(crate::supervisor::writes::pending_actions(t, inherited, false));
+            } else if managed
                 && self.prepared
                 && git
                 && !preparing
@@ -252,14 +265,8 @@ impl Source {
         }
         result
     }
-    pub fn project_view(
-        &self,
-        scope: &Resolved,
-        write: bool,
-        messages: bool,
-        git: bool,
-        details: bool,
-    ) -> Result<View> {
+    pub fn project_view(&self, scope: &Resolved, rights: Rights, git: bool) -> Result<View> {
+        let details = rights.interactions;
         let mut view = View {
             project_id: scope.project_id.clone(),
             cursor: Cursor { epoch: String::new(), seq: Counter(0) },
@@ -283,10 +290,8 @@ impl Source {
                 let mut queue = vec![];
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
-                    view.tasks.push(for_lease(
-                        self.card(book, t, &physical, write, messages, git, &jobs),
-                        busy,
-                    ));
+                    view.tasks
+                        .push(for_lease(self.card(book, t, &physical, rights, git, &jobs), busy));
                     if details {
                         agents.insert(t.id, t.backend.clone());
                     }

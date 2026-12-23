@@ -85,7 +85,7 @@ async fn context_queue_lost_ack_once() {
 
 #[tokio::test]
 async fn context_queue_rechecks_and_never_resumes() {
-    for case in ["source", "rules", "revoke", "restart", "cancel"] {
+    for case in ["source", "rules", "git_rules", "revoke", "restart", "cancel"] {
         let mut rig = Rig::new();
         let mut owner = rig.open_writer();
         let (mut c, mut g) = rig.writer().await;
@@ -102,13 +102,19 @@ async fn context_queue_rechecks_and_never_resumes() {
                 fs::write(rig.root.join("src/lib.rs"), "changed").unwrap();
                 "stale_result"
             }
-            "rules" => {
+            "rules" | "git_rules" => {
                 rig.source
                     .tasks
                     .access(Access::Internal, |book, _| {
                         let mut policy = book.rules(&rig.root);
                         policy.enabled = true;
                         policy.text = "new".into();
+                        if case == "git_rules" {
+                            policy.git = Some(hub_core::tasks::git::GitPolicy {
+                                remote: "origin".into(),
+                                base: "main".into(),
+                            });
+                        }
                         book.configure_rules(rig.root.clone(), 0, policy)
                     })
                     .unwrap();
@@ -157,6 +163,12 @@ async fn context_queue_rechecks_and_never_resumes() {
             command["operation_id"] = json!(fresh());
             c.error("queue.enqueue", command.clone(), "stale_result").await;
             let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
+            assert!(
+                card["task"]["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("queue.dequeue"))
+            );
             assert!(
                 !card["task"]["allowed_actions"]
                     .as_array()

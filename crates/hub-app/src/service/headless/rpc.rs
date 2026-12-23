@@ -419,9 +419,11 @@ impl Connection {
             check: Arc::new(check),
             grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
             decision_error,
-            interactions,
-            write,
-            messages: self.session.check(Right::Messages)().is_ok(),
+            rights: crate::supervisor::writes::Rights {
+                interactions,
+                write,
+                messages: self.session.check(Right::Messages)().is_ok(),
+            },
             scope,
             nonce: self.source.namespace,
             method: if method == "prepared.preview" {
@@ -448,10 +450,13 @@ impl Connection {
     fn scoped_view(&self, scope: &wire::Resolved, subscribed: bool) -> Result<wire::View, Kind> {
         self.source.project_view(
             scope,
-            self.session.extended && self.session.check(Right::Write)().is_ok(),
-            self.session.extended && self.session.check(Right::Messages)().is_ok(),
+            crate::supervisor::writes::Rights {
+                write: self.session.extended && self.session.check(Right::Write)().is_ok(),
+                messages: self.session.extended && self.session.check(Right::Messages)().is_ok(),
+                interactions: self.session.extended
+                    && self.session.check(Right::Interactions)().is_ok(),
+            },
             subscribed && self.git_allowed(),
-            self.session.extended && self.session.check(Right::Interactions)().is_ok(),
         )
     }
     fn changed(&mut self) -> Result<Option<Value>, Kind> {

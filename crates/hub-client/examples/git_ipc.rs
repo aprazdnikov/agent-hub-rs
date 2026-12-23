@@ -1,24 +1,27 @@
 //! Test profile only. The harness explicitly authorizes one isolated preparation.
 #[cfg(unix)]
+use hub_protocol::{
+    AccessRequest, AccessStatus, Counter, Kind, OperationId,
+    git::{Lookup, Mode, Preview, State, Status},
+};
+#[cfg(unix)]
+use std::{io::BufReader, os::unix::net::UnixStream, time::Duration};
+#[cfg(unix)]
 fn main() -> Result<(), hub_client::Error> {
-    use hub_protocol::{
-        AccessRequest, AccessStatus, Counter, Kind, OperationId,
-        git::{Lookup, Mode, Preview, State, Status},
-    };
-    use std::{io::BufReader, os::unix::net::UnixStream, time::Duration};
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let home = std::path::PathBuf::from(args.next().ok_or(Kind::Unsupported)?);
     assert!(home.join("git-stand").is_file());
     let stream = UnixStream::connect(home.join("data/agent-hub/run/ferron.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     let mut client = hub_client::Client::new(BufReader::new(stream.try_clone()?), stream);
-    let welcome = client.hello_git()?;
+    let create = args.next_if(|item| item == "create").is_some();
+    let welcome = if create { client.hello_git_context()? } else { client.hello_git()? };
     if welcome.version == "1.3" {
         assert!(!welcome.capabilities.iter().any(|a| a == "git.prepare"));
         println!("legacy");
         return Ok(());
     }
-    assert_eq!(welcome.version, "1.4");
+    assert_eq!(welcome.version, if create { "1.5" } else { "1.4" });
     let mut id = || {
         args.next()
             .ok_or(Kind::Unsupported)?
@@ -45,6 +48,37 @@ fn main() -> Result<(), hub_client::Error> {
         }
     };
     client.subscribe(project_id.clone())?;
+    if create {
+        for git_mode in [Mode::Shared, Mode::Isolated] {
+            let request = hub_protocol::git::Create {
+                project_id: project_id.clone(),
+                operation_id: id()?,
+                git_mode,
+                title: "Typed".into(),
+                prompt: "Test".into(),
+                rules_revision: Counter(1),
+            };
+            let receipt = client.call(request.clone())?;
+            let saved = client.call(hub_protocol::OperationGet {
+                project_id: project_id.clone(),
+                operation_id: request.operation_id.clone(),
+            })?;
+            assert_eq!(saved.task.task_id, receipt.task.task_id);
+            assert_eq!(saved.task.revision.0, receipt.task.revision.0);
+            assert_eq!(client.call(request)?.task.task_id, receipt.task.task_id);
+            println!("{} {}", receipt.task.task_id, receipt.task.revision.0);
+        }
+        return Ok(());
+    }
+    prepare(&mut client, &project_id, id)
+}
+
+#[cfg(unix)]
+fn prepare(
+    client: &mut hub_client::Client<BufReader<UnixStream>, UnixStream>,
+    project_id: &hub_protocol::ProjectId,
+    mut id: impl FnMut() -> Result<OperationId, Kind>,
+) -> Result<(), hub_client::Error> {
     let mut q = Preview {
         project_id: project_id.clone(),
         task_id: "2".into(),
