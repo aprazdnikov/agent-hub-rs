@@ -40,8 +40,8 @@ pub struct Entry {
 // spent key it has no replayable effect. Old owners preserve it on rewrite.
 fn attempt_digest(project: &str, task: u64, run: u32) -> String {
     use sha2::{Digest, Sha256};
-    let identity = format!("context-run:v1:{project}:{task}:{run}");
     use std::fmt::Write;
+    let identity = format!("context-run:v1:{project}:{task}:{run}");
     Sha256::digest(identity.as_bytes()).iter().fold(String::with_capacity(64), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
