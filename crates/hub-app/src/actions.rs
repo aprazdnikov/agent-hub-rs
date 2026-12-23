@@ -68,6 +68,15 @@ pub async fn run(command: &str, cwd: &Path, cancel: CancellationToken) -> Proces
 }
 /// Runs an argument-based command without interpreting shell syntax.
 pub async fn run_program(command: Command, cancel: CancellationToken) -> ProcessResult {
+    run_with_stdout_limit(command, cancel, OUTPUT_LIMIT).await
+}
+
+pub(crate) async fn run_with_stdout_limit(
+    command: Command,
+    cancel: CancellationToken,
+    stdout_limit: usize,
+) -> ProcessResult {
+    assert!(stdout_limit >= TRUNCATED.len());
     if cancel.is_cancelled() {
         return ProcessResult {
             status: ProcessStatus::Stopped,
@@ -106,8 +115,8 @@ pub async fn run_program(command: Command, cancel: CancellationToken) -> Process
             finished.cancel();
             status
         },
-        capture(stdout, &finished),
-        capture(stderr, &finished),
+        capture(stdout, &finished, stdout_limit),
+        capture(stderr, &finished, OUTPUT_LIMIT),
     );
     let status = match (&stdout.error, &stderr.error) {
         (Some(error), _) => failure("Не удалось прочитать вывод действия", error),
@@ -262,8 +271,9 @@ struct Captured {
 async fn capture<R: AsyncRead + Unpin>(
     reader: Option<R>,
     finished: &CancellationToken,
+    limit: usize,
 ) -> Captured {
-    let mut tail = Tail { bytes: VecDeque::new(), truncated: false };
+    let mut tail = Tail { limit, bytes: VecDeque::new(), truncated: false };
     let result = if let Some(mut reader) = reader {
         let mut read = std::pin::pin!(tail.read(&mut reader));
         tokio::select! {
@@ -280,6 +290,7 @@ async fn capture<R: AsyncRead + Unpin>(
 }
 
 struct Tail {
+    limit: usize,
     bytes: VecDeque<u8>,
     truncated: bool,
 }
@@ -293,7 +304,7 @@ impl Tail {
                 return Ok(());
             }
             for byte in buffer.iter().take(count) {
-                if self.bytes.len() == OUTPUT_LIMIT {
+                if self.bytes.len() == self.limit {
                     self.bytes.pop_front();
                     self.truncated = true;
                 }
@@ -306,8 +317,8 @@ impl Tail {
         let mut text = String::from_utf8_lossy(self.bytes.make_contiguous()).into_owned();
         // Lossy decoding can expand invalid UTF-8, so enforce the byte bound
         // after decoding too, preserving valid character boundaries.
-        if self.truncated || text.len() > OUTPUT_LIMIT {
-            let start = text.len().saturating_sub(OUTPUT_LIMIT - TRUNCATED.len());
+        if self.truncated || text.len() > self.limit {
+            let start = text.len().saturating_sub(self.limit - TRUNCATED.len());
             text.drain(..text.ceil_char_boundary(start));
             text.insert_str(0, TRUNCATED);
         }

@@ -40,6 +40,8 @@ pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
     command
 }
 
+const WORKTREE_LIST: &[&str] = &["worktree", "list", "--porcelain", "-z"];
+
 async fn command(
     cwd: &Path,
     args: &[&str],
@@ -59,7 +61,12 @@ async fn command(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "Never")
         .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    let result = run_program(command, cancel.clone()).await;
+    // A worktree list contains every checkout, including those of other tasks.
+    let result = if args == WORKTREE_LIST {
+        crate::actions::run_with_stdout_limit(command, cancel.clone(), 1024 * 1024).await
+    } else {
+        run_program(command, cancel.clone()).await
+    };
     match result.status {
         ProcessStatus::Completed(code) => {
             if result.stdout.starts_with("[вывод обрезан]") {
@@ -127,13 +134,8 @@ async fn branch_available(request: &Request, cancel: &CancellationToken) -> Resu
     if command(&request.project, &["show-ref", "--verify", "--quiet", &target], cancel).await?.0 {
         return Err("Рабочая ветка уже существует. Укажите новое имя; существующая ветка не перезаписывается.".into());
     }
-    let trees = required(
-        &request.project,
-        &["worktree", "list", "--porcelain", "-z"],
-        cancel,
-        "Не удалось проверить worktree.",
-    )
-    .await?;
+    let trees =
+        required(&request.project, WORKTREE_LIST, cancel, "Не удалось проверить worktree.").await?;
     let root = std::fs::canonicalize(&request.project).map_err(|_| "Каталог проекта недоступен")?;
     for record in trees.split("\0\0") {
         let Some(path) = record.split('\0').find_map(|field| field.strip_prefix("worktree "))

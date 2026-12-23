@@ -173,7 +173,7 @@ pub(super) async fn registered(
     }
     let trees = required(
         project,
-        &["worktree", "list", "--porcelain", "-z"],
+        super::WORKTREE_LIST,
         cancel,
         "Не удалось проверить регистрацию worktree.",
     )
