@@ -105,6 +105,38 @@ def run(root, case):
         start()
         typed = Path(sys.argv[2]).resolve()
         socket_root = str(home)
+        if case == "typed-create":
+            with sp.Popen([typed, socket_root, "create", uid(), uid(), uid()], env=env,
+                          stdout=sp.PIPE, text=True) as proc:
+                assert select.select([proc.stdout], [], [], 10)[0]
+                assert proc.stdout.readline().strip() == "pending"
+                owner.approve(root)
+                output, _ = proc.communicate(timeout=15)
+                assert proc.returncode == 0 and output.splitlines() == ["3 1", "4 2"], output
+                print("typed create, lookup and replay OK")
+            return
+        if case == "policy":
+            for changes in [dict(isolate_new_tasks=True), dict(enabled=True, text="approved"),
+                            dict(workflow=dict(command="cargo test")),
+                            dict(git=dict(remote="origin", base="other"))]:
+                stop()
+                data = json.loads(book.read_bytes())
+                data["project_rules"][0]["rules"] = dict(
+                    revision=2, enabled=False, text="", git=dict(remote="origin", base="main")) | changes
+                book.write_text(json.dumps(data))
+                start()
+                rpc, project = owner.write_session(root, home, git=True, prepared=True)
+                before = book.read_bytes()
+                for mode in ("shared", "isolated"):
+                    cmd = dict(project_id=project, operation_id=uid(), prompt="Test", title="Policy",
+                               git_mode=mode, rules_revision="2")
+                    rpc("tasks.create", dict(cmd, rules_revision="1"), expected="stale_rules")
+                    rpc("tasks.create", cmd, expected="unsupported")
+                    rpc("operations.get", lookup(cmd), expected="outcome_unknown")
+                    rpc("events.subscribe", dict(project_id=project))
+                assert before == book.read_bytes()
+                print("unsupported before commit", changes)
+            return
         if case == "rights":
             rpc, project = owner.write_session(root, home, confirm=True, prepared=True)
             rpc("tasks.create", dict(project_id=project, operation_id=uid(), git_mode="shared",
@@ -115,14 +147,26 @@ def run(root, case):
             assert len(json.loads(book.read_bytes())["tasks"]) == 2
             print("rights OK")
             return
-        if case in ("create", "start", "queue", "reject", "slot", "inherited"):
+        held = ("slot", "inherited", "rule13", "rule14", "rule15", "source", "revoked")
+        if case in ("create", "start", "queue", "reject", "busy", *held):
             rpc, project = owner.write_session(root, home, git=True, prepared=True)
             scope = dict(project_id=project)
             rpc("tasks.create", dict(**scope, operation_id=uid(), git_mode="shared", prompt="Test", title="Test"), expected="unsupported")
             ids = []
             for mode in ("shared", "isolated"):
                 create = dict(**scope, operation_id=uid(), title="From IDE", prompt="Test", git_mode=mode, rules_revision="1")
-                saved = rpc("tasks.create", create)
+                if case == "create":
+                    rpc("tasks.create", create, drop=lambda: owner.until(
+                        lambda: create["operation_id"] in book.read_text(), "create committed"))
+                    stop()
+                    start()
+                    rpc, project = owner.write_session(root, home, git=True, prepared=True)
+                    scope.update(project_id=project)
+                    create.update(scope)
+                    saved = rpc("operations.get", lookup(create))
+                    assert saved["task"]["revision"] == ("1" if mode == "shared" else "2")
+                else:
+                    saved = rpc("tasks.create", create)
                 print("created", mode, saved)
                 assert rpc("tasks.create", create) == saved
                 rpc("tasks.create", dict(create, rules_revision="2"), expected="operation_conflict")
@@ -130,8 +174,9 @@ def run(root, case):
                 ids.append(int(saved["task"]["task_id"]))
             assert ids == [3, 4]
             if case == "create":
+                print("create loss, lookup and restart OK")
                 return
-            method = "queue.enqueue" if case in ("queue", "slot", "inherited") else "tasks.start"
+            method = "queue.enqueue" if case in ("queue", *held) else "tasks.start"
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
                 receiver.bind(str(home / "git-input.sock"))
                 receiver.settimeout(10)
@@ -157,7 +202,12 @@ def run(root, case):
                     source = dict(kind="file", path="sample.txt", text=text, unsaved=True,
                                   sha256=hashlib.sha256(text.encode()).hexdigest())
                     q = owner.confirmation_query(rpc, home, args)
-                    q.update(sources=[source], confirm_method=method)
+                    examples = Path(__file__).resolve().parents[1] / "protocol/ferron/git-1.5/shared.jsonl"
+                    sources = json.loads(examples.read_text().splitlines()[2])["params"]["sources"]
+                    sources[0] = source
+                    build = dict(sources[-1], text="build failed", command="touch should-not-exist",
+                                 sha256=hashlib.sha256(b"build failed").hexdigest())
+                    q.update(sources=[*sources, build], confirm_method=method)
                     q["target"].update(mode=mode, base="prepared")
                     plan = rpc("tasks.preview", q)
                     ctx = plan["context"]
@@ -181,6 +231,32 @@ def run(root, case):
                         saved.rename(cwd)
                         plan = rpc("tasks.preview", q)
                     command = owner.confirmation_body(q, plan)
+                    if case == "busy":
+                        rpc.last_event = None
+                        rpc(method, command)
+                        receiver.recv(65536)
+
+                        def check_cards(busy):
+                            def changed():
+                                rpc("tasks.list", scope)
+                                event = rpc.last_event
+                                return event if event and bool(event["active"]) == busy else None
+                            event = owner.until(changed, "shared activity")
+                            view = rpc("events.subscribe", scope)
+                            for number in (1, 2):
+                                card = rpc("tasks.get", dict(scope, task_id=str(number)))["task"]
+                                for snapshot in (event, view):
+                                    assert card == next(t for t in snapshot["tasks"] if t["task_id"] == str(number))
+                                blocked = number == 1 and busy
+                                assert ("git.preview" in card["allowed_actions"]) != blocked, card
+                                rpc("git.preview", query(number), expected="unsupported" if blocked else None)
+                            return view
+
+                        active, = check_cards(True)["active"]
+                        rpc("tasks.stop", dict(scope, operation_id=uid(), task_id=str(task), expected_revision=str(json.loads(book.read_bytes())["tasks"][task-1]["revision"]), run_token=active["run_token"]))
+                        check_cards(False)
+                        print("shared busy and release OK")
+                        return
                     if case == "reject":
                         git("-C", cwd, "switch", "-qc", f"changed-{task}")
                         rpc(method, command, expected="stale_result")
@@ -188,7 +264,7 @@ def run(root, case):
                         query(task)
                         continue
                     hold = home / "hold-slot"
-                    if case in ("slot", "inherited"):
+                    if case in held:
                         hold.touch()
                         receipt = rpc(method, command)
                         print("accepted", receipt)
@@ -198,12 +274,23 @@ def run(root, case):
                             (Path(directory) / f"queue-{mode}.json").write_bytes(book.read_bytes())
                         if case == "slot":
                             git("-C", cwd, "-c", "user.name=Stand", "-c", "user.email=stand@example.invalid", "commit", "-q", "--allow-empty", "-m", "external")
+                        elif case == "source":
+                            (repo / "sample.txt").write_text("external")
+                        elif case == "revoked":
+                            rpc("access.revoke", dict(project_id=project, operation_id=uid(), binding_id=rpc.binding))
+                            rpc, project = owner.write_session(root, home, git=True, prepared=True)
                         else:
                             stop()
+                            if case.startswith("rule"):
+                                state = json.loads(book.read_bytes())
+                                state["project_rules"][0]["rules"].update(enabled=True, text="external", revision=2)
+                                book.write_text(json.dumps(state))
                             start()
-                            rpc, project = owner.write_session(root, home, git=True, prepared=True)
-                            command.update(project_id=project)
-                            assert rpc(method, command) == dict(receipt, project_id=project)
+                            rpc, project = owner.write_session(root, home, confirm=True, git=case != "rule13",
+                                                               prepared=case in ("rule15", "inherited"))
+                            if case == "inherited":
+                                command.update(project_id=project)
+                                assert rpc(method, command) == dict(receipt, project_id=project)
                         hold.unlink()
 
                         def paused():
@@ -212,16 +299,25 @@ def run(root, case):
 
                         row = owner.until(paused, "stale queue")
                         print(case, mode, row)
-                        assert row["reason"] == "stale_result"
+                        assert row["reason"] == ("access_denied" if case == "revoked" else "stale_result")
                         query(task)
                         remove = dict(project_id=project, operation_id=uid(), task_id=str(task),
                                       expected_revision=query(task)["expected_revision"])
-                        rpc("queue.dequeue", remove)
+                        view = rpc("events.subscribe", dict(project_id=project))
+                        card = rpc("tasks.get", dict(project_id=project, task_id=str(task)))["task"]
+                        assert card in view["tasks"] and "queue.dequeue" in card["allowed_actions"], card
+                        rpc("queue.dequeue", dict(remove, expected_revision="1"), expected="stale_revision")
+                        rpc("events.subscribe", dict(project_id=project))
+                        assert rpc("queue.dequeue", remove) == rpc("queue.dequeue", remove)
+                        if case.startswith("rule") or case == "source":
+                            break
                         continue
                     observed = []
                     rpc(method, command, drop=lambda: observed.append(json.loads(receiver.recv(65536))))
                     trace, = observed
                     print(method, mode, trace)
+                    assert all(item["text"].splitlines()[0] in trace["prompt"] for item in q["sources"])
+                    assert not (cwd / "should-not-exist").exists()
                     assert trace == dict(cwd=str(cwd), branch=branch, sha=head, prompt=plan["prompt"])
                     stop()
                     start()

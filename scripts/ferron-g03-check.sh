@@ -5,7 +5,7 @@ package=$(cd "$(dirname "$0")/.." && pwd -P)
 script=scripts/ferron-owner-tests.py
 case "${1:-g03}" in
     git-ipc) binary=agent-hub-git; script=scripts/ferron-git-ipc.py; set -- /delivery/git_ipc ;;
-    git-context) binary=agent-hub-prepared; script=scripts/ferron-git-ipc.py; set -- /delivery/git_ipc rights start queue reject slot inherited ;;
+    git-context) binary=agent-hub-prepared; script=scripts/ferron-git-ipc.py; set -- /delivery/git_ipc typed-create policy create busy rule13 rule14 rule15 source revoked rights start queue reject slot inherited ;;
     context|confirm) binary=agent-hub ;;
     enqueue) binary=agent-hub-context-queue ;;
     confirm-queue) binary=agent-hub-context-queue; set -- confirm ;;

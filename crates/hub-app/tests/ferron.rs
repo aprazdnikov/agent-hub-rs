@@ -582,7 +582,23 @@ fn prepared_git_ipc() -> std::io::Result<()> {
         .args(["-I", "-u", concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-git-ipc.py")])
         .arg(binary)
         .arg(example)
-        .args(["rights", "start", "queue", "reject", "slot", "inherited"])
+        .args([
+            "typed-create",
+            "policy",
+            "create",
+            "busy",
+            "rule13",
+            "rule14",
+            "rule15",
+            "source",
+            "revoked",
+            "rights",
+            "start",
+            "queue",
+            "reject",
+            "slot",
+            "inherited",
+        ])
         .status()?;
     assert!(status.success());
     Ok(())
