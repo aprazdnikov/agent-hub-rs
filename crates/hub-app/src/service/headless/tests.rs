@@ -68,6 +68,10 @@ impl Rig {
                 "1.1"
             } else if max == "1.2" {
                 "1.2"
+            } else if max == "1.5" && cfg!(feature = "git-context") {
+                "1.5"
+            } else if matches!(max, "1.4" | "1.5") && cfg!(feature = "git-ipc") {
+                "1.4"
             } else {
                 "1.3"
             }
