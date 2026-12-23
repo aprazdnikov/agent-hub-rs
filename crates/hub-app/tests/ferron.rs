@@ -584,6 +584,7 @@ fn prepared_git_ipc() -> std::io::Result<()> {
         .arg(example)
         .args([
             "reserve15",
+            "replace",
             "typed-create",
             "policy",
             "create",

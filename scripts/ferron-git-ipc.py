@@ -148,8 +148,8 @@ def run(root, case):
             print("rights OK")
             return
         held = ("slot", "inherited", "rule13", "rule14", "rule15", "source", "revoked")
-        if case in ("create", "start", "queue", "reject", "busy", *held):
-            rpc, project = owner.write_session(root, home, git=True, prepared=True)
+        if case in ("create", "start", "queue", "replace", "reject", "busy", *held):
+            rpc, project = owner.write_session(root, home, git=True, decisions=case in ("replace","start","queue"), prepared=True)
             scope = dict(project_id=project)
             rpc("tasks.create", dict(**scope, operation_id=uid(), git_mode="shared", prompt="Test", title="Test"), expected="unsupported")
             ids = []
@@ -305,6 +305,8 @@ def run(root, case):
                                       expected_revision=query(task)["expected_revision"])
                         view = rpc("events.subscribe", dict(project_id=project))
                         card = rpc("tasks.get", dict(project_id=project, task_id=str(task)))["task"]
+                        assert not any(a["task_id"] == str(task) for a in view["results"])
+                        assert not rpc("tasks.get", dict(project_id=project, task_id=str(task))).get("attempts")
                         assert card in view["tasks"] and "queue.dequeue" in card["allowed_actions"], card
                         rpc("queue.dequeue", dict(remove, expected_revision="1"), expected="stale_revision")
                         rpc("events.subscribe", dict(project_id=project))
@@ -312,6 +314,26 @@ def run(root, case):
                         if case.startswith("rule") or case == "source":
                             break
                         continue
+                    peer, peer_id = owner.write_session(root, home, git=True, binding=rpc.binding, prepared=True)
+                    peer("events.subscribe", dict(project_id=peer_id))
+                    assert peer_id == project
+                    scope = dict(project_id=project)
+                    detail = dict(scope, task_id=str(task))
+                    cancelled = None
+                    if case == "replace":
+                        hold.touch()
+                        draft = dict(q, confirm_method="queue.enqueue")
+                        first = owner.confirmation_body(draft, rpc("tasks.preview", draft))
+                        cancelled = rpc("queue.enqueue", first)
+                        assert cancelled["active"] is None
+                        peer("queue.dequeue", dict(detail, operation_id=uid(),
+                                                   expected_revision=query(task)["expected_revision"]))
+                        hold.unlink()
+                        assert not peer("tasks.get", detail).get("attempts")
+                        q.update(expected_revision=query(task)["expected_revision"])
+                        plan = peer("tasks.preview", q)
+                        command = owner.confirmation_body(q, plan)
+                        rpc, peer = peer, rpc
                     observed = []
                     rpc(method, command, drop=lambda: observed.append(json.loads(receiver.recv(65536))))
                     trace, = observed
@@ -319,10 +341,51 @@ def run(root, case):
                     assert all(item["text"].splitlines()[0] in trace["prompt"] for item in q["sources"])
                     assert not (cwd / "should-not-exist").exists()
                     assert trace == dict(cwd=str(cwd), branch=branch, sha=head, prompt=plan["prompt"])
+                    def origin(client, state, event=False):
+                        attempts = client("tasks.get", dict(project_id=project, task_id=str(task))).get("attempts", [])
+                        if not attempts or attempts[0]["state"] != state:
+                            return False
+                        view = client.last_event if event else client("events.subscribe", dict(project_id=project))
+                        if not view or attempts != [a for a in view["results"] if a["task_id"] == str(task)]:
+                            return False
+                        attempt, = attempts
+                        assert attempt["operation_id"] == command["operation_id"] and attempt["run"] == 1
+                        assert "run_token" not in attempt
+                        if cancelled:
+                            assert attempt["operation_id"] != cancelled["operation_id"]
+                        return True
+                    owner.until(lambda: origin(peer, "running", True), "running event")
+                    admitted = peer("operations.get", lookup(command))
+                    if method == "queue.enqueue":
+                        assert admitted["active"] is None
+                    request = owner.until(lambda: next(iter(peer("approvals.list", scope)["pending"]), None), "approval")
+                    peer("approvals.respond", dict(detail, operation_id=uid(), run_token=request["run_token"],
+                         request_id=request["request_id"], expected_revision=request["revision"], allow=True))
+                    owner.until(lambda: origin(peer, "completed", True), "completed event")
+                    assert origin(peer, "completed")
+                    assert peer("operations.get", lookup(command)) == admitted
+                    if directory := os.getenv("H043_SNAPSHOT_DIR"):
+                        (Path(directory) / f"{case}-{mode}.json").write_bytes(book.read_bytes())
                     stop()
                     start()
-                    rpc, project = owner.write_session(root, home, git=True, prepared=True)
+                    with sp.Popen([typed, socket_root, "origin", str(task), uid(), command["operation_id"]],
+                                  env=env, stdout=sp.PIPE, text=True) as proc:
+                        assert proc.stdout.readline().strip() == "pending"
+                        owner.approve(root)
+                        output, _ = proc.communicate(timeout=15)
+                        assert proc.returncode == 0 and output.strip() == "typed origin OK", output
+                        print(output.strip())
+                    stop()
+                    start()
+                    rpc, project = owner.write_session(root, home, git=True, decisions=case in ("replace","start","queue"), prepared=True)
+                    assert origin(rpc, "completed")
+                    rpc("tasks.get", dict(detail, project_id=uid()), expected="wrong_project")
+                    rpc("events.subscribe", dict(project_id=project))
                     receipt = rpc("operations.get", lookup(command))
+                    assert receipt == dict(admitted, project_id=project)
+                    if cancelled:
+                        assert rpc("operations.get", lookup(cancelled)) == dict(cancelled, project_id=project)
+                        print("cancelled A", cancelled["operation_id"], "completed B", command["operation_id"])
                     assert rpc(method, dict(command, project_id=project)) == receipt
                     rpc(method, dict(command, project_id=project, snapshot_sha256="0"*64), expected="operation_conflict")
                     print("lost ack + restart, attempts=1", mode, "primary", before, primary())
@@ -330,6 +393,21 @@ def run(root, case):
                         assert before == primary()
                     assert len(json.loads(book.read_bytes())["tasks"][task-1]["runs"]) == 1
                 assert not select.select([receiver], [], [], .4)[0]
+                if case == "replace":
+                    rpc("access.revoke", dict(project_id=project, operation_id=uid(), binding_id=rpc.binding))
+                    try:
+                        rpc("tasks.get", dict(project_id=project, task_id=str(task)), expected="access_denied")
+                    except (EOFError, ConnectionError):
+                        pass
+                    stop()
+                    state = json.loads(book.read_bytes())
+                    state["operations"] = [e for e in state["operations"] if not e["key"]["id"].startswith("run:")]
+                    book.write_text(json.dumps(state))
+                    start()
+                    rpc, project = owner.write_session(root, home, git=True, prepared=True)
+                    legacy = rpc("events.subscribe", dict(project_id=project))["results"]
+                    assert len(legacy) == 2 and all("operation_id" not in a for a in legacy)
+                    print("revoked and legacy unlinked OK")
             print(case, "OK")
             return
         if case == "typed":

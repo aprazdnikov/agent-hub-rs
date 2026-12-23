@@ -306,9 +306,9 @@ impl Connection {
                 self.source.task_detail(
                     &scope,
                     &q.task_id,
-                    write,
-                    messages,
+                    crate::supervisor::writes::Rights { write, messages, ..Default::default() },
                     self.subscription.is_some() && self.git_allowed(),
+                    self.subscription.is_some(),
                 )
             }
             "events.subscribe" => {

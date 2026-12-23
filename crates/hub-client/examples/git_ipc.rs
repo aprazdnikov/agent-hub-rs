@@ -14,14 +14,19 @@ fn main() -> Result<(), hub_client::Error> {
     let stream = UnixStream::connect(home.join("data/agent-hub/run/ferron.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     let mut client = hub_client::Client::new(BufReader::new(stream.try_clone()?), stream);
+    let origin = args.next_if(|item| item == "origin").and_then(|_| args.next());
     let create = args.next_if(|item| item == "create").is_some();
-    let welcome = if create { client.hello_git_context()? } else { client.hello_git()? };
+    let welcome = if create || origin.is_some() {
+        client.hello_git_context()?
+    } else {
+        client.hello_git()?
+    };
     if welcome.version == "1.3" {
         assert!(!welcome.capabilities.iter().any(|a| a == "git.prepare"));
         println!("legacy");
         return Ok(());
     }
-    assert_eq!(welcome.version, if create { "1.5" } else { "1.4" });
+    assert_eq!(welcome.version, if create || origin.is_some() { "1.5" } else { "1.4" });
     let mut id = || {
         args.next()
             .ok_or(Kind::Unsupported)?
@@ -47,6 +52,29 @@ fn main() -> Result<(), hub_client::Error> {
             break p;
         }
     };
+    if let Some(task_id) = origin {
+        let query =
+            hub_protocol::GetTask { project_id: project_id.clone(), task_id: task_id.clone() };
+        assert!(client.call(query.clone())?.attempts.is_empty());
+        client.subscribe(project_id)?;
+        let detail = client.call(query)?;
+        let expected = id()?;
+        let results: Vec<_> = client
+            .view()
+            .ok_or(Kind::Unavailable)?
+            .results
+            .iter()
+            .filter(|a| a.task_id == task_id)
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(detail.attempts.len(), 1);
+        for attempt in results.into_iter().chain(&detail.attempts) {
+            assert_eq!(attempt.operation_id.as_ref(), Some(&expected));
+            assert_eq!(attempt.run.get(), 1);
+        }
+        println!("typed origin OK");
+        return Ok(());
+    }
     client.subscribe(project_id.clone())?;
     if create {
         for git_mode in [Mode::Shared, Mode::Isolated] {

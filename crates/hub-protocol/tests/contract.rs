@@ -372,3 +372,20 @@ fn context_policy_correlates_known_fields_and_allows_extensions() {
         assert_eq!(q.check(&plan), if valid { Ok(()) } else { Err(Kind::StaleResult) });
     }
 }
+
+#[test]
+fn attempt_origin_fits_full_task_and_legacy_results_are_unlinked() {
+    let line = include_str!("../../../protocol/ferron/v1/origin.jsonl").lines().nth(3).unwrap();
+    let mut reply: Reply<GetTaskReply> = serde_json::from_str(line).unwrap();
+    reply.result.attempts = vec![reply.result.attempts[0].clone(); 32];
+    reply.result.prompt = Some("\u{1}".repeat(16_384));
+    let mut frame = vec![];
+    write(&mut frame, &reply).unwrap();
+    assert!(frame.len() <= MAX);
+    let event: serde_json::Value = serde_json::from_str(
+        include_str!("../../../protocol/ferron/v1/events.jsonl").lines().nth(5).unwrap(),
+    )
+    .unwrap();
+    let old: View = serde_json::from_value(event["params"].clone()).unwrap();
+    assert!(old.results[0].operation_id.is_none());
+}

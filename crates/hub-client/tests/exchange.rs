@@ -978,3 +978,27 @@ fn typed_enqueue_requires_capability_subscription_and_exact_method() {
         assert_eq!(expected.check(&receipt), Err(Kind::StaleRevision));
     }
 }
+
+#[test]
+fn attempt_origin_in_snapshot_event_detail_and_legacy_reply() {
+    const ORIGIN: &str = include_str!("../../../protocol/ferron/v1/origin.jsonl");
+    let mut event = line(EVENTS, 6);
+    event["params"]["cursor"]["seq"] = json!("6");
+    event["params"]["results"] = line(ORIGIN, 2)["result"]["results"].clone();
+    let old = line(include_str!("../../../protocol/ferron/v1/read.jsonl"), 10);
+    let mut foreign = line(ORIGIN, 4);
+    foreign["result"]["attempts"][0]["task_id"] = json!("other");
+    let input = session([grant(), line(ORIGIN, 2), event, line(ORIGIN, 4), old, foreign]);
+    let mut out = vec![];
+    let mut client = subscribed(&input, &mut out);
+    let expected = client.view().unwrap().results[0].operation_id.clone().unwrap();
+    assert!(client.changed().unwrap());
+    assert_eq!(client.view().unwrap().results[0].operation_id.as_ref(), Some(&expected));
+    let query = GetTask { project_id: project(), task_id: "t".into() };
+    assert_eq!(
+        client.call(query.clone()).unwrap().attempts[0].operation_id.as_ref(),
+        Some(&expected)
+    );
+    assert!(client.call(query.clone()).unwrap().attempts.is_empty());
+    assert!(client.call(query).is_err());
+}

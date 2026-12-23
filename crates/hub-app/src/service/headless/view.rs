@@ -141,9 +141,9 @@ impl Source {
         &self,
         scope: &Resolved,
         id: &str,
-        write: bool,
-        messages: bool,
+        rights: Rights,
         git: bool,
+        subscribed: bool,
     ) -> Result<serde_json::Value> {
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
@@ -155,18 +155,16 @@ impl Source {
                     return Err(Kind::WrongProject);
                 }
                 let card = for_lease(
-                    self.card(
-                        book,
-                        task,
-                        &physical,
-                        Rights { write, messages, ..Rights::default() },
-                        git,
-                        &self.live_jobs(root),
-                    ),
+                    self.card(book, task, &physical, rights, git, &self.live_jobs(root)),
                     busy,
                 );
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
+                let mut attempts = vec![];
+                if self.prepared && rights.write && subscribed {
+                    append_attempts(&mut attempts, task, Some((book, &physical, git)));
+                }
                 let reply = serde_json::json!(wire::GetTaskReply {
+                    attempts,
                     project_id: scope.project_id.clone(),
                     task: card,
                     prompt: editable.then(|| task.prompt.clone()),
@@ -295,7 +293,9 @@ impl Source {
                     if details {
                         agents.insert(t.id, t.backend.clone());
                     }
-                    append_attempts(&mut view, t);
+                    let origin =
+                        (self.prepared && rights.write).then_some((book, physical.as_str(), git));
+                    append_attempts(&mut view.results, t, origin);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         let (state, reason, occupied_by) = if q.context
                             && (self.tasks.inherited(t.id) || (q.error.is_some() && !q.claimed()))
@@ -395,7 +395,11 @@ fn card(t: &Task, writable: bool) -> wire::Card {
         allowed_actions,
     }
 }
-fn append_attempts(view: &mut View, t: &Task) {
+fn append_attempts(
+    results: &mut Vec<wire::Attempt>,
+    t: &Task,
+    origin: Option<(&tasks::TaskBook, &str, bool)>,
+) {
     for r in &t.runs {
         let state = match r.state {
             tasks::RunState::Running => wire::RunState::Running,
@@ -404,7 +408,10 @@ fn append_attempts(view: &mut View, t: &Task) {
             tasks::RunState::Interrupted => wire::RunState::Interrupted,
         };
         if let (Some(run), Some(step)) = (NonZeroU32::new(r.id), NonZeroU32::new(r.step_number())) {
-            view.results.push(wire::Attempt {
+            results.push(wire::Attempt {
+                operation_id: origin
+                    .and_then(|(book, project, git)| book.context_origin(project, t.id, r.id, git))
+                    .map(wire::OperationId),
                 task_id: t.id.to_string(),
                 run,
                 step,
