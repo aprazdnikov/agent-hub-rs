@@ -158,6 +158,9 @@ impl Connection {
         let cancel = CancellationToken::new();
         self.ticket = None;
         let q: wire::git::Preview = parse(p)?;
+        if service.inspect_project(root, |_, busy| busy).map_err(|_| Kind::Unavailable)? {
+            return Err(Kind::Busy);
+        }
         let task = target(book, root, &physical, &q)?;
         let rules = book.rules(root);
         let plan = Preview::inspect(task, &rules, &q.branch, &cancel).await.map_err(|err| {
@@ -181,18 +184,27 @@ impl Connection {
         if operations::scope_key(root)? != physical {
             return Err(Kind::WrongProject);
         }
-        let current = service.read().map_err(|_| Kind::Unavailable)?;
-        target(&current, root, &physical, &q)?;
-        if allowed {
-            view.allowed_actions.push("git.prepare".into());
-            self.ticket = Some(Ticket {
-                grant,
-                physical,
-                plan,
-                request: q,
-                expires: std::time::Instant::now() + Duration::from_secs(300),
-            });
-        }
+        // A reservation may have been taken while Git was inspecting the checkout.
+        // Publish the capability and ticket under the same lock as the card snapshot.
+        service
+            .inspect_project(root, |current, busy| {
+                if busy {
+                    return Err(Kind::Busy);
+                }
+                target(current, root, &physical, &q)?;
+                if allowed {
+                    view.allowed_actions.push("git.prepare".into());
+                    self.ticket = Some(Ticket {
+                        grant,
+                        physical,
+                        plan,
+                        request: q,
+                        expires: std::time::Instant::now() + Duration::from_secs(300),
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|_| Kind::Unavailable)??;
         Ok(json!(view))
     }
 }

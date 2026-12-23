@@ -360,7 +360,7 @@ def run(root, case):
             assert git("branch", "--show-current") == "main"
             assert not json.loads(book.read_bytes())["tasks"][1].get("runs")
             return
-        rpc, project = owner.write_session(root, home, git=True, subscribe=False)
+        rpc, project = owner.write_session(root, home, git=True, prepared=case == "reserve15", subscribe=False)
         assert "git.preview" not in rpc("tasks.get", dict(project_id=project, task_id="1"))["task"]["allowed_actions"]
         rpc("git.preview", query(), expected="unavailable")
         cards("Draft")
@@ -403,6 +403,58 @@ exec git-upload-pack "$@"
 ''')
         delay.chmod(0o700)
         git("config", "remote.origin.uploadpack", delay)
+        if case in ("reserve14", "reserve15"):
+            peer, peer_id = owner.write_session(root, home, git=True, prepared=case == "reserve15",
+                                                 binding=rpc.binding)
+            assert peer_id == project
+            scope = dict(project_id=project)
+            target = dict(scope, task_id="2")
+
+            def visible(snapshot):
+                return next(t for t in snapshot["tasks"] if t["task_id"] == "2")
+
+            def check_event(available):
+                def changed():
+                    current = rpc("tasks.get", target)["task"]
+                    if rpc.last_event and current == visible(rpc.last_event):
+                        return ("git.preview" in current["allowed_actions"]) == available
+                    return False
+                owner.until(changed, "isolated Git capability event")
+                for client in (rpc, peer):
+                    snapshot = client("events.subscribe", scope)
+                    card = client("tasks.get", target)["task"]
+                    assert card == visible(snapshot)
+                    assert ("git.preview" in card["allowed_actions"]) == available
+
+            for client in (rpc, peer):
+                assert "git.preview" in visible(client("events.subscribe", scope))["allowed_actions"]
+            prior = prepare(2)
+            shared = query()
+            preview = peer("git.preview", shared)
+            command = dict(shared, confirmed=True, preview_id=preview["preview_id"],
+                           expected_sha=preview["base"]["cached_sha"], operation_id=uid())
+            rpc.last_event = None
+            assert peer("git.prepare", command)["git_state"] == "Preparing"
+            owner.until(marker.exists, "shared fetch")
+            check_event(False)
+            before = book.read_bytes()
+            rpc("git.prepare", prior, expected="busy")
+            for client in (rpc, peer):
+                client("git.preview", query(2), expected="busy")
+                client("git.prepare", dict(prior, operation_id=uid()), expected="stale_result")
+            assert book.read_bytes() == before and marker.read_text().splitlines() == ["fetch"]
+            assert rpc("git.status", lookup(command))["state"] == "Preparing"
+            rpc.last_event = None
+            release.touch()
+            assert result(command)["state"] == "Ready"
+            check_event(True)
+            fresh = prepare(2)
+            assert rpc("git.prepare", fresh)["git_state"] == "Preparing"
+            assert result(fresh)["state"] == "Ready"
+            assert marker.read_text().splitlines() == ["fetch", "fetch"]
+            assert not any(t.get("runs") for t in json.loads(book.read_bytes())["tasks"])
+            print(case, "busy without ticket, release event, fresh isolated Ready, two fetches, zero runs")
+            return
         if case == "local":
             git("switch", "-qc", "feature")
             git("-c", "user.name=Test", "-c", "user.email=t@example.invalid",
@@ -567,5 +619,5 @@ exec git-upload-pack "$@"
         stop()
 
 
-for scenario in sys.argv[3:] or ["typed", "local", "races", "incomplete", "early", "git"]:
+for scenario in sys.argv[3:] or ["typed", "reserve14", "local", "races", "incomplete", "early", "git"]:
     owner.isolated(scenario, run)
