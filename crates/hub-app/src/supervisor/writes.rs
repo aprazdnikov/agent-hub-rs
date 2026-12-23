@@ -46,6 +46,7 @@ type Result<T> = std::result::Result<T, Kind>;
 type Validate =
     std::sync::Arc<dyn Fn(&Task, &ProjectRules, bool, Option<&Path>) -> Result<()> + Send + Sync>;
 pub(crate) struct Confirmed {
+    pub origin: Option<Key>,
     pub prepared: bool,
     pub prompt: String,
     pub validate: Validate,
@@ -515,7 +516,8 @@ impl<C: Connector> Supervisor<C> {
             }
             let answer = self.pending_call(call, &book, key, &physical, action)?;
             if let Answer::Saved(_, entry) = &answer {
-                if let Some(snapshot) = confirmed {
+                if let Some(mut snapshot) = confirmed {
+                    snapshot.origin = call.prepared.then(|| entry.key.clone());
                     self.context_queue.insert(entry.task, (snapshot, call.check.clone()));
                 } else if action == "queue.dequeue" {
                     self.context_queue.remove(&entry.task);
@@ -654,11 +656,11 @@ impl<C: Connector> Supervisor<C> {
         let key = key.ok_or(Kind::Unsupported)?;
         let guard =
             confirmed.as_ref().and_then(|c| c.launch_guard(task, &rules, call.check.clone()));
+        let input = confirmed.map(|c| (c.prompt, call.prepared.then(|| key.clone())));
         let result = crate::local_execution::IPC_GATE.sync_scope(guard, || {
             IPC_START.sync_scope(key.clone(), || {
-                crate::local_execution::IPC_PROMPT.sync_scope(confirmed.map(|c| c.prompt), || {
-                    self.local_request(&root, BackendKind::Qwen, request)
-                })
+                crate::local_execution::IPC_PROMPT
+                    .sync_scope(input, || self.local_request(&root, BackendKind::Qwen, request))
             })
         });
         let entry = service.operation(physical, &key.id).map_err(|_| Kind::OutcomeUnknown)?;

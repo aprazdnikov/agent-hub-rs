@@ -36,7 +36,70 @@ pub struct Entry {
     pub effect: Option<Effect>,
 }
 
+// An internal journal key cannot collide with an external UUID. Like a
+// spent key it has no replayable effect. Old owners preserve it on rewrite.
+fn attempt_digest(project: &str, task: u64, run: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = format!("context-run:v1:{project}:{task}:{run}");
+    use std::fmt::Write;
+    Sha256::digest(identity.as_bytes()).iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 impl TaskBook {
+    /// Commit only inside the transaction assigning the actual run number.
+    pub fn record_context_run(&mut self, origin: &Key, task: u64, run: u32) -> Result<(), String> {
+        let uuid = uuid::Uuid::parse_str(&origin.id).map_err(|e| e.to_string())?;
+        let key = Key {
+            project: origin.project.clone(),
+            id: format!("run:{}", uuid.simple()),
+            digest: attempt_digest(&origin.project, task, run),
+        };
+        if self.operations_full()
+            || !self.created_here(&origin.project, task)
+            || self.get(task)?.runs.last().is_none_or(|r| r.id != run)
+            || self
+                .operation(&origin.project, &origin.id)
+                .is_none_or(|e| e.task != task || e.created || e.key != *origin)
+            || self.operations.iter().any(|e| {
+                e.key.project == key.project && (e.key.id == key.id || e.key.digest == key.digest)
+            })
+        {
+            return Err("Не удалось связать попытку с операцией".into());
+        }
+        // Keep markers outside the FIFO window of replayable responses.
+        self.operations.insert(0, Entry { key, task, created: false, effect: None });
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn context_origin(
+        &self,
+        project: &str,
+        task: u64,
+        run: u32,
+        git: bool,
+    ) -> Option<uuid::Uuid> {
+        if !self.created_here(project, task) {
+            return None;
+        }
+        let digest = attempt_digest(project, task, run);
+        let mut matches = self
+            .operations
+            .iter()
+            .filter(|e| e.task == task && e.key.project == project && e.key.digest == digest);
+        let marker = matches.next()?;
+        if matches.next().is_some() || marker.created || marker.effect.is_some() {
+            return None;
+        }
+        let id = uuid::Uuid::parse_str(marker.key.id.strip_prefix("run:")?).ok()?;
+        let source = self.operation(project, &id.to_string())?;
+        (source.task == task && !source.created && (git || !source.key.digest.starts_with("p:")))
+            .then_some(id)
+    }
+
     pub(super) fn validate_operations(&self) -> Result<(), String> {
         if self.desktop_projects.iter().any(|(id, key)| {
             self.get(*id).is_err()
@@ -180,6 +243,38 @@ mod tests {
         let other = Key { project: "c".repeat(64), ..k };
         book.record_operation(other, task, false, None).unwrap();
     }
+    #[test]
+    fn context_marker_is_scoped_immutable_and_survives_reply_eviction() {
+        let mut book = TaskBook::default();
+        let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+        book.record_operation(key(1), task, true, None).unwrap();
+        let mut origin = key(2);
+        origin.digest.replace_range(..2, "p:");
+        let receipt = book.record_operation(origin.clone(), task, false, None).unwrap();
+        let run = book
+            .begin(task, 1, None, jiff::Timestamp::now(), &crate::settings::AgentRoles::default())
+            .unwrap();
+        let project = &origin.project;
+        let uuid = uuid::Uuid::parse_str(&origin.id).unwrap();
+        assert_eq!(book.context_origin(project, task, run, true), None);
+        book.record_context_run(&origin, task, run).unwrap();
+        assert!(book.record_context_run(&origin, task, run).is_err());
+        assert_eq!(book.operation(project, &origin.id), Some(&receipt));
+        assert_eq!(book.context_origin(project, task, run, false), None);
+        assert_eq!(book.context_origin("other", task, run, true), None);
+        assert_eq!(book.context_origin(project, task, run + 1, true), None);
+        for n in 3..=260 {
+            book.record_operation(key(n), task, false, None).unwrap();
+        }
+        let mut book = TaskBook::decode(&book.encode().unwrap()).unwrap();
+        assert!(book.operation(project, &origin.id).unwrap().effect.is_none());
+        assert_eq!(book.context_origin(project, task, run, true), Some(uuid));
+        let mut duplicate = book.operations[0].clone();
+        duplicate.key.id = format!("run:{}", uuid::Uuid::new_v4().simple());
+        book.operations.push(duplicate);
+        assert_eq!(book.context_origin(project, task, run, true), None);
+    }
+
     #[test]
     fn pending_attempt_links_only_once() {
         let mut book = TaskBook::default();

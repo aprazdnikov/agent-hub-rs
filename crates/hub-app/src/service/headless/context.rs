@@ -361,6 +361,7 @@ impl Ticket {
         q.project_id.check(&command.project_id)?;
         let prompt = self.prompt.clone();
         Ok(crate::supervisor::writes::Confirmed {
+            origin: None,
             prompt,
             prepared: self.pin.is_some(),
             validate: std::sync::Arc::new(move |task, policy, queued, cwd| {

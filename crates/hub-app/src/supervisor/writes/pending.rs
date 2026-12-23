@@ -402,9 +402,9 @@ impl<C: Connector> Supervisor<C> {
         guard().map_err(|_| "access_denied")?;
         let request = Request::RunQueued { id, revision: pending.revision };
         let gate = snapshot.launch_guard(task, &book.rules(&pending.project), guard.clone());
-        let prompt = snapshot.prompt.clone();
+        let input = (snapshot.prompt.clone(), snapshot.origin.clone());
         crate::local_execution::IPC_GATE.sync_scope(gate, || {
-            crate::local_execution::IPC_PROMPT.sync_scope(Some(prompt), || {
+            crate::local_execution::IPC_PROMPT.sync_scope(Some(input), || {
                 self.local_request(&pending.project, hub_core::domain::BackendKind::Qwen, request)
                     .map(|_| ())
             })

@@ -150,7 +150,7 @@ pub(crate) type LaunchGuard = Arc<dyn Fn(&std::path::Path) -> Result<(), String>
 // inheritance by spawned jobs. The durable token identifies the worker.
 tokio::task_local! {
     pub(crate) static IPC_GATE:Option<LaunchGuard>;
-    pub(crate) static IPC_PROMPT:Option<String>;
+    pub(crate) static IPC_PROMPT:Option<(String, Option<hub_core::tasks::operations::Key>)>;
     pub(crate) static IPC_START: hub_core::tasks::operations::Key;
 }
 // One move transfers the lease, the verified runner and the operation key.
@@ -538,6 +538,13 @@ impl Drop for Attempt {
         }
     }
 }
+fn link_input(book: &mut hub_core::tasks::TaskBook, task: u64, run: u32) -> Result<(), String> {
+    if let Some(origin) = IPC_PROMPT.try_with(|input| input.as_ref()?.1.clone()).ok().flatten() {
+        book.record_context_run(&origin, task, run)?;
+    }
+    Ok(())
+}
+
 impl Worker {
     fn finish(
         &self,
@@ -653,6 +660,7 @@ impl Worker {
             let now = Timestamp::now();
             let run = begin_step(book, task, &next, now, roles, self.team.as_deref())?;
             book.link_operation(&self.office.token.to_string(), task.id, run)?;
+            link_input(book, task.id, run)?;
             book.record_options(
                 task.id,
                 run,
@@ -701,14 +709,14 @@ impl Worker {
             // the attempt marks it interrupted before any Git or CLI work.
             return Ok(RunState::Interrupted.label().into());
         }
-        let prompt = if let Some(displayed) = IPC_PROMPT.try_with(Clone::clone).unwrap_or_default()
-        {
-            Prompt::new(displayed, vec![]).ok_or("Пустой план")?
-        } else {
-            let prompt =
-                self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
-            worktree_prompt(task, session.cwd.as_path(), prompt)?
-        };
+        let prompt =
+            if let Some((displayed, _)) = IPC_PROMPT.try_with(Clone::clone).unwrap_or_default() {
+                Prompt::new(displayed, vec![]).ok_or("Пустой план")?
+            } else {
+                let prompt =
+                    self.prepare_prompt(&task.project, &session, &step, text, &mut attempt).await?;
+                worktree_prompt(task, session.cwd.as_path(), prompt)?
+            };
         Self::verify_input(session.cwd.as_path())?;
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
