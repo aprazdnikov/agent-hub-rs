@@ -325,6 +325,12 @@ def preserve_edits(root,case):
     sp.run(["python3","-I","-B",Path(__file__).resolve().with_name("ferron-review-cli.py"),"run"],
            cwd=repo,env=owner.fixture.environment(home,"run"),input=b"test",stdout=sp.PIPE,check=True)
     assert all((repo/name).read_bytes()==b"private change\n" for name in ("note.txt","label.txt"))
+    # A user may already have the exact bytes that the setup would have staged.
+    (repo/"price.txt").write_text("41\n")
+    (repo/"label.txt").write_text("subtotal\n")
+    sp.run(["python3","-I","-B",Path(__file__).resolve().with_name("ferron-review-cli.py"),"run"],
+           cwd=repo,env=owner.fixture.environment(home,"run"),input=b"test",stdout=sp.PIPE,check=True)
+    assert (repo/"label.txt").read_bytes()==b"subtotal\n"
     print("prior edits preserved")
 
 

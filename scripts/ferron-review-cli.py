@@ -97,6 +97,7 @@ def run():
     prompt = sys.stdin.buffer.read()
     assert prompt
     old = tracked()
+    staged = set()
     # Independent fixture edits before taking the first attempt baseline.
     if old.get("price.txt") == b"41\n" and old.get("test.py") == TEST.encode():
         for name, value in [("note.txt",b"prior edit\n"), ("label.txt",b"subtotal\n")]:
@@ -106,6 +107,7 @@ def run():
             with tempfile.NamedTemporaryFile(dir=".",delete=False) as tmp:
                 tmp.write(value)
             os.replace(tmp.name,name)
+            staged.add(name)
         old = tracked()
     assert old["test.py"] == TEST.encode()
     base = {p:git("show","HEAD:"+p) for p in git("ls-tree","-r","--name-only","-z","HEAD").decode().split("\0")[:-1]
@@ -114,6 +116,8 @@ def run():
     assert first or int(old["price.txt"]) == 42
     for name, value in [("price.txt", b"42\n" if first else b"042\n"),
                         ("label.txt", b"total\n" if first else b"Total\n")]:
+        if first and name == "label.txt" and name not in staged:
+            continue
         expected = {"price.txt": b"41\n" if first else b"42\n",
                     "label.txt": b"subtotal\n" if first else b"total\n"}
         if old.get(name) != expected[name] or Path(name).read_bytes() != expected[name]:
