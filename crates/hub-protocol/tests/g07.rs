@@ -116,3 +116,22 @@ fn transfer_targets_only_existing_distinct_steps_or_remaining_work() {
         q.check(&preview).unwrap();
     }
 }
+
+#[test]
+fn live_dispatch_is_not_an_available_choice() {
+    let mut frame = json!({"project_id":"p","task_id":"1","revision":"7","rules_revision":"2","group":"north","run_token":"live","stage":"executing","steps":[{"index":0,"title":"Fix","instruction":"Fix","expected_result":"OK","group":"south","state":"pending","depends_on":[]}],"allowed_actions":["teams.handoff"],"dispatches":["parallel"]});
+    let transfer = Some(Transfer { target: "lobby".into(), steps: Some(vec![0]) });
+    let old: Plan = serde_json::from_value(frame.clone()).unwrap();
+    assert!(old.handoff_preview(transfer.clone()).is_err());
+    frame["dispatch"] = json!("manual");
+    let mut plan: Plan = serde_json::from_value(frame).unwrap();
+    let q = plan.handoff_preview(transfer.clone()).unwrap();
+    assert_eq!(q.dispatch, "manual");
+    assert!(q.steps.is_empty());
+    for state in ["running", "completed", "unknown"] {
+        plan.steps[0].state = state.into();
+        assert!(plan.handoff_preview(transfer.clone()).is_err());
+    }
+    plan.transfer = transfer;
+    assert!(plan.handoff_preview(None).unwrap().transfer.is_none());
+}
