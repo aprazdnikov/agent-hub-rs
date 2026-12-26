@@ -122,19 +122,16 @@ impl TaskBook {
         project: &str,
         task: u64,
         token: &str,
-        run: Option<u32>,
-    ) -> Option<&str> {
+    ) -> Option<(&str, Option<u32>)> {
         self.operations
             .iter()
             .find(|e| {
                 e.task == task
                     && e.key.project == project
                     && e.key.digest.starts_with("c:")
-                    && e.effect
-                        .as_ref()
-                        .is_some_and(|x| x.token.as_deref() == Some(token) && x.run == run)
+                    && e.effect.as_ref().is_some_and(|x| x.token.as_deref() == Some(token))
             })
-            .map(|e| e.key.id.as_str())
+            .map(|e| (e.key.id.as_str(), e.effect.as_ref().and_then(|x| x.run)))
     }
 
     pub(super) fn validate_operations(&self) -> Result<(), String> {

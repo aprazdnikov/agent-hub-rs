@@ -46,6 +46,17 @@ impl Owner {
         );
         Ok(owner)
     }
+    fn state(&mut self, params: V) -> Result<V> {
+        let start = std::time::Instant::now();
+        loop {
+            match self.rpc("acp.state", params.clone()) {
+                Err(e) if e.to_string() == "busy" && start.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(15))
+                }
+                other => return other,
+            }
+        }
+    }
     fn rpc(&mut self, method: &str, params: V) -> Result<V> {
         let id = uuid();
         write(self.0.get_mut(), &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
@@ -86,7 +97,9 @@ impl Chat {
         let project = grant["project_id"].clone();
         owner.rpc("events.subscribe", json!({"project_id":project}))?;
         let task = hub["task_id"].clone();
-        let state = owner.rpc("acp.state", json!({"project_id":project,"task_id":task}))?;
+        let state = owner.state(
+            json!({"project_id":project,"task_id":task,"observed_token":hub["run_token"]}),
+        )?;
         ensure!(!load || state["sessionId"] == p["sessionId"], "wrong_project");
         ensure!(load || state["run_token"].is_null(), "busy");
         if load {
@@ -194,7 +207,7 @@ impl Chat {
         Ok(())
     }
     fn state(&mut self) -> Result<V> {
-        self.owner.rpc("acp.state", json!({"project_id":self.project,"task_id":self.task}))
+        self.owner.state(json!({"project_id":self.project,"task_id":self.task,"observed_token":self.meta["run_token"]}))
     }
     fn poll(&mut self) -> Result<()> {
         let state = self.state()?;

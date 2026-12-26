@@ -124,10 +124,16 @@ impl<C: Connector> Supervisor<C> {
             let operation = live
                 .as_ref()
                 .map(|j| {
-                    book.chat_operation(physical, id, &j.token.to_string(), run)
-                        .ok_or(Kind::StaleRun)
+                    let token = j.token.to_string();
+                    if p["observed_token"].as_str().is_some_and(|v| v != token) {
+                        return Err(Kind::StaleRun);
+                    }
+                    published_turn(book.chat_operation(physical, id, &token), run)
                 })
                 .transpose()?;
+            if live.is_none() && task.active() {
+                return Err(Kind::Busy);
+            }
             let stream = live.as_ref().and_then(|j| self.local.as_ref().ok()?.transcript(j.token));
             let result = stream
                 .filter(|s| !s.is_empty())
@@ -356,4 +362,23 @@ impl<C: Connector> Supervisor<C> {
             .map_err(|_| Kind::OutcomeUnknown)??;
         Ok(Answer::Saved(call.scope.project_id.clone(), entry))
     }
+}
+
+// The book commit and publication of Live.run are separate. Retry only reads
+// of the same admission. Never report the preceding result in between.
+fn published_turn(receipt: Option<(&str, Option<u32>)>, live: Option<u32>) -> Result<&str> {
+    let (id, number) = receipt.ok_or(Kind::StaleRun)?;
+    match (number, live) {
+        (Some(a), Some(b)) if a == b => Ok(id),
+        (Some(_), Some(_)) => Err(Kind::StaleRun),
+        _ => Err(Kind::Busy),
+    }
+}
+#[test]
+fn acp_admission_waits_for_matching_publication() {
+    assert_eq!(published_turn(Some(("id", Some(5))), None), Err(Kind::Busy));
+    assert_eq!(published_turn(Some(("id", None)), Some(5)), Err(Kind::Busy));
+    assert_eq!(published_turn(None, Some(5)), Err(Kind::StaleRun));
+    assert_eq!(published_turn(Some(("id", Some(5))), Some(6)), Err(Kind::StaleRun));
+    assert_eq!(published_turn(Some(("id", Some(5))), Some(5)), Ok("id"));
 }

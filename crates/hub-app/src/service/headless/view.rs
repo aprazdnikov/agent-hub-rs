@@ -325,8 +325,8 @@ impl Source {
                 if access.extensions.acp
                     && job.active
                     && book
-                        .chat_operation(physical, t.id, &job.token.to_string(), job.run)
-                        .is_some()
+                        .chat_operation(physical, t.id, &job.token.to_string())
+                        .is_some_and(|(_, run)| run.is_some() && run == job.run)
                 {
                     result.allowed_actions.push("acp.resume".into());
                 }
