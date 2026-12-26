@@ -92,6 +92,13 @@ for line in sys.stdin:
             try:(original/"price.txt").write_text("bad")
             except OSError:pass
             else:raise AssertionError("source writable")
+            print(json.dumps(dict(jsonrpc="2.0",id=700,method="session/request_permission",params=dict(
+                sessionId="s-1",options=[dict(optionId="proceed_once",name="Allow",kind="allow_once"),dict(optionId="cancel",name="Reject",kind="reject_once")],
+                toolCall=dict(toolCallId="c-1",status="pending",title="edit",kind="execute",rawInput=dict(command="test"))))),flush=True)
+            answer=json.loads(next(sys.stdin))
+            if answer["result"]["outcome"]["optionId"]!="proceed_once":
+                print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}),flush=True)
+                continue
             Path("output").write_text("ok")
             print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"opinion-ok"}}}}),flush=True)
             print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}),flush=True)

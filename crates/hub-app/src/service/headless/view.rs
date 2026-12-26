@@ -316,12 +316,20 @@ impl Source {
                     .allowed_actions
                     .extend(crate::supervisor::writes::pending_actions(t, inherited, messages));
             }
-            if jobs.iter().any(|j| {
+            if let Some(job) = jobs.iter().find(|j| {
                 !j.preparing_git
                     && j.id == t.id
                     && j.run == t.runs.last().filter(|_| t.active()).map(|r| r.id)
             }) {
                 result.allowed_actions.push("tasks.stop".into());
+                if access.extensions.acp
+                    && job.active
+                    && book
+                        .chat_operation(physical, t.id, &job.token.to_string(), job.run)
+                        .is_some()
+                {
+                    result.allowed_actions.push("acp.resume".into());
+                }
             } else if !preparing && crate::supervisor::writes::archivable(t) {
                 result.allowed_actions.push("tasks.archive".into());
             }
@@ -335,9 +343,8 @@ impl Source {
                 .is_ok()
                 && t.runs.is_empty();
             result.allowed_actions.retain(|a| match a.as_str() {
-                "tasks.stop" | "tasks.archive" | "queue.dequeue" | "git.preview" | "tasks.edit" => {
-                    true
-                }
+                "acp.resume" | "tasks.stop" | "tasks.archive" | "queue.dequeue" | "git.preview"
+                | "tasks.edit" => true,
                 "tasks.preview" | "queue.enqueue" => ready,
                 _ => false,
             });
@@ -361,7 +368,9 @@ impl Source {
     ) {
         let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);
         if t.transfer.is_some() {
-            result.allowed_actions.retain(|a| matches!(a.as_str(), "tasks.stop" | "tasks.archive"));
+            result
+                .allowed_actions
+                .retain(|a| matches!(a.as_str(), "acp.resume" | "tasks.stop" | "tasks.archive"));
         }
         if access.handoff || access.acp {
             result.opinion_of = opinion.map(|id| id.to_string());
@@ -502,8 +511,9 @@ impl Source {
 }
 fn for_lease(mut card: wire::Card, busy: bool) -> wire::Card {
     if busy {
-        card.allowed_actions
-            .retain(|a| matches!(a.as_str(), "tasks.preview" | "tasks.stop" | "messages.list"));
+        card.allowed_actions.retain(|a| {
+            matches!(a.as_str(), "tasks.preview" | "tasks.stop" | "acp.resume" | "messages.list")
+        });
     }
     card
 }

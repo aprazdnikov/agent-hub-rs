@@ -116,6 +116,27 @@ impl TaskBook {
         .then_some(id)
     }
 
+    #[must_use]
+    pub fn chat_operation(
+        &self,
+        project: &str,
+        task: u64,
+        token: &str,
+        run: Option<u32>,
+    ) -> Option<&str> {
+        self.operations
+            .iter()
+            .find(|e| {
+                e.task == task
+                    && e.key.project == project
+                    && e.key.digest.starts_with("c:")
+                    && e.effect
+                        .as_ref()
+                        .is_some_and(|x| x.token.as_deref() == Some(token) && x.run == run)
+            })
+            .map(|e| e.key.id.as_str())
+    }
+
     pub(super) fn validate_operations(&self) -> Result<(), String> {
         if self.desktop_projects.iter().any(|(id, key)| {
             self.get(*id).is_err()

@@ -121,13 +121,20 @@ impl<C: Connector> Supervisor<C> {
                 .filter(|j| j.active);
             let last = task.runs.last();
             let run = live.as_ref().map_or_else(|| last.map(|r| r.id), |j| j.run);
+            let operation = live
+                .as_ref()
+                .map(|j| {
+                    book.chat_operation(physical, id, &j.token.to_string(), run)
+                        .ok_or(Kind::StaleRun)
+                })
+                .transpose()?;
             let stream = live.as_ref().and_then(|j| self.local.as_ref().ok()?.transcript(j.token));
             let result = stream
                 .filter(|s| !s.is_empty())
                 .or_else(|| last.filter(|r| Some(r.id) == run).map(|r| r.result.clone()));
             let cancelled = last.is_some_and(|r| r.state == hub_core::tasks::RunState::Interrupted);
             return review::bounded(
-                json!({"sessionId":session,"task_id":id.to_string(),"run":run,"run_token":live.as_ref().map(|j|j.token.to_string()),"status":live.map(|j|j.status),"result":result,"cancelled":cancelled,"revision":wire::Counter(task.revision),"agent":task.backend}),
+                json!({"operation_id":operation,"sessionId":session,"task_id":id.to_string(),"run":run,"run_token":live.as_ref().map(|j|j.token.to_string()),"status":live.map(|j|j.status),"result":result,"cancelled":cancelled,"revision":wire::Counter(task.revision),"agent":task.backend}),
             );
         }
         if method == "acp.preview" {

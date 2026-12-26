@@ -88,7 +88,13 @@ impl Chat {
         let task = hub["task_id"].clone();
         let state = owner.rpc("acp.state", json!({"project_id":project,"task_id":task}))?;
         ensure!(!load || state["sessionId"] == p["sessionId"], "wrong_project");
-        let meta = json!({"project_id":project,"task_id":task,"run":state["run"],"run_token":state["run_token"]});
+        ensure!(load || state["run_token"].is_null(), "busy");
+        if load {
+            for field in ["operation_id", "run_token", "run"] {
+                ensure!(hub[field].is_null() || hub[field] == state[field], "stale_result");
+            }
+        }
+        let meta = json!({"operation_id":state["operation_id"],"project_id":project,"task_id":task,"run":state["run"],"run_token":state["run_token"]});
         Ok(Self {
             owner,
             project,
@@ -123,6 +129,7 @@ impl Chat {
         Ok(())
     }
     fn started(&mut self, r: &V) {
+        self.meta["operation_id"] = r["operation_id"].clone();
         self.meta["run"] = r["active"]["run"].clone();
         self.meta["run_token"] = r["active"]["run_token"].clone();
         self.sent.clear();
@@ -237,7 +244,11 @@ impl Chat {
         }
         if !live {
             self.meta["run_token"] = V::Null;
-            self.finish(if state["cancelled"] == true { "cancelled" } else { "end_turn" })?;
+            let reason = if state["cancelled"] == true { "cancelled" } else { "end_turn" };
+            if self.turn.is_none() {
+                self.update(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":reason}}))?;
+            }
+            self.finish(reason)?;
         } else if self.status != state["status"] {
             self.status = state["status"].clone();
             self.update(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":self.status}}))?;

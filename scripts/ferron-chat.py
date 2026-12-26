@@ -52,6 +52,20 @@ def run(owner,home,env,rpc,task,create,start,stop):
     def close():
         proc.stdin.close()
         assert proc.wait(timeout=5)==0
+    def resume():
+        info=rpc("tasks.get",task)
+        assert info["git_mode"]=="workspace",info
+        card=next(c for c in rpc("events.subscribe",scope)["tasks"] if c["task_id"]==task["task_id"])
+        for c in (card,info["task"]):
+            assert "acp.resume" in c["allowed_actions"] and "acp" not in c["allowed_actions"],c
+    def terminal():
+        while True:
+            f=read()
+            if f.get("method")=="session/update":
+                meta=f["params"]["_meta"]["hub"]
+                if meta["run_token"] is None:
+                    assert meta["run"]==1,meta
+                    break
     proc=None
     session=open_session()
     cmd=dict(sessionId=session,prompt=[dict(type="text",text="Fix test")],_meta=dict(hub=dict(operation_id=uid())))
@@ -110,11 +124,16 @@ def run(owner,home,env,rpc,task,create,start,stop):
     sid=open_session()
     turn=send("session/prompt",dict(sessionId=sid,prompt=[dict(type="text",text=linked["prompt"])],_meta=dict(hub=dict(operation_id=uid()))))
     allow(read())
+    while read().get("method")!="session/request_permission":pass
+    close()
+    resume()
+    assert open_session(sid)==sid
     result=""
     while True:
         frame=read()
         result+=str(frame)
-        if frame.get("id")==turn:break
+        if frame.get("method")=="session/request_permission":allow(frame)
+        if frame.get("method")=="session/update" and frame["params"]["_meta"]["hub"]["run_token"] is None:break
     close()
     assert (root/"price.txt").read_text().strip()=="42" and "opinion-ok" in result
     print("PASS second_opinion")
@@ -138,7 +157,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     assert card["attempts"][0]==original["attempts"][0] and card["attempts"][1]["state"]=="completed",card
     assert len((home/"calls").read_text().splitlines())==2
     print("PASS handoff_preserves_steps")
-    for mode in ("cancel","reload","reject"):
+    for mode in ("cancel","reload","reject","panel","chat"):
         created=rpc("tasks.create",dict(create,**scope,operation_id=uid(),prompt="Hold"))
         task=dict(**scope,task_id=created["task"]["task_id"])
         sid=open_session()
@@ -154,16 +173,30 @@ def run(owner,home,env,rpc,task,create,start,stop):
                 u=f["params"]["update"]
                 if u["sessionUpdate"]=="agent_message_chunk":text+=u["content"]["text"]
         pending=waiting()
-        if mode=="reload":
+        loaded=mode in ("reload","panel","chat")
+        if loaded:
             close()
+            resume()
             assert open_session(sid)==sid
             old=pending["params"]["_meta"]["hub"]
-            assert waiting()["params"]["_meta"]["hub"]==old
-        if mode=="reject":
+            pending=waiting()
+            assert pending["params"]["_meta"]["hub"]==old
+        if mode=="panel":
+            q=rpc("approvals.list",scope)["pending"][0]
+            rpc("approvals.respond",dict(**task,request_id=q["request_id"],run_token=q["run_token"],expected_revision=q["revision"],allow=True,operation_id=uid()))
+        elif mode=="chat":allow(pending)
+        elif mode=="reject":
             send(key=pending["id"],result=dict(outcome=dict(outcome="selected",optionId="reject_once")))
         else:
             send("session/cancel",dict(sessionId=sid))
-        if mode!="reload":
+        if loaded:
+            terminal()
+            send("session/prompt",dict(sessionId=sid,prompt=[dict(type="text",text="Next")],_meta=dict(hub=dict(operation_id=uid()))))
+            next_plan=read()
+            assert next_plan["params"]["_meta"]["hub"]["kind"]=="plan"
+            send(key=next_plan["id"],result=dict(outcome=dict(outcome="selected",optionId="reject_once")))
+            assert read()["result"]["stopReason"]=="cancelled"
+        else:
             while True:
                 f=read()
                 if f.get("id")==turn:
@@ -171,7 +204,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
                     break
         owner.until(lambda:not rpc("approvals.list",scope)["pending"],"panel close")
         close()
-        if mode!="reject":
+        if mode in ("cancel","reload"):
             owner.until(lambda:rpc("tasks.get",task)["attempts"][0]["state"]=="interrupted","interruption")
         assert len(rpc("tasks.get",task)["attempts"])==1
         print("PASS",mode)
