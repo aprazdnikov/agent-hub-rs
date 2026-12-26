@@ -515,3 +515,35 @@ async fn ipc_transfer_before_plan_requires_remaining_and_rechecks_at_confirmatio
     office.runtime.stop_teams().unwrap();
     wait_for_finish(&office.runtime).await;
 }
+
+#[tokio::test]
+async fn resume_planning_then_review_without_repeating_accepted_steps() {
+    use Group::North;
+    let office = Office::new();
+    office.launch(&office.task, North, None).unwrap();
+    let planner = office.gate("planner", North).await;
+    office.runtime.stop(planner.token).unwrap();
+    wait_for_finish(&office.runtime).await;
+    let saved = office.saved();
+    let team = saved.resumable_team().unwrap();
+    assert!(team.plan.is_none());
+    assert_eq!(team.next_step(), 0);
+    office.launch(&saved, North, None).unwrap();
+    office.allow(office.gate("planner", North).await);
+    for _ in 0..4 {
+        office.allow(office.gate("north-worker", North).await);
+    }
+    let review = office.gate("north-review", North).await;
+    office.runtime.stop(review.token).unwrap();
+    wait_for_finish(&office.runtime).await;
+    let saved = office.saved();
+    let team = saved.resumable_team().unwrap();
+    assert_eq!(team.next_step(), 4);
+    office.launch(&saved, North, None).unwrap();
+    office.allow(office.gate("north-review", North).await);
+    wait_for_finish(&office.runtime).await;
+    let done = office.saved();
+    assert_eq!(done.runs.len(), 3);
+    assert_eq!(done.team.unwrap().reports, team.reports);
+    assert_eq!(done.runs[2].workflow_report.review, "north-review");
+}

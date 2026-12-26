@@ -135,3 +135,37 @@ fn live_dispatch_is_not_an_available_choice() {
     plan.transfer = transfer;
     assert!(plan.handoff_preview(None).unwrap().transfer.is_none());
 }
+
+#[test]
+fn resume_points_are_granted_and_bounded_by_accepted_prefix() {
+    let frames: Vec<Value> = include_str!("../../../protocol/ferron/g07/examples.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut preview: Preview = serde_json::from_value(frames[25]["result"].clone()).unwrap();
+    let query: PlanQuery = serde_json::from_value(frames[36]["params"].clone()).unwrap();
+    for (i, n) in [(37, 2), (39, 0)] {
+        let mut plan: Plan = serde_json::from_value(frames[i]["result"].clone()).unwrap();
+        preview.revision = plan.revision;
+        preview.steps.truncate(n);
+        query.check(&plan).unwrap();
+        let mut q = plan.resume_preview(n).unwrap();
+        q.check(&preview).unwrap();
+        q.step = Some(n + 1);
+        assert!(q.check(&preview).is_err());
+        assert!(plan.resume_preview(n + 1).is_err());
+        assert!(plan.resume_preview(0).is_ok());
+        plan.resume_steps.push(0);
+        assert!(query.check(&plan).is_err());
+        plan.resume_steps.pop();
+        plan.allowed_actions.clear();
+        assert!(plan.resume_preview(n).is_err());
+    }
+    let mut plan: Plan = serde_json::from_value(frames[37]["result"].clone()).unwrap();
+    plan.steps[0].state = "pending".into();
+    assert!(query.check(&plan).is_err());
+    plan.next_step = Some(0);
+    plan.resume_steps = vec![0];
+    query.check(&plan).unwrap();
+    assert!(plan.resume_preview(1).is_err());
+}
