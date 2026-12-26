@@ -556,7 +556,7 @@ impl super::TaskBook {
         if error.len() <= super::MAX_RESULT
             && let Some(last) = self.active(id, run)?.runs.last_mut()
         {
-            last.result = error.to_owned();
+            error.clone_into(&mut last.result);
         }
         Ok(())
     }
