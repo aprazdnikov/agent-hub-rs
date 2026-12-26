@@ -1040,3 +1040,24 @@ fn rework_and_recovery_require_the_successor_receipt() {
         }
     }
 }
+
+#[test]
+fn explicit_agent_is_never_sent_as_legacy_create() {
+    let input = session([]);
+    let mut out = vec![];
+    let mut c = client(&input, &mut out);
+    c.hello().unwrap();
+    let mut selected: git::SelectedCreate = serde_json::from_value(json!({
+        "project_id":"p1","operation_id":"00000000-0000-4000-8000-000000000001",
+        "title":"Fix","prompt":"Fix test","agent":"codex","options":{"model":null,"mode":null,"effort":null},
+        "git_mode":"isolated","rules_revision":"1"
+    })).unwrap();
+    selected.validate().unwrap();
+    assert!(c.call(selected.clone()).is_err());
+    assert_eq!(methods(&out), ["system.hello"]);
+    selected.options.mode = Some("offline".into());
+    assert!(selected.validate().is_err());
+    selected.options.mode = None;
+    selected.agent = "fixture".into();
+    assert!(selected.validate().is_err());
+}
