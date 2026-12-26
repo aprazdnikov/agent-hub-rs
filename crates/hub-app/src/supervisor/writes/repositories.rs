@@ -23,6 +23,21 @@ fn target(root: &Path, rel: &Path) -> Result<Target> {
         git(&path, &["rev-parse", "--verify", "HEAD"]).ok_or(Kind::Unavailable)?.trim().to_owned();
     Ok(Target { repository_id, relative: rel.into(), base_sha, read_only: false, check: None })
 }
+// A Git observation is not proof of line authorship. Never substitute
+// the draft backend for the implementer of an actual saved step.
+fn step_backend(task: &Task, c: &Collection, id: &str) -> Option<&'static str> {
+    let team = task.team.as_ref()?;
+    let author = |i| team.report(i)?.author.as_ref().map(|a| a.position.backend.name());
+    if !c.routes.is_empty() {
+        return author(c.routes.iter().position(|v| v == id)?);
+    }
+    let count = team.plan.as_ref()?.steps.len();
+    if team.next_step() != count {
+        return None;
+    }
+    let first = author(0)?;
+    (1..count).all(|i| author(i) == Some(first)).then_some(first)
+}
 pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::Repository>> {
     let root = &task.project;
     if scope_key(root)? != c.parent {
@@ -89,12 +104,7 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
                         .filter_map(|s| s.get(3..))
                         .chain(diff.split_terminator('\0'))
                         .collect::<std::collections::BTreeSet<_>>();
-                    let backend = c
-                        .routes
-                        .iter()
-                        .position(|v| v == &id)
-                        .and_then(|i| task.team.as_ref()?.report(i)?.author.as_ref())
-                        .map(|a| a.position.backend.name().to_owned());
+                    let backend = step_backend(task, c, &id).unwrap_or("unknown");
                     let observed = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -105,7 +115,7 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
                         .take(256)
                         .map(|p| api::Change {
                             task_id: task.id.to_string(),
-                            backend: backend.clone().unwrap_or_else(|| task.backend.clone()),
+                            backend: backend.into(),
                             source: "git".into(),
                             path: p.into(),
                             observed_at: wire::Counter(observed),
@@ -213,10 +223,11 @@ impl<C: Connector> Supervisor<C> {
                 .map_err(|_| Kind::Unavailable)?
                 .as_ref()
                 .filter(|t| t.plan.starts_with(&intent) && call.params["preview_id"] == t.id)
-                .map(|t| t.plan.clone())
-                .ok_or(Kind::StaleResult)?;
-            chat::consent(call, &plan)?;
-            Some(plan)
+                .map(|t| t.plan.clone());
+            if let Some(plan) = &plan {
+                chat::consent(call, plan)?;
+            }
+            plan
         } else {
             None
         };
@@ -225,6 +236,9 @@ impl<C: Connector> Supervisor<C> {
         }
         if q.rules_revision.0 != rules.revision {
             return Err(Kind::StaleRules);
+        }
+        if call.method == "tasks.set_repositories" && approved.is_none() {
+            return Err(Kind::StaleResult);
         }
         if !editable {
             return Err(Kind::AccessDenied);
@@ -330,4 +344,32 @@ fn repository_draft_can_be_reselected_but_never_over_existing_copies() {
     assert!(eligible(&book, task, &physical).is_err());
     std::fs::create_dir_all(task.execution_dir()).unwrap();
     assert!(!selectable(&book, task, &physical));
+}
+
+#[test]
+fn markers_follow_reported_implementers_not_draft_or_planned_group() {
+    let mut book = TaskBook::default();
+    let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+    let mut task = book.get(task).unwrap().clone();
+    let mut selection = Collection {
+        parent: String::new(),
+        targets: vec![],
+        manual: false,
+        routes: vec![],
+        plan: None,
+    };
+    let step = json!({"title":"part","instruction":"work","expected_result":"result"});
+    let report = |index: usize, backend: &str| json!({"index":index,"summary":"done","diff":"","author":{"group":"south","position":{"backend":backend,"options":{}}}});
+    for (reports, expected) in [
+        (json!([report(1, "codex")]), None),
+        (json!([report(0, "hermes"), report(1, "codex")]), None),
+        (json!([report(0, "codex"), report(1, "codex")]), Some("codex")),
+    ] {
+        task.team=Some(serde_json::from_value(json!({"acceptance":"draft","stage":"checking","plan":{"steps":[step,step]},"attempt":1,"reports":reports})).unwrap());
+        selection.routes.clear();
+        assert_eq!(step_backend(&task, &selection, "beta"), expected);
+        selection.routes = vec!["alpha".into(), "beta".into()];
+        assert_eq!(step_backend(&task, &selection, "beta"), Some("codex"));
+        assert_eq!(step_backend(&task, &selection, "other"), None);
+    }
 }
