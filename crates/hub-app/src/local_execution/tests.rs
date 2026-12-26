@@ -947,6 +947,7 @@ fn result_file_survives_project_removal_and_reopening_task_store() {
         })
         .unwrap();
     let target = files::FileTarget {
+        seal: false,
         service: service.clone(),
         task: id,
         run,
@@ -1068,4 +1069,25 @@ async fn scheduler_dispatches_chat_message_after_the_permission_is_resolved() {
     assert_eq!(task.runs[3].step_number(), 4);
     assert_eq!(task.runs[1].step, "Проверить итог");
     assert!(task.messages.is_empty() && service.pending(false).is_none());
+}
+
+#[test]
+fn connected_bot_cannot_claim_confirmed_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = TaskBook::default();
+    let id = book.create(dir.path().into(), "codex", "Test", "Context").unwrap();
+    book.enqueue(id, 1, None, false, None).unwrap();
+    book.bind_queue_context(id).unwrap();
+    let service = TaskService::new(Box::new(Store(book)));
+    service.dispatch_pending(true, |_| panic!("Telegram claimed IDE input")).unwrap();
+    let pending = service.pending(false).unwrap();
+    assert_eq!(pending.id, id);
+    service
+        .access(Access::Internal, |book, _| {
+            assert!(book.claim_queue(id, pending.revision).is_err());
+            book.claim_with_context(id, pending.revision, true)?;
+            assert!(book.claim_with_context(id, pending.revision, true).is_err());
+            Ok(())
+        })
+        .unwrap();
 }

@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -9,17 +9,25 @@ use eframe::egui;
 use hub_app::autostart::{self, Launch, Window};
 use hub_app::dirs::AppDirs;
 use hub_app::github::{GitHub, SelfReplace};
-use hub_app::gui::app::{AppSetup, Exit, ExitChoice, HubApp};
+use hub_app::gui::app::{AppSetup, Exit, HubApp};
+#[cfg(not(target_os = "linux"))]
 use hub_app::gui::home_or_root;
 use hub_app::gui::tray::{Tray, app_icon};
 use hub_app::instance::{InstanceError, InstanceLock};
-use hub_app::logging::{self, LogBuffer, Repaint};
-use hub_app::supervisor::{Command, STOP_TIMEOUT, Snapshot};
+use hub_app::logging::{LogBuffer, Repaint};
+use hub_app::supervisor::{Command, Snapshot};
 use hub_app::updater::{self, UpdateCommand, UpdateState, UpdaterSetup};
 use hub_app::updates::{Target, Version};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
+#[cfg(not(target_os = "linux"))]
+use {
+    hub_app::{gui::app::ExitChoice, logging, supervisor::STOP_TIMEOUT},
+    std::sync::PoisonError,
+    tokio::sync::oneshot,
+};
 
 const UPDATE_COMMANDS: usize = 4;
+#[cfg(not(target_os = "linux"))]
 const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
@@ -133,19 +141,10 @@ fn main() -> ExitCode {
 
 fn start_desktop() -> ExitCode {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
-        || AppDirs::locate()
-            .is_some_and(|dirs| std::os::unix::net::UnixStream::connect(dirs.endpoint()).is_ok())
-    {
-        return match isolated_window() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("agent-hub: {error:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    match run() {
+    let result = isolated_window();
+    #[cfg(not(target_os = "linux"))]
+    let result = run();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = format!("{error:#}"), "agent-hub failed");
@@ -178,6 +177,10 @@ fn isolated_window() -> anyhow::Result<()> {
     let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
     let core = runtime.handle().clone();
     let desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
+    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
+        let connection = runtime.block_on(desktop.working(pid))?;
+        return working_window(&core, dirs, home, pid, desktop, connection);
+    }
     let mut options = window_options();
     options.viewport =
         options.viewport.with_decorations(true).with_title(format!("Agent Hub · {pid}"));
@@ -194,6 +197,90 @@ fn isolated_window() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+struct Connected {
+    app: HubApp,
+    desktop: hub_app::service::Desktop,
+    access: bool,
+    pid: i32,
+}
+#[cfg(target_os = "linux")]
+impl eframe::App for Connected {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.app.logic(ctx, frame);
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Title(format!("Agent Hub · {}", self.pid)));
+        if self.desktop.permissions(ui, &mut self.access) {
+            return;
+        }
+        egui::Panel::bottom("desktop-access").show(ui, |ui| {
+            if ui.button("Доступ IDE").clicked() {
+                self.access = true;
+            }
+        });
+        self.app.ui(ui, frame);
+    }
+}
+#[cfg(target_os = "linux")]
+fn working_window(
+    core: &tokio::runtime::Handle,
+    dirs: AppDirs,
+    home: std::path::PathBuf,
+    pid: i32,
+    desktop: hub_app::service::Desktop,
+    connection: (mpsc::Sender<Command>, watch::Receiver<Snapshot>, hub_app::service::Uploads),
+) -> anyhow::Result<()> {
+    let core = core.clone();
+    let program = std::env::current_exe()?;
+    let launch = Launch::from_args(std::env::args_os().skip(1));
+    let (commands, snapshot, uploads) = connection;
+    let configured = snapshot.borrow().saved.is_some();
+    let logs = LogBuffer::default();
+    let (update_commands, update_inbox) = mpsc::channel(UPDATE_COMMANDS);
+    let (update_state, updates) = watch::channel(UpdateState::Idle);
+    let window_lock = dirs.window_lock();
+    eframe::run_native(
+        "agent-hub",
+        window_options(),
+        Box::new(move |creation| {
+            let repaint =
+                window_repaint(&core, creation.egui_ctx.clone(), &dirs.ui_settings(), &logs);
+            core.spawn(watch_desktop(window_lock, creation.egui_ctx.clone()));
+            let (_, notification_clicks) =
+                hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
+            spawn_updater(
+                &core,
+                snapshot.clone(),
+                update_state,
+                update_inbox,
+                Arc::clone(&repaint),
+            );
+            let tray = Tray::create(repaint).ok();
+            let app = HubApp::new(AppSetup {
+                initial_window: Window::initial(launch, tray.is_some(), configured),
+                autostart: autostart::system(&program),
+                commands,
+                snapshot,
+                logs,
+                tray,
+                notification_clicks,
+                home,
+                logs_dir: dirs.logs(),
+                ui_settings: dirs.ui_settings(),
+                updates,
+                update_commands,
+                exit: Arc::new(Mutex::new(Exit::Staying)),
+            })
+            .with_task_storage(&dirs, uploads);
+            Ok(Box::new(Connected { app, desktop, access: false, pid }))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn run() -> anyhow::Result<()> {
     let launch = Launch::from_args(std::env::args_os().skip(1));
     // Taken before an update can replace the file: on Linux the path of a replaced running
@@ -288,6 +375,7 @@ async fn watch_desktop(lock: std::path::PathBuf, context: egui::Context) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn restart_after_shutdown(
     requested: bool,
     save_status: hub_app::supervisor::SaveStatus,
@@ -309,6 +397,7 @@ fn restart_after_shutdown(
     Ok(())
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn restart_allowed(requested: bool, save_status: hub_app::supervisor::SaveStatus) -> bool {
     requested
         && !matches!(
@@ -390,6 +479,7 @@ fn spawn_updater(
 }
 
 /// Stops the bot so topics get «⏹ Остановлено», within a bounded wait.
+#[cfg(not(target_os = "linux"))]
 fn stop_core(runtime: &tokio::runtime::Runtime, commands: &mpsc::Sender<Command>) {
     let (done, stopped) = oneshot::channel();
     if commands.blocking_send(Command::Quit(done)).is_ok() {

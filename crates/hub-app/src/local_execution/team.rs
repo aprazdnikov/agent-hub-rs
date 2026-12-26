@@ -14,7 +14,7 @@ use hub_core::{
 use std::sync::{Arc, Mutex};
 
 /// Resolved exactly once before Git preparation, shared by the office and the worker.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Assignment {
     pub group: Group,
     pub dispatch: Dispatch,

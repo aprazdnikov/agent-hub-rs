@@ -54,7 +54,7 @@ impl Users {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     Default,
     AcceptEdits,
@@ -83,7 +83,7 @@ impl PermissionMode {
 }
 
 /// What the OS lets commands started by Codex touch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sandbox {
     ReadOnly,
     WorkspaceWrite,
@@ -109,7 +109,7 @@ impl Sandbox {
 }
 
 /// When Codex asks the human before acting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
     Untrusted,
     OnRequest,
@@ -159,7 +159,7 @@ impl fmt::Debug for ApiKey {
 }
 
 /// When Qwen asks the human before acting; `auto` (Qwen's own classifier) is not offered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QwenApproval {
     Plan,
     Default,
@@ -191,7 +191,7 @@ impl QwenApproval {
 /// When Hermes asks the human before acting. File edits follow the ACP session mode
 /// (`mode_id`), dangerous commands follow the process-wide `--yolo` bypass. Neither
 /// reaches the paths Hermes always asks about: `.git`, `.ssh`, secret files, deny rules.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HermesApproval {
     #[default]
     Default,
@@ -282,7 +282,7 @@ impl Budget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateCheck {
     Enabled,
     Disabled,
@@ -441,7 +441,7 @@ pub struct OpencodeSettings {
 }
 
 /// Whether the hub interposes on `Pi`'s tool calls. `Pi` itself never asks: tools run silently.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PiApproval {
     /// The bridge extension confirms `bash`, `edit` and `write` with the user.
     #[default]
@@ -469,7 +469,7 @@ impl PiApproval {
 
 /// How much reasoning the model is asked for. `Pi` calls it a thinking level, and each model
 /// declares which of these it actually serves.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PiThinking {
     Off,
     Minimal,
@@ -535,7 +535,7 @@ pub struct Timeouts {
 
 /// Shared task roles a project inherits when it does not pick its own agents.
 /// The defaults match the values the project rules editor offered before roles existed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentRoles {
     pub implementer: BackendKind,
     pub reviewer: BackendKind,
@@ -654,7 +654,7 @@ pub struct FieldError {
     pub message: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct CodexDraft {
     pub cli: String,
     pub effort: Option<ReasoningEffort>,
@@ -691,7 +691,7 @@ impl fmt::Debug for CodexDraft {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct QwenDraft {
     pub cli: String,
     pub effort: Option<ReasoningEffort>,
@@ -729,7 +729,7 @@ impl fmt::Debug for QwenDraft {
 }
 
 /// The settings form as typed by the user.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct HermesDraft {
     pub cli: String,
     pub profile: String,
@@ -756,7 +756,7 @@ impl HermesDraft {
 }
 
 /// The settings form as typed by the user.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpencodeDraft {
     pub cli: String,
     pub effort: Option<ReasoningEffort>,
@@ -774,7 +774,7 @@ impl OpencodeDraft {
 }
 
 /// The settings form as typed by the user.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PiDraft {
     pub cli: String,
     pub model: String,
@@ -793,7 +793,7 @@ impl PiDraft {
 }
 
 /// The settings form as typed by the user.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct Draft {
     pub mini_app_port: Option<NonZeroU16>,
     pub memory: MemorySettings,

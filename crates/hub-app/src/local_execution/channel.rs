@@ -62,6 +62,7 @@ impl Channel {
     ) -> Result<Self, String> {
         let target = self.files.get().ok_or("Нет привязки шага")?;
         let files = OnceLock::from(Arc::new(super::files::FileTarget {
+            seal: target.seal,
             service: target.service.clone(),
             task: target.task,
             run: target.run,

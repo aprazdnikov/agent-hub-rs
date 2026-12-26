@@ -172,7 +172,17 @@ impl Source {
                         Some((book, &physical, access.git, access.review)),
                     );
                 }
+                let selected = self.working() && self.prepared && rights.write && subscribed;
                 let reply = serde_json::json!(wire::GetTaskReply {
+                    backend: selected.then(|| task.backend.clone()),
+                    git_mode: selected.then(|| if task.isolated {
+                        "isolated"
+                    } else if task.git.is_some() || book.rules(root).git.is_some() {
+                        "shared"
+                    } else {
+                        "workspace"
+                    }
+                    .to_owned()),
                     attempts,
                     project_id: scope.project_id.clone(),
                     task: card,

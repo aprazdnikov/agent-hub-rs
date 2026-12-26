@@ -428,6 +428,7 @@ impl TaskService {
         let Ok(book) = &state.book else { return Vec::new() };
         let mut entries: Vec<_> = book
             .waiting(connected)
+            .filter(|(_, entry)| !connected || !entry.context)
             .filter(|(task, _)| !self.inherited(task.id) && !state.busy(Some(&task.project)))
             .map(|(task, queue)| {
                 (

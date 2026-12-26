@@ -56,7 +56,7 @@ impl Default for SpeechSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct SpeechDraft {
     pub provider: SpeechProvider,
     pub whisper_path: String,

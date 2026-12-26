@@ -1,7 +1,7 @@
 //! An operator can start a new step, repeat a particular launch, or revise its result.
 use super::{MAX_PROMPT, Run, RunState, Task, text};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub enum StepAction {
     Next(Option<String>),
     Retry { run: u32, instructions: String },

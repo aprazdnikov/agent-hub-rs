@@ -21,7 +21,7 @@ pub enum Group {
 }
 
 /// The user selects the maximum concurrency. The plan can only narrow it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dispatch {
     Manual,
     Sequential,
@@ -47,13 +47,13 @@ impl Dispatch {
 }
 
 /// A user's explicit choice in the office. A planner cannot set dispatch policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     pub target: Group,
     pub scope: Scope,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Remaining,
     /// Zero-based indices in the saved plan. Review stays with the owner.
@@ -62,7 +62,7 @@ pub enum Scope {
 
 /// The first available step advances as soon as the worker claims a turn.
 /// During planning only the first step is guaranteed to exist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boundary {
     pub next: usize,
     pub total: Option<usize>,
@@ -266,7 +266,7 @@ pub struct Lineup {
     pub reviewer: Position,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Planner,
     Implementer,

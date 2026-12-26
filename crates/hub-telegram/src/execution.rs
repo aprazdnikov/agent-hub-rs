@@ -9,12 +9,12 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Permission(ToolRequest),
     Questions(Vec<Question>),
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Interaction {
     pub cwd: Option<PathBuf>,
     pub initiator: Option<String>,
@@ -22,7 +22,7 @@ pub struct Interaction {
     pub id: Uuid,
     pub kind: Kind,
 }
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub enum Answer {
     Allow,
     Deny,
@@ -30,7 +30,7 @@ pub enum Answer {
 }
 /// The checkout a worker can change. Two folders inside one Git checkout share
 /// its index and branch. A linked worktree has its own checkout root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
     directory: PathBuf,
     worktree: bool,
@@ -119,7 +119,7 @@ impl Workspace {
         Ok(())
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Live {
     pub preparing_git: bool,
     pub token: Uuid,

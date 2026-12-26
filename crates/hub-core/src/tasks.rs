@@ -422,7 +422,7 @@ impl From<StoredTask> for Task {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TaskFilter {
     #[default]
     Active,

@@ -137,7 +137,7 @@ fn validate(q: &ContextPreview, scope: &Resolved) -> Result<()> {
         (q.target.mode.as_str(), q.target.base.as_str()),
         ("shared", "workspace" | "prepared") | ("isolated", "prepared")
     ) || q.action != "start"
-        || q.sources.is_empty()
+        || (q.sources.is_empty() && q.fixture_options())
     {
         return Err(Kind::Unsupported);
     }
@@ -187,6 +187,66 @@ fn checked_root(path: &Path, root: &File) -> Result<String> {
     }
     Ok(physical)
 }
+type Selected = (
+    crate::supervisor::writes::Selection,
+    tokio::sync::watch::Receiver<crate::supervisor::Snapshot>,
+);
+fn select(
+    source: &Source,
+    q: &ContextPreview,
+    task: &hub_core::tasks::Task,
+    policy: &ProjectRules,
+    confirm: bool,
+) -> Result<Option<Selected>> {
+    let configured = source.working();
+    if configured == q.fixture_options() {
+        return Err(Kind::Unavailable);
+    }
+    let selection = if configured {
+        let s =
+            crate::supervisor::writes::Selection::task(&source.snapshot.borrow(), task, policy)?;
+        if task.backend != q.agent
+            || (q.options.model.is_some() && q.options.model != s.model)
+            || !task.options.mode.is_empty()
+            || !task.options.effort.is_empty()
+        {
+            return Err(Kind::StaleRules);
+        }
+        Some((s, source.snapshot.clone()))
+    } else {
+        None
+    };
+    let prepared = q.target.base == "prepared";
+    if policy.git.is_some() && !prepared {
+        return Err(Kind::Unsupported);
+    }
+    if prepared
+        && (!source.prepared
+            || !confirm
+            || policy.git.is_none()
+            || task.isolated != (q.target.mode == "isolated"))
+    {
+        return Err(Kind::Unsupported);
+    }
+    Ok(selection)
+}
+fn presentation(selection: Option<&Selected>) -> (Option<&str>, &'static str, Value, Value) {
+    if let Some((s, _)) = selection {
+        (
+            s.model.as_deref(),
+            "configured",
+            json!({"model":s.model,"mode":null,"effort":null}),
+            json!({"profile":"configured","approval":"provider","network":true,"cli":s.path}),
+        )
+    } else {
+        (
+            Some("scripted"),
+            "offline",
+            json!({"model":"scripted","mode":"offline","effort":null}),
+            json!({"profile":"offline","network":false,"approval":"ask"}),
+        )
+    }
+}
 pub(super) fn read(
     source: &Source,
     scope: &Resolved,
@@ -209,41 +269,9 @@ pub(super) fn read(
         return Ok((json!(applied), None));
     }
     let (q, task) = preview_task(p, scope, &book, &physical, &policy)?;
-    let configured = source.working();
-    if configured == q.fixture_options() {
-        return Err(Kind::Unavailable);
-    }
-    let selection = if configured {
-        let s = crate::supervisor::writes::Selection::resolve(&source.snapshot.borrow(), &q.agent)?;
-        let draft = source.snapshot.borrow().saved.clone().unwrap_or_default();
-        let settings = draft
-            .task_execution(task, &policy, &crate::gui::home_or_root())
-            .map_err(|_| Kind::Unavailable)?;
-        let effective = hub_core::options::Effective::global(s.backend, &settings);
-        let model = effective.model;
-        if task.backend != q.agent
-            || q.options.model != model
-            || !task.options.mode.is_empty()
-            || !task.options.effort.is_empty()
-        {
-            return Err(Kind::StaleRules);
-        }
-        Some((s, source.snapshot.clone()))
-    } else {
-        None
-    };
+    let selection = select(source, &q, task, &policy, intent.is_some())?;
+    let configured = selection.is_some();
     let prepared = q.target.base == "prepared";
-    if policy.git.is_some() && !prepared {
-        return Err(Kind::Unsupported);
-    }
-    if prepared
-        && (!source.prepared
-            || intent.is_none()
-            || policy.git.is_none()
-            || task.isolated != (q.target.mode == "isolated"))
-    {
-        return Err(Kind::Unsupported);
-    }
     let confirm = intent.is_some();
     if confirm {
         check_launch(task, &policy)?;
@@ -271,22 +299,15 @@ pub(super) fn read(
     let verification = json!({"mode":if check.is_some(){"configured"}else{"disabled"},"checks":check.into_iter().collect::<Vec<_>>(),"reviewer":null});
     let hash = text_hash(&prompt);
     let preview_id = format!("context:{}", uuid::Uuid::new_v4());
-    let mut answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
-        "preview_id":preview_id,"prompt":prompt,"agent":"fixture","model":"scripted","provider":null,"policy":"offline","base":q.target.base,
+    let (model, profile, options, access) = presentation(selection.as_ref());
+    let answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
+        "preview_id":preview_id,"prompt":prompt,"agent":q.agent,"model":model,"provider":null,"policy":profile,"base":q.target.base,
         "allowed_actions":[],"wait_reason":null,"occupied_by":null,"last_run":null,
         "context":{"prompt_bytes":prompt.len(),"prompt_sha256":hash,"sources_bytes":total,"sources":sources,"rules":applied,
-        "options":{"model":"scripted","mode":"offline","effort":null},"access":{"profile":"offline","network":false,"approval":"ask"},
+        "options":options,"access":access,
         "verification":verification,"target":{"repository_id":scope.repository_id,"actual_root":execution,
         "mode":q.target.mode,"base":q.target.base,"branch":checkout.map(|g|&g.branch),"sha":checkout.map(|g|&g.sha),"dirty":checkout.map(|_|false),"includes":null,"excludes":["unsaved_buffers"]},
         "limits":{"prompt_bytes":MAX_PROMPT,"frame_bytes":wire::MAX},"warnings":warnings}});
-    if let Some((s, _)) = &selection {
-        answer["agent"] = json!(q.agent);
-        answer["model"] = json!(q.options.model);
-        answer["policy"] = json!("configured");
-        answer["context"]["options"] = json!(q.options);
-        answer["context"]["access"] =
-            json!({"profile":"configured","approval":"provider","network":true,"cli":s.path});
-    }
     if scope_key(path)? != physical {
         return Err(Kind::WrongProject);
     }
@@ -351,10 +372,7 @@ fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
 
 // Owned by one connection. No task, event or receipt stores the source bytes.
 pub(super) struct Ticket {
-    selection: Option<(
-        crate::supervisor::writes::Selection,
-        tokio::sync::watch::Receiver<crate::supervisor::Snapshot>,
-    )>,
+    selection: Option<Selected>,
     pub method: &'static str,
     pin: Option<crate::git::ready::ReadyPin>,
     policy: ProjectRules,
@@ -407,7 +425,7 @@ impl Ticket {
             prepared: self.pin.is_some(),
             validate: std::sync::Arc::new(move |task, policy, queued, cwd| {
                 if let Some((expected, watch)) = &self.selection
-                    && crate::supervisor::writes::Selection::resolve(&watch.borrow(), &self.backend)
+                    && crate::supervisor::writes::Selection::task(&watch.borrow(), task, policy)
                         .as_ref()
                         != Ok(expected)
                 {

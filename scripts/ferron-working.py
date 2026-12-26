@@ -91,33 +91,47 @@ for line in sys.stdin:
     try:
         rpc,project=start()
         rules=dict(revision=0,enabled=False,text="",workflow=dict(command="python3 -I -B test.py"),git=dict(remote="origin",base="main"))
+        if case.startswith("workspace/"): del rules["git"]
         print("rules",cmd(owner.binary,"--project-rules",repo,json.dumps(rules)))
         scope=dict(project_id=project)
-        print(rpc("agents.list",scope))
+        agents=rpc("agents.list",scope)["agents"]
+        assert next(a for a in agents if a["backend"]=="qwen")["cli"]==str(cli)
+        print(agents)
         mode,method=case.split("/")
         options=dict(model=None,mode=None,effort=None)
         create=dict(**scope,title="Fix",prompt="Fix test",agent="qwen",options=options,operation_id=uid(),rules_revision="1",git_mode=mode)
+        if mode=="workspace":del create["git_mode"]
         receipt=rpc("tasks.create",create)
         print(receipt)
         assert receipt==rpc("tasks.create",create)
         rpc("tasks.create",dict(create,agent="codex"),expected="operation_conflict")
         task=dict(**scope,task_id=receipt["task"]["task_id"])
-        prep=dict(**task,expected_revision=receipt["task"]["revision"],rules_revision="1",branch="review/fix")
-        plan=rpc("git.preview",prep)
-        commit=dict(**prep,operation_id=uid(),confirmed=True,preview_id=plan["preview_id"],expected_sha=plan["base"]["cached_sha"])
-        rpc("git.prepare",commit)
-        def ready():
-            r=rpc("git.status",dict(**scope,operation_id=commit["operation_id"]))
-            return r if r["state"]!="Preparing" else None
-        status=owner.until(ready,"ready")
-        print(status)
-        assert status["state"]=="Ready"
-        owner.until(lambda:"tasks.preview" in rpc("tasks.get",task)["task"]["allowed_actions"],"release Git reservation")
+        detail=rpc("tasks.get",task)
+        assert detail["backend"]=="qwen" and detail["git_mode"]==mode,detail
+        if mode=="workspace":
+            status=dict(revision=receipt["task"]["revision"],prepared_sha=cmd("git","rev-parse","HEAD"))
+        else:
+            prep=dict(**task,expected_revision=receipt["task"]["revision"],rules_revision="1",branch="review/fix")
+            plan=rpc("git.preview",prep)
+            commit=dict(**prep,operation_id=uid(),confirmed=True,preview_id=plan["preview_id"],expected_sha=plan["base"]["cached_sha"])
+            rpc("git.prepare",commit)
+            def ready():
+                r=rpc("git.status",dict(**scope,operation_id=commit["operation_id"]))
+                return r if r["state"]!="Preparing" else None
+            status=owner.until(ready,"ready")
+            print(status)
+            assert status["state"]=="Ready"
+            owner.until(lambda:"tasks.preview" in rpc("tasks.get",task)["task"]["allowed_actions"],"release Git reservation")
         query=owner.confirmation_query(rpc,home,dict(**task,expected_revision=status["revision"],rules_revision="1"),repo)
-        query["target"].update(mode=mode,base="prepared")
+        if mode!="workspace":query["target"].update(mode=mode,base="prepared")
         text="test failed, expected 42"
         query.update(agent="qwen",options=options,confirm_method=method,sources=[dict(kind="file",path="sample.txt",text=text,unsaved=True,sha256=hashlib.sha256(text.encode()).hexdigest())])
+        if mode=="workspace" or os.getenv("EMPTY_SOURCES"): query["sources"]=[]
         plan=rpc("tasks.preview",query)
+        if not query["sources"]:assert "Контекст IDE" not in plan["prompt"] and plan["context"]["sources_bytes"]==0
+        if os.getenv("SDK_REPLAY"):
+            if os.getenv("TRANSCRIPT"):Path(os.environ["TRANSCRIPT"]).write_text(json.dumps(rpc.transcript))
+            sp.run([os.environ["SDK_REPLAY"]],input=json.dumps(rpc.transcript).encode(),env=env,check=True,timeout=10)
         print(plan["agent"],plan["policy"],plan["preview_id"])
         cwd=Path(plan["context"]["target"]["actual_root"])
         start_cmd=owner.confirmation_body(query,plan)
@@ -136,6 +150,8 @@ for line in sys.stdin:
         assert len(a["files"])==2 and a["sha"]==status["prepared_sha"]
         first=json.loads((home/"calls").read_text().splitlines()[0])
         assert first[0]==str(cwd) and any(t.get("text")==plan["prompt"] for t in first[1]),first
+        identity=a["root_identity"]
+        assert int(identity["device"])==cwd.stat().st_dev and int(identity["inode"])==cwd.stat().st_ino and int(identity["birth_ns"])>0
         stop()
         rpc,project=start()
         task.update(project_id=project)
@@ -145,6 +161,10 @@ for line in sys.stdin:
         assert lookup(start_cmd)["operation_id"]==start_cmd["operation_id"]
         recovered=get(1)
         assert recovered["snapshot_id"]==a["snapshot_id"]
+        assert recovered["root_identity"]==identity
+        if mode=="workspace":
+            print("PASS",case,"restart")
+            return
         print("after restart",recovered["allowed_actions"])
         assert rpc("results.checks",dict(**task,run=1,snapshot_id=a["snapshot_id"]))["checks"][-1]["passed"]
         def target(result):
@@ -152,6 +172,7 @@ for line in sys.stdin:
         comments=[dict(path=name,side="new",line=1,fragment=value,text="Revise "+name) for name,value in [("price.txt","42"),("label.txt","total")]]
         review=dict(**target(recovered),comments=comments)
         revision=rpc("review.preview",review)
+        assert revision["execution"]["agent"]=="qwen" and revision["execution"]["checks"]==["python3 -I -B test.py"]
         redo=dict(**review,operation_id=uid(),preview_id=revision["preview_id"])
         rpc("tasks.rework",redo,drop=True)
         rpc,project=owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,binding=rpc.binding)
@@ -170,6 +191,14 @@ for line in sys.stdin:
         before=state()
         rpc("tasks.accept",dict(**target(b),operation_id=uid()))
         assert before==state()
+        assert get(1)["root_identity"]==identity
+        if mode=="isolated":
+            branch=cmd("git","-C",cwd,"branch","--show-current")
+            cmd("git","worktree","remove","--force",cwd)
+            cmd("git","worktree","add",cwd,branch)
+            assert get(1)["root_identity"]==identity
+            assert str(cwd.stat().st_ino)!=identity["inode"] or int(cmd("stat","-c","%W",cwd))!=int(identity["birth_ns"])//1000000000
+        if os.getenv("REVIEW_BOOK"):shutil.copyfile(home/"data/agent-hub/topics.tasks.json",os.environ["REVIEW_BOOK"])
         print("PASS",case,"restart, loss, rework, accept",flush=True)
     finally:
         if sys.exc_info()[0]:

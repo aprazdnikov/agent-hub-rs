@@ -9,7 +9,9 @@ use crate::quota::QuotaUpdate;
 )]
 pub struct ChatId(pub i64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub struct ThreadId(pub i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -19,13 +21,15 @@ pub struct UserId(pub u64);
 pub struct MessageId(pub i32);
 
 /// One forum topic of one Telegram chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub struct TopicKey {
     pub chat: ChatId,
     pub thread: ThreadId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(String);
 
 impl SessionId {
@@ -86,7 +90,7 @@ impl BackendKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AbsolutePath(PathBuf);
 
 impl AbsolutePath {
@@ -101,7 +105,7 @@ impl AbsolutePath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TopicSession {
     pub preferences: crate::options::Preferences,
     pub backend: BackendKind,
@@ -122,7 +126,7 @@ impl TopicSession {
 }
 
 /// A tool call the agent wants to make, awaiting a human decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ToolRequest {
     pub tool: String,
     pub summary: String,
@@ -153,20 +157,20 @@ pub enum Decision {
     Denied(Denied),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
     Single,
     Multiple,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct QuestionOption {
     pub label: String,
     pub description: String,
 }
 
 /// A clarifying question, answered by an option label or free text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     text: String,
     header: String,

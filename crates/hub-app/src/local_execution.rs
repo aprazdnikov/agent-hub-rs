@@ -122,7 +122,7 @@ impl Executor for CliExecutor {
 pub use hub_telegram::execution::{Control, Live};
 
 /// A start request can fail before a durable run exists. Keep its reason on the draft.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StartError {
     pub group: Option<hub_core::tasks::team::Group>,
     pub id: u64,
@@ -609,6 +609,18 @@ impl Worker {
         }
         Ok(())
     }
+    fn bind_files(&self, id: u64, run: u32, session: &TopicSession) -> Result<(), String> {
+        self.channel
+            .files
+            .set(Arc::new(files::FileTarget {
+                seal: IPC_PROMPT.try_with(Option::is_some).unwrap_or_default(),
+                service: self.service.clone(),
+                cwd: session.cwd.clone(),
+                task: id,
+                run,
+            }))
+            .map_err(|_| "Повторная привязка файлов запуска".to_owned())
+    }
     async fn execute(
         &self,
         task: &mut Task,
@@ -669,16 +681,8 @@ impl Worker {
             book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
-            let workflow = if IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
-                && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none()
-            {
-                book.rules(&task.project).workflow.map(|w| {
-                    hub_core::tasks::workflow::WorkflowPreset {
-                        command: w.command().to_owned(),
-                        implementer: session.backend,
-                        reviewer: session.backend,
-                    }
-                })
+            let workflow = if ipc_check() {
+                host_check(book.rules(&task.project), session.backend)
             } else if let Some(team) = &self.team {
                 team.begin(book, task, run)?
             } else {
@@ -704,15 +708,7 @@ impl Worker {
             run,
             finished: false,
         };
-        self.channel
-            .files
-            .set(Arc::new(files::FileTarget {
-                service: self.service.clone(),
-                cwd: session.cwd.clone(),
-                task: task.id,
-                run,
-            }))
-            .map_err(|_| "Повторная привязка файлов запуска")?;
+        self.bind_files(task.id, run, &session)?;
         drop(lease);
         if self.cancel.is_cancelled() {
             // begin() can block on persistence while a stop arrives. Dropping
@@ -836,17 +832,12 @@ impl Worker {
             crate::task_diff::TaskBaseline::Single(None)
         }
     }
-    async fn execute_attempt(
+    async fn attempt_memory(
         &self,
         session: &TopicSession,
-        prompt: Prompt,
-        settings: Arc<ExecutionSettings>,
-        mut attempt: Attempt,
-        workflow: Option<&hub_core::tasks::workflow::WorkflowPreset>,
-    ) -> Result<String, String> {
-        self.status("Агент выполняет задачу");
-        let cwd = session.cwd.as_path();
-        let memory = if settings.memory.enabled
+        settings: &ExecutionSettings,
+    ) -> Option<Result<hub_memory::Store, String>> {
+        if settings.memory.enabled
             && let Some(base) = self.executor.memory_base()
         {
             let project = settings.memory_project.as_ref().unwrap_or(&session.cwd).clone();
@@ -861,7 +852,19 @@ impl Worker {
             )
         } else {
             None
-        };
+        }
+    }
+    async fn execute_attempt(
+        &self,
+        session: &TopicSession,
+        prompt: Prompt,
+        settings: Arc<ExecutionSettings>,
+        mut attempt: Attempt,
+        workflow: Option<&hub_core::tasks::workflow::WorkflowPreset>,
+    ) -> Result<String, String> {
+        self.status("Агент выполняет задачу");
+        let cwd = session.cwd.as_path();
+        let memory = self.attempt_memory(session, &settings).await;
         attempt.check_workspace()?;
         let mut baseline = self.attempt_baseline(cwd).await;
         #[cfg(target_os = "linux")]
@@ -986,6 +989,7 @@ impl Worker {
         output: Output<'_>,
         channel: Arc<Channel>,
     ) -> Result<RunState, String> {
+        Self::verify_input(session.cwd.as_path())?;
         let (events, mut received) = mpsc::channel(64);
         let conversation = Conversation {
             channel,
@@ -1148,4 +1152,19 @@ fn approval_timeout(project: &Path, settings: &ExecutionSettings) -> Duration {
         return Duration::from_secs(2);
     }
     settings.timeouts.approval
+}
+
+fn ipc_check() -> bool {
+    IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+        && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none()
+}
+fn host_check(
+    rules: hub_core::tasks::ProjectRules,
+    backend: BackendKind,
+) -> Option<hub_core::tasks::workflow::WorkflowPreset> {
+    rules.workflow.map(|w| hub_core::tasks::workflow::WorkflowPreset {
+        command: w.command().to_owned(),
+        implementer: backend,
+        reviewer: backend,
+    })
 }

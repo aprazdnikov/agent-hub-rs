@@ -134,7 +134,7 @@ pub enum StartError {
     Network(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatAccess {
     Visible,
     Unseen,
@@ -209,7 +209,7 @@ async fn probe(
 }
 
 /// Result of a single read-only diagnostic step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticStep {
     NotChecked,
     Ok,
@@ -219,7 +219,7 @@ pub enum DiagnosticStep {
     TimedOut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticChatKind {
     Forum,
     Supergroup,
@@ -227,7 +227,7 @@ pub enum DiagnosticChatKind {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TelegramDiagnostic {
     pub token: DiagnosticStep,
     pub chat: DiagnosticStep,

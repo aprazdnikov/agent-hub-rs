@@ -16,6 +16,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct FileTarget {
+    pub(super) seal: bool,
     pub service: Arc<TaskService>,
     pub cwd: AbsolutePath,
     pub task: u64,
@@ -58,9 +59,7 @@ impl FileTarget {
             }
             copy.as_file().sync_all().map_err(|e| e.to_string())?;
             #[cfg(target_os = "linux")]
-            if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
-                || super::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
-            {
+            if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() || self.seal {
                 crate::supervisor::writes::review_files::seal(
                     root,
                     &key,

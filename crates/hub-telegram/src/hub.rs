@@ -106,13 +106,13 @@ pub trait TopicStore: Send + 'static {
     fn save_recent_projects(&mut self, recent: &RecentProjects) -> Result<(), String>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopicState {
     Waiting,
     Running,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TopicView {
     pub memory_enabled: Option<bool>,
     pub progress: TaskProgress,

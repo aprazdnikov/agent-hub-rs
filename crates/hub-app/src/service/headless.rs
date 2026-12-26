@@ -232,7 +232,12 @@ async fn read_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> 
             .ok()?
             .ok()
             .filter(|v| matches!(*v, PING | STOP_IDLE)),
-        desktop::RULES | desktop::ADMIN | desktop::TASKS | desktop::SETTINGS => Some(op),
+        desktop::bridge::UPLOAD
+        | desktop::bridge::WINDOW
+        | desktop::RULES
+        | desktop::ADMIN
+        | desktop::TASKS
+        | desktop::SETTINGS => Some(op),
         _ => None,
     }
 }
@@ -271,15 +276,18 @@ fn seed_git(owner: &super::Owner, repo: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
-    let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
-    let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
-    let profile = Profile::open(
+fn open_owner(dirs: &AppDirs, home: PathBuf, isolated: bool) -> Result<Profile> {
+    Ok(Profile::open(
         if isolated { super::Mode::Isolated } else { super::Mode::Desktop },
         dirs.clone(),
         home,
         env::current_exe()?,
-    )?;
+    )?)
+}
+async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
+    let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
+    let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
+    let profile = open_owner(&dirs, home, isolated)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
     let public = Endpoint::bind(dirs.endpoint().with_file_name("ferron.sock"), &guard).await?;
@@ -330,6 +338,27 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         let Some(op) = read_operation(&mut client, &identity).await else { continue };
         if op == PING {
             let _ = client.write_u8(PING).await;
+            continue;
+        }
+        if !isolated && op == desktop::bridge::UPLOAD {
+            if let Ok(permit) = slots.clone().try_acquire_owned() {
+                let worker = desktop::bridge::upload(client, owner.uploads.client());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = worker.await;
+                });
+            }
+            continue;
+        }
+        if !isolated && op == desktop::bridge::WINDOW {
+            if let Ok(permit) = slots.clone().try_acquire_owned() {
+                let worker =
+                    desktop::bridge::serve(client, commands.clone(), source.snapshot.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = timeout(Duration::from_secs(35), worker).await;
+                });
+            }
             continue;
         }
         if !isolated && op == desktop::RULES {

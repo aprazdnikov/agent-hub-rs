@@ -205,7 +205,7 @@ pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> 
         return Err(Kind::Busy);
     }
     let mode = fixture::mode();
-    if (t.isolated && !(book.rules(&t.project).git.is_some()))
+    if (t.isolated && book.rules(&t.project).git.is_none())
         || t.repository.is_some()
         || t.agent_worktrees
         || mode == Some("team")
@@ -426,7 +426,7 @@ impl<C: Connector> Supervisor<C> {
     }
 
     fn apply_call(&mut self, call: &Call) -> Result<Answer> {
-        let root = self.request_root(&call);
+        let root = self.request_root(call);
         let project = call.scope.project_id.clone();
         if root != Path::new(&call.scope.canonical_root)
             || root.canonicalize().ok().as_ref() != Some(&root)
@@ -489,8 +489,8 @@ impl<C: Connector> Supervisor<C> {
             if rules.revision != q.rules_revision.0 {
                 return Err(Kind::StaleRules);
             }
-            let selection = Selection::resolve(&self.state, &q.agent)?;
-            if q.options.model.is_none() && selection.model.is_some() {
+            let selection = Selection::project(&self.state, &q.agent, &root)?;
+            if q.options.model.is_some() && q.options.model != selection.model {
                 return Err(Kind::StaleRules);
             }
             let key = key.ok_or(Kind::Unsupported)?;
@@ -651,7 +651,7 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         let project = call.scope.project_id.clone();
-        let root = self.request_root(&call);
+        let root = self.request_root(call);
         let rules = book.rules(&root);
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let q: wire::Preview = parse(p)?;
@@ -697,7 +697,11 @@ impl<C: Connector> Supervisor<C> {
                 self.local_request(&root, backend, Request::Preview { id, next })
                     .map_err(|_| Kind::Unavailable)?;
             }
-            let allowed = if wait.is_some() { vec![] } else { vec![format!("tasks.{kind}")] };
+            let allowed = if wait.is_some() || (!self.isolated && !call.admission_preview) {
+                vec![]
+            } else {
+                vec![format!("tasks.{kind}")]
+            };
             return Ok(Answer::Plan(
                 json!({"project_id":project,"task_id":q.task_id,"revision":q.expected_revision,
                 "rules_revision":rules.revision.to_string(),"preview_id":preview,"prompt":prompt,"agent":if self.isolated{"fixture"}else{task.backend.as_str()},

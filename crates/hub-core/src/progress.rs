@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::domain::AgentEvent;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
     Unknown,
@@ -99,11 +99,14 @@ impl Activity {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskProgress {
     base: Phase,
+    #[serde(skip)]
     started: Option<Instant>,
+    #[serde(skip)]
     ended: Option<Instant>,
+    #[serde(skip)]
     activity: Option<(Activity, Instant)>,
     approvals: usize,
     questions: usize,

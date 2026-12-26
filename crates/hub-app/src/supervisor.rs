@@ -98,18 +98,24 @@ pub enum Command {
     Quit(oneshot::Sender<()>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum BotStatus {
     Unconfigured,
     Stopped,
     Starting,
-    Retrying { reason: String, at: Instant },
-    Running { username: String },
+    Retrying {
+        reason: String,
+        #[serde(skip, default = "Instant::now")]
+        at: Instant,
+    },
+    Running {
+        username: String,
+    },
     Failed(String),
 }
 
 /// How an agent signs in to its model, where the hub knows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentAuth {
     Codex(CodexAuth),
     Qwen(QwenAuth),
@@ -121,21 +127,22 @@ pub enum AgentAuth {
     Pi,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum AgentState {
     Ready { version: String, auth: Option<AgentAuth> },
     Unavailable(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatus {
     pub kind: BackendKind,
     pub state: AgentState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub fixture: bool,
+    pub settings_error: Option<String>,
     pub local_only: bool,
     pub task_index: Result<Vec<crate::desktop_tasks::TaskRow>, String>,
     pub bot: BotStatus,
@@ -160,6 +167,7 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             fixture: false,
+            settings_error: None,
             local_only: false,
             task_index: Ok(Vec::new()),
             bot: BotStatus::Unconfigured,
@@ -200,7 +208,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveStatus {
     Idle,
     Saving,
@@ -208,14 +216,14 @@ pub enum SaveStatus {
     Uncertain,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticStatus {
     Idle,
     Running,
     Complete(crate::diagnostics::Report),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxStatus {
     Unknown,
     Unavailable,
@@ -477,10 +485,12 @@ impl<C: Connector> Supervisor<C> {
                 Some(watch::Sender::new(Arc::new(settings)))
             }
             Ok(Loaded::Incomplete { draft, errors: _errors }) => {
+                state.settings_error = Some("Настройки не заполнены".into());
                 state.saved = Some(draft);
                 None
             }
             Err(error) => {
+                state.settings_error = Some(error.to_string());
                 state.notice = Some(error.to_string());
                 None
             }
@@ -782,10 +792,8 @@ impl<C: Connector> Supervisor<C> {
     }
 
     fn pump_queue(&mut self) {
-        if self.mailbox().is_some()
-            || self.connecting.is_some()
-            || self.saving.is_some()
-            || self.settings_load_error.is_some()
+        let connected = self.mailbox().is_some();
+        if self.connecting.is_some() || self.saving.is_some() || self.state.settings_error.is_some()
         {
             return;
         }
@@ -807,6 +815,9 @@ impl<C: Connector> Supervisor<C> {
                     return None;
                 }
                 return Some(self.dispatch_context(pending, &service));
+            }
+            if connected {
+                return None;
             }
             if self.isolated
                 && (!self.fixture_tasks.contains(&pending.id)
@@ -1357,6 +1368,7 @@ impl<C: Connector> Supervisor<C> {
         self.cancel_diagnostic();
         tracing::info!("settings saved");
         self.settings_load_error = None;
+        self.state.settings_error = None;
         self.retry = None;
         if !draft.team_alpha
             && self.state.saved.as_ref().is_some_and(|s| s.team_alpha)

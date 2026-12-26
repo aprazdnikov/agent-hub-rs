@@ -35,7 +35,7 @@ pub fn request(
 }
 
 /// Cross-project navigation metadata and a short excerpt for items that need attention.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TaskRow {
     pub id: u64,
     pub project: std::path::PathBuf,
@@ -56,7 +56,7 @@ pub struct TaskRow {
 }
 
 /// Lightweight plan information, without large reports or diffs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OfficeTask {
     pub revision: u64,
     pub rules_revision: u64,
@@ -138,12 +138,12 @@ impl OfficeTask {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskProgress {
     Running,
     Queued,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention {
     Queue,
     Git,

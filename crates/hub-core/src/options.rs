@@ -42,14 +42,14 @@ impl OptionsDraft {
             && self.pi_approval.is_empty()
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     model: Option<String>,
     mode: Option<Mode>,
     effort: Option<ReasoningEffort>,
     pi_approval: Option<PiApproval>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Claude(PermissionMode),
     Codex { sandbox: Sandbox, approval: Approval },
@@ -161,13 +161,13 @@ impl Options {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub memory: Option<bool>,
     pub overrides: Options,
     project: Option<ProjectOptions>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 struct ProjectOptions {
     id: String,
     name: String,

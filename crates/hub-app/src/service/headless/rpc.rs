@@ -120,7 +120,8 @@ impl Connection {
                 capabilities.push("agents.select");
             }
         }
-        self.source.prepared = matches!(version, "1.5" | "1.6");
+        let execution = !self.source.working() || self.session.review;
+        self.source.prepared = execution && matches!(version, "1.5" | "1.6");
         self.session.git = matches!(version, "1.4" | "1.5" | "1.6");
         if self.source.prepared {
             capabilities.push("git.context");
@@ -128,7 +129,7 @@ impl Connection {
         if self.session.git {
             capabilities.push("git.prepare");
         }
-        self.confirm = matches!(version, "1.3" | "1.4" | "1.5" | "1.6");
+        self.confirm = execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
             if self.enqueue_enabled() {
@@ -203,7 +204,7 @@ impl Connection {
             let admission = self
                 .write(
                     scope,
-                    if prepared { "prepared.preview" } else { "tasks.preview" },
+                    if prepared { "prepared.preview" } else { "workspace.preview" },
                     ticket.admission(),
                 )
                 .await?;
@@ -317,7 +318,29 @@ impl Connection {
                 self.write(scope, method, p).await
             }
             "agents.list" => {
-                let agents = agent_list(&self.source.snapshot.borrow());
+                let mut agents = agent_list(
+                    &self.source.snapshot.borrow(),
+                    std::path::Path::new(&scope.actual_root),
+                );
+                if self.source.working()
+                    && self.session.review
+                    && self.subscription.is_some()
+                    && self.session.check(Right::Write)().is_ok()
+                {
+                    for agent in &mut agents {
+                        if agent.get("state").is_some_and(|s| s == "available")
+                            && let Some(name) = agent.get("backend").and_then(Value::as_str)
+                            && let Ok(selected) = crate::supervisor::writes::Selection::project(
+                                &self.source.snapshot.borrow(),
+                                name,
+                                std::path::Path::new(&scope.actual_root),
+                            )
+                            && let Some(fields) = agent.as_object_mut()
+                        {
+                            fields.insert("cli".into(), json!(selected.path));
+                        }
+                    }
+                }
                 Ok(json!({"project_id":id,"agents":agents}))
             }
             "worktrees.list" => {
@@ -368,13 +391,7 @@ impl Connection {
     ) -> Result<Value, Kind> {
         self.write_inner(scope, method, p, None).await
     }
-    async fn write_inner(
-        &mut self,
-        scope: wire::Resolved,
-        method: &str,
-        p: Value,
-        admission: Option<crate::supervisor::writes::Admitted>,
-    ) -> Result<Value, Kind> {
+    fn write_policy(&self, method: &str, p: &Value) -> Result<bool, Kind> {
         if !self.session.extended {
             return Err(Kind::Unsupported);
         }
@@ -393,13 +410,6 @@ impl Connection {
         {
             return Err(Kind::Unsupported);
         }
-        let messages = method.starts_with("messages.")
-            || (method == "tasks.preview"
-                && p.get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("messages.")));
-        let write = self.session.check(Right::Write)().is_ok();
-        let interactions = self.session.check(Right::Interactions)().is_ok();
         if self.source.working() && (!self.session.review && method == "tasks.create") {
             return Err(Kind::Unsupported);
         }
@@ -414,6 +424,23 @@ impl Connection {
         if prepared && !self.source.prepared {
             return Err(Kind::Unsupported);
         }
+        Ok(prepared)
+    }
+    async fn write_inner(
+        &mut self,
+        scope: wire::Resolved,
+        method: &str,
+        p: Value,
+        admission: Option<crate::supervisor::writes::Admitted>,
+    ) -> Result<Value, Kind> {
+        let prepared = self.write_policy(method, &p)?;
+        let messages = method.starts_with("messages.")
+            || (method == "tasks.preview"
+                && p.get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("messages.")));
+        let write = self.session.check(Right::Write)().is_ok();
+        let interactions = self.session.check(Right::Interactions)().is_ok();
         let right = if crate::supervisor::writes::review_method(method) {
             Right::Review
         } else if method == "git.prepare" || prepared {
@@ -463,7 +490,7 @@ impl Connection {
             prepared: self.source.prepared,
             review: self.session.review.then(|| Arc::new(self.session.check(Right::Review)) as _),
             ticket: self.review_ticket.clone(),
-            admission_preview: method == "prepared.preview",
+            admission_preview: matches!(method, "prepared.preview" | "workspace.preview"),
             git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
             confirm,
             snapshot: self.source.snapshot.clone(),
@@ -477,7 +504,7 @@ impl Connection {
             },
             scope,
             nonce: self.source.namespace,
-            method: if method == "prepared.preview" {
+            method: if matches!(method, "prepared.preview" | "workspace.preview") {
                 "tasks.preview".into()
             } else {
                 method.to_owned()
@@ -619,7 +646,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
     }
 }
 
-fn agent_list(snapshot: &Snapshot) -> Vec<Value> {
+fn agent_list(snapshot: &Snapshot, root: &std::path::Path) -> Vec<Value> {
     use crate::supervisor::AgentAuth;
     use hub_codex::protocol::CodexAuth;
     if snapshot.fixture {
@@ -630,7 +657,7 @@ fn agent_list(snapshot: &Snapshot) -> Vec<Value> {
         return agents;
     }
     if snapshot.agents.is_empty() {
-        return hub_core::domain::BackendKind::ALL.into_iter().map(|kind|match crate::supervisor::writes::Selection::resolve(snapshot,kind.name()){
+        return hub_core::domain::BackendKind::ALL.into_iter().map(|kind|match crate::supervisor::writes::Selection::project(snapshot,kind.name(),root){
             Ok(s)=>json!({"backend":kind.name(),"state":"available","authorization":"unknown","model":s.model,"limits":{"parallel":5,"prompt_bytes":16384}}),
             Err(_)=>json!({"backend":kind.name(),"state":"unavailable","authorization":"unknown","reason":"cli_unavailable"})
         }).collect();
@@ -643,7 +670,7 @@ fn agent_list(snapshot: &Snapshot) -> Vec<Value> {
                 Some(AgentAuth::Codex(CodexAuth::NotRequired))=>"not_required",
                 _=>"unknown",
             };
-            json!({"backend":a.kind.name(),"state":"available","authorization":authorization})
+            json!({"backend":a.kind.name(),"state":"available","authorization":authorization,"model":crate::supervisor::writes::Selection::project(snapshot,a.kind.name(),root).ok().and_then(|s|s.model)})
         }
         AgentState::Unavailable(_)=>json!({"backend":a.kind.name(),"state":"unavailable","authorization":"unknown","reason":"cli_unavailable"}),
     }).collect()

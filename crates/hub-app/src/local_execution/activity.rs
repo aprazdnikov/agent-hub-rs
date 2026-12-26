@@ -1,7 +1,7 @@
 use hub_core::tasks::activity::History;
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
     pub index: usize,
     pub team: Arc<super::team::Assignment>,
@@ -10,7 +10,7 @@ pub(crate) struct Turn {
 }
 
 /// Recent public events for a single desktop run, shared by successive GUI snapshots.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
     pub(super) git_only: bool,
     pub(crate) team: Option<Arc<super::team::Assignment>>,
@@ -24,7 +24,9 @@ pub struct Activity {
     pub(crate) position: Option<hub_core::tasks::team::Role>,
     live: Arc<VecDeque<String>>,
     history: Arc<History>,
+    #[serde(skip)]
     stage_started: Option<Instant>,
+    #[serde(skip)]
     pub(crate) launched_at: Option<Instant>,
 }
 

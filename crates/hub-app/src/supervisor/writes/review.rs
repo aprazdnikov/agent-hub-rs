@@ -101,6 +101,16 @@ fn material(home: &Path, project: &str, id: uuid::Uuid) -> Result<Value> {
     serde_json::from_slice(&data).map_err(|_| Kind::Unavailable)
 }
 
+fn root_id(cwd: &Path) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = cwd.metadata().ok()?;
+    let birth =
+        u64::try_from(meta.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
+            .ok()?;
+    Some(
+        json!({"device":meta.dev().to_string(),"inode":meta.ino().to_string(),"birth_ns":birth.to_string()}),
+    )
+}
 fn stamp(cwd: &Path) -> Result<Value> {
     let script = CAPTURE;
     #[cfg(feature = "review")]
@@ -117,7 +127,14 @@ fn stamp(cwd: &Path) -> Result<Value> {
     if !out.status.success() {
         return Err(Kind::StaleResult);
     }
-    serde_json::from_slice(&out.stdout).map_err(|_| Kind::StaleResult)
+    let mut stamp: Value = serde_json::from_slice(&out.stdout).map_err(|_| Kind::StaleResult)?;
+    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
+        stamp
+            .as_object_mut()
+            .ok_or(Kind::StaleResult)?
+            .insert("root_identity".into(), root_id(cwd).ok_or(Kind::StaleResult)?);
+    }
+    Ok(stamp)
 }
 
 fn bounded(value: Value) -> Result<Answer> {
@@ -266,7 +283,7 @@ impl<'a> Saved<'a> {
         Ok(
             json!({"attempt":attempt,"history":self.history,"revision":wire::Counter(task.revision),"rules_revision":wire::Counter(self.rules.revision),
     "summary":run.result,"base":if stamp.is_null(){"legacy"}else{"attempt_start"},"mode":if stamp.is_null(){"unknown"}else if task.isolated{"isolated"}else{"shared"},
-    "repository_id":(!stamp.is_null()).then_some(&call.scope.repository_id),"actual_root":field(stamp,"root"),"branch":field(stamp,"branch"),"sha":field(stamp,"sha"),
+    "repository_id":(!stamp.is_null()).then_some(&call.scope.repository_id),"actual_root":field(stamp,"root"),"root_identity":field(stamp,"root_identity"),"branch":field(stamp,"branch"),"sha":field(stamp,"sha"),
     "started_at":run.started_at.map(|v|v.to_string()),"finished_at":run.finished_at.map(|v|v.to_string()),
     "run_delta":field(&delta,"state"),"all_changes":patch(&self.data,run,Scope::AllChanges).get("state"),"files":field(&delta,"files"),"attachments":attachments,"allowed_actions":actions}),
         )
@@ -449,7 +466,7 @@ impl<C: Connector> Supervisor<C> {
         let selection = if self.isolated {
             None
         } else {
-            Some(super::Selection::resolve(&self.state, &task.backend)?)
+            Some(super::Selection::task(&self.state, task, &saved.rules)?)
         };
         let plan = digest(&json!([q, prompt, saved.rules, selection]));
 
@@ -458,6 +475,16 @@ impl<C: Connector> Supervisor<C> {
             let mut result = json!(q);
             let fields = result.as_object_mut().ok_or(Kind::Unsupported)?;
             fields.insert("prompt".into(), json!(prompt));
+            if let Some(s) = &selection {
+                let checks = saved
+                    .rules
+                    .workflow
+                    .as_ref()
+                    .map(hub_core::tasks::workflow::WorkflowChoice::command)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                fields.insert("execution".into(),json!({"agent":task.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}));
+            }
             fields.insert("preview_id".into(), json!(id));
             fields.insert("allowed_actions".into(), json!(["tasks.rework"]));
             let answer = bounded(result)?;
@@ -479,9 +506,10 @@ impl<C: Connector> Supervisor<C> {
         let expected = field(&saved.data, "stamp").clone();
         let original = task.clone();
         let settings = call.snapshot.clone();
+        let policy = saved.rules.clone();
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |cwd| {
             if let Some(ref expected) = selection
-                && super::Selection::resolve(&settings.borrow(), &original.backend).as_ref()
+                && super::Selection::task(&settings.borrow(), &original, &policy).as_ref()
                     != Ok(expected)
             {
                 return Err("stale_rules".into());
@@ -563,6 +591,7 @@ mod tests {
 }
 
 pub(crate) struct Capture {
+    identity: Option<Value>,
     before: Vec<u8>,
     path: PathBuf,
 }
@@ -594,10 +623,18 @@ impl Capture {
         let key = crate::local_execution::IPC_PROMPT.try_with(|v| v.as_ref()?.1.clone()).ok()??;
         let id = uuid::Uuid::parse_str(&key.id).ok()?;
         let path = store(&crate::gui::home_or_root(), &key.project, id);
-        Some(Self { path, before: capture(cwd, "before", &[]).await? })
+        Some(Self { identity: root_id(cwd), path, before: capture(cwd, "before", &[]).await? })
     }
     pub(crate) async fn finish(self, cwd: &Path) -> Option<()> {
         let bytes = capture(cwd, "after", &self.before).await?;
+        let mut data: Value = serde_json::from_slice(&bytes).ok()?;
+        if self.identity != root_id(cwd) {
+            return None;
+        }
+        data.get_mut("stamp")?
+            .as_object_mut()?
+            .insert("root_identity".into(), json!(self.identity));
+        let bytes = serde_json::to_vec(&data).ok()?;
         let dir = self.path.parent()?;
         fs::create_dir_all(dir).ok()?;
         if dir.canonicalize().ok()?.as_path() != dir {

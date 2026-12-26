@@ -491,13 +491,23 @@ cli="{}"
         assert!(command(home, "--stop-idle-service").output().unwrap().status.success());
     }
     #[test]
-    fn refuses_legacy_owner_and_nonisolated_profile() {
+    fn working_profile_negotiates_review_and_refuses_legacy_owner() {
         let temp = profile();
         let home = temp.path();
-        let mut wrong = command(home, "--service");
-        wrong.env_remove("AGENT_HUB_ISOLATED_PROFILE");
-        assert!(!wrong.output().unwrap().status.success());
-        assert!(!home.join("data").exists());
+        let working =
+            |mode| command(home, mode).env_remove("AGENT_HUB_ISOLATED_PROFILE").output().unwrap();
+        let owner = pid(working("--start-service"));
+        assert_eq!(owner, pid(working("--start-service")));
+        let stream =
+            std::os::unix::net::UnixStream::connect(socket(home).with_file_name("ferron.sock"))
+                .unwrap();
+        let mut client =
+            hub_client::Client::new(std::io::BufReader::new(stream.try_clone().unwrap()), stream);
+        let hello = client.hello_review().unwrap();
+        assert_eq!(hello.version, "1.6");
+        assert!(hello.capabilities.iter().any(|c| c == "agents.select"));
+        drop(client);
+        assert!(working("--stop-idle-service").status.success());
         let _legacy =
             hub_app::instance::InstanceLock::acquire(&home.join("data/agent-hub/agent-hub.lock"))
                 .unwrap();

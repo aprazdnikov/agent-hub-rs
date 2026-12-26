@@ -45,7 +45,7 @@ pub const NOT_AUTHENTICATED: &str =
 pub const QWEN_FAILED: &str = "Qwen Code завершился, подробности в логе";
 
 /// How Qwen gets its model credentials; shown on the status tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QwenAuth {
     HubKey,
     OwnSetup,

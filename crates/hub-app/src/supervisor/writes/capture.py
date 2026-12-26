@@ -18,7 +18,7 @@ def git(*args):
                                     *args], timeout=4)
 
 
-def compare(old, new):
+def compare(old, new, left_modes, right_modes):
     files, lines, patches = [], [], []
     missing = set(old) - set(new)
     added = set(new) - set(old)
@@ -30,7 +30,8 @@ def compare(old, new):
             missing.remove(same)
     for path in sorted(missing | set(new)):
         source = renamed.get(path, path)
-        if source == path and old.get(path) == new.get(path):
+        mode_change = source in old and path in new and left_modes[source] != right_modes[path]
+        if source == path and old.get(path) == new.get(path) and not mode_change:
             continue
         a, b = old.get(source, b""), new.get(path, b"")
         kind = ("renamed" if source != path else "added" if path in added
@@ -40,6 +41,8 @@ def compare(old, new):
         header = f"diff --git a/{source} b/{path}\n"
         if kind == "renamed":
             header += f"rename from {source}\nrename to {path}\n"
+        if mode_change:
+            header += f"old mode {left_modes[source]}\nnew mode {right_modes[path]}\n"
         patches.append(header)
         try:
             left, right = a.decode().splitlines(True), b.decode().splitlines(True)
@@ -76,12 +79,13 @@ def read_file(name):
 
 def capture():
     head=git("rev-parse","HEAD").decode().strip()
-    names=git("diff","--no-ext-diff","--no-textconv","--name-only","-z",head).split(b"\0")
+    names=git("diff","--no-ext-diff","--no-textconv","--no-renames","--relative","--name-only","-z",head,"--",".").split(b"\0")
     names+=git("ls-files","-z","--others","--exclude-standard").split(b"\0")
     paths=sorted({n.decode() for n in names if n})
     if len(paths)>128:
         raise ValueError("path limit")
     changes={}
+    modes={}
     total=0
     for name in paths:
         try:
@@ -93,9 +97,10 @@ def capture():
         if total>524288:
             raise ValueError("output limit")
         changes[name]=data.hex()
+        modes[name]="100755" if os.lstat(name).st_mode & 0o100 else "100644"
     return dict(root=os.getcwd(), inode=os.stat(".").st_ino, device=os.stat(".").st_dev,
                 sha=head, branch=git("branch","--show-current").decode().strip(),
-                index=digest(git("ls-files","-s","-z")), changes=changes)
+                index=digest(git("ls-files","-s","-z")), changes=changes,modes=modes)
 
 
 def stamp(state):
@@ -106,13 +111,18 @@ def finish(before,after):
     if any(before[k]!=after[k] for k in ("root","inode","device","sha","branch")):
         raise ValueError("checkout changed")
     base={}
+    modes={}
+    prefix=git("rev-parse","--show-prefix").decode().rstrip("\n")
     total=0
     for name in sorted(set(before["changes"]) | set(after["changes"])):
-        obj=before["sha"]+":"+name
-        try:
-            size=int(git("cat-file","-s",obj))
-        except subprocess.CalledProcessError:
+        obj=before["sha"]+":"+prefix+name
+        entry=git("--literal-pathspecs","ls-tree","-z",before["sha"],"--",name)
+        if not entry:
             continue
+        modes[name]=entry.split(b" ",1)[0].decode()
+        if modes[name] not in ("100644","100755"):
+            raise ValueError("unsupported base")
+        size=int(git("cat-file","-s",obj))
         total+=size
         if size>262144 or total>524288:
             raise ValueError("base limit")
@@ -126,7 +136,7 @@ def finish(before,after):
                 files[name]=bytes.fromhex(value)
         return files
     old,new=image(before),image(after)
-    delta = compare(old,new)
+    delta = compare(old,new,modes|before["modes"],modes|after["modes"])
     blobs = {}
     for item in delta["files"]:
         for kind, pool in [("old",old), ("new",new)]:
@@ -135,7 +145,7 @@ def finish(before,after):
                 data = pool[path]
                 key = digest(kind.encode()+b"\0"+path.encode()+b"\0"+data)
                 blobs[key] = dict(path=path, kind=kind, size=len(data), sha256=digest(data), hex=data.hex())
-    return dict(stamp=stamp(after),run_delta=delta,all_changes=compare(base,new),blobs=blobs)
+    return dict(stamp=stamp(after),run_delta=delta,all_changes=compare(base,new,modes,modes|after["modes"]),blobs=blobs)
 
 
 current=capture()

@@ -22,7 +22,7 @@ async fn blocking_check<T: Send + 'static>(
     .ok()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCheck {
     Ready,
     Unavailable,
@@ -49,7 +49,7 @@ pub async fn check_workspace(path: &Path) -> WorkspaceCheck {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum AgentCheck {
     Ready(String),
     Unavailable,
@@ -112,7 +112,7 @@ fn locate_cli(kind: hub_core::domain::BackendKind, path: Option<&Path>) -> Optio
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub workspace: WorkspaceCheck,
     pub agent: AgentCheck,

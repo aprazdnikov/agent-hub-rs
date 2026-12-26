@@ -20,7 +20,7 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Transfer {
     pub request: Handoff,
     pub guest: Arc<Assignment>,

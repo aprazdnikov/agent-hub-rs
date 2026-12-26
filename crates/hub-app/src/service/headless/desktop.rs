@@ -1,3 +1,4 @@
+pub(super) mod bridge;
 use super::{
     access::{Action, Row, Shared},
     peer,
@@ -103,8 +104,9 @@ impl AccessPanel {
         owner: Owner,
         mut connection: watch::Receiver<Option<Owner>>,
     ) -> Self {
-        let tasks = std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")
-            .map(|_| tasks::Panel::new(core, path.clone(), owner, connection.clone()));
+        let tasks = (std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
+            || crate::dirs::AppDirs::locate().is_none_or(|d| d.endpoint() != path.path))
+        .then(|| tasks::Panel::new(core, path.clone(), owner, connection.clone()));
         let (tx, rows) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
@@ -222,6 +224,27 @@ fn publish_owner(tx: &watch::Sender<Option<Owner>>, next: Option<Owner>) {
     });
 }
 impl Desktop {
+    pub fn permissions(&mut self, ui: &mut egui::Ui, open: &mut bool) -> bool {
+        self.refresh();
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        let Some((_, panel)) = &self.current else { return false };
+        let pending =
+            panel.rows.borrow().as_ref().is_some_and(|rows| rows.iter().any(|r| !r.granted));
+        if pending || *open {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Доступ к Agent Hub");
+                    if !pending && ui.button("К задачам").clicked() {
+                        *open = false;
+                    }
+                });
+                panel.permissions(ui);
+            });
+            true
+        } else {
+            false
+        }
+    }
     pub fn new(core: &tokio::runtime::Handle, path: PathBuf) -> Result<Self> {
         let path = Address::pin(path)?;
         let (tx, observed) = watch::channel(None);

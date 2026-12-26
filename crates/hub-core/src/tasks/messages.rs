@@ -62,7 +62,7 @@ pub struct Message {
     origin_backend: Option<crate::domain::BackendKind>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Change {
     Add { text: String, rules_revision: u64, origin: Option<Origin> },
     Edit { index: usize, text: String },

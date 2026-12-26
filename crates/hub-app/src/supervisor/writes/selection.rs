@@ -1,4 +1,4 @@
-use super::*;
+use super::{BackendKind, Kind, Path, Result};
 use crate::supervisor::Snapshot;
 use std::os::unix::fs::MetadataExt;
 
@@ -11,7 +11,40 @@ pub(crate) struct Selection {
     identity: (u64, u64, i64, i64),
 }
 impl Selection {
+    pub(crate) fn project(state: &Snapshot, agent: &str, root: &Path) -> Result<Self> {
+        let mut selection = Self::resolve(state, agent)?;
+        let draft = state.saved.clone().unwrap_or_default();
+        selection.model = draft
+            .task_parameters(
+                selection.backend,
+                root,
+                &crate::gui::home_or_root(),
+                None,
+                &hub_core::options::OptionsDraft::default(),
+            )
+            .map_err(|_| Kind::Unavailable)?
+            .model;
+        Ok(selection)
+    }
+    pub(crate) fn task(
+        state: &Snapshot,
+        task: &hub_core::tasks::Task,
+        rules: &hub_core::tasks::ProjectRules,
+    ) -> Result<Self> {
+        let mut selection = Self::resolve(state, &task.backend)?;
+        let settings = state
+            .saved
+            .clone()
+            .unwrap_or_default()
+            .task_execution(task, rules, &crate::gui::home_or_root())
+            .map_err(|_| Kind::Unavailable)?;
+        selection.model = hub_core::options::Effective::global(selection.backend, &settings).model;
+        Ok(selection)
+    }
     pub(crate) fn resolve(state: &Snapshot, agent: &str) -> Result<Self> {
+        if state.settings_error.is_some() {
+            return Err(Kind::Unavailable);
+        }
         let backend = BackendKind::parse(agent).ok_or(Kind::Unsupported)?;
         let settings = state.saved.clone().unwrap_or_default();
         let (cli, model) = match backend {
@@ -44,4 +77,10 @@ impl Selection {
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
         })
     }
+}
+
+#[test]
+fn invalid_settings_never_fall_back_to_path() {
+    let state = Snapshot { settings_error: Some("invalid".to_owned()), ..Snapshot::default() };
+    assert_eq!(Selection::resolve(&state, "codex"), Err(Kind::Unavailable));
 }

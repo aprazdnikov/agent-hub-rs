@@ -130,3 +130,47 @@ impl Drop for Uploads {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Batch {
+    project: PathBuf,
+    task: Option<u64>,
+    paths: Vec<PathBuf>,
+    existing: Vec<Upload>,
+    images: Vec<([usize; 2], Vec<u8>)>,
+}
+#[cfg(target_os = "linux")]
+impl Batch {
+    pub(crate) fn import(self, client: &Client) -> Result<Imported, String> {
+        let mut images = vec![];
+        for (size, rgba) in self.images {
+            if size[0].checked_mul(size[1]).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+                return Err("Размер изображения".into());
+            }
+            images.push(Arc::new(egui::ColorImage::from_rgba_premultiplied(size, &rgba)));
+        }
+        client.import(self.project, self.task, self.paths, images, self.existing)
+    }
+}
+#[cfg(target_os = "linux")]
+impl Uploads {
+    pub(crate) fn remote(
+        import: impl Fn(Batch) -> Result<Imported, String> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new().name("desktop-uploads".into()).spawn(move || {
+            while let Ok(Action::Import(request)) = rx.recv() {
+                let Import { project, task, paths, images, existing, reply, _slot } = request;
+                let images = images
+                    .iter()
+                    .map(|img| {
+                        (img.size, img.pixels.iter().flat_map(egui::Color32::to_array).collect())
+                    })
+                    .collect();
+                let _ = reply.send(import(Batch { project, task, paths, images, existing }));
+            }
+        })?;
+        Ok(Self { client: Client { tx, slots: Arc::new(Semaphore::new(8)) }, worker: Some(worker) })
+    }
+}

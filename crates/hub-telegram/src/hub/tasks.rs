@@ -62,13 +62,13 @@ pub const HELP: &str = concat!(
     "/task rework ID РЕВИЗИЯ ЗАПУСК ЗАМЕЧАНИЕ — отправить на доработку\n",
     "При создании агент и каталог берутся из текущей темы.",
 );
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Snapshot {
     pub tasks: Vec<Task>,
     pub rules: ProjectRules,
     pub git_busy: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Request {
     Messages {
         id: u64,
