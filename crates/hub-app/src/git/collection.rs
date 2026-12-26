@@ -353,10 +353,10 @@ pub(crate) fn identity(parent: &Path, relative: &Path) -> Result<String, String>
     #[cfg(target_os = "linux")]
     {
         use crate::supervisor::operations::scope_key;
-        return [parent, path.as_path(), admin.as_path()]
+        [parent, path.as_path(), admin.as_path()]
             .into_iter()
             .map(|p| scope_key(p).map_err(|_| "Invalid repository".to_owned()))
-            .collect();
+            .collect()
     }
     #[cfg(not(target_os = "linux"))]
     Err("Unsupported platform".into())

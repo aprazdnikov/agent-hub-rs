@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Answer, BackendKind, Call, Connector, Control, IPC_START, Key, Kind, Request, Result,
+    Selection, StepAction, Supervisor, Task, TaskBook, chat, digest, json, parse, repositories,
+    review, scope_key, wire,
+};
 use crate::local_execution::shared::TransferPhase;
 use hub_core::{
     domain::Prompt,
@@ -322,7 +326,7 @@ impl<C: Connector> Supervisor<C> {
             });
 
             return review::bounded(
-                json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"run_token":current_token,"group":group.map(name),"stage":phase,"steps":steps,"next_step":team.map(|t|t.next_step()),"resume_steps":points,"transfer":transfer,"wait_reason":waiting,"result":result,"allowed_actions":actions,"dispatch":dispatch.map(mode),"dispatches":dispatches}),
+                json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"run_token":current_token,"group":group.map(name),"stage":phase,"steps":steps,"next_step":team.map(hub_core::tasks::team::Team::next_step),"resume_steps":points,"transfer":transfer,"wait_reason":waiting,"result":result,"allowed_actions":actions,"dispatch":dispatch.map(mode),"dispatches":dispatches}),
             );
         }
         let q: api::TeamPreview = parse(p)?;
@@ -356,7 +360,7 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::StaleResult);
         }
         teams.sort_by_key(|t| t.group != q.group);
-        if !teams[0].available {
+        if !teams.first().is_some_and(|team| team.available) {
             return Err(Kind::Busy);
         }
         let handoff = q.action == "teams.handoff";
@@ -485,7 +489,11 @@ impl<C: Connector> Supervisor<C> {
                 original.text().to_string()
             }
         };
-        let checks = rules.workflow.iter().map(|w| w.command()).collect::<Vec<_>>();
+        let checks = rules
+            .workflow
+            .iter()
+            .map(hub_core::tasks::workflow::WorkflowChoice::command)
+            .collect::<Vec<_>>();
         let preview = json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"action":q.action,"prompt":prompt,"teams":teams,"steps":if routes.is_some(){json!(q.steps)}else{json!(steps.iter().map(|s|&s.step).collect::<Vec<_>>())},"repositories":repos,"checks":checks,"limitations":limits,"allowed_actions":[q.action],"preview_id":"pending"});
         wire::Method::check(&q, &parse(&preview)?)?;
         let hash = digest(&json!([physical, q, preview, selections, steps, transfer, stamp]));

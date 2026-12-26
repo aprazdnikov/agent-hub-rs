@@ -77,9 +77,9 @@ impl Worker {
             let batch = if routed {
                 if turns.len() != plan.steps.len() - done.len()
                     || turns.iter().any(|t| {
-                        plan.steps[t.index]
-                            .delegate
-                            .as_ref()
+                        plan.steps
+                            .get(t.index)
+                            .and_then(|s| s.delegate.as_ref())
                             .is_none_or(|d| d.floor != t.team.group.floor())
                     })
                 {
@@ -213,8 +213,8 @@ impl Round<'_> {
         let assigned;
         let isolation = if self.collection.is_some() {
             assigned = format!(
-                "Use only the current repository. Assigned directory: {:?}. No cross-repository merges, commits or pushes.\n",
-                executor.cwd.as_path()
+                "Use only the current repository. Assigned directory: {}. No cross-repository merges, commits or pushes.\n",
+                serde_json::to_string(executor.cwd.as_path()).map_err(|e| e.to_string())?
             );
             assigned.as_str()
         } else if batch.is_some() {

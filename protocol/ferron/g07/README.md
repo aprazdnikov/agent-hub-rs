@@ -94,3 +94,10 @@ the selected index will be repeated on current files without rollback.
 Use Plan::resume_preview(index), display the returned preview including
 limitations, then require separate confirmation. A live transfer uses
 the current job's own floor without treating it as another job.
+
+Repository checks belong to the current attempt only. At the durable start
+of a continuation the previous checks are cleared together. A cancelled
+check has no verdict. Exit code zero means passed, other exit codes mean
+failed. On failure the remaining copies have no verdict and review does
+not start. Resuming at the check boundary preserves step reports and runs
+checks again in all attached copies before review.

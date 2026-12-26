@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Answer, Call, Connector, Control, Key, Kind, Result, Supervisor, Task, TaskBook, chat, digest,
+    eligible, json, parse, review, scope_key, wire,
+};
+
 use hub_core::tasks::repository::{Selection as Collection, Target, discovery::children};
 use std::path::Path;
 use wire::g07 as api;
@@ -9,7 +13,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .args(args)
         .output()
         .ok()?;
-    if !o.status.success() || o.stdout.len() > 262144 {
+    if !o.status.success() || o.stdout.len() > 262_144 {
         return None;
     }
     String::from_utf8(o.stdout).ok()
@@ -46,7 +50,7 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
     let bases = if live {
         crate::git::collection::bases(&task.execution_dir()).unwrap_or_default()
     } else {
-        Default::default()
+        std::collections::BTreeMap::new()
     };
     c.targets
         .iter()
@@ -108,7 +112,9 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
                     let observed = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
-                        .as_millis() as u64;
+                        .as_millis()
+                        .try_into()
+                        .map_err(|_| Kind::Unavailable)?;
                     row.complete = files.len() <= 256;
                     row.changes = files
                         .into_iter()
@@ -188,7 +194,7 @@ impl<C: Connector> Supervisor<C> {
         let mut available = Vec::new();
         for rel in children(&root).into_iter().take(32) {
             if let Ok(t) = target(&root, &rel) {
-                available.push(t)
+                available.push(t);
             }
         }
         let editable = task.is_some_and(|t| {
@@ -222,7 +228,11 @@ impl<C: Connector> Supervisor<C> {
                 .lock()
                 .map_err(|_| Kind::Unavailable)?
                 .as_ref()
-                .filter(|t| t.plan.starts_with(&intent) && call.params["preview_id"] == t.id)
+                .filter(|t| {
+                    t.plan.starts_with(&intent)
+                        && call.params.get("preview_id").and_then(serde_json::Value::as_str)
+                            == Some(t.id.as_str())
+                })
                 .map(|t| t.plan.clone());
             if let Some(plan) = &plan {
                 chat::consent(call, plan)?;
