@@ -121,3 +121,93 @@ async fn access_revocation_removes_the_subscription_even_if_access_returns() {
     task_op(&world, KEY, tasks::Request::Get(task.id)).await.unwrap();
     assert_eq!(card_count(&world), 1);
 }
+
+async fn fast_finish(ide_first: bool, revoke: bool) {
+    use crate::execution::{Answer, Control};
+    let (world, execution, task) = shared_world().await;
+    let (card, data) = subscribe(&world, task.id).await;
+    let live = execution.snapshot().unwrap();
+    let token = live.token;
+    let request = live.interaction.unwrap().id;
+    let settings = world.settings.clone();
+    let weak = Arc::downgrade(&execution);
+    // Return the active snapshot to refresh_shared, but finish before the
+    // delivery task can revalidate it. No scheduler timing involved.
+    *execution.after_answer.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade().unwrap().stop(token).unwrap();
+        if revoke {
+            let mut draft = Draft::from_settings(&settings.borrow());
+            draft.users = "2".into();
+            settings.send_replace(Arc::new(draft.parse(&std::env::temp_dir()).unwrap()));
+        }
+    }));
+    if ide_first {
+        execution.respond(token, request, Answer::Deny).unwrap();
+    }
+    world
+        .send(HubMessage::Press(Press {
+            thread: Some(KEY.thread),
+            callback: "race".into(),
+            chat: Some(KEY.chat),
+            user: UserId(1),
+            message: Some(card),
+            html: None,
+            data,
+        }))
+        .await;
+    eventually("race callback", || {
+        world
+            .messenger
+            .calls()
+            .iter()
+            .any(|c| matches!(c,Call::Answer{callback,..} if callback=="race"))
+    })
+    .await;
+    eventually("fast finish", || !execution.busy()).await;
+    assert!(execution.respond(token, request, Answer::Deny).is_err());
+    assert_eq!(execution.replies.load(Ordering::SeqCst), 1);
+    assert_eq!(execution.launches.load(Ordering::SeqCst), 1);
+    if revoke {
+        eventually("revoked", || world.store.subscriptions.lock().unwrap().is_empty()).await;
+    } else {
+        eventually("terminal card", || card_count(&world) >= 2).await;
+    }
+    let calls = world.messenger.calls();
+    let mut closed = calls.iter().enumerate().filter_map(|(index, call)| match call {
+        Call::EditKeyboard { message, keyboard, .. } if *message == card && keyboard.is_empty() => {
+            Some(index)
+        }
+        _ => None,
+    });
+    if revoke {
+        assert_eq!(card_count(&world), 1);
+    } else {
+        let position = closed.next().expect("prior keyboard");
+        assert_eq!(card_count(&world), 2);
+        let last = calls
+            .iter()
+            .rposition(|call| match call {
+                Call::Send { message, .. } => {
+                    message.text.starts_with(tasks::shared::CARD)
+                        && message.keyboard.iter().flatten().all(|b| !b.data.starts_with("te:s:"))
+                }
+                _ => false,
+            })
+            .expect("terminal card without a stop button");
+        assert!(position < last);
+    }
+    assert!(closed.next().is_none());
+}
+
+#[tokio::test]
+async fn fast_finish_after_ide_answer() {
+    fast_finish(true, false).await;
+}
+#[tokio::test]
+async fn fast_finish_after_telegram_answer() {
+    fast_finish(false, false).await;
+}
+#[tokio::test]
+async fn fast_finish_after_revocation() {
+    fast_finish(true, true).await;
+}

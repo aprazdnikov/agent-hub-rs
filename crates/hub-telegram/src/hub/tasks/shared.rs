@@ -44,10 +44,11 @@ struct Follow {
     session: TopicSession,
     last: Option<Live>,
     card: Option<MessageId>,
+    unclosed: Option<MessageId>,
     review_revision: Option<u64>,
     failures: u8,
     retry_at: Option<tokio::time::Instant>,
-    delivery: Option<tokio::task::JoinHandle<Option<MessageId>>>,
+    delivery: Option<tokio::task::JoinHandle<super::shared_delivery::Outcome>>,
 }
 impl Follow {
     fn new(binding: TaskSubscription, session: TopicSession) -> Self {
@@ -57,6 +58,7 @@ impl Follow {
             session,
             last: None,
             card: None,
+            unclosed: None,
             delivery: None,
             review_revision: None,
             failures: 0,
@@ -650,7 +652,9 @@ impl<A: Agents> Hub<A> {
                 && let Some(job) = follow.delivery.take()
             {
                 use futures::FutureExt;
-                follow.card = job.now_or_never().and_then(Result::ok).flatten();
+                let outcome = job.now_or_never().and_then(Result::ok).unwrap_or_default();
+                follow.card = outcome.card;
+                follow.unclosed = outcome.unclosed;
                 if follow.card.is_none() {
                     follow.failures = follow.failures.saturating_add(1);
                     follow.retry_at = Some(
@@ -719,7 +723,7 @@ impl<A: Agents> Hub<A> {
             let delivery = super::shared_delivery::Delivery {
                 key: *key,
                 user: follow.user,
-                previous: follow.card.take(),
+                previous: follow.card.take().or(follow.unclosed.take()),
                 board_link: self.boards.return_link(follow.user, key.chat),
                 live: live.clone(),
                 result,

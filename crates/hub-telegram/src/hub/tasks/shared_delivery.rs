@@ -11,6 +11,14 @@ use hub_core::{
 use std::{fmt::Write, sync::Arc};
 use tokio::sync::watch;
 
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub card: Option<MessageId>,
+    // A superseded delivery may not have reached the keyboard edit at all.
+    // Carry the ID to the next authorized delivery, never to callback routing.
+    pub unclosed: Option<MessageId>,
+}
+
 pub(super) struct Delivery {
     pub key: TopicKey,
     pub user: UserId,
@@ -123,11 +131,16 @@ impl Delivery {
                     == self.live.interaction.as_ref().map(|i| i.id)
         })
     }
-    pub async fn send(self) -> Option<MessageId> {
+    pub async fn send(mut self) -> Outcome {
+        let card = self.deliver().await;
+        Outcome { card, unclosed: self.previous }
+    }
+
+    async fn deliver(&mut self) -> Option<MessageId> {
         if !self.valid() {
             return None;
         }
-        if let Some(previous) = self.previous {
+        if let Some(previous) = self.previous.take() {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 self.sender.edit_keyboard(self.key.chat, previous, vec![]),

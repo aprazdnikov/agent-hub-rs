@@ -76,6 +76,7 @@ async fn cold_owner_finishes_interrupted_sweep_before_new_telegram_work() {
     let fresh = Arc::new(SharedTestControl {
         tasks: world.tasks.clone(),
         live: StdMutex::new(None),
+        after_answer: StdMutex::new(None),
         launches: AtomicUsize::new(0),
         replies: AtomicUsize::new(0),
     });

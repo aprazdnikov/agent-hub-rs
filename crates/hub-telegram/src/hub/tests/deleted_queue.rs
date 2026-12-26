@@ -118,6 +118,7 @@ async fn deleted_topic_blocks_admission_while_active() {
     let task = create_managed(&world).await;
     let execution = Arc::new(SharedTestControl {
         live: StdMutex::new(None),
+        after_answer: StdMutex::new(None),
         tasks: world.tasks.clone(),
         launches: AtomicUsize::new(0),
         replies: AtomicUsize::new(0),

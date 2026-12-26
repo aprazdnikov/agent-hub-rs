@@ -7397,6 +7397,7 @@ mod tests {
         );
     }
     struct SharedTestControl {
+        after_answer: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         live: StdMutex<Option<crate::execution::Live>>,
         tasks: Arc<hub_core::tasks::service::TaskService>,
         launches: AtomicUsize,
@@ -7408,6 +7409,16 @@ mod tests {
         }
         fn snapshot(&self) -> Option<crate::execution::Live> {
             self.live.lock().unwrap().clone()
+        }
+        fn snapshot_for(&self, project: &Path, id: u64) -> Option<crate::execution::Live> {
+            let live = self.snapshot().filter(|l| l.project == project && l.id == id)?;
+            if live.active
+                && live.interaction.is_none()
+                && let Some(finish) = self.after_answer.lock().unwrap().take()
+            {
+                finish();
+            }
+            Some(live)
         }
         fn dispatch(
             &self,
@@ -7500,6 +7511,7 @@ mod tests {
         let task = create_managed(&world).await;
         let execution = Arc::new(SharedTestControl {
             live: StdMutex::new(None),
+            after_answer: StdMutex::new(None),
             tasks: world.tasks.clone(),
             launches: AtomicUsize::new(0),
             replies: AtomicUsize::new(0),
