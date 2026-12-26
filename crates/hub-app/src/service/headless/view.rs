@@ -460,6 +460,7 @@ fn card(t: &Task, writable: bool) -> wire::Card {
         tasks::TaskStatus::Deferred => wire::TaskStatus::Deferred,
     };
     wire::Card {
+        opinion_of: None,
         task_id: t.id.to_string(),
         title: t.title.clone(),
         status,
