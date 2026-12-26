@@ -6,6 +6,10 @@ use std::os::unix::fs::MetadataExt;
 pub(crate) struct Selection {
     pub backend: BackendKind,
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub path: std::path::PathBuf,
     revision: u64,
     identity: (u64, u64, i64, i64),
@@ -14,7 +18,7 @@ impl Selection {
     pub(crate) fn project(state: &Snapshot, agent: &str, root: &Path) -> Result<Self> {
         let mut selection = Self::resolve(state, agent)?;
         let draft = state.saved.clone().unwrap_or_default();
-        selection.model = draft
+        let effective = draft
             .task_parameters(
                 selection.backend,
                 root,
@@ -22,8 +26,10 @@ impl Selection {
                 None,
                 &hub_core::options::OptionsDraft::default(),
             )
-            .map_err(|_| Kind::Unavailable)?
-            .model;
+            .map_err(|_| Kind::Unavailable)?;
+        selection.model = effective.model;
+        selection.mode = effective.mode.map(hub_core::options::Mode::wire);
+        selection.effort = effective.effort.map(|v| v.wire().to_owned());
         Ok(selection)
     }
     pub(crate) fn task(
@@ -38,7 +44,10 @@ impl Selection {
             .unwrap_or_default()
             .task_execution(task, rules, &crate::gui::home_or_root())
             .map_err(|_| Kind::Unavailable)?;
-        selection.model = hub_core::options::Effective::global(selection.backend, &settings).model;
+        let effective = hub_core::options::Effective::global(selection.backend, &settings);
+        selection.model = effective.model;
+        selection.mode = effective.mode.map(hub_core::options::Mode::wire);
+        selection.effort = effective.effort.map(|v| v.wire().to_owned());
         Ok(selection)
     }
     pub(crate) fn resolve(state: &Snapshot, agent: &str) -> Result<Self> {
@@ -71,6 +80,8 @@ impl Selection {
         }
         Ok(Self {
             backend,
+            mode: None,
+            effort: None,
             model: (!model.is_empty()).then_some(model),
             path,
             revision: state.save_revision,

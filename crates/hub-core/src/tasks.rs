@@ -283,6 +283,9 @@ pub struct Task {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transfer {
+    /// Count of completed attempts excluded from automatic context at the last assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_runs: Option<usize>,
     pub opinion_of: Option<u64>,
     pub input: String,
     pub agent: String,
@@ -1005,7 +1008,7 @@ impl TaskBook {
         &mut self,
         id: u64,
         revision: u64,
-        transfer: Transfer,
+        mut transfer: Transfer,
         model: String,
     ) -> Result<u64, String> {
         let task = self.get(id)?;
@@ -1024,7 +1027,10 @@ impl TaskBook {
             self.get_mut(new)?.isolated = false;
             new
         } else {
-            if transfer.opinion_of.is_some() || transfer.agent == task.backend {
+            if task.runs.len() >= MAX_ATTEMPTS
+                || transfer.opinion_of.is_some()
+                || transfer.agent == task.backend
+            {
                 return Err("Выберите другого агента".into());
             }
             self.assign(id, revision, &transfer.agent)?;
@@ -1032,6 +1038,7 @@ impl TaskBook {
         };
         let task = self.get_mut(target)?;
         task.options = OptionsDraft { model, ..Default::default() };
+        transfer.prior_runs = Some(task.runs.len());
         task.transfer = Some(transfer);
         Ok(target)
     }

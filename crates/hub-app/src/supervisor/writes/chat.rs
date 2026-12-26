@@ -57,7 +57,7 @@ fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> Value {
         .filter(|_| !opinion)
         .map(hub_core::tasks::workflow::WorkflowChoice::command)
         .collect::<Vec<_>>();
-    json!({"agent":s.backend.name(),"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
+    json!({"agent":s.backend.name(),"cli":s.path,"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
 }
 fn selected_input(q: &wire::g06::Preview, t: &Task) -> Result<String> {
     let mut prompt = hub_core::handoff::Summary::parse(&q.summary)
@@ -146,6 +146,11 @@ impl<C: Connector> Supervisor<C> {
                 return Ok(Answer::Saved(call.scope.project_id.clone(), old.clone()));
             }
         }
+        if task.runs.len() >= hub_core::tasks::MAX_ATTEMPTS
+            && (acp || method == "tasks.assign" || p["action"] == "tasks.assign")
+        {
+            return Err(Kind::LimitExceeded);
+        }
         eligible(book, task, physical)?;
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         if self.preparing(call, task, service.inherited(id)) {
@@ -199,7 +204,14 @@ impl<C: Connector> Supervisor<C> {
             if opinion {
                 t.input.clone()
             } else {
-                format!("{}\n{}\n{}", rules.describe(), t.input, text)
+                let mut history = format!("{}\n{}", rules.describe(), t.input);
+                // Old transfers lack a boundary. Never guess which earlier turns were excluded.
+                let start = t.prior_runs.unwrap_or(task.runs.len());
+                for r in task.runs.get(start..).ok_or(Kind::StaleResult)? {
+                    write!(history, "\nRun {}: {}\n{}", r.id, r.step, r.result)
+                        .map_err(|_| Kind::Unavailable)?;
+                }
+                format!("{history}\n{text}")
             }
         } else {
             task.preview_related(&action, &rules).map_err(|_| Kind::Unsupported)?
@@ -296,7 +308,8 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::Unsupported);
         }
         let s = Selection::project(&self.state, &q.backend, root)?;
-        if q.options.model.is_some() && q.options.model != s.model {
+        if q.backend != s.backend.name() || q.options.model.is_some() && q.options.model != s.model
+        {
             return Err(Kind::StaleRules);
         }
         let prompt = selected_input(&q, task)?;
@@ -330,6 +343,7 @@ impl<C: Connector> Supervisor<C> {
                         id,
                         q.expected_revision.0,
                         Transfer {
+                            prior_runs: None,
                             opinion_of: second.then_some(id),
                             input: prompt,
                             agent: q.backend,

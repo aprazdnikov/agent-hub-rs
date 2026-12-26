@@ -32,12 +32,13 @@ def run(owner,home,env,rpc,task,create,start,stop):
         proc.stdin.write(json.dumps(msg).encode()+b"\n")
         proc.stdin.flush()
         return msg["id"]
-    def read():
+    def read(expected=None):
         assert select.select([proc.stdout],[],[],15)[0],"read timeout"
         line=proc.stdout.readline()
         print("ACP",line[:440])
         frame=json.loads(line)
-        assert not frame.get("error"),frame
+        if expected:assert frame["error"]["data"]["kind"]==expected,frame
+        else:assert not frame.get("error"),frame
         return frame
     def open_session(session=None):
         nonlocal proc
@@ -156,7 +157,39 @@ def run(owner,home,env,rpc,task,create,start,stop):
     card=rpc("tasks.get",task)
     assert card["attempts"][0]==original["attempts"][0] and card["attempts"][1]["state"]=="completed",card
     assert len((home/"calls").read_text().splitlines())==2
+    assert open_session(session)==session
+    def advance(text):
+        turn=send("session/prompt",dict(sessionId=session,prompt=[dict(type="text",text=text)],_meta=dict(hub=dict(operation_id=uid()))))
+        plan=read()
+        meta=plan["params"]["_meta"]["hub"]
+        assert {"mode","effort"}<=meta["execution"].keys()
+        allow(plan)
+        while read().get("id")!=turn:pass
+        blocks=json.loads((home/"calls").read_text().splitlines()[-1])[1]
+        assert meta["prompt"] in [b["text"] for b in blocks],blocks
+        return meta["prompt"]
+    third=advance("Third question")
+    assert "Next step" in third and "done" in third and "Fix test" not in third
+    again=dict(query,backend="qwen",expected_revision=rpc("tasks.get",task)["task"]["revision"],runs=[3],summary="Second assignment")
+    plan=rpc("handoff.preview",again)
+    rpc("tasks.assign",dict(again,operation_id=uid(),preview_id=plan["preview_id"]))
+    fourth=advance("Fourth question")
+    assert "Third question" in fourth and "Next step" not in fourth and "Fix test" not in fourth
     print("PASS handoff_preserves_steps")
+    for n in range(5,33):
+        advance(str(n))
+        assert len(rpc("tasks.get",task)["attempts"])==n
+    cap=rpc("tasks.get",task)
+    for c in (cap["task"],next(c for c in rpc("events.subscribe",scope)["tasks"] if c["task_id"]==task["task_id"])):
+        assert "tasks.second_opinion" in c["allowed_actions"] and not {"acp","tasks.assign"}.intersection(c["allowed_actions"]),c
+    full=dict(query,expected_revision=cap["task"]["revision"])
+    rpc("handoff.preview",full,expected="limit_exceeded")
+    rpc("tasks.assign",dict(full,operation_id=uid(),preview_id=plan["preview_id"]),expected="limit_exceeded")
+    extra=send("session/prompt",dict(sessionId=session,prompt=[dict(type="text",text="33")],_meta=dict(hub=dict(operation_id=uid()))))
+    assert read("limit_exceeded")["id"]==extra
+    assert cap==rpc("tasks.get",task)
+    close()
+    print("PASS capacity")
     for mode in ("cancel","reload","reject","panel","chat"):
         created=rpc("tasks.create",dict(create,**scope,operation_id=uid(),prompt="Hold"))
         task=dict(**scope,task_id=created["task"]["task_id"])

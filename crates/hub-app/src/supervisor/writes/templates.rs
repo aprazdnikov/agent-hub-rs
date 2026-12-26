@@ -137,7 +137,7 @@ impl<C: Connector> Supervisor<C> {
             .map(hub_core::tasks::workflow::WorkflowChoice::command)
             .collect::<Vec<_>>();
         Ok(
-            json!({"workspace":t.git_mode,"source_writable":t.git_mode!="isolated","agent":t.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}),
+            json!({"workspace":t.git_mode,"source_writable":t.git_mode!="isolated","agent":t.backend,"cli":s.path,"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}),
         )
     }
     pub(super) fn templates(&self, call: &Call, book: &TaskBook, physical: &str) -> Result<Answer> {

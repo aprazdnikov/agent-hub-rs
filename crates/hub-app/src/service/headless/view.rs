@@ -380,6 +380,7 @@ impl Source {
             && !matches!(t.status, tasks::TaskStatus::Accepted | tasks::TaskStatus::Deferred)
         {
             if access.acp
+                && t.runs.len() < tasks::MAX_ATTEMPTS
                 && crate::supervisor::writes::Selection::resolve(
                     &self.snapshot.borrow(),
                     &t.backend,
@@ -393,7 +394,8 @@ impl Source {
                 result.allowed_actions.push("acp".into());
             }
             if access.handoff && !t.runs.is_empty() && opinion.is_none() {
-                if !managed && !t.isolated && t.git.is_none() {
+                if t.runs.len() < tasks::MAX_ATTEMPTS && !managed && !t.isolated && t.git.is_none()
+                {
                     result.allowed_actions.push("tasks.assign".into());
                 }
                 if crate::supervisor::writes::sandbox_available() {

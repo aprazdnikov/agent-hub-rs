@@ -38,3 +38,12 @@ Optional _meta.hub.run_token, operation_id and run must match the live attempt.
 session/new cannot take over an active turn. After load, a terminal session/update
 (agent_thought_chunk with end_turn or cancelled) carries the same run and
 run_token=null even without new answer text. Clear stop controls on this frame.
+
+Execution.mode and execution.effort are nullable effective wire strings. Show them
+with model, CLI and checks before consent. A transfer keeps the selected input
+and the subsequent turns up to the next assignment. The new boundary prior_runs
+is stored with the transfer. Legacy transfers without that boundary only supply
+the selected input. At 32 attempts, acp and tasks.assign are unavailable
+(limit_exceeded). A supported second opinion has its own attempt budget.
+Back up profile data while stopped. Restore the separate pre-G06 copy for a
+downgrade, keeping the newer book and template data separately.
