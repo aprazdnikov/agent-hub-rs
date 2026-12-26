@@ -106,7 +106,7 @@ macro_rules! same {
     };
 }
 impl Rework {
-    /// Check operations.get after rebinding with the current project_id.
+    /// Check `operations.get` after rebinding with the current `project_id`.
     pub fn verify_receipt(&self, r: &Receipt) -> Result<(), Kind> {
         self.project_id.check(&r.project_id)?;
         r.verify(&self.operation_id, Some(&self.task_id), None)?;

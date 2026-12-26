@@ -11,6 +11,11 @@ use std::{
 type Result<T> = std::result::Result<T, Kind>;
 
 use crate::supervisor::writes::{Rights, eligible, scope_key};
+#[derive(Default, Clone, Copy)]
+pub(super) struct OriginAccess {
+    pub git: bool,
+    pub review: bool,
+}
 impl Source {
     fn visible(&self, book: &tasks::TaskBook, t: &Task) -> bool {
         match book.project_key(t.id) {
@@ -135,14 +140,14 @@ impl Source {
     }
     #[cfg(test)]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
-        self.project_view(scope, Rights::default(), false)
+        self.project_view(scope, Rights::default(), OriginAccess::default())
     }
     pub fn task_detail(
         &self,
         scope: &Resolved,
         id: &str,
         rights: Rights,
-        git: bool,
+        access: OriginAccess,
         subscribed: bool,
     ) -> Result<serde_json::Value> {
         let root = Path::new(&scope.canonical_root);
@@ -155,7 +160,7 @@ impl Source {
                     return Err(Kind::WrongProject);
                 }
                 let card = for_lease(
-                    self.card(book, task, &physical, rights, git, &self.live_jobs(root)),
+                    self.card(book, task, &physical, rights, access.git, &self.live_jobs(root)),
                     busy,
                 );
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
@@ -164,7 +169,7 @@ impl Source {
                     append_attempts(
                         &mut attempts,
                         task,
-                        Some((book, &physical, git, rights.review)),
+                        Some((book, &physical, access.git, access.review)),
                     );
                 }
                 let reply = serde_json::json!(wire::GetTaskReply {
@@ -267,17 +272,14 @@ impl Source {
         }
         result
     }
-    pub fn project_view(&self, scope: &Resolved, rights: Rights, git: bool) -> Result<View> {
+    pub fn project_view(
+        &self,
+        scope: &Resolved,
+        rights: Rights,
+        access: OriginAccess,
+    ) -> Result<View> {
         let details = rights.interactions;
-        let mut view = View {
-            project_id: scope.project_id.clone(),
-            cursor: Cursor { epoch: String::new(), seq: Counter(0) },
-            tasks: vec![],
-            queue: vec![],
-            active: vec![],
-            pending: vec![],
-            results: vec![],
-        };
+        let mut view = empty_view(scope);
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
         let (all_jobs, full) = {
@@ -292,16 +294,18 @@ impl Source {
                 let mut queue = vec![];
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
-                    view.tasks
-                        .push(for_lease(self.card(book, t, &physical, rights, git, &jobs), busy));
+                    view.tasks.push(for_lease(
+                        self.card(book, t, &physical, rights, access.git, &jobs),
+                        busy,
+                    ));
                     if details {
                         agents.insert(t.id, t.backend.clone());
                     }
                     let origin = (self.prepared && rights.write).then_some((
                         book,
                         physical.as_str(),
-                        git,
-                        rights.review,
+                        access.git,
+                        access.review,
                     ));
                     append_attempts(&mut view.results, t, origin);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
@@ -590,4 +594,16 @@ fn aggregate_frame_boundary_preserves_smaller_request() {
     assert!(view.pending[0].command.is_some());
     assert_eq!(view.pending[1].details_error, Some(Kind::LimitExceeded));
     assert!(view.pending[1].command.is_none());
+}
+
+fn empty_view(scope: &Resolved) -> View {
+    View {
+        project_id: scope.project_id.clone(),
+        cursor: Cursor { epoch: String::new(), seq: Counter(0) },
+        tasks: vec![],
+        queue: vec![],
+        active: vec![],
+        pending: vec![],
+        results: vec![],
+    }
 }

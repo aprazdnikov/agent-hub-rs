@@ -1002,3 +1002,41 @@ fn attempt_origin_in_snapshot_event_detail_and_legacy_reply() {
     assert!(client.call(query.clone()).unwrap().attempts.is_empty());
     assert!(client.call(query).is_err());
 }
+
+#[test]
+fn rework_and_recovery_require_the_successor_receipt() {
+    let examples = include_str!("../../../protocol/ferron/v1/review.jsonl");
+    let cmd: review::Rework = serde_json::from_value(line(examples, 11)["params"].clone()).unwrap();
+    for recover in [true, false] {
+        for valid in [true, false] {
+            let mut hello = line(HELLO, 2);
+            let mut access = grant();
+            let mut req = request();
+            req.actions.insert(2, "git.prepare".into());
+            hello["result"]["version"] = json!("1.6");
+            hello["result"]["capabilities"] = json!(req.actions);
+            access["result"]["actions"] = json!(req.actions);
+            let mut receipt = line(examples, 12);
+            if !valid {
+                receipt["result"]["active"]["run"] = json!(1);
+            }
+            let mut input = vec![];
+            for (i, mut frame) in [hello, access, line(EVENTS, 2), receipt].into_iter().enumerate()
+            {
+                frame["id"] = json!((i + 1).to_string());
+                write(&mut input, &frame).unwrap();
+            }
+            let mut output = vec![];
+            let mut c = client(&input, &mut output);
+            c.hello_review().unwrap();
+            c.call(req).unwrap();
+            c.subscribe(project()).unwrap();
+            let result = if recover { c.recover_rework(&cmd) } else { c.call(cmd.clone()) };
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            assert_eq!(
+                methods(&output).last().unwrap(),
+                if recover { "operations.get" } else { "tasks.rework" }
+            );
+        }
+    }
+}

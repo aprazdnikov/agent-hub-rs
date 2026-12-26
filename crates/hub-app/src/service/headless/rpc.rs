@@ -318,13 +318,8 @@ impl Connection {
                 self.source.task_detail(
                     &scope,
                     &q.task_id,
-                    crate::supervisor::writes::Rights {
-                        review: self.review_allowed(),
-                        write,
-                        messages,
-                        ..Default::default()
-                    },
-                    self.subscription.is_some() && self.git_allowed(),
+                    crate::supervisor::writes::Rights { write, messages, ..Default::default() },
+                    self.origin_access(self.subscription.is_some()),
                     self.subscription.is_some(),
                 )
             }
@@ -451,7 +446,6 @@ impl Connection {
             grant: self.session.id.clone().ok_or(Kind::AccessDenied)?,
             decision_error,
             rights: crate::supervisor::writes::Rights {
-                review: self.review_allowed(),
                 interactions,
                 write,
                 messages: self.session.check(Right::Messages)().is_ok(),
@@ -473,11 +467,13 @@ impl Connection {
             .map_err(|_| Kind::OutcomeUnknown)??;
         answer.resolve(&self.source.tasks, self.source.commits.clone()).await
     }
-    fn review_allowed(&self) -> bool {
-        self.session.review && self.session.check(Right::Review)().is_ok()
-    }
-    fn git_allowed(&self) -> bool {
-        self.session.git && self.session.check(Right::Git)().is_ok()
+    fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
+        super::view::OriginAccess {
+            git: subscribed && self.session.git && self.session.check(Right::Git)().is_ok(),
+            review: subscribed
+                && self.session.review
+                && self.session.check(Right::Review)().is_ok(),
+        }
     }
     fn project_view(&self, scope: &wire::Resolved) -> Result<wire::View, Kind> {
         self.scoped_view(scope, self.subscription.is_some())
@@ -486,13 +482,12 @@ impl Connection {
         self.source.project_view(
             scope,
             crate::supervisor::writes::Rights {
-                review: self.review_allowed(),
                 write: self.session.extended && self.session.check(Right::Write)().is_ok(),
                 messages: self.session.extended && self.session.check(Right::Messages)().is_ok(),
                 interactions: self.session.extended
                     && self.session.check(Right::Interactions)().is_ok(),
             },
-            subscribed && self.git_allowed(),
+            self.origin_access(subscribed),
         )
     }
     fn changed(&mut self) -> Result<Option<Value>, Kind> {

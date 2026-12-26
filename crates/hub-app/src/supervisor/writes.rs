@@ -93,7 +93,6 @@ pub(crate) struct Admitted {
 }
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Rights {
-    pub review: bool,
     pub write: bool,
     pub messages: bool,
     pub interactions: bool,
