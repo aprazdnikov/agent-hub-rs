@@ -117,6 +117,30 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
         })
         .collect()
 }
+// A selected collection is an isolated draft. It cannot pass the ordinary
+// workspace launch gate, and must never be treated as an ordinary workspace.
+fn selectable(book: &TaskBook, t: &Task, physical: &str) -> bool {
+    let home = t.project.join(".agent-hub-worktrees");
+    let vacant = |path: std::path::PathBuf| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    !t.archived
+        && !t.active()
+        && t.runs.is_empty()
+        && t.queue.is_none()
+        && t.messages.is_empty()
+        && t.revision < u64::MAX
+        && t.git.is_none()
+        && t.transfer.is_none()
+        && t.repository.is_none()
+        && book.created_here(physical, t.id)
+        && book.rules(&t.project).git.is_none()
+        && (t.collection.as_ref().is_some_and(|c| c.parent == physical && c.plan.is_none())
+            || eligible(book, t, physical).is_ok())
+        && !home.is_symlink()
+        && vacant(home.join(t.id.to_string()))
+        && vacant(home.join(format!(".collection-{}.json", t.id)))
+}
 impl<C: Connector> Supervisor<C> {
     pub(super) fn repositories(
         &mut self,
@@ -158,19 +182,14 @@ impl<C: Connector> Supervisor<C> {
             }
         }
         let editable = task.is_some_and(|t| {
-            !t.archived
-                && t.runs.is_empty()
-                && t.queue.is_none()
-                && t.git.is_none()
-                && t.transfer.is_none()
+            selectable(book, t, physical)
                 && self
                     .local
                     .as_ref()
                     .is_ok_and(|l| !l.snapshot_for(&root, t.id).is_some_and(|s| s.active))
         }) && call.rights.write
             && call.git.as_ref().is_some_and(|g| g().is_ok())
-            && !available.is_empty()
-            && rules.git.is_none();
+            && !available.is_empty();
         if call.method == "repositories.list" {
             let selected = task.and_then(|t| t.collection.as_ref());
             let repos = if let Some((t, s)) = task.zip(selected) {
@@ -229,7 +248,18 @@ impl<C: Connector> Supervisor<C> {
         let entry = service
             .edit_if_idle(&root, Kind::Busy, |b| {
                 (call.check)()?;
-                current(b, &root, physical, t.id, t.revision)?;
+                call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+                let now = b.get(t.id).map_err(|_| Kind::WrongProject)?;
+                if now.project != root || scope_key(&root)? != physical {
+                    return Err(Kind::WrongProject);
+                }
+                if now.revision != t.revision {
+                    return Err(Kind::StaleRevision);
+                }
+                if !selectable(b, now, physical) {
+                    return Err(Kind::Busy);
+                }
+                validate(now, &c)?;
                 if b.rules(&root) != rules {
                     return Err(Kind::StaleRules);
                 }
@@ -253,4 +283,43 @@ pub(super) fn validate(task: &Task, c: &Collection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn repository_draft_can_be_reselected_but_never_over_existing_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let physical = scope_key(&root).unwrap();
+    let mut book = TaskBook::default();
+    let id = book.create(root.clone(), "qwen", "Test", "Draft").unwrap();
+    let key = Key {
+        project: physical.clone(),
+        id: uuid::Uuid::new_v4().to_string(),
+        digest: "d".repeat(64),
+    };
+    book.record_operation(key, id, true, None).unwrap();
+    for (revision, name) in [(1, "alpha"), (2, "beta")] {
+        assert!(selectable(&book, book.get(id).unwrap(), &physical));
+        let target = Target {
+            relative: name.into(),
+            repository_id: name.into(),
+            read_only: false,
+            base_sha: "a".repeat(40),
+            check: None,
+        };
+        let selected = Collection {
+            parent: physical.clone(),
+            targets: vec![target],
+            manual: revision == 1,
+            routes: vec![],
+            plan: None,
+        };
+        book.select_collection(id, revision, selected).unwrap();
+    }
+    let task = book.get(id).unwrap();
+    assert_eq!(task.revision, 3);
+    assert_eq!(task.collection.as_ref().unwrap().targets[0].repository_id, "beta");
+    assert!(eligible(&book, task, &physical).is_err());
+    std::fs::create_dir_all(task.execution_dir()).unwrap();
+    assert!(!selectable(&book, task, &physical));
 }
