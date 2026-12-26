@@ -354,13 +354,21 @@ impl Connection {
                 let q: wire::GetTask = parse(p)?;
                 let write = self.session.extended && self.session.check(Right::Write)().is_ok();
                 let messages = write && self.session.check(Right::Messages)().is_ok();
-                self.source.task_detail(
+                let detail = self.source.task_detail(
                     &scope,
                     &q.task_id,
                     crate::supervisor::writes::Rights { write, messages, ..Default::default() },
                     self.origin_access(self.subscription.is_some()),
                     self.subscription.is_some(),
-                )
+                )?;
+                self.session.authorized()?.project_id.check(&id)?;
+                if write {
+                    self.session.check(Right::Write)()?;
+                }
+                if detail.get("prepared").is_some() {
+                    self.session.check(Right::Git)()?;
+                }
+                Ok(detail)
             }
             "events.subscribe" => {
                 // Arm both watches before reading. A concurrent commit either appears

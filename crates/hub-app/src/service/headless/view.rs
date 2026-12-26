@@ -153,7 +153,8 @@ impl Source {
         let root = Path::new(&scope.canonical_root);
         let physical = scope_key(root)?;
         let number = id.parse().map_err(|_| Kind::WrongProject)?;
-        self.tasks
+        let (mut reply, candidate) = self
+            .tasks
             .inspect_project(root, |book, busy| {
                 let task = book.get(number).map_err(|_| Kind::WrongProject)?;
                 if task.id.to_string() != id || task.project != root || !self.visible(book, task) {
@@ -173,7 +174,19 @@ impl Source {
                     );
                 }
                 let selected = self.working() && self.prepared && rights.write && subscribed;
+                let rules = book.rules(root);
+                let managed = selected
+                    && access.git
+                    && rules.git.is_some()
+                    && task.runs.is_empty()
+                    && book.created_here(&physical, task.id);
+                let candidate =
+                    (managed && !busy && card.allowed_actions.iter().any(|a| a == "tasks.preview"))
+                        .then(|| (task.clone(), rules));
+                let option =
+                    |value: &String| (!managed || !value.is_empty()).then(|| value.clone());
                 let reply = serde_json::json!(wire::GetTaskReply {
+                    prepared: None,
                     backend: selected.then(|| task.backend.clone()),
                     git_mode: selected.then(|| if task.isolated {
                         "isolated"
@@ -186,16 +199,38 @@ impl Source {
                     attempts,
                     project_id: scope.project_id.clone(),
                     task: card,
-                    prompt: editable.then(|| task.prompt.clone()),
-                    options: editable.then(|| wire::TaskOptions {
-                        model: Some(task.options.model.clone()),
-                        mode: Some(task.options.mode.clone()),
-                        effort: Some(task.options.effort.clone())
+                    prompt: (editable || managed).then(|| task.prompt.clone()),
+                    options: (editable || managed).then(|| wire::TaskOptions {
+                        model: option(&task.options.model),
+                        mode: option(&task.options.mode),
+                        effort: option(&task.options.effort)
                     }),
                 });
-                Ok(reply)
+                Ok((reply, candidate))
             })
-            .map_err(|_| Kind::Unavailable)?
+            .map_err(|_| Kind::Unavailable)??;
+        if let Some((task, rules)) = candidate
+            && let Some(git) = task.git.as_ref()
+            && crate::git::ready::ReadyPin::open(&task).is_ok()
+            && scope_key(root)? == physical
+            && self
+                .tasks
+                .inspect_project(root, |book, busy| {
+                    !busy
+                        && book.rules(root) == rules
+                        && book.get(number).is_ok_and(|t| {
+                            t.revision == task.revision
+                                && t.git == task.git
+                                && self.visible(book, t)
+                        })
+                })
+                .map_err(|_| Kind::Unavailable)?
+        {
+            reply["prepared"] = serde_json::json!({"task_id":id,"revision":task.revision.to_string(),
+                "rules_revision":rules.revision.to_string(),"mode":if task.isolated{"isolated"}else{"shared"},
+                "repository_id":scope.repository_id,"actual_root":task.execution_dir(),"branch":git.branch,"sha":git.sha});
+        }
+        Ok(reply)
     }
     fn live_jobs(&self, root: &Path) -> Vec<local_execution::Live> {
         let live = self.snapshot.borrow();

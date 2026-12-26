@@ -171,6 +171,15 @@ for line in sys.stdin:
         if mode=="workspace":
             status=dict(revision=receipt["task"]["revision"],prepared_sha=cmd("git","rev-parse","HEAD"))
         else:
+            assert detail["prompt"]=="Fix test" and detail["options"]==options and not detail.get("prepared")
+            if os.getenv("REOPEN"):
+                stop()
+                rpc,project=start()
+                task.update(project_id=project)
+                scope.update(project_id=project)
+                detail=rpc("tasks.get",task)
+                assert detail["prompt"]=="Fix test" and detail["options"]==options
+                assert "tasks.edit" not in detail["task"]["allowed_actions"]
             prep=dict(**task,expected_revision=receipt["task"]["revision"],rules_revision="1",branch="review/fix")
             plan=rpc("git.preview",prep)
             commit=dict(**prep,operation_id=uid(),confirmed=True,preview_id=plan["preview_id"],expected_sha=plan["base"]["cached_sha"])
@@ -182,12 +191,36 @@ for line in sys.stdin:
             print(status)
             assert status["state"]=="Ready"
             owner.until(lambda:"tasks.preview" in rpc("tasks.get",task)["task"]["allowed_actions"],"release Git reservation")
+            if os.getenv("REOPEN"):
+                stop()
+                rpc,project=start()
+                task.update(project_id=project)
+                scope.update(project_id=project)
+                other,p=owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,binding=rpc.binding)
+                hidden=other("tasks.get",dict(task_id=task["task_id"],project_id=p))
+                assert not any(hidden.get(k) for k in ("prepared","prompt","options"))
+                rpc("tasks.get",dict(task_id=task["task_id"],project_id="foreign"),expected="wrong_project")
+            detail=rpc("tasks.get",task)
+            checkout=detail["prepared"]
+            assert checkout["revision"]==status["revision"] and checkout["rules_revision"]=="1"
+            assert checkout["task_id"]==task["task_id"] and checkout["sha"]==status["prepared_sha"]
+            assert detail["prompt"]=="Fix test" and detail["options"]==options
+            if os.getenv("REOPEN"):
+                marker=Path(checkout["actual_root"])/"foreign-change"
+                marker.write_text("changed")
+                assert not rpc("tasks.get",task).get("prepared")
+                marker.unlink()
+                assert rpc("tasks.get",task)["prepared"]==checkout
+                assert not (home/"calls").exists()
         query=owner.confirmation_query(rpc,home,dict(**task,expected_revision=status["revision"],rules_revision="1"),repo)
         if mode!="workspace":query["target"].update(mode=mode,base="prepared")
         text="test failed, expected 42"
         query.update(agent="qwen",options=options,confirm_method=method,sources=[dict(kind="file",path="sample.txt",text=text,unsaved=True,sha256=hashlib.sha256(text.encode()).hexdigest())])
         if mode=="workspace" or os.getenv("EMPTY_SOURCES"): query["sources"]=[]
         plan=rpc("tasks.preview",query)
+        if mode!="workspace":
+            for key in ("repository_id","mode","branch","sha","actual_root"):
+                assert plan["context"]["target"][key]==checkout[key]
         if not query["sources"]:assert "Контекст IDE" not in plan["prompt"] and plan["context"]["sources_bytes"]==0
         if os.getenv("SDK_REPLAY"):
             if os.getenv("TRANSCRIPT"):Path(os.environ["TRANSCRIPT"]).write_text(json.dumps(rpc.transcript[:4]+rpc.transcript[-1:]))
