@@ -107,7 +107,7 @@ if args.validate:
         if not all(isinstance(v, str) and v.isascii() and v.isdecimal() for v in revisions):
             return False
         before, after = map(int, revisions)
-        return (cmd["project_id"] == r["project_id"] and
+        return (cmd["project_id"] != "" and cmd["project_id"] == r["project_id"] and
                 UUID(cmd["operation_id"]) == UUID(r["operation_id"]) and
                 cmd["task_id"] == r["task"]["task_id"] == active.get("task_id") and
                 type(run) is int and type(following) is int and

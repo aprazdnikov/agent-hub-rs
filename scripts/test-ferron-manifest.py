@@ -29,11 +29,13 @@ with tempfile.TemporaryDirectory() as tmp:
     file.write_bytes(original)
     review = clone / "protocol/ferron/v1/review.jsonl"
     exchange = review.read_bytes()
-    for change in ("project", "run_overflow", "revision_overflow", "equivalent"):
+    for change in ("project", "empty_project", "run_overflow", "revision_overflow", "equivalent"):
         rows = list(map(json.loads, exchange.splitlines()))
         request, receipt = rows[10]["params"], rows[11]["result"]
         if change == "project":
             receipt["project_id"] = "p2"
+        elif change == "empty_project":
+            request["project_id"] = receipt["project_id"] = ""
         elif change == "run_overflow":
             request["run"], receipt["active"]["run"] = 2**32 - 1, 2**32
         elif change == "revision_overflow":
