@@ -215,3 +215,24 @@ fn template_revision_conflict() {
     }
     assert_eq!(store.change(id, 2, t), Ok(3));
 }
+
+pub(super) fn check_unused(home: &Path, physical: &str, id: &str) -> Result<()> {
+    let path = home.join(".agent-hub/templates").join(format!("{physical}.json"));
+    if Store::open(&path)?.receipts.contains_key(id) {
+        return Err(Kind::OperationConflict);
+    }
+    Ok(())
+}
+
+#[test]
+fn template_uuid_reserved_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::default();
+    for method in ["templates.save", "templates.delete"] {
+        let id = uuid::Uuid::new_v4().to_string();
+        store.receipts.insert(id.clone(), (method.into(), json!({})));
+        store.persist(&root.path().join(".agent-hub/templates/p.json")).unwrap();
+        assert_eq!(check_unused(root.path(), "p", &id), Err(Kind::OperationConflict));
+        assert_eq!(check_unused(root.path(), "other", &id), Ok(()));
+    }
+}

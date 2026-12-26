@@ -385,6 +385,18 @@ impl<C: Connector> Supervisor<C> {
     pub(super) fn ferron(&mut self, call: Call) {
         let mut call = call;
         let result = (call.check)().and_then(|()| {
+            if !self.isolated
+                && !call.method.starts_with("templates.")
+                && call.method != "operations.get"
+                && let Some(id) = call.params.get("operation_id")
+            {
+                let op: wire::OperationId = parse(id)?;
+                templates::check_unused(
+                    &self.home,
+                    &scope_key(&self.request_root(&call))?,
+                    &op.0.to_string(),
+                )?;
+            }
             if call.method == "git.prepare" {
                 let admitted = call.admission.take().ok_or(Kind::Unsupported)?;
                 let key = admitted.reservation.operation.clone().ok_or(Kind::Unsupported)?;
