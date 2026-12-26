@@ -71,6 +71,28 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let project = &call.scope.project_id;
         let local = self.local.as_ref().map_err(|_| Kind::Unavailable)?;
+        if method == "desktop.open" {
+            if !settings.team_alpha || p["target"] != "office" {
+                return Err(Kind::Unsupported);
+            }
+            let lock = crate::dirs::AppDirs::locate().ok_or(Kind::Unavailable)?.window_lock();
+            let signal = lock.with_extension("office");
+            if !signal.is_dir() {
+                std::fs::create_dir(&signal).map_err(|_| Kind::Unavailable)?;
+            }
+            if crate::instance::request_desktop(&lock).is_err() {
+                let child = std::process::Command::new(
+                    std::env::current_exe().map_err(|_| Kind::Unavailable)?,
+                )
+                .spawn()
+                .map_err(|_| Kind::Unavailable)?;
+                std::thread::spawn(move || {
+                    let mut child = child;
+                    let _ = child.wait();
+                });
+            }
+            return review::bounded(json!({"project_id":project,"target":"office","opened":true}));
+        }
         let task = if method == "teams.list" {
             None
         } else {
@@ -83,7 +105,10 @@ impl<C: Connector> Supervisor<C> {
             {
                 return Err(Kind::WrongProject);
             }
-            if !t.isolated || t.agent_worktrees || t.transfer.is_some() {
+            if t.collection.is_some() && !call.extensions.repositories {
+                return Err(Kind::AccessDenied);
+            }
+            if t.transfer.is_some() {
                 return Err(Kind::Unsupported);
             }
             Some(t)
@@ -140,7 +165,7 @@ impl<C: Connector> Supervisor<C> {
         }
         let Some(task) = task else {
             return review::bounded(
-                json!({"project_id":project,"teams":teams,"enabled":settings.team_alpha,"allowed_actions":[]}),
+                json!({"project_id":project,"teams":teams,"enabled":settings.team_alpha,"allowed_actions":if settings.team_alpha{vec!["desktop.open"]}else{vec![]}}),
             );
         };
         let team = task.team.as_ref();

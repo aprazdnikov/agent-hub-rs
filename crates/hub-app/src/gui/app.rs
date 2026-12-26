@@ -657,6 +657,11 @@ impl HubApp {
 
 /// Wake even a hidden window. No settings or task state cross this boundary.
 pub fn desktop_request(lock: &std::path::Path, ctx: &egui::Context) {
+    if std::fs::remove_dir(lock.with_extension("office")).is_ok() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("office.request"), true));
+        reveal_window(ctx);
+        ctx.request_repaint();
+    }
     let signal = lock.with_extension("activate");
     if signal.is_dir() && !signal.is_symlink() && std::fs::remove_dir(&signal).is_ok() {
         reveal_window(ctx);
@@ -754,6 +759,11 @@ impl eframe::App for HubApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("office.request"))).is_some()
+            && self.office_enabled()
+        {
+            self.navigate(Tab::Office);
+        }
         let snapshot = self.snapshot.borrow().clone();
         let commands = self.commands.clone();
         let mut save_sent = false;

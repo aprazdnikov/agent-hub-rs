@@ -288,3 +288,20 @@ async fn materialize(
 
 #[cfg(test)]
 mod tests;
+pub(crate) fn identity(parent: &Path, relative: &Path) -> Result<String, String> {
+    let path = checked_child(parent, relative)?;
+    let admin = path.join(".git");
+    if !admin.is_dir() || admin.is_symlink() || path != parent.join(relative) {
+        return Err("Invalid repository".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use crate::supervisor::operations::scope_key;
+        return [parent, path.as_path(), admin.as_path()]
+            .into_iter()
+            .map(|p| scope_key(p).map_err(|_| "Invalid repository".to_owned()))
+            .collect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Unsupported platform".into())
+}

@@ -6,6 +6,25 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub repository_id: String,
+    pub relative: PathBuf,
+    pub base_sha: String,
+    pub read_only: bool,
+    #[serde(default)]
+    pub check: Option<(String, bool)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub parent: String,
+    pub manual: bool,
+    pub targets: Vec<Target>,
+    pub routes: Vec<String>,
+    pub plan: Option<super::team::Plan>,
+}
 fn validate_relative(relative: &Path) -> Result<(), String> {
     let valid = !relative.as_os_str().is_empty()
         && relative.as_os_str().len() <= 4096
@@ -39,6 +58,21 @@ pub fn checked_child(project: &Path, relative: &Path) -> Result<PathBuf, String>
 
 impl Task {
     pub(super) fn validate_repository(&self) -> Result<(), String> {
+        if let Some(c) = &self.collection {
+            if !self.agent_worktrees
+                || c.targets.is_empty()
+                || c.targets.len() > 32
+                || c.routes.len() != c.plan.as_ref().map_or(0, |p| p.steps.len())
+            {
+                return Err("Некорректный выбор репозиториев".into());
+            }
+            for item in &c.targets {
+                validate_relative(&item.relative)?;
+                if !super::git::valid_sha(&item.base_sha) || item.repository_id.is_empty() {
+                    return Err("Недоступный репозиторий".into());
+                }
+            }
+        }
         if self.agent_worktrees
             && (!self.isolated
                 || self.repository.is_some()
@@ -93,6 +127,49 @@ impl TaskBook {
         Ok(task)
     }
 
+    pub fn select_collection(
+        &mut self,
+        id: u64,
+        revision: u64,
+        selection: Selection,
+    ) -> Result<(), String> {
+        let t = self.editable_workspace(id, revision)?;
+        t.isolated = true;
+        t.agent_worktrees = true;
+        t.repository = None;
+        t.collection = Some(selection);
+        t.validate_repository()?;
+        t.revision += 1;
+        Ok(())
+    }
+    pub fn route_collection(
+        &mut self,
+        id: u64,
+        plan: super::team::Plan,
+        routes: Vec<String>,
+    ) -> Result<(), String> {
+        let t = self.get_mut(id)?;
+        let c = t.collection.as_mut().ok_or("Нет выбранных репозиториев")?;
+        c.plan = Some(plan);
+        c.routes = routes;
+        t.validate_repository()
+    }
+    pub fn collection_check(
+        &mut self,
+        id: u64,
+        repo: &str,
+        command: &str,
+        passed: bool,
+    ) -> Result<(), String> {
+        let target = self
+            .get_mut(id)?
+            .collection
+            .as_mut()
+            .and_then(|c| c.targets.iter_mut().find(|r| r.repository_id == repo))
+            .ok_or("Нет рабочей копии")?;
+        target.check = Some((command.into(), passed));
+        Ok(())
+    }
     pub fn set_repository(
         &mut self,
         id: u64,
@@ -104,6 +181,7 @@ impl TaskBook {
             checked_child(&task.project, relative)?;
         }
         if task.repository != repository || task.agent_worktrees {
+            task.collection = None;
             task.repository = repository;
             task.agent_worktrees = false;
             task.revision += 1;

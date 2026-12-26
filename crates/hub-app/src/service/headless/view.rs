@@ -366,7 +366,13 @@ impl Source {
         available: bool,
         result: &mut wire::Card,
     ) {
-        if access.teams && t.isolated && !t.agent_worktrees {
+        if t.collection.is_some() {
+            result.allowed_actions.retain(|a| a == "tasks.stop");
+        }
+        if access.repositories {
+            result.allowed_actions.push("repositories.list".into());
+        }
+        if access.teams {
             result.allowed_actions.push("teams.plan".into());
         }
         let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);
@@ -519,7 +525,12 @@ fn for_lease(mut card: wire::Card, busy: bool) -> wire::Card {
         card.allowed_actions.retain(|a| {
             matches!(
                 a.as_str(),
-                "tasks.preview" | "tasks.stop" | "teams.plan" | "acp.resume" | "messages.list"
+                "tasks.preview"
+                    | "tasks.stop"
+                    | "repositories.list"
+                    | "teams.plan"
+                    | "acp.resume"
+                    | "messages.list"
             )
         });
     }

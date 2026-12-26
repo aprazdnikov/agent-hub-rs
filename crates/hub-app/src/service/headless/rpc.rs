@@ -120,7 +120,7 @@ impl Connection {
         };
         self.session.extensions.office = version == "1.8";
         if self.session.extensions.office {
-            capabilities.push("teams");
+            capabilities.extend(["teams", "repositories"]);
         }
         self.session.extensions.negotiated = matches!(version, "1.7" | "1.8");
         self.session.extensions.adapter &=
@@ -388,7 +388,11 @@ impl Connection {
         scope.project_id.check(&id)?;
         if matches!(
             method,
-            "teams.list"
+            "desktop.open"
+                | "repositories.list"
+                | "repositories.preview"
+                | "tasks.set_repositories"
+                | "teams.list"
                 | "teams.plan"
                 | "teams.preview"
                 | "teams.start"
@@ -538,7 +542,9 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if method.starts_with("teams.") {
+        let right = if method.starts_with("repositories.") || method == "tasks.set_repositories" {
+            Right::Extra("repositories")
+        } else if method.starts_with("teams.") || method == "desktop.open" {
             Right::Extra("teams")
         } else if method.starts_with("acp.") {
             Right::Extra("acp")
@@ -628,6 +634,9 @@ impl Connection {
     fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
         super::view::OriginAccess {
             extensions: crate::supervisor::writes::Extensions {
+                repositories: subscribed
+                    && self.session.extensions.office
+                    && self.session.check(Right::Extra("repositories"))().is_ok(),
                 teams: subscribed
                     && self.session.extensions.office
                     && self.session.check(Right::Extra("teams"))().is_ok(),

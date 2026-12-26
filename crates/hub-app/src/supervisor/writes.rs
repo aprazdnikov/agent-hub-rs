@@ -1,6 +1,7 @@
 //! Only the profile owner may admit a public task mutation.
 mod chat;
 mod office;
+mod repositories;
 mod selection;
 pub(crate) use chat::sandbox_available;
 mod templates;
@@ -114,6 +115,7 @@ pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Extensions {
     pub teams: bool,
+    pub repositories: bool,
     pub acp: bool,
     pub handoff: bool,
 }
@@ -324,6 +326,9 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             | "acp.preview"
             | "acp.state"
             | "handoff.preview"
+            | "desktop.open"
+            | "repositories.list"
+            | "repositories.preview"
             | "teams.list"
             | "teams.plan"
             | "teams.preview"
@@ -355,7 +360,13 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             hash.replace_range(..2, "p:");
         }
         if let Some(old) = old {
-            if old.key.digest.starts_with("t:") {
+            if old.key.digest.starts_with("l:") || old.key.digest.starts_with("u:") {
+                if !call.extensions.repositories {
+                    return Err(Kind::AccessDenied);
+                }
+                call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+            }
+            if old.key.digest.starts_with("t:") || old.key.digest.starts_with("u:") {
                 if !call.extensions.teams {
                     return Err(Kind::AccessDenied);
                 }
@@ -490,7 +501,10 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
-        if method.starts_with("teams.") {
+        if method.starts_with("repositories.") || method == "tasks.set_repositories" {
+            return self.repositories(call, &book, key, &physical);
+        }
+        if method.starts_with("teams.") || method == "desktop.open" {
             return self.office_call(call, &book, key, &physical);
         }
         if matches!(

@@ -276,6 +276,7 @@ pub struct Task {
     message_receipts: Vec<messages::Receipt>,
     pub isolated: bool,
     pub memory: Option<bool>,
+    pub collection: Option<repository::Selection>,
     pub transfer: Option<Transfer>,
 }
 /// A selected context is retained separately from the original instruction.
@@ -313,6 +314,7 @@ impl Serialize for Task {
                 + usize::from(!self.message_receipts.is_empty())
                 + usize::from(self.isolated)
                 + usize::from(self.memory.is_some())
+                + usize::from(self.collection.is_some())
                 + usize::from(self.transfer.is_some()),
         )?;
         if let Some(team) = &self.team {
@@ -354,6 +356,9 @@ impl Serialize for Task {
         }
         if !self.message_receipts.is_empty() {
             fields.serialize_field("message_receipts", &self.message_receipts)?;
+        }
+        if let Some(c) = &self.collection {
+            fields.serialize_field("collection", c)?;
         }
         if let Some(t) = &self.transfer {
             fields.serialize_field("transfer", t)?;
@@ -405,6 +410,8 @@ struct StoredTask {
     memory: Option<bool>,
     #[serde(default)]
     transfer: Option<Transfer>,
+    #[serde(default)]
+    collection: Option<repository::Selection>,
 }
 fn explicit_status<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -440,6 +447,7 @@ impl From<StoredTask> for Task {
             isolated: raw.isolated,
             memory: raw.memory,
             transfer: raw.transfer,
+            collection: raw.collection,
         }
     }
 }
@@ -893,6 +901,7 @@ impl TaskBook {
             isolated,
             memory: None,
             transfer: None,
+            collection: None,
         });
         self.next_id += 1;
         Ok(id)
