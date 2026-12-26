@@ -75,7 +75,8 @@ impl Executor for Fixture {
                                 key,
                                 prompt.text(),
                             )
-                            .await)
+                            .await
+                            || !send_report(session.cwd.as_path(), &conversation).await)
                     {
                         return;
                     }
@@ -282,4 +283,20 @@ pub(crate) fn root(home: &std::path::Path) -> std::path::PathBuf {
         return home.join("A/магазин");
     }
     home.join("repo")
+}
+
+#[cfg(all(feature = "review", target_os = "linux"))]
+async fn send_report(cwd: &std::path::Path, conversation: &Conversation) -> bool {
+    use hub_core::domain::{FileDelivery, OutgoingFile};
+    use std::io::Write;
+    let Ok(mut report) = tempfile::Builder::new().prefix("check-").suffix(".txt").tempfile_in(cwd)
+    else {
+        return false;
+    };
+    if report.write_all(b"price OK\n").is_err() {
+        return false;
+    }
+    let Some(name) = report.path().file_name().and_then(|s| s.to_str()) else { return false };
+    let file = OutgoingFile { path: name.to_owned(), caption: "G05 local check".into() };
+    conversation.channel.send_file(file).await == FileDelivery::Delivered
 }

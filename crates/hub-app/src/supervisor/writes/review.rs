@@ -114,6 +114,38 @@ fn bounded(value: Value) -> Result<Answer> {
     }
     Ok(Answer::Plan(value))
 }
+// Recognize only the metadata emitted by task_diff. A line from a patch
+// that happens to contain these words is not a storage status.
+fn saved_state(text: Option<&str>) -> &'static str {
+    let Some(text) = text else { return "legacy" };
+    if text.lines().any(|l| l == crate::task_diff::TRUNCATED) {
+        return "truncated";
+    }
+    let mut lines = text.lines();
+    let mut first = lines.next().unwrap_or_default();
+    if first.starts_with("Рабочий каталог относительно ") {
+        first = lines.next().unwrap_or_default();
+    }
+    if first.is_empty()
+        || first == "Не удалось прочитать изменения Git."
+        || [
+            "Снимок Git недоступен:",
+            "Снимок рабочей области недоступен:",
+            "Список подключённых репозиториев недоступен:",
+            "Сравнение за запуск недоступно:",
+        ]
+        .iter()
+        .any(|s| first.starts_with(s))
+    {
+        return "unavailable";
+    }
+    if first == "Отслеживаемые файлы не изменились." && lines.all(|l| l.trim().is_empty())
+    {
+        return "empty";
+    }
+    "legacy"
+}
+
 fn patch(data: &Value, r: &Run, scope: Scope) -> Value {
     let (name, text) = match scope {
         Scope::RunDelta => ("run_delta", r.attempt_diff.as_deref()),
@@ -122,13 +154,7 @@ fn patch(data: &Value, r: &Run, scope: Scope) -> Value {
     if !data[name].is_null() {
         return data[name].clone();
     }
-    let state = if text.is_none() {
-        "legacy"
-    } else if text.is_some_and(str::is_empty) {
-        "unavailable"
-    } else {
-        "legacy"
-    };
+    let state = saved_state(text);
     json!({"state":state,"files":[],"text":text.unwrap_or_default()})
 }
 
@@ -210,9 +236,16 @@ impl<'a> Saved<'a> {
                 actions.push("review.preview");
             }
         }
-        let attachments:Vec<_>=field(&self.data,"blobs").as_object().into_iter().flatten().map(|(id,b)|{
+        let mut attachments:Vec<_>=field(&self.data,"blobs").as_object().into_iter().flatten().map(|(id,b)|{
         json!({"id":id,"path":field(b,"path"),"size":field(b,"size"),"kind":field(b,"kind"),"sha256":field(b,"sha256")})
     }).collect();
+        for file in &run.files {
+            if let Ok(artifact) =
+                super::review_files::describe(field(&self.address, "snapshot_id"), file)
+            {
+                attachments.push(json!(artifact));
+            }
+        }
         let stamp = field(&self.data, "stamp");
         let delta = patch(&self.data, run, Scope::RunDelta);
         Ok(
@@ -243,7 +276,18 @@ impl<'a> Saved<'a> {
                 let p = patch(&self.data, self.run, q.scope);
                 json!({"scope":q.scope,"state":field(&p,"state"),"text":field(&p,"text"),"files":field(&p,"files")})
             }
-            "results.file" => chunk(&self.data, &parse(&call.params)?)?,
+            "results.file" => {
+                let q: api::File = parse(&call.params)?;
+                if field(&self.data, "blobs").get(&q.artifact_id).is_some() {
+                    chunk(&self.data, &q)?
+                } else {
+                    super::review_files::read(
+                        field(&self.address, "snapshot_id"),
+                        &self.run.files,
+                        &q,
+                    )?
+                }
+            }
             _ => return Err(Kind::Unsupported),
         };
         add_address(&mut value, &self.address)?;
@@ -454,6 +498,23 @@ impl<C: Connector> Supervisor<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_status_uses_metadata_not_patch_content() {
+        assert_eq!(saved_state(None), "legacy");
+        assert_eq!(saved_state(Some("Снимок Git недоступен: ошибка")), "unavailable");
+        assert_eq!(
+            saved_state(Some(
+                "Рабочий каталог относительно начала запуска.\nОтслеживаемые файлы не изменились.\n"
+            )),
+            "empty"
+        );
+        assert_eq!(saved_state(Some("Отслеживаемые файлы не изменились.\nnew.txt")), "legacy");
+        assert_eq!(
+            saved_state(Some("diff --git a/x b/x\n+Снимок Git недоступен: ошибка")),
+            "legacy"
+        );
+        assert_eq!(saved_state(Some(crate::task_diff::TRUNCATED)), "truncated");
+    }
     #[test]
     fn delta_not_head_and_rename_old_side() {
         let data = json!({"all_changes":{"lines":[{"side":"old","line":1,"path":"old","fragment":"a"}]},

@@ -100,7 +100,9 @@ def run():
     # Independent fixture edits before taking the first attempt baseline.
     if old.get("price.txt") == b"41\n" and old.get("test.py") == TEST.encode():
         for name, value in [("note.txt",b"prior edit\n"), ("label.txt",b"subtotal\n")]:
-            assert name in old
+            initial = {"note.txt": b"original\n", "label.txt": b"sum\n"}
+            if old.get(name) != initial[name] or Path(name).read_bytes() != initial[name]:
+                continue
             with tempfile.NamedTemporaryFile(dir=".",delete=False) as tmp:
                 tmp.write(value)
             os.replace(tmp.name,name)
@@ -112,7 +114,10 @@ def run():
     assert first or int(old["price.txt"]) == 42
     for name, value in [("price.txt", b"42\n" if first else b"042\n"),
                         ("label.txt", b"total\n" if first else b"Total\n")]:
-        assert name in old
+        expected = {"price.txt": b"41\n" if first else b"42\n",
+                    "label.txt": b"subtotal\n" if first else b"total\n"}
+        if old.get(name) != expected[name] or Path(name).read_bytes() != expected[name]:
+            continue
         with tempfile.NamedTemporaryFile(dir=".",delete=False) as tmp:
             tmp.write(value)
         os.replace(tmp.name,name)
