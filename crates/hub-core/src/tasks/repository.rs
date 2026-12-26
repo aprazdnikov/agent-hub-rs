@@ -157,12 +157,13 @@ impl TaskBook {
     pub fn collection_check(
         &mut self,
         id: u64,
+        run: u32,
         repo: &str,
         command: &str,
         passed: bool,
     ) -> Result<(), String> {
         let target = self
-            .get_mut(id)?
+            .active(id, run)?
             .collection
             .as_mut()
             .and_then(|c| c.targets.iter_mut().find(|r| r.repository_id == repo))
@@ -205,6 +206,44 @@ impl TaskBook {
 mod tests {
     use super::*;
 
+    #[test]
+    fn new_attempt_cannot_inherit_or_receive_previous_repository_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = TaskBook::default();
+        let id = book.create(dir.path().into(), "qwen", "Test", "Draft").unwrap();
+        let targets = ["alpha", "beta"]
+            .into_iter()
+            .map(|name| Target {
+                relative: name.into(),
+                repository_id: name.into(),
+                base_sha: "a".repeat(40),
+                read_only: false,
+                check: None,
+            })
+            .collect();
+        book.select_collection(
+            id,
+            1,
+            Selection { parent: "root".into(), targets, manual: true, plan: None, routes: vec![] },
+        )
+        .unwrap();
+        let roles = crate::settings::AgentRoles::default();
+        let now = jiff::Timestamp::now();
+        let first = book.begin(id, 2, None, now, &roles).unwrap();
+        for name in ["alpha", "beta"] {
+            book.collection_check(id, first, name, "check", true).unwrap();
+        }
+        book.finish(id, first, super::super::RunState::Interrupted, now).unwrap();
+        let next =
+            book.begin(id, book.get(id).unwrap().revision, Some("again"), now, &roles).unwrap();
+        assert!(book.collection_check(id, first, "beta", "check", true).is_err());
+        book.collection_check(id, next, "alpha", "check", false).unwrap();
+        book.finish(id, next, super::super::RunState::Failed, now).unwrap();
+        let saved = TaskBook::decode(&book.encode().unwrap()).unwrap();
+        let c = saved.get(id).unwrap().collection.as_ref().unwrap();
+        assert_eq!(c.targets[0].check, Some(("check".into(), false)));
+        assert!(c.targets[1].check.is_none());
+    }
     #[test]
     fn managed_worktrees_round_trip_and_apply_git_policy_per_repository() {
         let project = tempfile::tempdir().unwrap();

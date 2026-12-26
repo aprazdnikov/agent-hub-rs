@@ -219,12 +219,19 @@ impl Worker {
                 Err(state) => return Ok(state),
             }
         };
-        let owner =
-            match self.execute_plan(session, original, &base, attempt, &plan, saved.reports).await?
-            {
-                Ok(owner) => owner,
-                Err(state) => return Ok(state),
-            };
+        let owner = match Box::pin(self.execute_plan(
+            session,
+            original,
+            &base,
+            attempt,
+            &plan,
+            saved.reports,
+        ))
+        .await?
+        {
+            Ok(owner) => owner,
+            Err(state) => return Ok(state),
+        };
         let flow = TeamReview { session, original, baseline, preset };
         self.finish_team(flow, &base, attempt, &owner.lineup).await
     }
@@ -253,18 +260,33 @@ impl Worker {
                     .find(|t| t.relative == relative && !t.read_only)
                     .ok_or("Нет доступа к копии")?;
                 let path = crate::git::collection::attach(cwd, &relative, &self.cancel).await?;
+                Self::verify_input(&path)?;
+                self.status(&format!("Проверка {}", relative.display()));
                 let result = crate::actions::run(&check.command, &path, self.cancel.clone()).await;
-                let passed =
-                    matches!(result.status, crate::actions::ProcessStatus::Completed(Some(0)));
-                self.service.access(Access::Internal, |b, _| {
-                    b.collection_check(attempt.id, &target.repository_id, &check.command, passed)
+                let Some(passed) = check_verdict(&result.status, self.cancel.is_cancelled())?
+                else {
+                    return Ok(RunState::Interrupted);
+                };
+                let recorded = self.service.access(Access::Internal, |b, _| {
+                    if self.cancel.is_cancelled() {
+                        return Ok(false);
+                    }
+                    b.collection_check(
+                        attempt.id,
+                        attempt.run,
+                        &target.repository_id,
+                        &check.command,
+                        passed,
+                    )?;
+                    Ok(true)
                 })?;
+                if !recorded {
+                    return Ok(RunState::Interrupted);
+                }
+                let verdict = if passed { "успешно" } else { "ошибка" };
+                self.status(&format!("Проверка {} — {verdict}", relative.display()));
                 if !passed {
-                    return Ok(if self.cancel.is_cancelled() {
-                        RunState::Interrupted
-                    } else {
-                        RunState::Failed
-                    });
+                    return Ok(RunState::Failed);
                 }
             }
             outcome = format!("Проверка {} прошла во всех подключённых копиях", check.command);
@@ -294,4 +316,26 @@ impl Worker {
         }
         Ok(state)
     }
+}
+
+fn check_verdict(
+    status: &crate::actions::ProcessStatus,
+    cancelled: bool,
+) -> Result<Option<bool>, String> {
+    use crate::actions::ProcessStatus;
+    match status {
+        _ if cancelled => Ok(None),
+        ProcessStatus::Stopped => Ok(None),
+        ProcessStatus::Completed(Some(code)) => Ok(Some(*code == 0)),
+        ProcessStatus::Completed(None) => Err("Проверка завершилась без кода выхода".into()),
+        ProcessStatus::Failed(reason) => Err(reason.clone()),
+    }
+}
+#[test]
+fn cancelled_check_has_no_verdict() {
+    use crate::actions::ProcessStatus::{Completed, Stopped};
+    assert_eq!(check_verdict(&Stopped, false), Ok(None));
+    assert_eq!(check_verdict(&Completed(Some(1)), true), Ok(None));
+    assert_eq!(check_verdict(&Completed(Some(1)), false), Ok(Some(false)));
+    assert_eq!(check_verdict(&Completed(Some(0)), false), Ok(Some(true)));
 }

@@ -1209,6 +1209,13 @@ impl TaskBook {
         }
         task.queue = None;
         let workflow = project_rules.effective_workflow(&roles).map(std::borrow::Cow::into_owned);
+        // The repository catalog projects only the current attempt. Reset
+        // checks with the durable start, without touching saved step reports.
+        if let Some(c) = &mut task.collection {
+            for target in &mut c.targets {
+                target.check = None;
+            }
+        }
         task.runs.push(Run {
             id,
             step,
