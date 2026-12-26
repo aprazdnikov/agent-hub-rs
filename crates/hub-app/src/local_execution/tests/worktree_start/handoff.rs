@@ -524,6 +524,7 @@ async fn resume_planning_then_review_without_repeating_accepted_steps() {
     let planner = office.gate("planner", North).await;
     office.runtime.stop(planner.token).unwrap();
     wait_for_finish(&office.runtime).await;
+    assert!(!office.runtime.activities().contains_key(&planner.token));
     let saved = office.saved();
     let team = saved.resumable_team().unwrap();
     assert!(team.plan.is_none());

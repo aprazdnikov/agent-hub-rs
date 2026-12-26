@@ -215,6 +215,7 @@ impl SharedRuntime {
         self.access(|lanes| {
             lanes
                 .iter()
+                .filter(|lane| lane.busy())
                 .filter_map(|lane| {
                     let job = lane.job.as_ref()?;
                     let mut activity = job.activity.borrow().clone();
