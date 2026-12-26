@@ -177,6 +177,7 @@ impl TaskBook {
         if task.runs.is_empty()
             || task.archived
             || matches!(task.status, TaskStatus::Accepted | TaskStatus::Deferred)
+            || task.transfer.is_some()
             || task.queue.is_some() && !task.chat_scheduled()
         {
             return Err("Очередь сообщений недоступна для этой задачи.".into());

@@ -131,6 +131,9 @@ impl TaskBook {
         Ok(())
     }
     pub fn prepare_git(&mut self, id: u64, revision: u64, branch: &str) -> Result<(), String> {
+        if self.get(id)?.transfer.is_some() {
+            return Err("Переданная задача не поддерживает подготовку Git".into());
+        }
         if self.get(id)?.agent_worktrees {
             return Err(
                 "В этой задаче ветка подготавливается при подключении каждого репозитория.".into(),

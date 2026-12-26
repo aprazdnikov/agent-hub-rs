@@ -276,7 +276,18 @@ pub struct Task {
     message_receipts: Vec<messages::Receipt>,
     pub isolated: bool,
     pub memory: Option<bool>,
+    pub transfer: Option<Transfer>,
 }
+/// A selected context is retained separately from the original instruction.
+/// Older readers reject this record rather than run an opinion in the project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transfer {
+    pub opinion_of: Option<u64>,
+    pub input: String,
+    pub agent: String,
+}
+
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
@@ -298,7 +309,8 @@ impl Serialize for Task {
                 + usize::from(!self.messages.is_empty())
                 + usize::from(!self.message_receipts.is_empty())
                 + usize::from(self.isolated)
-                + usize::from(self.memory.is_some()),
+                + usize::from(self.memory.is_some())
+                + usize::from(self.transfer.is_some()),
         )?;
         if let Some(team) = &self.team {
             fields.serialize_field("team", team)?;
@@ -339,6 +351,9 @@ impl Serialize for Task {
         }
         if !self.message_receipts.is_empty() {
             fields.serialize_field("message_receipts", &self.message_receipts)?;
+        }
+        if let Some(t) = &self.transfer {
+            fields.serialize_field("transfer", t)?;
         }
         if let Some(memory) = self.memory {
             fields.serialize_field("memory", &memory)?;
@@ -385,6 +400,8 @@ struct StoredTask {
     isolated: bool,
     #[serde(default)]
     memory: Option<bool>,
+    #[serde(default)]
+    transfer: Option<Transfer>,
 }
 fn explicit_status<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -419,6 +436,7 @@ impl From<StoredTask> for Task {
             message_receipts: raw.message_receipts,
             isolated: raw.isolated,
             memory: raw.memory,
+            transfer: raw.transfer,
         }
     }
 }
@@ -871,6 +889,7 @@ impl TaskBook {
             message_receipts: Vec::new(),
             isolated,
             memory: None,
+            transfer: None,
         });
         self.next_id += 1;
         Ok(id)
@@ -982,6 +1001,40 @@ impl TaskBook {
         }
         Ok(())
     }
+    pub fn transfer_step(
+        &mut self,
+        id: u64,
+        revision: u64,
+        transfer: Transfer,
+        model: String,
+    ) -> Result<u64, String> {
+        let task = self.get(id)?;
+        if task.revision != revision
+            || task.runs.is_empty()
+            || task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some())
+            || task.active()
+            || task.queue.is_some()
+            || !text(&transfer.input, MAX_PROMPT)
+        {
+            return Err("Проверьте передачу задачи".into());
+        }
+        let target = if transfer.opinion_of == Some(id) {
+            let root = task.project.clone();
+            let new = self.create(root, &transfer.agent, "Second opinion", &transfer.input)?;
+            self.get_mut(new)?.isolated = false;
+            new
+        } else {
+            if transfer.opinion_of.is_some() || transfer.agent == task.backend {
+                return Err("Выберите другого агента".into());
+            }
+            self.assign(id, revision, &transfer.agent)?;
+            id
+        };
+        let task = self.get_mut(target)?;
+        task.options = OptionsDraft { model, ..Default::default() };
+        task.transfer = Some(transfer);
+        Ok(target)
+    }
     pub fn assign(&mut self, id: u64, revision: u64, backend: &str) -> Result<(), String> {
         let backend = BackendKind::parse(backend).ok_or("Неизвестный агент")?.name();
         let task = self.get_mut(id)?;
@@ -1056,6 +1109,21 @@ impl TaskBook {
         self.start_step(id, revision, action, now, *roles)
     }
 
+    pub fn begin_transfer(
+        &mut self,
+        id: u64,
+        revision: u64,
+        action: &StepAction,
+        now: Timestamp,
+        roles: &AgentRoles,
+    ) -> Result<u32, String> {
+        self.check_task_slot()?;
+        let transfer = self.get(id)?.transfer.clone().ok_or("Нет передачи")?;
+        if self.get(id)?.backend != transfer.agent {
+            return Err("Назначение изменилось".into());
+        }
+        self.start_selected_step(id, revision, action, now, *roles)
+    }
     fn start_step(
         &mut self,
         id: u64,
@@ -1064,7 +1132,24 @@ impl TaskBook {
         now: Timestamp,
         roles: AgentRoles,
     ) -> Result<u32, String> {
-        let project_rules = self.rules(&self.get(id)?.project);
+        if self.get(id)?.transfer.is_some() {
+            return Err("Запуск передачи требует отдельного согласия".into());
+        }
+        self.start_selected_step(id, revision, action, now, roles)
+    }
+    fn start_selected_step(
+        &mut self,
+        id: u64,
+        revision: u64,
+        action: &StepAction,
+        now: Timestamp,
+        roles: AgentRoles,
+    ) -> Result<u32, String> {
+        let mut project_rules = self.rules(&self.get(id)?.project);
+        if self.get(id)?.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some()) {
+            project_rules.workflow = None;
+            project_rules.git = None;
+        }
         self.get(id)?.require_git_preparation(project_rules.git.as_ref())?;
         self.check_capacity(id, &self.get(id)?.execution_dir())?;
         let task = self.get_mut(id)?;

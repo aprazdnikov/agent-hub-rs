@@ -150,6 +150,7 @@ impl TaskBook {
     ) -> Result<(), String> {
         let task = self.get(id)?;
         if !task.messages.is_empty()
+            || task.transfer.is_some()
             || task.queue.is_some()
             || task.active()
             || task.revision != revision
