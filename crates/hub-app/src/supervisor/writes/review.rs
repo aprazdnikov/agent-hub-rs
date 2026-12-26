@@ -160,10 +160,10 @@ impl<'a> Saved<'a> {
         crate::service::headless::view::append_attempts(
             &mut history,
             task,
-            Some((book, physical, git)),
+            Some((book, physical, git, true)),
         );
         let data = book
-            .context_origin(physical, id, run.id, true)
+            .context_origin_for(physical, id, run.id, true, true)
             .map(|op| material(home, physical, op))
             .transpose()?
             .unwrap_or_default();
@@ -281,6 +281,19 @@ impl<C: Connector> Supervisor<C> {
         physical: &str,
     ) -> Result<Answer> {
         (call.check)()?;
+        // Committed UUIDs have already been replayed. Consume before any fallible
+        // live validation, even when the caller can later restore the old bytes.
+        let permit = if call.method == "tasks.rework" {
+            Some(
+                call.ticket
+                    .lock()
+                    .map_err(|_| Kind::Unavailable)?
+                    .take()
+                    .ok_or(Kind::StaleResult)?,
+            )
+        } else {
+            None
+        };
         let saved = Saved::load(&self.home, book, physical, call)?;
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let task = saved.task;
@@ -324,7 +337,7 @@ impl<C: Connector> Supervisor<C> {
                 .map_err(|_| Kind::OutcomeUnknown)??;
             return Ok(Answer::Saved(call.scope.project_id.clone(), entry));
         }
-        self.revise(call, &saved, key)
+        self.revise(call, &saved, key, permit)
     }
 }
 
@@ -359,7 +372,13 @@ fn instructions(data: &Value, comments: &[api::Comment]) -> Result<String> {
 }
 
 impl<C: Connector> Supervisor<C> {
-    fn revise(&mut self, call: &Call, saved: &Saved<'_>, key: Option<Key>) -> Result<Answer> {
+    fn revise(
+        &mut self,
+        call: &Call,
+        saved: &Saved<'_>,
+        key: Option<Key>,
+        permit: Option<Ticket>,
+    ) -> Result<Answer> {
         let git = call.git.as_ref().ok_or(Kind::AccessDenied)?.clone();
         git()?;
         let task = saved.task;
@@ -369,7 +388,7 @@ impl<C: Connector> Supervisor<C> {
         let action = StepAction::Rework { run: saved.run.id, instructions };
         let prompt = task.preview_related(&action, &saved.rules).map_err(|_| Kind::Unsupported)?;
         let plan = digest(&json!([q, prompt]));
-        let mut tickets = call.ticket.lock().map_err(|_| Kind::Unavailable)?;
+
         if call.method == "review.preview" {
             let id = format!("review:{}", uuid::Uuid::new_v4());
             let mut result = json!(q);
@@ -378,12 +397,12 @@ impl<C: Connector> Supervisor<C> {
             fields.insert("preview_id".into(), json!(id));
             fields.insert("allowed_actions".into(), json!(["tasks.rework"]));
             let answer = bounded(result)?;
-            *tickets = Some(Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
+            *call.ticket.lock().map_err(|_| Kind::Unavailable)? =
+                Some(Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
             return Ok(answer);
         }
         let cmd: api::Rework = parse(&call.params)?;
-        let ticket = tickets.take().ok_or(Kind::StaleResult)?;
-        drop(tickets);
+        let ticket = permit.ok_or(Kind::StaleResult)?;
         if ticket.grant != call.grant
             || ticket.plan != plan
             || ticket.id != cmd.preview_id

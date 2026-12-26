@@ -82,6 +82,19 @@ impl TaskBook {
         run: u32,
         git: bool,
     ) -> Option<uuid::Uuid> {
+        self.context_origin_for(project, task, run, git, false)
+    }
+
+    /// Review receipts require both explicit rights, including on historical attempts.
+    #[must_use]
+    pub fn context_origin_for(
+        &self,
+        project: &str,
+        task: u64,
+        run: u32,
+        git: bool,
+        review: bool,
+    ) -> Option<uuid::Uuid> {
         if !self.created_here(project, task) {
             return None;
         }
@@ -96,8 +109,11 @@ impl TaskBook {
         }
         let id = uuid::Uuid::parse_str(marker.key.id.strip_prefix("run:")?).ok()?;
         let source = self.operation(project, &id.to_string())?;
-        (source.task == task && !source.created && (git || !source.key.digest.starts_with("p:")))
-            .then_some(id)
+        (source.task == task
+            && !source.created
+            && (git || !source.key.digest.starts_with("p:"))
+            && ((git && review) || !source.key.digest.starts_with("r:")))
+        .then_some(id)
     }
 
     pub(super) fn validate_operations(&self) -> Result<(), String> {

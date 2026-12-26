@@ -161,7 +161,11 @@ impl Source {
                 let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
                 let mut attempts = vec![];
                 if self.prepared && rights.write && subscribed {
-                    append_attempts(&mut attempts, task, Some((book, &physical, git)));
+                    append_attempts(
+                        &mut attempts,
+                        task,
+                        Some((book, &physical, git, rights.review)),
+                    );
                 }
                 let reply = serde_json::json!(wire::GetTaskReply {
                     attempts,
@@ -293,8 +297,12 @@ impl Source {
                     if details {
                         agents.insert(t.id, t.backend.clone());
                     }
-                    let origin =
-                        (self.prepared && rights.write).then_some((book, physical.as_str(), git));
+                    let origin = (self.prepared && rights.write).then_some((
+                        book,
+                        physical.as_str(),
+                        git,
+                        rights.review,
+                    ));
                     append_attempts(&mut view.results, t, origin);
                     if let Some(q) = t.queue.as_ref().filter(|q| !q.chat) {
                         let (state, reason, occupied_by) = if q.context
@@ -398,7 +406,7 @@ fn card(t: &Task, writable: bool) -> wire::Card {
 pub(crate) fn append_attempts(
     results: &mut Vec<wire::Attempt>,
     t: &Task,
-    origin: Option<(&tasks::TaskBook, &str, bool)>,
+    origin: Option<(&tasks::TaskBook, &str, bool, bool)>,
 ) {
     for r in &t.runs {
         let state = match r.state {
@@ -410,7 +418,9 @@ pub(crate) fn append_attempts(
         if let (Some(run), Some(step)) = (NonZeroU32::new(r.id), NonZeroU32::new(r.step_number())) {
             results.push(wire::Attempt {
                 operation_id: origin
-                    .and_then(|(book, project, git)| book.context_origin(project, t.id, r.id, git))
+                    .and_then(|(book, project, git, review)| {
+                        book.context_origin_for(project, t.id, r.id, git, review)
+                    })
                     .map(wire::OperationId),
                 task_id: t.id.to_string(),
                 run,

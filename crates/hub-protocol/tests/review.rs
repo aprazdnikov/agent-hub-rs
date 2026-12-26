@@ -27,3 +27,25 @@ fn review_rejects_other_snapshot_and_wrong_range() {
         .is_err()
     );
 }
+
+#[test]
+fn rework_receipt_requires_successor() {
+    let mut frames = include_str!("../../../protocol/ferron/v1/review.jsonl")
+        .lines()
+        .skip(10)
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap());
+    let q: Rework = serde_json::from_value(frames.next().unwrap()["params"].clone()).unwrap();
+    let good = frames.next().unwrap()["result"].clone();
+    q.check(&serde_json::from_value(good.clone()).unwrap()).unwrap();
+    for (ptr, value) in [
+        ("/active/run", json!(1)),
+        ("/active/run", json!(3)),
+        ("/active/run", json!(null)),
+        ("/task/revision", json!("7")),
+        ("/task/revision", json!("9")),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        assert!(q.check(&serde_json::from_value(bad).unwrap()).is_err());
+    }
+}
