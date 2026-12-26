@@ -68,3 +68,51 @@ fn exchanges_and_explicit_routes() {
         assert!(q.check(&r).is_err());
     }
 }
+
+#[test]
+fn transfer_targets_only_existing_distinct_steps_or_remaining_work() {
+    let frames: Vec<Value> = include_str!("../../../protocol/ferron/g07/examples.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut q: TeamPreview = serde_json::from_value(frames[16]["params"].clone()).unwrap();
+    let mut preview: Preview = serde_json::from_value(frames[17]["result"].clone()).unwrap();
+    let query: PlanQuery = serde_json::from_value(frames[4]["params"].clone()).unwrap();
+    let mut plan: Plan = serde_json::from_value(frames[5]["result"].clone()).unwrap();
+    plan.run_token = q.run_token.clone();
+    plan.steps = preview
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| Progress {
+            step: step.clone(),
+            index,
+            backend: None,
+            state: "pending".into(),
+            result: None,
+        })
+        .collect();
+    for count in [2, 0] {
+        plan.steps.truncate(count);
+        preview.steps.truncate(count);
+        plan.stage = if count == 0 { "planning" } else { "executing" }.into();
+        for (target, steps, valid) in [
+            ("unknown-group", None, false),
+            ("south", None, true),
+            ("south", Some(vec![]), false),
+            ("south", Some(vec![0, 0]), false),
+            ("south", Some(vec![2]), false),
+            ("south", Some(vec![1, 0]), count == 2),
+            ("south", Some(vec![0]), count == 2),
+        ] {
+            q.transfer = Some(Transfer { target: target.into(), steps });
+            plan.transfer = q.transfer.clone();
+            assert_eq!(query.check(&plan).is_ok(), valid, "{:?}", plan.transfer);
+            assert_eq!(q.check(&preview).is_ok(), valid, "{:?}", q.transfer);
+        }
+        q.transfer = None;
+        plan.transfer = None;
+        query.check(&plan).unwrap();
+        q.check(&preview).unwrap();
+    }
+}
