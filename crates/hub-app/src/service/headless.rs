@@ -422,11 +422,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     if isolated {
         init_stand(&repo, &owner)?;
     }
-    let feed = desktop::bridge::Feed {
-        engine: owner.automation.clone(),
-        logs,
-        clicks: Arc::new(std::sync::Mutex::new(clicks)),
-    };
+    let feed = desktop::bridge::Feed::new(owner.automation.clone(), logs, clicks);
     let mut source = rpc::Source::new(owner.tasks.clone(), watched);
     source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();

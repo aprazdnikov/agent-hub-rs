@@ -87,7 +87,7 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
         let program = home.join("test-desktop");
         assert!(
             Process::new("/bin/cp")
-                .arg(std::env::current_exe().unwrap())
+                .arg(format!("/proc/{}/exe", std::process::id()))
                 .arg(&program)
                 .status()
                 .unwrap()

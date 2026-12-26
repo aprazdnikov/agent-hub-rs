@@ -64,6 +64,14 @@ fn history(view: &View) -> View {
 }
 
 impl Feed {
+    pub(crate) fn new(
+        engine: Handle,
+        logs: LogBuffer,
+        clicks: std_mpsc::Receiver<TaskTarget>,
+    ) -> Self {
+        Self { engine, logs, clicks: Arc::new(Mutex::new(clicks)) }
+    }
+
     pub(super) fn poll(&self) -> Update {
         let mut update = Update {
             view: history(&self.engine.snapshot()),
