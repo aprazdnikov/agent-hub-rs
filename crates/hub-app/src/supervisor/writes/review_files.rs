@@ -128,3 +128,17 @@ fn encode(bytes: &[u8]) -> Result<String> {
     }
     Ok(hex)
 }
+
+#[cfg(test)]
+pub(crate) fn check_delivery(file: &ResultFile) {
+    let snapshot = json!("s");
+    let output = Output::load(file);
+    let artifact = output.describe(&snapshot).unwrap();
+    assert_eq!(artifact.kind, "output");
+    assert_eq!(artifact.sha256, encode(&Sha256::digest(b"report")).unwrap());
+    let q:File=serde_json::from_value(json!({"project_id":"p","task_id":"1","run":1,"snapshot_id":"s","artifact_id":artifact.id,"offset":1,"limit":2})).unwrap();
+    assert_eq!(read(&snapshot, &[output], &q).unwrap()["hex"], "6570");
+    let root = crate::dirs::AppDirs::locate().unwrap().task_files();
+    fs::write(root.join(&file.key).join(&file.name), b"broken").unwrap();
+    assert!(matches!(read(&snapshot, &[Output::load(file)], &q), Err(Kind::Unavailable)));
+}

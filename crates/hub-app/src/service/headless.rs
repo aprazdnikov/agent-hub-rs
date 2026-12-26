@@ -284,6 +284,37 @@ fn open_owner(dirs: &AppDirs, home: PathBuf, isolated: bool) -> Result<Profile> 
         env::current_exe()?,
     )?)
 }
+fn automation_busy(owner: &super::Owner) -> bool {
+    let view = owner.automation.snapshot();
+    view.bots.iter().any(|bot| bot.enabled)
+        || view
+            .jobs
+            .iter()
+            .any(|job| matches!(job.status, Status::Queued | Status::Running | Status::Publishing))
+}
+fn spawn_window(
+    client: UnixStream,
+    op: u8,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    owner: &super::Owner,
+    commands: tokio::sync::mpsc::Sender<Command>,
+    snapshot: tokio::sync::watch::Receiver<crate::supervisor::Snapshot>,
+) {
+    let uploads = owner.uploads.client();
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        if op == desktop::bridge::UPLOAD {
+            let _ = desktop::bridge::upload(client, uploads).await;
+        } else {
+            let _ = timeout(
+                Duration::from_secs(35),
+                desktop::bridge::serve(client, commands, snapshot),
+            )
+            .await;
+        }
+    });
+}
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
     let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
@@ -294,6 +325,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let selected = desktop::fingerprint(dirs.endpoint())?;
     let watched = profile.watched.clone();
     let registry = access::Shared::default();
+    let windows = Arc::new(tokio::sync::Semaphore::new(32));
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     let _logs = logging::init(&dirs.logs(), logging::LogBuffer::default())?;
     let commands = profile.commands.clone();
@@ -340,24 +372,9 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             let _ = client.write_u8(PING).await;
             continue;
         }
-        if !isolated && op == desktop::bridge::UPLOAD {
-            if let Ok(permit) = slots.clone().try_acquire_owned() {
-                let worker = desktop::bridge::upload(client, owner.uploads.client());
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = worker.await;
-                });
-            }
-            continue;
-        }
-        if !isolated && op == desktop::bridge::WINDOW {
-            if let Ok(permit) = slots.clone().try_acquire_owned() {
-                let worker =
-                    desktop::bridge::serve(client, commands.clone(), source.snapshot.clone());
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = timeout(Duration::from_secs(35), worker).await;
-                });
+        if !isolated && matches!(op, desktop::bridge::UPLOAD | desktop::bridge::WINDOW) {
+            if let Ok(permit) = windows.clone().try_acquire_owned() {
+                spawn_window(client, op, permit, &owner, commands.clone(), source.snapshot.clone());
             }
             continue;
         }
@@ -381,12 +398,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         if op != STOP_IDLE {
             continue;
         }
-        let view = owner.automation.snapshot();
-        if view.bots.iter().any(|bot| bot.enabled)
-            || view.jobs.iter().any(|job| {
-                matches!(job.status, Status::Queued | Status::Running | Status::Publishing)
-            })
-        {
+        if automation_busy(&owner) {
             let _ = client.write_u8(0).await;
             continue;
         }

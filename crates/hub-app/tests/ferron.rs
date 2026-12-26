@@ -498,15 +498,39 @@ cli="{}"
             |mode| command(home, mode).env_remove("AGENT_HUB_ISOLATED_PROFILE").output().unwrap();
         let owner = pid(working("--start-service"));
         assert_eq!(owner, pid(working("--start-service")));
-        let stream =
-            std::os::unix::net::UnixStream::connect(socket(home).with_file_name("ferron.sock"))
-                .unwrap();
-        let mut client =
-            hub_client::Client::new(std::io::BufReader::new(stream.try_clone().unwrap()), stream);
-        let hello = client.hello_review().unwrap();
-        assert_eq!(hello.version, "1.6");
-        assert!(hello.capabilities.iter().any(|c| c == "agents.select"));
-        drop(client);
+        for minor in 0..=6 {
+            let stream =
+                std::os::unix::net::UnixStream::connect(socket(home).with_file_name("ferron.sock"))
+                    .unwrap();
+            let mut client = hub_client::Client::new(
+                std::io::BufReader::new(stream.try_clone().unwrap()),
+                stream,
+            );
+            let hello = match minor {
+                0 => client.hello(),
+                1 => client.hello_write(),
+                2 => client.hello_context(),
+                3 => client.hello_confirm(),
+                4 => client.hello_git(),
+                5 => client.hello_git_context(),
+                _ => client.hello_review(),
+            }
+            .unwrap();
+            assert_eq!(hello.version, format!("1.{minor}"));
+            for cap in [
+                "agents.select",
+                "git.context",
+                "context.confirm",
+                "context.snapshot",
+                "context.enqueue",
+            ] {
+                assert_eq!(
+                    hello.capabilities.iter().any(|c| c == cap),
+                    minor == 6,
+                    "{minor} {cap}"
+                );
+            }
+        }
         assert!(working("--stop-idle-service").status.success());
         let _legacy =
             hub_app::instance::InstanceLock::acquire(&home.join("data/agent-hub/agent-hub.lock"))

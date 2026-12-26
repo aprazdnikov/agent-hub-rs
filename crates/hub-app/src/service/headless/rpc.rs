@@ -257,6 +257,30 @@ impl Connection {
         }
         Ok(false)
     }
+    fn agents(&self, scope: &wire::Resolved) -> Vec<Value> {
+        let mut agents =
+            agent_list(&self.source.snapshot.borrow(), std::path::Path::new(&scope.actual_root));
+        if self.source.working()
+            && self.session.review
+            && self.subscription.is_some()
+            && self.session.check(Right::Write)().is_ok()
+        {
+            for agent in &mut agents {
+                if agent.get("state").is_some_and(|s| s == "available")
+                    && let Some(name) = agent.get("backend").and_then(Value::as_str)
+                    && let Ok(selected) = crate::supervisor::writes::Selection::project(
+                        &self.source.snapshot.borrow(),
+                        name,
+                        std::path::Path::new(&scope.actual_root),
+                    )
+                    && let Some(fields) = agent.as_object_mut()
+                {
+                    fields.insert("cli".into(), json!(selected.path));
+                }
+            }
+        }
+        agents
+    }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
             if method != "system.hello" {
@@ -318,29 +342,7 @@ impl Connection {
                 self.write(scope, method, p).await
             }
             "agents.list" => {
-                let mut agents = agent_list(
-                    &self.source.snapshot.borrow(),
-                    std::path::Path::new(&scope.actual_root),
-                );
-                if self.source.working()
-                    && self.session.review
-                    && self.subscription.is_some()
-                    && self.session.check(Right::Write)().is_ok()
-                {
-                    for agent in &mut agents {
-                        if agent.get("state").is_some_and(|s| s == "available")
-                            && let Some(name) = agent.get("backend").and_then(Value::as_str)
-                            && let Ok(selected) = crate::supervisor::writes::Selection::project(
-                                &self.source.snapshot.borrow(),
-                                name,
-                                std::path::Path::new(&scope.actual_root),
-                            )
-                            && let Some(fields) = agent.as_object_mut()
-                        {
-                            fields.insert("cli".into(), json!(selected.path));
-                        }
-                    }
-                }
+                let agents = self.agents(&scope);
                 Ok(json!({"project_id":id,"agents":agents}))
             }
             "worktrees.list" => {
@@ -655,6 +657,11 @@ fn agent_list(snapshot: &Snapshot, root: &std::path::Path) -> Vec<Value> {
         ).collect::<Vec<_>>();
         agents.push(json!({"backend":"fixture","state":"available","authorization":"not_required","mode":"offline","model":"scripted","limits":{"parallel":1,"prompt_bytes":16384}}));
         return agents;
+    }
+    if snapshot.settings_error.is_some() {
+        return hub_core::domain::BackendKind::ALL.into_iter().map(|kind|
+            json!({"backend":kind.name(),"state":"unavailable","authorization":"unknown","reason":"settings_invalid"})
+        ).collect();
     }
     if snapshot.agents.is_empty() {
         return hub_core::domain::BackendKind::ALL.into_iter().map(|kind|match crate::supervisor::writes::Selection::project(snapshot,kind.name(),root){

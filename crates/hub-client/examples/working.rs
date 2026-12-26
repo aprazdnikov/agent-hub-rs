@@ -1,6 +1,6 @@
 //! Replay an ordinary owner's exact replies through the SDK. No socket or writes.
 use hub_protocol::{
-    AccessRequest, AccessStatus, OperationId,
+    AccessRequest, AccessStatus,
     context::{ConfirmPreview, EnqueuePreview},
 };
 use serde_json::Value;
@@ -12,19 +12,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut data = Vec::new();
     for (i, (_, frame)) in frames.iter().enumerate() {
         let mut response = frame.clone();
-        response["id"] = Value::String((i + 1).to_string());
+        *response.get_mut("id").ok_or("missing id")? = Value::String((i + 1).to_string());
         serde_json::to_writer(&mut data, &response)?;
         data.push(b'\n');
     }
     let mut client = hub_client::Client::new(std::io::Cursor::new(data), Vec::new());
     client.hello_review().map_err(|e| format!("{e:?}"))?;
     let request: AccessRequest = serde_json::from_value(access.0.clone())?;
-    let op: OperationId = serde_json::from_value(access.0["operation_id"].clone())?;
+    let op = request.operation_id.clone();
     let req = client.call(request).map_err(|e| format!("{e:?}"))?;
     let granted =
         client.call(AccessStatus { request_id: req.request_id }).map_err(|e| format!("{e:?}"))?;
     client.subscribe(granted.project_id.ok_or("missing project")?).map_err(|e| format!("{e:?}"))?;
-    if preview.0["confirm_method"] == "queue.enqueue" {
+    if preview.0.get("confirm_method").is_some_and(|v| v == "queue.enqueue") {
         let q: EnqueuePreview = serde_json::from_value(preview.0.clone())?;
         let plan = client.call(q.clone()).map_err(|e| format!("{e:?}"))?;
         q.confirm(&plan, op).map_err(|e| format!("{e:?}"))?;

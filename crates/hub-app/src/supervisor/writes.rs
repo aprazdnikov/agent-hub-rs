@@ -640,6 +640,34 @@ impl<C: Connector> Supervisor<C> {
         self.preview_or_start(call, &book, key, &physical, confirmed)
     }
 
+    fn launch_digest(
+        call: &Call,
+        task: &Task,
+        rules: &ProjectRules,
+        kind: &str,
+        q: &wire::Preview,
+        prompt: &str,
+    ) -> String {
+        digest(&json!([
+            call.nonce,
+            call.scope.project_id,
+            task.id,
+            q.expected_revision.0,
+            rules,
+            task.options,
+            kind,
+            q.run,
+            q.instructions,
+            prompt
+        ]))
+    }
+    fn live_admission(&self) -> Result<(Vec<crate::local_execution::Live>, bool)> {
+        self.local
+            .as_ref()
+            .map_err(|_| Kind::Unavailable)?
+            .admission_snapshot()
+            .map_err(|_| Kind::Unavailable)
+    }
     fn preview_or_start(
         &mut self,
         call: &Call,
@@ -669,24 +697,8 @@ impl<C: Connector> Supervisor<C> {
         }
         let step = action(kind, p, task)?;
         let prompt = task.preview_related(&step, &rules).map_err(|_| Kind::Unsupported)?;
-        let preview = digest(&json!([
-            call.nonce,
-            project,
-            task.id,
-            revision,
-            rules,
-            task.options,
-            kind,
-            q.run,
-            q.instructions,
-            prompt
-        ]));
-        let (jobs, full) = self
-            .local
-            .as_ref()
-            .map_err(|_| Kind::Unavailable)?
-            .admission_snapshot()
-            .map_err(|_| Kind::Unavailable)?;
+        let preview = Self::launch_digest(call, task, &rules, kind, &q, &prompt);
+        let (jobs, full) = self.live_admission()?;
         let reserved =
             service.inspect_project(&root, |_, held| held).map_err(|_| Kind::Unavailable)?;
         let (wait, visible_owner) = wait_for(task, book, physical, &jobs, full, reserved);

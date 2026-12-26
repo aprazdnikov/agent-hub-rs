@@ -168,7 +168,7 @@ impl Uploads {
                         (img.size, img.pixels.iter().flat_map(egui::Color32::to_array).collect())
                     })
                     .collect();
-                let _ = reply.send(import(Batch { project, task, paths, images, existing }));
+                let _ = reply.send(import(Batch { project, task, paths, existing, images }));
             }
         })?;
         Ok(Self { client: Client { tx, slots: Arc::new(Semaphore::new(8)) }, worker: Some(worker) })

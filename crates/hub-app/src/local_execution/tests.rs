@@ -1091,3 +1091,62 @@ fn connected_bot_cannot_claim_confirmed_context() {
         })
         .unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ipc_file_channel_seals_before_blocking_delivery() {
+    use hub_agent::channel::UserChannel;
+    use hub_core::domain::{FileDelivery, OutgoingFile};
+    if std::env::var_os("HUB_FILE_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_execution::tests::ipc_file_channel_seals_before_blocking_delivery"
+                ])
+                .env("HOME", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("HUB_FILE_TEST_CHILD", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let topics = data.path().join("topics.json");
+    let mut store = crate::topics::FileTopics::new(topics.clone());
+    let mut book = TaskBook::default();
+    let id = book.create(project.path().into(), "codex", "Отчёт", "Сохранить").unwrap();
+    store.save_tasks(&book).unwrap();
+    let service = Arc::new(TaskService::new(Box::new(store)));
+    let run = service
+        .access(Access::Internal, |book, _| {
+            book.begin(id, 1, None, ts(), &hub_core::settings::AgentRoles::default())
+        })
+        .unwrap();
+    let target = files::FileTarget {
+        seal: true,
+        service: service.clone(),
+        task: id,
+        run,
+        cwd: AbsolutePath::new(project.path().into()).unwrap(),
+    };
+    let cancel = CancellationToken::new();
+    std::fs::write(project.path().join("report.txt"), "report").unwrap();
+    let file = OutgoingFile { path: "report.txt".into(), caption: "Итог".into() };
+
+    let channel = Channel::new(std::time::Duration::from_secs(2), cancel);
+    assert!(channel.files.set(Arc::new(target)).is_ok());
+    assert!(matches!(channel.send_file(file).await, FileDelivery::Delivered));
+    drop(channel);
+    drop(project);
+    let stored = crate::topics::FileTopics::new(topics).load_tasks().unwrap();
+    let files = &stored.get(id).unwrap().runs[0].files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].caption, "Итог");
+    crate::supervisor::writes::review_files::check_delivery(&files[0]);
+}
