@@ -657,3 +657,21 @@ fn review_after_worktree_removed_and_accept_preserves_git() -> std::io::Result<(
     assert!(status.success());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Xvfb, xdotool and bubblewrap"]
+fn acp_round_trip_handoff_preserves_steps_template_revision_conflict() -> std::io::Result<()> {
+    let status = Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-u",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-working.py"),
+            env!("CARGO_BIN_EXE_agent-hub"),
+            "workspace/g06",
+        ])
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}

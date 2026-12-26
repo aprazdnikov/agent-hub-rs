@@ -44,12 +44,12 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False, review=False, height=900, review_version=None, review_grant=True, grant_git=True):
+def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False, review=False, height=900, review_version=None, review_grant=True, grant_git=True, data_home=None):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
     conn.settimeout(6)
-    conn.connect(str(home / "data/agent-hub/run/ferron.sock"))
+    conn.connect(str((data_home or home / "data") / "agent-hub/run/ferron.sock"))
     stream = conn.makefile("rb")
 
     def rpc(method, params, drop=False, race=False, expected=None):
@@ -108,6 +108,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
         actions.append("git.prepare")
     if review and review_grant:
         actions.append("review")
+    if review_version=="1.7": actions.extend(["acp","handoff","templates"])
     request = rpc("access.request", dict(root=str(home / ("A/магазин" if review else "repo")), operation_id=str(uuid.uuid4()),
                                          actions=actions))
     assert request["state"] == "pending", request

@@ -1,0 +1,193 @@
+"""Live private owner, Xvfb, separate Python panel, Hub stdio adapter and synthetic Qwen."""
+import json
+import subprocess as sp
+import uuid
+import select
+
+def uid():
+    return str(uuid.uuid4())
+
+def run(owner,home,env,rpc,task,create,start,stop):
+    root=home/"A/магазин"
+    scope=dict(project_id=task["project_id"])
+    info=rpc("tasks.get",task)
+    print("G06",info)
+    assert "acp" in info["task"]["allowed_actions"]
+    t=dict(template_id="local",title="Review",backend="qwen",options=create["options"],instruction="Review",git_mode="workspace",verification=True,reviewer=None)
+    actual=rpc("templates.preview",dict(**scope,template=dict(t,verification=False),expected_revision="0",rules_revision="1"))
+    assert actual["execution"]["checks"]==["python3 -I -B test.py"],actual
+    save=dict(**scope,template=t,operation_id=uid(),expected_revision="0",rules_revision="1")
+    rpc("templates.save",dict(save,operation_id=create["operation_id"]),expected="operation_conflict")
+    assert rpc("templates.save",save)==rpc("templates.save",save)
+    delete=dict(**scope,template_id="local",operation_id=uid(),expected_revision="1")
+    rpc("templates.delete",dict(delete,operation_id=create["operation_id"]),expected="operation_conflict")
+    assert rpc("templates.delete",delete)==rpc("templates.delete",delete)
+    for cmd in (save,delete):
+        rpc("tasks.create",dict(create,operation_id=cmd["operation_id"]),expected="operation_conflict")
+    rpc("templates.save",dict(save,operation_id=uid()),expected="stale_revision")
+    print("PASS template_revision_conflict")
+    def send(method=None,params=None,key=None,result=None):
+        msg=dict(jsonrpc="2.0",id=key or uid())
+        msg.update(dict(method=method,params=params) if method else dict(result=result))
+        proc.stdin.write(json.dumps(msg).encode()+b"\n")
+        proc.stdin.flush()
+        return msg["id"]
+    def read():
+        assert select.select([proc.stdout],[],[],15)[0],"read timeout"
+        line=proc.stdout.readline()
+        print("ACP",line[:440])
+        frame=json.loads(line)
+        assert not frame.get("error"),frame
+        return frame
+    def open_session(session=None):
+        nonlocal proc
+        proc=sp.Popen([owner.binary,"--acp"],env=env,cwd=home,stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0)
+        send("initialize",dict(protocolVersion=1,clientCapabilities={}))
+        assert read()["result"]["agentCapabilities"]["loadSession"]
+        body=dict(cwd=str(root),mcpServers=[],_meta=dict(hub=dict(binding_id=rpc.binding,task_id=task["task_id"])))
+        send("session/load" if session else "session/new",dict(body,sessionId=session) if session else body)
+        return read()["result"]["sessionId"]
+    def allow(frame):
+        send(key=frame["id"],result=dict(outcome=dict(outcome="selected",optionId="allow_once")))
+    def close():
+        proc.stdin.close()
+        assert proc.wait(timeout=5)==0
+    proc=None
+    session=open_session()
+    cmd=dict(sessionId=session,prompt=[dict(type="text",text="Fix test")],_meta=dict(hub=dict(operation_id=uid())))
+    turn=send("session/prompt",cmd)
+    plan=read()
+    assert plan["params"]["_meta"]["hub"]["kind"]=="plan"
+    allow(plan)
+    streamed=""
+    closed=False
+    while True:
+        frame=read()
+        update=frame.get("params",{}).get("update",{})
+        if update.get("sessionUpdate")=="agent_message_chunk":streamed+=update["content"]["text"]
+        if update.get("sessionUpdate")=="tool_call_update":closed=True
+        if frame.get("method")=="session/request_permission":
+            assert streamed=="START-",streamed
+            tool=frame["params"]["_meta"]["hub"]
+            q=rpc("approvals.list",scope)["pending"][0]
+            assert tool["kind"]=="tool" and q["deadline"]==tool["deadline"] and q["request_id"]==tool["request_id"]
+            rpc("approvals.respond",dict(**task,request_id=q["request_id"],run_token=q["run_token"],expected_revision=q["revision"],allow=True,operation_id=uid()))
+        if frame.get("id")==turn:break
+    assert closed and streamed=="START-done",streamed
+    close()
+    assert len((home/"calls").read_text().splitlines())==1
+    print("PASS acp_round_trip")
+    stop()
+    rpc,project=start()
+    scope=dict(project_id=project)
+    task.update(scope)
+    for mutation,body in [("templates.save",save),("templates.delete",delete)]:
+        rpc(mutation,dict(body,**scope))
+        rpc("tasks.create",dict(create,**scope,operation_id=body["operation_id"]),expected="operation_conflict")
+    assert open_session(session)==session
+    repeat=send("session/prompt",cmd)
+    while True:
+        frame=read()
+        assert frame.get("method")!="session/request_permission"
+        if frame.get("id")==repeat:break
+    close()
+    assert len((home/"calls").read_text().splitlines())==1
+    original=rpc("tasks.get",task)
+    print("SOURCE",original)
+    import hashlib
+    source=dict(kind="file",path="sample.txt",text="unsaved42",unsaved=True,sha256=hashlib.sha256(b"unsaved42").hexdigest())
+    preview=dict(**task,expected_revision=original["task"]["revision"],rules_revision="1",backend="qwen",action="tasks.second_opinion",summary="Please review",runs=[1],options=create["options"],sources=[source])
+    plan=rpc("handoff.preview",preview)
+    assert plan["execution"]["checks"]==[] and not plan["execution"]["source_writable"]
+    command=dict(preview,operation_id=uid(),preview_id=plan["preview_id"])
+    saved=rpc("tasks.second_opinion",command)
+    assert saved==rpc("operations.get",dict(**scope,operation_id=command["operation_id"]))
+    assert saved["task"]["opinion_of"]==task["task_id"]
+    task=dict(**scope,task_id=saved["task"]["task_id"])
+    linked=rpc("tasks.get",task)
+    print("LINKED",linked)
+    assert linked["git_mode"]=="workspace" and "acp" in linked["task"]["allowed_actions"]
+    sid=open_session()
+    turn=send("session/prompt",dict(sessionId=sid,prompt=[dict(type="text",text=linked["prompt"])],_meta=dict(hub=dict(operation_id=uid()))))
+    allow(read())
+    result=""
+    while True:
+        frame=read()
+        result+=str(frame)
+        if frame.get("id")==turn:break
+    close()
+    assert (root/"price.txt").read_text().strip()=="42" and "opinion-ok" in result
+    print("PASS second_opinion")
+    task=dict(**scope,task_id=original["task"]["task_id"])
+    query=dict(preview,backend="opencode",action="tasks.assign",runs=[],sources=[],summary="Continue selected only")
+    plan=rpc("handoff.preview",query)
+    command=dict(query,preview_id=plan["preview_id"],operation_id=uid())
+    assigned=rpc("tasks.assign",command)
+    assert assigned==rpc("tasks.assign",command)
+    assert assigned["task"]["task_id"]==task["task_id"]
+    assert int(assigned["task"]["revision"])==int(query["expected_revision"])+1
+    assert open_session(session)==session
+    turn=send("session/prompt",dict(sessionId=session,prompt=[dict(type="text",text="Next step")],_meta=dict(hub=dict(operation_id=uid()))))
+    plan=read()
+    meta=plan["params"]["_meta"]["hub"]
+    assert meta["execution"]["agent"]=="opencode" and "Continue selected only" in meta["prompt"] and "Fix test" not in meta["prompt"]
+    allow(plan)
+    while read().get("id")!=turn:pass
+    close()
+    card=rpc("tasks.get",task)
+    assert card["attempts"][0]==original["attempts"][0] and card["attempts"][1]["state"]=="completed",card
+    assert len((home/"calls").read_text().splitlines())==2
+    print("PASS handoff_preserves_steps")
+    for mode in ("cancel","reload","reject"):
+        created=rpc("tasks.create",dict(create,**scope,operation_id=uid(),prompt="Hold"))
+        task=dict(**scope,task_id=created["task"]["task_id"])
+        sid=open_session()
+        turn=send("session/prompt",dict(sessionId=sid,prompt=[dict(type="text",text="Hold")],_meta=dict(hub=dict(operation_id=uid()))))
+        allow(read())
+        def waiting():
+            text=""
+            while True:
+                f=read()
+                if f.get("method")=="session/request_permission":
+                    assert text=="START-"
+                    return f
+                u=f["params"]["update"]
+                if u["sessionUpdate"]=="agent_message_chunk":text+=u["content"]["text"]
+        pending=waiting()
+        if mode=="reload":
+            close()
+            assert open_session(sid)==sid
+            old=pending["params"]["_meta"]["hub"]
+            assert waiting()["params"]["_meta"]["hub"]==old
+        if mode=="reject":
+            send(key=pending["id"],result=dict(outcome=dict(outcome="selected",optionId="reject_once")))
+        else:
+            send("session/cancel",dict(sessionId=sid))
+        if mode!="reload":
+            while True:
+                f=read()
+                if f.get("id")==turn:
+                    assert f["result"]["stopReason"]==("end_turn" if mode=="reject" else "cancelled")
+                    break
+        owner.until(lambda:not rpc("approvals.list",scope)["pending"],"panel close")
+        close()
+        if mode!="reject":
+            owner.until(lambda:rpc("tasks.get",task)["attempts"][0]["state"]=="interrupted","interruption")
+        assert len(rpc("tasks.get",task)["attempts"])==1
+        print("PASS",mode)
+    stop()
+    keys=("XDG_DATA_HOME","XDG_CONFIG_HOME","XDG_CACHE_HOME")
+    first_env={k:env[k] for k in keys}
+    env.update({k:v+"-b" for k,v in first_env.items()})
+    other,b=start()
+    assert all(t["builtin"] for t in other("templates.list",dict(project_id=b))["items"])
+    assert not other("events.subscribe",dict(project_id=b))["tasks"]
+    second=dict(save,project_id=b,rules_revision="0",template=dict(t,title="B",verification=False))
+    assert other("templates.save",second)["revision"]=="1"
+    stop()
+    env.update(first_env)
+    rpc,a=start()
+    assert rpc("templates.save",dict(save,project_id=a))["revision"]=="1"
+    old=next(x for x in rpc("templates.list",dict(project_id=a))["items"] if x["template_id"]=="local")
+    assert old["revision"]=="2" and old["template"] is None
+    print("PASS profile A-B-A")

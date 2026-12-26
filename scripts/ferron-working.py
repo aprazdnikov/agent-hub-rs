@@ -68,6 +68,7 @@ def run(root,case):
         cfg.mkdir(parents=True)
         (cfg/"settings.toml").write_text("deliberately incomplete = [" if os.getenv("BROKEN_SETTINGS")=="parse" else 'workspace_root = ""\n')
     if os.getenv("ASK"):env["ASK"]="1"
+    if case=="workspace/g06":env.update(G06="1",ASK="1")
     cli=home/"qwen"
     cli.write_text('''#!/usr/bin/python3 -I
 import sys,json,os
@@ -78,19 +79,35 @@ if "--version" in sys.argv:
 for line in sys.stdin:
     msg=json.loads(line)
     method=msg["method"]
-    with (Path(__file__).parent/"acp").open("a") as out:print(method,file=out)
-    if method=="initialize": result={"protocolVersion":1,"agentInfo":{"name":"offline","version":"0.25.0"}}
+    if not os.getenv("G06") or (Path.cwd()/"price.txt").exists():
+        with (Path(__file__).parent/"acp").open("a") as out:print(method,file=out)
+    if method=="initialize": result={"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"offline","version":"0.25.0"}}
     elif method in ("session/new","session/load"): os.chdir(msg["params"]["cwd"]); result={"sessionId":"s-1"}
     elif method=="session/prompt":
         p=Path("price.txt")
+        if not p.is_file() and os.getenv("G06"):
+            assert "unsaved42" in str(msg["params"]["prompt"])
+            original=Path.home()/"A/магазин"
+            assert not (original/"price.txt").exists()
+            try:(original/"price.txt").write_text("bad")
+            except OSError:pass
+            else:raise AssertionError("source writable")
+            Path("output").write_text("ok")
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"opinion-ok"}}}}),flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}),flush=True)
+            continue
         assert p.is_file()
         first=p.read_text().strip()=="41"
-        if first and os.getenv("ASK"):
+        if os.getenv("G06") and (first or "Hold" in str(msg["params"])):
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"START-"}}}}),flush=True)
+        if (first or "Hold" in str(msg["params"])) and os.getenv("ASK"):
             print(json.dumps(dict(jsonrpc="2.0",id=700,method="session/request_permission",params=dict(
                 sessionId="s-1",options=[dict(optionId="proceed_once",name="Allow",kind="allow_once"),dict(optionId="cancel",name="Reject",kind="reject_once")],
                 toolCall=dict(toolCallId="c-1",status="pending",title="edit",kind="execute",rawInput=dict(command="test"))))),flush=True)
             answer=json.loads(next(sys.stdin))
-            assert answer["result"]["outcome"]["optionId"]=="proceed_once",answer
+            if answer["result"]["outcome"]["optionId"]!="proceed_once":
+                print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}),flush=True)
+                continue
         p.write_text("42\\n" if first else "042\\n")
         Path("label.txt").write_text("total\\n" if first else "Total\\n")
         with (Path.home()/"calls").open("a") as out:
@@ -101,6 +118,7 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
 ''')
     cli.chmod(0o700)
+    if case=="workspace/g06":shutil.copy2(cli,home/"opencode")
     def cmd(*args):
         return sp.check_output(args,cwd=repo,env=env,timeout=12).decode().strip()
     (repo/"price.txt").write_text("41\n")
@@ -120,13 +138,13 @@ for line in sys.stdin:
         first=os.getenv("DESKTOP_FIRST")
         if first:
             gui=sp.Popen([owner.binary],env=env,cwd=home)
-            owner.until(lambda:(home/"data/agent-hub/run/ferron.sock").is_socket(),"GUI owner")
+            owner.until(lambda:(Path(env["XDG_DATA_HOME"])/"agent-hub/run/ferron.sock").is_socket(),"GUI owner")
         pid=int(cmd(owner.binary,"--start-service"))
         assert pid==int(cmd(owner.binary,"--start-service"))
         if not first:gui=sp.Popen([owner.binary],env=env,cwd=home)
         owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
         time.sleep(.7)
-        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True)
+        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.7" if case=="workspace/g06" else None)
     def stop():
         if gui and gui.poll() is None:
             gui.terminate()
@@ -159,6 +177,11 @@ for line in sys.stdin:
         rpc("tasks.create",dict(create,agent="codex"),expected="operation_conflict")
         task=dict(**scope,task_id=receipt["task"]["task_id"])
         detail=rpc("tasks.get",task)
+        if case=="workspace/g06":
+            spec6=importlib.util.spec_from_file_location("chat", Path(__file__).with_name("ferron-chat.py"))
+            chat=importlib.util.module_from_spec(spec6)
+            spec6.loader.exec_module(chat)
+            return chat.run(owner,home,env,rpc,task,create,start,stop)
         if mode=="workspace":
             plain=dict(**task,expected_revision=receipt["task"]["revision"])
             for action in ("start","queue.enqueue"):
