@@ -1088,8 +1088,7 @@ fn g055_configured_preview_compat() {
         p["model"] = Value::Null;
         p["policy"] = json!("configured");
         p["context"]["options"] = options;
-        p["context"]["access"] =
-            json!({"profile":"configured","approval":"provider","network":true});
+        p["context"]["access"] = json!({"profile":"configured","approval":"provider","network":true,"cli":"/usr/bin/codex"});
         let plan: ContextPlan = serde_json::from_value(p.clone()).unwrap();
         p["context"]["confirmation"]["snapshot_sha256"] =
             json!(q.preview.snapshot_hash(&plan).unwrap());
@@ -1147,8 +1146,7 @@ fn more55_tokens() {
             p["model"] = Value::Null;
             p["policy"] = json!("configured");
             p["context"]["options"] = options;
-            p["context"]["access"] =
-                json!({"profile":"configured","approval":"provider","network":true});
+            p["context"]["access"] = json!({"profile":"configured","approval":"provider","network":true,"cli":"/usr/bin/codex"});
             p["preview_id"] = json!(format!("{prefix}00000000-0000-4000-8000-000000000022"));
             p["context"]["rules"]["workflow"] = json!({"command":"python3 -B test.py"});
             p["context"]["verification"] =
@@ -1163,11 +1161,33 @@ fn more55_tokens() {
                 let q: ConfirmPreview = serde_json::from_value(raw).unwrap();
                 plan.context.confirmation.as_mut().unwrap().snapshot_sha256 =
                     q.preview.snapshot_hash_for(&plan, action).unwrap();
+                if prefix == "context:confirm:cli:" {
+                    for cli in [Value::Null, json!(""), json!("/bin/other")] {
+                        let mut altered = plan.clone();
+                        altered.context.access["cli"] = cli;
+                        assert!(q.confirm(&altered, id.clone()).is_err());
+                    }
+                    let mut changed = plan.clone();
+                    changed.context.rules.workflow = Some(json!({"command":"other"}));
+                    changed.context.verification["checks"] = json!(["other"]);
+                    assert!(q.confirm(&changed, id.clone()).is_err());
+                }
                 q.confirm(&plan, id).is_ok()
             } else {
                 let q: EnqueuePreview = serde_json::from_value(raw).unwrap();
                 plan.context.confirmation.as_mut().unwrap().snapshot_sha256 =
                     q.preview.snapshot_hash_for(&plan, action).unwrap();
+                if prefix == "context:confirm:cli:" {
+                    for cli in [Value::Null, json!(""), json!("/bin/other")] {
+                        let mut altered = plan.clone();
+                        altered.context.access["cli"] = cli;
+                        assert!(q.confirm(&altered, id.clone()).is_err());
+                    }
+                    let mut changed = plan.clone();
+                    changed.context.rules.workflow = Some(json!({"command":"other"}));
+                    changed.context.verification["checks"] = json!(["other"]);
+                    assert!(q.confirm(&changed, id.clone()).is_err());
+                }
                 q.confirm(&plan, id).is_ok()
             };
             assert_eq!(valid, prefix == "context:confirm:cli:");

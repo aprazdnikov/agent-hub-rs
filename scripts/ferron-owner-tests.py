@@ -79,8 +79,11 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
                 assert response["error"]["data"]["kind"] == "already_resolved", response
                 return None
             assert "result" in response, response
+            if method in ("system.hello","access.request","access.status","events.subscribe","tasks.preview"):
+                rpc.transcript.append((params,response))
             return response["result"]
 
+    rpc.transcript = []
     rpc.last_event = None
     confirm |= git
     version = (review_version or "1.6") if review else "1.5" if prepared else "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
@@ -213,7 +216,11 @@ def confirmation_body(q, plan):
                [[s[k] for k in ("index", "kind", "sha256", "disk")] for s in ctx["sources"]]]
     if q["target"]["base"] == "prepared":
         binding.extend([ctx["target"]["branch"], ctx["target"]["sha"]])
-    snapshot = hashlib.sha256(json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    if plan.get("policy")=="configured":
+        binding[9]=plan["model"]
+        binding.append({**{k:ctx[k] for k in ("access","verification","rules","options")},
+                        **{k:plan[k] for k in ("policy","model","provider")}})
+    snapshot = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     assert snapshot == ctx["confirmation"]["snapshot_sha256"]
     return dict(project_id=q["project_id"], task_id=q["task_id"], expected_revision=q["expected_revision"],
                 rules_revision=q["rules_revision"], preview_id=plan["preview_id"],
