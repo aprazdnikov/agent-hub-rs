@@ -141,6 +141,11 @@ def run(root, case):
         answer(cmd,"tasks.start")
         test(cwd,case!="deny")
         stop()
+        if case!="deny":
+            stored,=(home/"data/agent-hub/task-files").glob("*/check-*.txt")
+            original=stored.read_bytes()
+            assert original==b"price OK\n"
+            stored.write_bytes(b"price KO\n")
         start()
         rpc,project=connect()
         def get(run):
@@ -159,6 +164,15 @@ def run(root, case):
             return dict(address(summary),expected_revision=summary["revision"],rules_revision=summary["rules_revision"])
         def diff(summary,scope="run_delta"):
             return rpc("results.diff",dict(address(summary),scope=scope))["text"]
+        def unavailable(summary):
+            item,=[f for f in summary["attachments"] if f["kind"]=="output"]
+            assert item["sha256"]==hashlib.sha256(original).hexdigest(),item
+            # The first four bytes still match. Check the entire input before releasing any range.
+            rpc("results.file",dict(address(summary),artifact_id=item["id"],offset=0,limit=4),expected="unavailable")
+            assert get(1)["attachments"]==summary["attachments"]
+            print("stable metadata, unavailable bytes",item["sha256"])
+        unavailable(a)
+        stored.write_bytes(original)
         detail = dict(project_id=project,task_id="2",run=1)
         peer,peer_project=connect(rpc.binding)
         peer("results.get",dict(detail,project_id=peer_project),expected="unavailable")
@@ -178,6 +192,16 @@ def run(root, case):
             print("output",item["size"],item["sha256"])
             return item
         report=output(a)
+        for changed in [b"price KO\n",None]:
+            if changed is None:
+                stored.unlink()
+            else:
+                stored.write_bytes(changed)
+            again=get(1)
+            assert again["snapshot_id"]==a["snapshot_id"] and again["attachments"]==a["attachments"]
+            unavailable(a)
+            stored.write_bytes(original)
+            assert output(get(1))==report
         for item in a["attachments"]:
             file=dict(address(a),artifact_id=item["id"],offset=0,limit=100)
             assert hashlib.sha256(bytes.fromhex(rpc("results.file",file)["hex"])).hexdigest()==item["sha256"]
@@ -209,6 +233,7 @@ def run(root, case):
         cmd=confirm()
         answer(cmd,"tasks.rework")
         stop()
+        stored.unlink()
         start()
         rpc,project=connect()
         cmd.update(project_id=project)
@@ -216,6 +241,10 @@ def run(root, case):
         assert rpc("tasks.rework",cmd)==receipt
         rpc("tasks.rework",dict(cmd,comments=comments[:1]),expected="operation_conflict")
         rpc("operations.get",dict(project_id=project,operation_id=uid()),expected="outcome_unknown")
+        missing=get(1)
+        assert missing["snapshot_id"]==a["snapshot_id"] and missing["attachments"]==a["attachments"]
+        unavailable(missing)
+        stored.write_bytes(original)
         b=get(2)
         assert output(get(1))==report
         assert output(b)["id"]!=report["id"]
@@ -299,6 +328,24 @@ def run(root, case):
                 return rpc.last_event and rpc.last_event["results"]==attempts
             owner.until(changed,"scoped event")
             print("origin matrix OK",version,git,review)
+        # Simulate a pre-integrity book and a corrupt digest independently.
+        manifest=stored.parent.parent/".review-sha256"/stored.parent.name
+        trusted=manifest.read_bytes()
+        assert trusted==hashlib.sha256(original).digest()
+        stop()
+        manifest.unlink()
+        start()
+        rpc,project=connect()
+        legacy=get(1)
+        unavailable_output,=[x for x in legacy["attachments"] if x["kind"]=="output_unavailable"]
+        assert unavailable_output["path"]==report["path"] and unavailable_output["sha256"]==""
+        rpc("results.file",dict(address(legacy),artifact_id=unavailable_output["id"],offset=0,limit=9),expected="unavailable")
+        assert not manifest.exists() and diff(legacy)==delta
+        manifest.write_bytes(hashlib.sha256(b"price KO\n").digest())
+        rpc("results.file",dict(address(a),artifact_id=report["id"],offset=0,limit=9),expected="stale_result")
+        manifest.write_bytes(trusted)
+        assert output(get(1))==report
+        print("legacy output unverified, digest replacement invalidates snapshot OK")
         if os.getenv("REVIEW_BOOK"):
             shutil.copyfile(book,os.environ["REVIEW_BOOK"])
     finally:

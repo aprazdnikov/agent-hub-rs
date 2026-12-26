@@ -1,70 +1,123 @@
-//! Only a recorded `ResultFile` may select a stored file. No request path is opened.
+//! An output is pinned by its digest at delivery. Never enroll files on read.
 use super::{Kind, Result, Value, digest, json};
 use hub_core::tasks::ResultFile;
 use hub_protocol::review::{Artifact, File};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, Write},
+    ops::Range,
     os::fd::AsRawFd,
+    path::Path,
 };
 
-fn open(f: &ResultFile) -> Result<fs::File> {
-    let root = crate::dirs::AppDirs::locate().ok_or(Kind::Unavailable)?.task_files();
-    let path = root.join(&f.key).join(&f.name);
-    if path.canonicalize().ok().as_ref() != Some(&path) || !path.is_file() {
+const HASHES: &str = ".review-sha256";
+
+// Hash precisely the bytes from which we return the range. A second seek
+// after verification could observe different data from the same inode.
+fn scan(input: &mut fs::File, size: u64, wanted: Range<u64>) -> io::Result<([u8; 32], Vec<u8>)> {
+    let mut sha = Sha256::new();
+    let mut part = Vec::new();
+    let mut buf = [0; 8192];
+    let mut pos = 0;
+    while pos < size {
+        let n = input.read(&mut buf)?;
+        let end = pos + n as u64;
+        if n == 0 || end > size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        sha.update(buf.get(..n).ok_or(io::ErrorKind::InvalidData)?);
+        let from = wanted.start.max(pos);
+        let to = wanted.end.min(end);
+        if from < to {
+            let lo = usize::try_from(from - pos).map_err(|_| io::ErrorKind::InvalidData)?;
+            let hi = usize::try_from(to - pos).map_err(|_| io::ErrorKind::InvalidData)?;
+            part.extend_from_slice(buf.get(lo..hi).ok_or(io::ErrorKind::InvalidData)?);
+        }
+        pos = end;
+    }
+    if input.read(&mut buf)? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((sha.finalize().into(), part))
+}
+
+pub(crate) fn seal(root: &Path, key: &str, input: &mut fs::File, size: u64) -> io::Result<()> {
+    input.rewind()?;
+    let (sum, _) = scan(input, size, 0..0)?;
+    let dir = root.join(HASHES);
+    fs::create_dir_all(&dir)?;
+    if dir.canonicalize()? != dir {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(&sum)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(dir.join(key))?;
+    fs::File::open(dir)?.sync_all()
+}
+
+fn open(path: &Path, size: u64) -> Result<fs::File> {
+    if path.canonicalize().as_deref().ok() != Some(path) || !path.is_file() {
         return Err(Kind::Unavailable);
     }
-    let file = fs::File::open(&path).map_err(|_| Kind::Unavailable)?;
+    let file = fs::File::open(path).map_err(|_| Kind::Unavailable)?;
     let meta = file.metadata().map_err(|_| Kind::Unavailable)?;
     if !meta.is_file()
-        || meta.len() != f.bytes
-        || fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok() != Some(path)
+        || meta.len() != size
+        || fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).as_deref().ok()
+            != Some(path)
     {
         return Err(Kind::Unavailable);
     }
     Ok(file)
 }
 
-fn identity(snapshot: &Value, f: &ResultFile) -> String {
-    digest(&json!(["run.file", snapshot, f.key]))
+pub(super) struct Output<'a> {
+    file: &'a ResultFile,
+    pub(super) expected: Option<[u8; 32]>,
 }
 
-pub(super) fn describe(snapshot: &Value, f: &ResultFile) -> Result<Artifact> {
-    let mut file = open(f)?.take(f.bytes);
-    let mut sha = Sha256::new();
-    let mut buf = [0; 8192];
-    while file.limit() > 0 {
-        let n = file.read(&mut buf).map_err(|_| Kind::Unavailable)?;
-        if n == 0 {
-            return Err(Kind::Unavailable);
-        }
-        sha.update(buf.get(..n).ok_or(Kind::Unavailable)?);
+impl<'a> Output<'a> {
+    pub(super) fn load(file: &'a ResultFile) -> Self {
+        let expected = crate::dirs::AppDirs::locate().and_then(|dirs| {
+            let mut input = open(&dirs.task_files().join(HASHES).join(&file.key), 32).ok()?;
+            let mut bytes = [0; 32];
+            input.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        });
+        Self { file, expected }
     }
-    Ok(Artifact {
-        id: identity(snapshot, f),
-        path: f.name.clone(),
-        size: u32::try_from(f.bytes).map_err(|_| Kind::LimitExceeded)?,
-        kind: "output".into(),
-        sha256: encode(&sha.finalize())?,
-    })
+    fn id(&self, snapshot: &Value) -> String {
+        digest(&json!(["run.file", snapshot, self.file.key]))
+    }
+    pub(super) fn describe(&self, snapshot: &Value) -> Result<Artifact> {
+        Ok(Artifact {
+            id: self.id(snapshot),
+            path: self.file.name.clone(),
+            size: u32::try_from(self.file.bytes).map_err(|_| Kind::LimitExceeded)?,
+            kind: if self.expected.is_some() { "output" } else { "output_unavailable" }.into(),
+            sha256: self.expected.map(|s| encode(&s)).transpose()?.unwrap_or_default(),
+        })
+    }
 }
 
-pub(super) fn read(snapshot: &Value, files: &[ResultFile], q: &File) -> Result<Value> {
-    let f =
-        files.iter().find(|f| identity(snapshot, f) == q.artifact_id).ok_or(Kind::StaleResult)?;
+pub(super) fn read(snapshot: &Value, files: &[Output<'_>], q: &File) -> Result<Value> {
+    let output = files.iter().find(|f| f.id(snapshot) == q.artifact_id).ok_or(Kind::StaleResult)?;
+    let expected = output.expected.ok_or(Kind::Unavailable)?;
+    let f = output.file;
     let from = u64::from(q.offset);
     if from > f.bytes || q.limit.get() > 65536 {
         return Err(Kind::LimitExceeded);
     }
-    let mut input = open(f)?;
-    input.seek(SeekFrom::Start(from)).map_err(|_| Kind::Unavailable)?;
-    let size = usize::try_from((f.bytes - from).min(q.limit.get().into()))
-        .map_err(|_| Kind::LimitExceeded)?;
-    let mut bytes = vec![0; size];
-    input.read_exact(&mut bytes).map_err(|_| Kind::Unavailable)?;
-    let hex = encode(&bytes)?;
-    Ok(json!({"artifact_id":q.artifact_id,"offset":q.offset,"total":f.bytes,"hex":hex}))
+    let root = crate::dirs::AppDirs::locate().ok_or(Kind::Unavailable)?.task_files();
+    let mut input = open(&root.join(&f.key).join(&f.name), f.bytes)?;
+    let (sum, part) = scan(&mut input, f.bytes, from..from + u64::from(q.limit.get()))
+        .map_err(|_| Kind::Unavailable)?;
+    if sum != expected {
+        return Err(Kind::Unavailable);
+    }
+    Ok(json!({"artifact_id":q.artifact_id,"offset":q.offset,"total":f.bytes,"hex":encode(&part)?}))
 }
 
 fn encode(bytes: &[u8]) -> Result<String> {

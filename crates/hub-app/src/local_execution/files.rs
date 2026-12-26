@@ -57,6 +57,16 @@ impl FileTarget {
                 return Err("Файл превышает допустимый размер".into());
             }
             copy.as_file().sync_all().map_err(|e| e.to_string())?;
+            #[cfg(all(feature = "review", target_os = "linux"))]
+            if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+                crate::supervisor::writes::review_files::seal(
+                    root,
+                    &key,
+                    copy.as_file_mut(),
+                    bytes,
+                )
+                .map_err(|e| e.to_string())?;
+            }
             copy.persist_noclobber(path).map_err(|e| e.to_string())?;
             #[cfg(unix)]
             for folder in [dir.as_path(), root] {

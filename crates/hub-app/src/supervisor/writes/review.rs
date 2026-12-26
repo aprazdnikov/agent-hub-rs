@@ -161,6 +161,7 @@ fn patch(data: &Value, r: &Run, scope: Scope) -> Value {
 struct Saved<'a> {
     task: &'a Task,
     run: &'a Run,
+    outputs: Vec<super::review_files::Output<'a>>,
     data: Value,
     address: Value,
     history: Vec<wire::Attempt>,
@@ -193,12 +194,18 @@ impl<'a> Saved<'a> {
             .map(|op| material(home, physical, op))
             .transpose()?
             .unwrap_or_default();
-        let snapshot = digest(&json!([physical, id, run, &data]));
+        let outputs: Vec<_> = run.files.iter().map(super::review_files::Output::load).collect();
+        let hashes: Vec<_> = outputs.iter().map(|o| o.expected).collect();
+        let snapshot = if hashes.iter().any(Option::is_some) {
+            digest(&json!([physical, id, run, &data, hashes]))
+        } else {
+            digest(&json!([physical, id, run, &data]))
+        };
         if call.method != "results.get" && field(&call.params, "snapshot_id") != &snapshot {
             return Err(Kind::StaleResult);
         }
         let address = json!({"project_id":call.scope.project_id,"task_id":q.task_id,"run":run.id,"snapshot_id":snapshot});
-        Ok(Self { task, run, data, address, history, rules: book.rules(&task.project) })
+        Ok(Self { task, run, outputs, data, address, history, rules: book.rules(&task.project) })
     }
     fn current(&self) -> bool {
         self.task.runs.last().is_some_and(|r| r.id == self.run.id)
@@ -239,12 +246,8 @@ impl<'a> Saved<'a> {
         let mut attachments:Vec<_>=field(&self.data,"blobs").as_object().into_iter().flatten().map(|(id,b)|{
         json!({"id":id,"path":field(b,"path"),"size":field(b,"size"),"kind":field(b,"kind"),"sha256":field(b,"sha256")})
     }).collect();
-        for file in &run.files {
-            if let Ok(artifact) =
-                super::review_files::describe(field(&self.address, "snapshot_id"), file)
-            {
-                attachments.push(json!(artifact));
-            }
+        for output in &self.outputs {
+            attachments.push(json!(output.describe(field(&self.address, "snapshot_id"))?));
         }
         let stamp = field(&self.data, "stamp");
         let delta = patch(&self.data, run, Scope::RunDelta);
@@ -283,7 +286,7 @@ impl<'a> Saved<'a> {
                 } else {
                     super::review_files::read(
                         field(&self.address, "snapshot_id"),
-                        &self.run.files,
+                        &self.outputs,
                         &q,
                     )?
                 }

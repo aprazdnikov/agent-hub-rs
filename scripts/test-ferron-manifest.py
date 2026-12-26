@@ -27,6 +27,26 @@ with tempfile.TemporaryDirectory() as tmp:
     import hashlib
     import json
     file.write_bytes(original)
+    review = clone / "protocol/ferron/v1/review.jsonl"
+    exchange = review.read_bytes()
+    for change in ("project", "run_overflow", "revision_overflow", "equivalent"):
+        rows = list(map(json.loads, exchange.splitlines()))
+        request, receipt = rows[10]["params"], rows[11]["result"]
+        if change == "project":
+            receipt["project_id"] = "p2"
+        elif change == "run_overflow":
+            request["run"], receipt["active"]["run"] = 2**32 - 1, 2**32
+        elif change == "revision_overflow":
+            request["expected_revision"], receipt["task"]["revision"] = str(2**64 - 1), str(2**64)
+        else:
+            receipt["task"]["revision"] = "08"
+            request["operation_id"] = "aaaaaaaa-0000-4000-8000-000000000001"
+            receipt["operation_id"] = request["operation_id"].upper()
+        review.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+        subprocess.run(cmd + ["--update"], check=True)
+        result = subprocess.run(cmd + ["--validate"], capture_output=True)
+        assert (result.returncode == 0) == (change == "equivalent"), (change, result.stderr)
+    review.write_bytes(exchange)
     directory = file.parent.parent / "git-1.5"
     index = directory.parent / "v1/extensions.json"
     example = directory / "shared.jsonl"

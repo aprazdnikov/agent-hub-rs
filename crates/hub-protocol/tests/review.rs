@@ -37,15 +37,16 @@ fn rework_receipt_requires_successor() {
     let q: Rework = serde_json::from_value(frames.next().unwrap()["params"].clone()).unwrap();
     let good = frames.next().unwrap()["result"].clone();
     q.check(&serde_json::from_value(good.clone()).unwrap()).unwrap();
-    for (ptr, value) in [
-        ("/active/run", json!(1)),
-        ("/active/run", json!(3)),
-        ("/active/run", json!(null)),
-        ("/task/revision", json!("7")),
-        ("/task/revision", json!("9")),
-    ] {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../protocol/ferron/v1/review-negative.json"))
+            .unwrap();
+    for case in cases.iter().filter(|v| v["index"] == 11) {
+        let ptr = format!("/{}", case["field"].as_str().unwrap().replace('.', "/"));
         let mut bad = good.clone();
-        *bad.pointer_mut(ptr).unwrap() = value;
-        assert!(q.check(&serde_json::from_value(bad).unwrap()).is_err());
+        *bad.pointer_mut(&ptr).unwrap() = case["value"].clone();
+        if let Ok(receipt) = serde_json::from_value(bad) {
+            assert!(q.verify_receipt(&receipt).is_err(), "{ptr}");
+            assert!(q.check(&receipt).is_err(), "{ptr}");
+        }
     }
 }

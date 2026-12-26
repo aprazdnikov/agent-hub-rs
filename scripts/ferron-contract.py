@@ -96,16 +96,27 @@ if args.validate:
     methods = index["review"]["methods"]
     if {r["method"] for r in frames[::2]} != methods.keys():
         raise ValueError("review methods")
-    def successor(reply):
-        cmd = frames[10]["params"]
+    from uuid import UUID
+
+    def successor(request, reply):
+        cmd = request["params"]
         r = reply["result"]
         active = r.get("active") or {}
-        return (cmd["operation_id"] == r["operation_id"] and
+        run, following = cmd["run"], active.get("run")
+        revisions = cmd["expected_revision"], r["task"]["revision"]
+        if not all(isinstance(v, str) and v.isascii() and v.isdecimal() for v in revisions):
+            return False
+        before, after = map(int, revisions)
+        return (cmd["project_id"] == r["project_id"] and
+                UUID(cmd["operation_id"]) == UUID(r["operation_id"]) and
                 cmd["task_id"] == r["task"]["task_id"] == active.get("task_id") and
-                active.get("run") == cmd["run"] + 1 and
-                int(r["task"]["revision"]) == int(cmd["expected_revision"]) + 1)
-    if not successor(frames[11]):
-        raise ValueError("invalid rework receipt")
+                type(run) is int and type(following) is int and
+                0 < run and run + 1 == following < 2**32 and
+                before + 1 == after < 2**64)
+
+    for request, reply in zip(frames[::2], frames[1::2]):
+        if request["method"] == "tasks.rework" and not successor(request, reply):
+            raise ValueError("invalid rework receipt")
     for case in json.loads((root / "review-negative.json").read_bytes()):
         frame = copy.deepcopy(frames[case["index"]])
         target = frame["result" if case["index"]==11 else "params"]
@@ -114,7 +125,7 @@ if args.validate:
             target = target[int(part) if isinstance(target, list) else part]
         target[last] = case["value"]
         if case["index"] == 11:
-            if successor(frame):
+            if successor(frames[case["index"] - 1], frame):
                 raise ValueError(case)
             continue
         try:

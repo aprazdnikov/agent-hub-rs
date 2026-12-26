@@ -40,7 +40,7 @@ pub(crate) fn wait_for(
 #[cfg(feature = "review")]
 pub(crate) mod review;
 #[cfg(feature = "review")]
-mod review_files;
+pub(crate) mod review_files;
 pub(crate) fn review_method(m: &str) -> bool {
     matches!(
         m,
