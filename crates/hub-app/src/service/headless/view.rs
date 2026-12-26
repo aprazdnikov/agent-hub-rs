@@ -13,8 +13,7 @@ type Result<T> = std::result::Result<T, Kind>;
 use crate::supervisor::writes::{Rights, eligible, scope_key};
 #[derive(Default, Clone, Copy)]
 pub(super) struct OriginAccess {
-    pub acp: bool,
-    pub handoff: bool,
+    pub extensions: crate::supervisor::writes::Extensions,
     pub git: bool,
     pub review: bool,
 }
@@ -343,6 +342,23 @@ impl Source {
                 _ => false,
             });
         }
+        self.extend_card(
+            t,
+            access.extensions,
+            managed,
+            write && !preparing && eligible(book, t, physical).is_ok(),
+            &mut result,
+        );
+        result
+    }
+    fn extend_card(
+        &self,
+        t: &Task,
+        access: crate::supervisor::writes::Extensions,
+        managed: bool,
+        available: bool,
+        result: &mut wire::Card,
+    ) {
         let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);
         if t.transfer.is_some() {
             result.allowed_actions.retain(|a| matches!(a.as_str(), "tasks.stop" | "tasks.archive"));
@@ -350,10 +366,8 @@ impl Source {
         if access.handoff || access.acp {
             result.opinion_of = opinion.map(|id| id.to_string());
         }
-        if write
-            && !preparing
+        if available
             && t.team.is_none()
-            && eligible(book, t, physical).is_ok()
             && !matches!(t.status, tasks::TaskStatus::Accepted | tasks::TaskStatus::Deferred)
         {
             if access.acp
@@ -378,7 +392,6 @@ impl Source {
                 }
             }
         }
-        result
     }
     pub fn project_view(
         &self,

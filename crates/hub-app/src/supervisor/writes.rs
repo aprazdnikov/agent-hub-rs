@@ -110,9 +110,13 @@ pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
                 && policy.workflow.is_none()
                 && policy.git.as_ref().is_some_and(|g| g.remote == "origin" && g.base == "main")))
 }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Extensions {
+    pub acp: bool,
+    pub handoff: bool,
+}
 pub struct Call {
-    pub(crate) chat: bool,
-    pub(crate) handoff: bool,
+    pub(crate) extensions: Extensions,
     pub(crate) admission: Option<Admitted>,
     pub(crate) git: Option<Guard>,
     pub(crate) prepared: bool,
@@ -347,8 +351,8 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
         }
         if let Some(old) = old {
             if (old.key.digest.starts_with("h:") || old.key.digest.starts_with("o:"))
-                && !call.handoff
-                || old.key.digest.starts_with("c:") && !call.chat
+                && !call.extensions.handoff
+                || old.key.digest.starts_with("c:") && !call.extensions.acp
             {
                 return Err(Kind::AccessDenied);
             }

@@ -1,5 +1,10 @@
-use super::*;
+use super::{
+    Answer, BackendKind, Call, Connector, Control, Duration, IPC_START, Key, Kind, ProjectRules,
+    Request, Result, Selection, StepAction, Supervisor, Task, TaskBook, Value, current, digest,
+    eligible, json, operation_digest, parse, review, scope_key, wire,
+};
 use hub_core::tasks::Transfer;
+use std::fmt::Write as _;
 use std::{
     sync::{Arc, OnceLock},
     time::Instant,
@@ -28,7 +33,7 @@ pub(crate) fn sandbox_available() -> bool {
 
 fn offer(call: &Call, plan: String, mut result: Value) -> Result<Answer> {
     let id = format!("{}:{}", call.method, uuid::Uuid::new_v4());
-    result["preview_id"] = json!(id);
+    result.as_object_mut().ok_or(Kind::Unavailable)?.insert("preview_id".into(), json!(id));
     let response = review::bounded(result)?;
     *call.ticket.lock().map_err(|_| Kind::Unavailable)? =
         Some(review::Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
@@ -38,7 +43,7 @@ fn consent(call: &Call, plan: &str) -> Result<()> {
     let t = call.ticket.lock().map_err(|_| Kind::Unavailable)?.take().ok_or(Kind::StaleResult)?;
     if t.grant != call.grant
         || t.plan != plan
-        || call.params["preview_id"] != t.id
+        || call.params.get("preview_id").and_then(Value::as_str) != Some(t.id.as_str())
         || t.at.elapsed() >= Duration::from_secs(300)
     {
         return Err(Kind::StaleResult);
@@ -64,11 +69,11 @@ fn selected_input(q: &wire::g06::Preview, t: &Task) -> Result<String> {
             return Err(Kind::Unsupported);
         }
         let r = t.runs.iter().find(|r| r.id == *n).ok_or(Kind::StaleResult)?;
-        prompt.push_str(&format!("\nRun {n}: {}\n{}", r.step, r.result));
+        write!(prompt, "\nRun {n}: {}\n{}", r.step, r.result).map_err(|_| Kind::Unavailable)?;
     }
     for source in &q.sources {
         source.validate()?;
-        prompt.push_str(&format!("\n{}", json!(source)));
+        write!(prompt, "\n{}", json!(source)).map_err(|_| Kind::Unavailable)?;
     }
     if prompt.len() > 16384 {
         return Err(Kind::LimitExceeded);
@@ -93,7 +98,7 @@ impl<C: Connector> Supervisor<C> {
         let task = book.get(id).map_err(|_| Kind::WrongProject)?;
         if task.project != root
             || !book.created_here(physical, id)
-            || p["task_id"] != id.to_string()
+            || p.get("task_id").and_then(Value::as_str) != Some(id.to_string().as_str())
         {
             return Err(Kind::WrongProject);
         }
@@ -146,87 +151,121 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::Unsupported);
         }
         if acp {
-            let text = p["text"].as_str().ok_or(Kind::Unsupported)?;
-            if p["sessionId"] != session
-                || text.trim().is_empty()
-                || text.len() > 16384
-                || task.runs.is_empty() && text != task.prompt
-            {
+            self.turn(call, key, task, physical, rules, &session)
+        } else {
+            self.handoff_request(call, key, task, physical, &rules)
+        }
+    }
+    fn turn(
+        &mut self,
+        call: &Call,
+        key: Option<Key>,
+        task: &Task,
+        physical: &str,
+        rules: ProjectRules,
+        session: &str,
+    ) -> Result<Answer> {
+        let p = &call.params;
+        let method = call.method.as_str();
+        let id = task.id;
+        let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
+        let root = &task.project;
+        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
+
+        let text = p["text"].as_str().ok_or(Kind::Unsupported)?;
+        if p["sessionId"] != session
+            || text.trim().is_empty()
+            || text.len() > 16384
+            || task.runs.is_empty() && text != task.prompt
+        {
+            return Err(Kind::StaleResult);
+        }
+        if opinion && (!sandbox_available() || !task.runs.is_empty()) {
+            return Err(Kind::Unavailable);
+        }
+        let selection = Selection::task(&self.state, task, &rules)?;
+        let action = StepAction::Next((!task.runs.is_empty()).then(|| text.to_owned()));
+        let prompt = if let Some(t) = &task.transfer {
+            if t.agent != task.backend {
                 return Err(Kind::StaleResult);
             }
-            if opinion && (!sandbox_available() || !task.runs.is_empty()) {
-                return Err(Kind::Unavailable);
-            }
-            let selection = Selection::task(&self.state, task, &rules)?;
-            let action = StepAction::Next((!task.runs.is_empty()).then(|| text.to_owned()));
-            let prompt = if let Some(t) = &task.transfer {
-                if t.agent != task.backend {
-                    return Err(Kind::StaleResult);
-                }
-                if opinion {
-                    t.input.clone()
-                } else {
-                    format!("{}\n{}\n{}", rules.describe(), t.input, text)
-                }
+            if opinion {
+                t.input.clone()
             } else {
-                task.preview_related(&action, &rules).map_err(|_| Kind::Unsupported)?
-            };
-            let plan = digest(&json!([
-                session,
-                task.revision,
-                rules,
-                selection,
-                p["operation_id"],
-                text,
-                prompt
-            ]));
-            if method == "acp.preview" {
-                return offer(
-                    call,
-                    plan,
-                    json!({"prompt":prompt,"execution":execution(&selection,&rules,opinion)}),
-                );
+                format!("{}\n{}\n{}", rules.describe(), t.input, text)
             }
-            consent(call, &plan)?;
-            let key = key.ok_or(Kind::Unsupported)?;
-            let original = task.clone();
-            let settings = call.snapshot.clone();
-            let check = call.check.clone();
-            let expected = physical.to_owned();
-            let revision = rules.revision;
-            let backend = selection.backend;
-            let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
-                check().map_err(|_| "access_denied")?;
-                if scope_key(&original.project).as_ref() != Ok(&expected)
-                    || Selection::task(&settings.borrow(), &original, &rules).as_ref()
-                        != Ok(&selection)
-                {
-                    return Err("stale_rules".into());
-                }
-                Ok(())
-            });
-            let request = Request::StartRelated {
-                id,
-                revision: task.revision,
-                rules_revision: Some(revision),
-                action,
-            };
-            crate::local_execution::IPC_GATE
-                .sync_scope(Some(guard), || {
-                    IPC_START.sync_scope(key.clone(), || {
-                        crate::local_execution::IPC_PROMPT
-                            .sync_scope(Some((prompt, Some(key.clone()))), || {
-                                self.local_request(&root, backend, request)
-                            })
-                    })
-                })
-                .map_err(|_| Kind::Busy)?;
-            let entry = service
-                .operation(physical, &key.id)
-                .map_err(|_| Kind::OutcomeUnknown)?
-                .ok_or(Kind::OutcomeUnknown)?;
-            return Ok(Answer::Saved(call.scope.project_id.clone(), entry));
+        } else {
+            task.preview_related(&action, &rules).map_err(|_| Kind::Unsupported)?
+        };
+        let plan = digest(&json!([
+            session,
+            task.revision,
+            rules,
+            selection,
+            p["operation_id"],
+            text,
+            prompt
+        ]));
+        if method == "acp.preview" {
+            return offer(
+                call,
+                plan,
+                json!({"prompt":prompt,"execution":execution(&selection,&rules,opinion)}),
+            );
         }
+        consent(call, &plan)?;
+        let key = key.ok_or(Kind::Unsupported)?;
+        let original = task.clone();
+        let settings = call.snapshot.clone();
+        let check = call.check.clone();
+        let expected = physical.to_owned();
+        let revision = rules.revision;
+        let backend = selection.backend;
+        let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
+            check().map_err(|_| "access_denied")?;
+            if scope_key(&original.project).as_ref() != Ok(&expected)
+                || Selection::task(&settings.borrow(), &original, &rules).as_ref() != Ok(&selection)
+            {
+                return Err("stale_rules".into());
+            }
+            Ok(())
+        });
+        let request = Request::StartRelated {
+            id,
+            revision: task.revision,
+            rules_revision: Some(revision),
+            action,
+        };
+        crate::local_execution::IPC_GATE
+            .sync_scope(Some(guard), || {
+                IPC_START.sync_scope(key.clone(), || {
+                    crate::local_execution::IPC_PROMPT
+                        .sync_scope(Some((prompt, Some(key.clone()))), || {
+                            self.local_request(root, backend, request)
+                        })
+                })
+            })
+            .map_err(|_| Kind::Busy)?;
+        let entry = service
+            .operation(physical, &key.id)
+            .map_err(|_| Kind::OutcomeUnknown)?
+            .ok_or(Kind::OutcomeUnknown)?;
+        Ok(Answer::Saved(call.scope.project_id.clone(), entry))
+    }
+    fn handoff_request(
+        &self,
+        call: &Call,
+        key: Option<Key>,
+        task: &Task,
+        physical: &str,
+        rules: &ProjectRules,
+    ) -> Result<Answer> {
+        let p = &call.params;
+        let method = call.method.as_str();
+        let id = task.id;
+        let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
+        let root = &task.project;
+        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let q: wire::g06::Preview = parse(p)?;
         if q.expected_revision.0 != task.revision {
             return Err(Kind::StaleRevision);
@@ -249,7 +288,7 @@ impl<C: Connector> Supervisor<C> {
         {
             return Err(Kind::Unsupported);
         }
-        let s = Selection::project(&self.state, &q.backend, &root)?;
+        let s = Selection::project(&self.state, &q.backend, root)?;
         if q.options.model.is_some() && q.options.model != s.model {
             return Err(Kind::StaleRules);
         }
@@ -264,7 +303,7 @@ impl<C: Connector> Supervisor<C> {
             return offer(
                 call,
                 plan,
-                json!({"project_id":q.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,"prompt":prompt,"execution":execution(&s,&rules,second),"limitations":limitations,"allowed_actions":[q.action]}),
+                json!({"project_id":q.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,"prompt":prompt,"execution":execution(&s,rules,second),"limitations":limitations,"allowed_actions":[q.action]}),
             );
         }
         if q.action != method {
@@ -273,10 +312,10 @@ impl<C: Connector> Supervisor<C> {
         consent(call, &plan)?;
         let key = key.ok_or(Kind::Unsupported)?;
         let entry = service
-            .edit_if_idle(&root, Kind::Busy, |b| {
+            .edit_if_idle(root, Kind::Busy, |b| {
                 (call.check)()?;
-                current(b, &root, physical, id, q.expected_revision.0)?;
-                if b.rules(&root) != rules {
+                current(b, root, physical, id, q.expected_revision.0)?;
+                if b.rules(root) != *rules {
                     return Err(Kind::StaleRules);
                 }
                 let target = b

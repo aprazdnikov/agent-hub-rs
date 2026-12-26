@@ -50,7 +50,11 @@ pub(crate) fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option
     if let Some(id) =
         entry.key.digest.strip_prefix("o:").and_then(|s| s.split_once(':')).map(|(s, _)| s)
     {
-        reply["task"]["opinion_of"] = json!(id);
+        reply
+            .get_mut("task")
+            .and_then(Value::as_object_mut)
+            .ok_or(Kind::Unavailable)?
+            .insert("opinion_of".into(), json!(id));
     }
     Ok(Some(reply))
 }

@@ -116,12 +116,13 @@ impl Connection {
         } else {
             vec!["tasks.read"]
         };
-        self.session.g06 = version == "1.7";
-        self.session.adapter &= self.session.g06 && q.client == "agent-hub-acp";
-        if self.session.g06 {
+        self.session.extensions.negotiated = version == "1.7";
+        self.session.extensions.adapter &=
+            self.session.extensions.negotiated && q.client == "agent-hub-acp";
+        if self.session.extensions.negotiated {
             capabilities.extend(["templates", "handoff", "acp"]);
         }
-        self.session.review = self.session.g06 || version == "1.6";
+        self.session.review = self.session.extensions.negotiated || version == "1.6";
         if self.session.review {
             capabilities.push("review");
             if self.source.working() {
@@ -310,17 +311,8 @@ impl Connection {
         }
         Ok(detail)
     }
-    async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
-        if self.session.client.is_empty() {
-            if method != "system.hello" {
-                return Err(Kind::AccessDenied);
-            }
-            return self.hello(p);
-        }
-        if method == "system.health" {
-            return Ok(json!({"ok":true}));
-        }
-        if self.session.adapter
+    fn check_adapter(&self, method: &str) -> Result<(), Kind> {
+        if self.session.extensions.adapter
             && !matches!(
                 method,
                 "access.bind"
@@ -335,19 +327,35 @@ impl Connection {
         {
             return Err(Kind::AccessDenied);
         }
+        Ok(())
+    }
+    fn access_call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
+        let previous = self.session.id.clone();
+        let result = self.session.access(method, p, &self.source);
+        if previous != self.session.id {
+            self.subscription = None;
+            {
+                self.ticket = None;
+            }
+        }
+        if self.session.id.is_none() {
+            self.subscription = None;
+        }
+        result
+    }
+    async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
+        if self.session.client.is_empty() {
+            if method != "system.hello" {
+                return Err(Kind::AccessDenied);
+            }
+            return self.hello(p);
+        }
+        if method == "system.health" {
+            return Ok(json!({"ok":true}));
+        }
+        self.check_adapter(method)?;
         if method.starts_with("access.") {
-            let previous = self.session.id.clone();
-            let result = self.session.access(method, p, &self.source);
-            if previous != self.session.id {
-                self.subscription = None;
-                {
-                    self.ticket = None;
-                }
-            }
-            if self.session.id.is_none() {
-                self.subscription = None;
-            }
-            return result;
+            return self.access_call(method, p);
         }
         let scope = self.session.authorized()?;
         match method {
@@ -373,10 +381,10 @@ impl Connection {
                 | "tasks.assign"
                 | "tasks.second_opinion"
         ) {
-            if !self.session.g06 {
+            if !self.session.extensions.negotiated {
                 return Err(Kind::Unsupported);
             }
-            if method.starts_with("acp.") && !self.session.adapter {
+            if method.starts_with("acp.") && !self.session.extensions.adapter {
                 return Err(Kind::AccessDenied);
             }
             return self.write(scope, method, p).await;
@@ -385,7 +393,7 @@ impl Connection {
             method,
             "templates.list" | "templates.preview" | "templates.save" | "templates.delete"
         ) {
-            if !self.session.g06 {
+            if !self.session.extensions.negotiated {
                 return Err(Kind::Unsupported);
             }
             return self.write(scope, method, p).await;
@@ -553,8 +561,7 @@ impl Connection {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation(method.to_owned()));
         let call = crate::supervisor::writes::Call {
-            chat: self.origin_access(true).acp,
-            handoff: self.origin_access(true).handoff,
+            extensions: self.origin_access(true).extensions,
             admission,
             prepared: self.source.prepared,
             review: self.session.review.then(|| Arc::new(self.session.check(Right::Review)) as _),
@@ -590,13 +597,15 @@ impl Connection {
     }
     fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
         super::view::OriginAccess {
-            acp: subscribed
-                && self.session.g06
-                && self.session.check(Right::Extra("acp"))().is_ok()
-                && self.session.check(Right::Interactions)().is_ok(),
-            handoff: subscribed
-                && self.session.g06
-                && self.session.check(Right::Extra("handoff"))().is_ok(),
+            extensions: crate::supervisor::writes::Extensions {
+                acp: subscribed
+                    && self.session.extensions.negotiated
+                    && self.session.check(Right::Extra("acp"))().is_ok()
+                    && self.session.check(Right::Interactions)().is_ok(),
+                handoff: subscribed
+                    && self.session.extensions.negotiated
+                    && self.session.check(Right::Extra("handoff"))().is_ok(),
+            },
             git: subscribed && self.session.git && self.session.check(Right::Git)().is_ok(),
             review: subscribed
                 && self.session.review
@@ -653,8 +662,10 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         extended: false,
         git: false,
         review: false,
-        g06: false,
-        adapter: super::peer(&stream).is_ok(),
+        extensions: super::access::Extensions {
+            negotiated: false,
+            adapter: super::peer(&stream).is_ok(),
+        },
         client: String::new(),
         executable,
         channel: Uuid::new_v4(),

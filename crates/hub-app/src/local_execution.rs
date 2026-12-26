@@ -645,6 +645,43 @@ impl Worker {
             }))
             .map_err(|_| "Повторная привязка файлов запуска".to_owned())
     }
+    async fn prepare_turn(
+        &self,
+        task: &mut Task,
+        session: TopicSession,
+        opinion: bool,
+    ) -> Result<TopicSession, String> {
+        let policy = if opinion { None } else { self.service.read()?.rules(&task.project).git };
+        let verify_preparation = policy.is_some() && !task.agent_worktrees;
+        if verify_preparation {
+            self.status("Проверка Git перед запуском…");
+            let result = self.run_preparation(task, true).await;
+            if let Err(error) = result {
+                task.revision = self.service.access(Access::Internal, |book, _| {
+                    book.note_git(task.id, task.revision, &error)?;
+                    Ok(book.get(task.id)?.revision)
+                })?;
+                return Err(error);
+            }
+        }
+        self.prepare_session(task, session, policy).await
+    }
+    #[cfg(target_os = "linux")]
+    fn temporary_session(
+        session: TopicSession,
+        opinion: bool,
+    ) -> Result<(TopicSession, Option<tempfile::TempDir>), String> {
+        let opinion_dir =
+            if opinion { Some(tempfile::tempdir().map_err(|e| e.to_string())?) } else { None };
+        let session = if let Some(dir) = &opinion_dir {
+            let mut session = session;
+            session.cwd = AbsolutePath::new(dir.path().to_owned()).ok_or("temporary directory")?;
+            session
+        } else {
+            session
+        };
+        Ok((session, opinion_dir))
+    }
     async fn execute(
         &self,
         task: &mut Task,
@@ -659,20 +696,7 @@ impl Worker {
             Action::Prepare(_) => return self.prepare_git(task).await,
         };
         let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
-        let policy = if opinion { None } else { self.service.read()?.rules(&task.project).git };
-        let verify_preparation = policy.is_some() && !task.agent_worktrees;
-        if verify_preparation {
-            self.status("Проверка Git перед запуском…");
-            let result = self.run_preparation(task, true).await;
-            if let Err(error) = result {
-                task.revision = self.service.access(Access::Internal, |book, _| {
-                    book.note_git(task.id, task.revision, &error)?;
-                    Ok(book.get(task.id)?.revision)
-                })?;
-                return Err(error);
-            }
-        }
-        let session = self.prepare_session(task, session, policy).await?;
+        let session = self.prepare_turn(task, session, opinion).await?;
         #[cfg(target_os = "linux")]
         let (session, workspace) = {
             let mut session = session;
@@ -681,16 +705,7 @@ impl Worker {
             (session, workspace)
         };
         #[cfg(target_os = "linux")]
-        let opinion_dir =
-            if opinion { Some(tempfile::tempdir().map_err(|e| e.to_string())?) } else { None };
-        #[cfg(target_os = "linux")]
-        let session = if let Some(dir) = &opinion_dir {
-            let mut session = session;
-            session.cwd = AbsolutePath::new(dir.path().to_owned()).ok_or("temporary directory")?;
-            session
-        } else {
-            session
-        };
+        let (session, opinion_dir) = Self::temporary_session(session, opinion)?;
         #[cfg(test)]
         if task.project.join(".fixture-hold-preflight").exists() {
             self.cancel.cancelled().await;

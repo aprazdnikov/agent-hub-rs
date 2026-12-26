@@ -204,6 +204,11 @@ impl Registry {
         rows
     }
 }
+#[derive(Default)]
+pub(super) struct Extensions {
+    pub negotiated: bool,
+    pub adapter: bool,
+}
 pub(super) struct Session {
     pub registry: Shared,
     pub client: String,
@@ -212,8 +217,7 @@ pub(super) struct Session {
     pub extended: bool,
     pub git: bool,
     pub review: bool,
-    pub g06: bool,
-    pub adapter: bool,
+    pub extensions: Extensions,
     pub id: Option<String>,
 }
 impl Drop for Session {
@@ -321,15 +325,14 @@ impl Session {
             _ => Ok((false, actions)),
         }
     }
-    fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
-        let resolved = source.resolve(&q.root)?;
-        let mut prefix = q.actions.as_slice();
+    fn extension_rights<'a>(&self, actions: &'a [String]) -> Result<(Vec<String>, &'a [String])> {
+        let mut prefix = actions;
         let mut extras = Vec::new();
         for name in ["templates", "handoff", "acp"] {
             if let Some((last, rest)) = prefix.split_last()
                 && last == name
             {
-                if !self.g06 {
+                if !self.extensions.negotiated {
                     return Err(Kind::Unsupported);
                 }
                 extras.push(last.clone());
@@ -337,6 +340,11 @@ impl Session {
             }
         }
         extras.reverse();
+        Ok((extras, prefix))
+    }
+    fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
+        let resolved = source.resolve(&q.root)?;
+        let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
         let (git, requested) = self.git_rights(actions)?;
         let interactions = requested.last().is_some_and(|a| a == "interactions");
@@ -439,12 +447,12 @@ impl Session {
             .grants
             .iter()
             .find(|g| {
-                (g.row.extras.is_empty() || self.g06)
+                (g.row.extras.is_empty() || self.extensions.negotiated)
                     && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
-                    && (if self.adapter {
+                    && (if self.extensions.adapter {
                         g.row.interactions && g.row.extras.iter().any(|a| a == "acp")
                     } else {
                         g.row.client == self.client && g.row.executable == self.executable
@@ -477,7 +485,7 @@ impl Session {
         let g = r
             .all()
             .find(|g| {
-                (g.row.extras.is_empty() || self.g06)
+                (g.row.extras.is_empty() || self.extensions.negotiated)
                     && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)

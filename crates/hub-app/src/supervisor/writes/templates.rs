@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Answer, Call, Connector, Kind, Path, ProjectRules, Result, Selection, Supervisor, TaskBook,
+    Value, json, operation_digest, parse, review, scope_key, wire,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs};
 use wire::g06::{Delete, SCENARIOS, Save, Template, TemplatePreview, Version};
@@ -179,7 +182,7 @@ impl<C: Connector> Supervisor<C> {
                 return Err(Kind::OperationConflict);
             }
             let mut r = r.clone();
-            r["project_id"] = json!(project);
+            r.as_object_mut().ok_or(Kind::Unavailable)?.insert("project_id".into(), json!(project));
             return review::bounded(r);
         }
         let (id, expected, t) = match method {
