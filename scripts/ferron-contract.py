@@ -35,7 +35,7 @@ for path in sorted(root.glob("*.jsonl")):
                 raise ValueError(path)
             method = obj["method"]
             pending = obj["id"]
-            spec = index["methods"][method]
+            spec = (index["review"] if path.name=="review.jsonl" else index)["methods"][method]
             if (method == "tasks.preview" and obj["params"].get("confirm_method") == "queue.enqueue") or (method == "queue.enqueue" and "prompt_sha256" in obj["params"]):
                 spec = spec["enqueue"]
             elif method in ("tasks.start", "tasks.preview") and ("confirm_method" in obj["params"] or "prompt_sha256" in obj["params"]):
@@ -50,7 +50,8 @@ for path in sorted(root.glob("*.jsonl")):
                 validate(index["error"], obj)
             else:
                 validate(spec["response"], obj)
-                seen.add(method)
+                if path.name != "review.jsonl":
+                    seen.add(method)
             pending = None
     if pending or not path.read_bytes().endswith(b"\n"):
         raise ValueError(path)
@@ -87,3 +88,23 @@ for name, digest in extensions.items():
         raise ValueError("extension files mismatch " + name)
     if args.validate:
         subprocess.run([sys.executable, "-I", "check.py"], cwd=directory, check=True)
+
+if args.validate:
+    import copy
+    from jsonschema import ValidationError
+    frames = list(map(json.loads, (root / "review.jsonl").read_text().splitlines()))
+    methods = index["review"]["methods"]
+    if {r["method"] for r in frames[::2]} != methods.keys():
+        raise ValueError("review methods")
+    for case in json.loads((root / "review-negative.json").read_bytes()):
+        frame = copy.deepcopy(frames[case["index"]])
+        target = frame["params"]
+        *path, last = case["field"].split(".")
+        for part in path:
+            target = target[int(part) if isinstance(target, list) else part]
+        target[last] = case["value"]
+        try:
+            validate(methods[frame["method"]]["request"], frame)
+        except ValidationError:
+            continue
+        raise ValueError(case)
