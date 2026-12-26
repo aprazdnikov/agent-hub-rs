@@ -94,16 +94,26 @@ def run(root, case):
         peer("events.subscribe",scope)
         rpc(method,cmd,drop=lambda:owner.until(lambda:cmd["operation_id"] in book.read_text(),"committed"))
         request=owner.until(lambda:next(iter(peer("approvals.list",scope)["pending"]),None),"approval")
-        if len(sys.argv)>2:
+        if case!="deny" and len(sys.argv)>2:
             typed("allow",1 if method=="tasks.start" else 2)
         else:
             peer("approvals.respond",dict(**scope,task_id="2",operation_id=uid(),
             run_token=request["run_token"],request_id=request["request_id"],
-            expected_revision=request["revision"],allow=True))
+            expected_revision=request["revision"],allow=case!="deny"))
         def ready():
             runs=json.loads(book.read_bytes())["tasks"][1]["runs"]
             return runs[-1]["state"]=="completed"
         owner.until(ready,"completed")
+        if method=="tasks.rework":
+            def event():
+                observed=peer("tasks.get",dict(**scope,task_id="2"))["attempts"]
+                if not peer.last_event or observed!=peer.last_event["results"] or observed[-1]["state"]!="completed":
+                    return False
+                assert observed[-1]["operation_id"]==cmd["operation_id"]
+                assert peer("events.subscribe",scope)["results"]==observed
+                assert peer("results.get",dict(**scope,task_id="2",run=2))["history"]==observed
+                return True
+            owner.until(event,"review origin before restart")
         print(method,"completed after disconnect")
         time.sleep(.4)
     try:
@@ -129,13 +139,20 @@ def run(root, case):
         test(cwd,False)
         cmd=owner.confirmation_body(q,plan)
         answer(cmd,"tasks.start")
-        test(cwd,True)
+        test(cwd,case!="deny")
         stop()
         start()
         rpc,project=connect()
         def get(run):
             return rpc("results.get",dict(project_id=project,task_id="2",run=run))
         a=get(1)
+        if case=="deny":
+            assert a["run_delta"]==a["all_changes"]=="unavailable" and not a["attachments"],a
+            for scope in ("run_delta","all_changes"):
+                patch=rpc("results.diff",dict(project_id=project,task_id="2",run=1,snapshot_id=a["snapshot_id"],scope=scope))
+                assert patch["state"]=="unavailable" and "недоступен" in patch["text"]
+            print("denied through second channel, unavailable after restart OK")
+            return
         def address(summary):
             return dict(project_id=project,task_id="2",run=summary["run"],snapshot_id=summary["snapshot_id"])
         def target(summary):
@@ -152,6 +169,15 @@ def run(root, case):
         assert "-subtotal" in delta and "-sum\n" in diff(a,"all_changes") and "note.txt" not in delta
         assert "note.txt" in diff(a,"all_changes")
         assert rpc("results.checks",address(a))["checks"][-1]["passed"]
+        def output(summary):
+            item,=[f for f in summary["attachments"] if f["kind"]=="output"]
+            assert item["size"]==9 and item["path"] not in [f["path"] for f in summary["files"]]
+            chunks=[rpc("results.file",dict(address(summary),artifact_id=item["id"],offset=o,limit=4)) for o in (0,4,8)]
+            data=bytes.fromhex("".join(c["hex"] for c in chunks))
+            assert data==b"price OK\n" and hashlib.sha256(data).hexdigest()==item["sha256"]
+            print("output",item["size"],item["sha256"])
+            return item
+        report=output(a)
         for item in a["attachments"]:
             file=dict(address(a),artifact_id=item["id"],offset=0,limit=100)
             assert hashlib.sha256(bytes.fromhex(rpc("results.file",file)["hex"])).hexdigest()==item["sha256"]
@@ -191,6 +217,10 @@ def run(root, case):
         rpc("tasks.rework",dict(cmd,comments=comments[:1]),expected="operation_conflict")
         rpc("operations.get",dict(project_id=project,operation_id=uid()),expected="outcome_unknown")
         b=get(2)
+        assert output(get(1))==report
+        assert output(b)["id"]!=report["id"]
+        rpc("results.file",dict(address(b),artifact_id=report["id"],offset=0,limit=4),expected="stale_result")
+        assert int(receipt["task"]["revision"])==int(cmd["expected_revision"])+1 and receipt["active"]["run"]==2
         print(b["history"],diff(b))
         assert b["attempt"]["rework_of"]==1 and len(b["history"])==2 and diff(a)==delta
         assert len(list((home/"review").glob("*/*")))==2
@@ -215,6 +245,7 @@ def run(root, case):
             sp.run(["git","worktree","remove","--force",cwd],cwd=repo,env=env,check=True)
             assert diff(get(1))==delta and diff(get(2))==diff(b)
             assert rpc("results.checks",address(a))["checks"][-1]["passed"]
+            assert output(get(1))==report
             print("review_after_worktree_removed OK")
         review_after_worktree_removed()
         rpc("access.revoke",dict(project_id=project,operation_id=uid(),binding_id=rpc.binding))
@@ -242,6 +273,32 @@ def run(root, case):
         test(repo,False)
         assert (home/"B/магазин/marker").read_text()=="B-private-marker\n"
         print("selected block and conflict OK")
+        for version,git,review in (("1.5",False,False),("1.5",True,False),("1.6",True,False),("1.6",False,True),("1.6",True,True)):
+            stop()
+            start()
+            rpc,project=owner.write_session(root,home,git=True,prepared=True,review=True,
+                review_version=version,review_grant=review,height=1400,grant_git=git)
+            scope=dict(project_id=project)
+            view=rpc("events.subscribe",scope)
+            attempts=rpc("tasks.get",dict(**scope,task_id="2"))["attempts"]
+            assert view["results"]==attempts
+            assert attempts[-1].get("operation_id")== (cmd["operation_id"] if git and review else None)
+            assert bool(attempts[0].get("operation_id"))==git
+            if review:
+                assert get(2)["history"]==attempts
+            if not (review and git):
+                rpc("operations.get",lookup(cmd),expected="access_denied")
+            else:
+                assert rpc("operations.get",lookup(cmd))==dict(receipt,project_id=project)
+            shared=rpc("tasks.get",dict(**scope,task_id="1"))["task"]
+            rpc.last_event=None
+            rpc("tasks.archive",dict(**scope,task_id="1",expected_revision=shared["revision"],
+                archived=not shared["archived"],operation_id=uid()))
+            def changed():
+                rpc("tasks.get",dict(**scope,task_id="2"))
+                return rpc.last_event and rpc.last_event["results"]==attempts
+            owner.until(changed,"scoped event")
+            print("origin matrix OK",version,git,review)
         if os.getenv("REVIEW_BOOK"):
             shutil.copyfile(book,os.environ["REVIEW_BOOK"])
     finally:
@@ -259,5 +316,19 @@ def patch_cases():
     print("empty, binary, rename, truncated OK")
 
 
+def preserve_edits(root,case):
+    home=root/"fixture"
+    sp.run(["bash",Path(__file__).with_name("ferron-review-stand.sh"),home],check=True)
+    repo=home/"A/магазин"
+    for name in ("note.txt","label.txt"):
+        (repo/name).write_text("private change\n")
+    sp.run(["python3","-I","-B",Path(__file__).resolve().with_name("ferron-review-cli.py"),"run"],
+           cwd=repo,env=owner.fixture.environment(home,"run"),input=b"test",stdout=sp.PIPE,check=True)
+    assert all((repo/name).read_bytes()==b"private change\n" for name in ("note.txt","label.txt"))
+    print("prior edits preserved")
+
+
 patch_cases()
+owner.isolated("preserve",preserve_edits)
+owner.isolated("deny",run,1400)
 owner.isolated("review", run, 1400)

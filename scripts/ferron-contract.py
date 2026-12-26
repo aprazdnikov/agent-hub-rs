@@ -96,13 +96,27 @@ if args.validate:
     methods = index["review"]["methods"]
     if {r["method"] for r in frames[::2]} != methods.keys():
         raise ValueError("review methods")
+    def successor(reply):
+        cmd = frames[10]["params"]
+        r = reply["result"]
+        active = r.get("active") or {}
+        return (cmd["operation_id"] == r["operation_id"] and
+                cmd["task_id"] == r["task"]["task_id"] == active.get("task_id") and
+                active.get("run") == cmd["run"] + 1 and
+                int(r["task"]["revision"]) == int(cmd["expected_revision"]) + 1)
+    if not successor(frames[11]):
+        raise ValueError("invalid rework receipt")
     for case in json.loads((root / "review-negative.json").read_bytes()):
         frame = copy.deepcopy(frames[case["index"]])
-        target = frame["params"]
+        target = frame["result" if case["index"]==11 else "params"]
         *path, last = case["field"].split(".")
         for part in path:
             target = target[int(part) if isinstance(target, list) else part]
         target[last] = case["value"]
+        if case["index"] == 11:
+            if successor(frame):
+                raise ValueError(case)
+            continue
         try:
             validate(methods[frame["method"]]["request"], frame)
         except ValidationError:

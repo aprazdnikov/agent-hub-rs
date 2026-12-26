@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False, review=False, height=900):
+def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False, review=False, height=900, review_version=None, review_grant=True, grant_git=True):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -83,7 +83,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
 
     rpc.last_event = None
     confirm |= git
-    version = "1.6" if review else "1.5" if prepared else "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
+    version = (review_version or "1.6") if review else "1.5" if prepared else "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
     rpc.enqueue = "context.enqueue" in hello["capabilities"]
     if prepared:
@@ -100,10 +100,10 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     if decisions:
         assert "interactions" in hello["capabilities"]
         actions += ["messages", "interactions"]
-    if git:
+    if git and grant_git:
         assert "git.prepare" in hello["capabilities"]
         actions.append("git.prepare")
-    if review:
+    if review and review_grant:
         actions.append("review")
     request = rpc("access.request", dict(root=str(home / ("A/магазин" if review else "repo")), operation_id=str(uuid.uuid4()),
                                          actions=actions))
