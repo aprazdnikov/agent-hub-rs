@@ -357,6 +357,53 @@ impl Connection {
         }
         result
     }
+    fn extension_write(&self, method: &str) -> Result<bool, Kind> {
+        if matches!(
+            method,
+            "desktop.open"
+                | "repositories.list"
+                | "repositories.preview"
+                | "tasks.set_repositories"
+                | "teams.list"
+                | "teams.plan"
+                | "teams.preview"
+                | "teams.start"
+                | "teams.resume"
+                | "teams.handoff"
+        ) {
+            if !self.session.extensions.office {
+                return Err(Kind::Unsupported);
+            }
+            return Ok(true);
+        }
+        if matches!(
+            method,
+            "acp.state"
+                | "acp.preview"
+                | "acp.start"
+                | "handoff.preview"
+                | "tasks.assign"
+                | "tasks.second_opinion"
+        ) {
+            if !self.session.extensions.negotiated {
+                return Err(Kind::Unsupported);
+            }
+            if method.starts_with("acp.") && !self.session.extensions.adapter {
+                return Err(Kind::AccessDenied);
+            }
+            return Ok(true);
+        }
+        if matches!(
+            method,
+            "templates.list" | "templates.preview" | "templates.save" | "templates.delete"
+        ) {
+            if !self.session.extensions.negotiated {
+                return Err(Kind::Unsupported);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
             if method != "system.hello" {
@@ -386,48 +433,7 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
-        if matches!(
-            method,
-            "desktop.open"
-                | "repositories.list"
-                | "repositories.preview"
-                | "tasks.set_repositories"
-                | "teams.list"
-                | "teams.plan"
-                | "teams.preview"
-                | "teams.start"
-                | "teams.resume"
-                | "teams.handoff"
-        ) {
-            if !self.session.extensions.office {
-                return Err(Kind::Unsupported);
-            }
-            return self.write(scope, method, p).await;
-        }
-        if matches!(
-            method,
-            "acp.state"
-                | "acp.preview"
-                | "acp.start"
-                | "handoff.preview"
-                | "tasks.assign"
-                | "tasks.second_opinion"
-        ) {
-            if !self.session.extensions.negotiated {
-                return Err(Kind::Unsupported);
-            }
-            if method.starts_with("acp.") && !self.session.extensions.adapter {
-                return Err(Kind::AccessDenied);
-            }
-            return self.write(scope, method, p).await;
-        }
-        if matches!(
-            method,
-            "templates.list" | "templates.preview" | "templates.save" | "templates.delete"
-        ) {
-            if !self.session.extensions.negotiated {
-                return Err(Kind::Unsupported);
-            }
+        if self.extension_write(method)? {
             return self.write(scope, method, p).await;
         }
         if matches!(method, "git.preview" | "git.prepare" | "git.status") {
@@ -634,12 +640,14 @@ impl Connection {
     fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
         super::view::OriginAccess {
             extensions: crate::supervisor::writes::Extensions {
-                repositories: subscribed
-                    && self.session.extensions.office
-                    && self.session.check(Right::Extra("repositories"))().is_ok(),
-                teams: subscribed
-                    && self.session.extensions.office
-                    && self.session.check(Right::Extra("teams"))().is_ok(),
+                office: crate::supervisor::writes::OfficeRights {
+                    repositories: subscribed
+                        && self.session.extensions.office
+                        && self.session.check(Right::Extra("repositories"))().is_ok(),
+                    teams: subscribed
+                        && self.session.extensions.office
+                        && self.session.check(Right::Extra("teams"))().is_ok(),
+                },
                 acp: subscribed
                     && self.session.extensions.negotiated
                     && self.session.check(Right::Extra("acp"))().is_ok()

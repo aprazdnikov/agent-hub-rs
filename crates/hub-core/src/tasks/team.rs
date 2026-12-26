@@ -526,6 +526,19 @@ impl Team {
     }
 }
 
+impl super::TaskBook {
+    /// Preserve the full recovery instructions separately from the short UI diagnostic.
+    pub fn record_team_failure(&mut self, id: u64, run: u32, error: &str) -> Result<(), String> {
+        self.unavailable(id, run, &crate::render::truncate(error, 128))?;
+        if error.len() <= super::MAX_RESULT
+            && let Some(last) = self.active(id, run)?.runs.last_mut()
+        {
+            error.clone_into(&mut last.result);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,18 +559,5 @@ mod tests {
         blank["expected_result"] = json!("  ");
         assert!(Plan::parse(&reply(vec![blank])).is_err());
         assert!(Plan::parse(&" ".repeat(MAX_PROMPT + 1)).is_err());
-    }
-}
-
-impl super::TaskBook {
-    /// Preserve the full recovery instructions separately from the short UI diagnostic.
-    pub fn record_team_failure(&mut self, id: u64, run: u32, error: &str) -> Result<(), String> {
-        self.unavailable(id, run, &crate::render::truncate(error, 128))?;
-        if error.len() <= super::MAX_RESULT
-            && let Some(last) = self.active(id, run)?.runs.last_mut()
-        {
-            error.clone_into(&mut last.result);
-        }
-        Ok(())
     }
 }

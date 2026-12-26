@@ -824,7 +824,7 @@ impl Worker {
                 self.status("Подготовка рабочей области репозиториев…");
                 let workspace = crate::git::collection::open(task, policy, &self.cancel).await?;
                 if let Some(c) = task.collection.as_ref().filter(|c| c.manual) {
-                    self.channel.manual.set(()).map_err(|_| "Повторный выбор")?;
+                    self.channel.manual.set(()).map_err(|()| "Повторный выбор")?;
                     for t in &c.targets {
                         if !t.read_only {
                             crate::git::collection::attach(&workspace, &t.relative, &self.cancel)

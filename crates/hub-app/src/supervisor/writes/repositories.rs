@@ -157,6 +157,81 @@ fn selectable(book: &TaskBook, t: &Task, physical: &str) -> bool {
         && vacant(home.join(t.id.to_string()))
         && vacant(home.join(format!(".collection-{}.json", t.id)))
 }
+
+fn consume_ticket(call: &Call, intent: &str) -> Result<Option<String>> {
+    // A different request body cannot spend the original ticket. Once
+    // the intended command arrives, consume it before rechecking live state.
+    let approved = if call.method == "tasks.set_repositories" {
+        let plan = call
+            .ticket
+            .lock()
+            .map_err(|_| Kind::Unavailable)?
+            .as_ref()
+            .filter(|t| {
+                t.plan.starts_with(intent)
+                    && call.params.get("preview_id").and_then(serde_json::Value::as_str)
+                        == Some(t.id.as_str())
+            })
+            .map(|t| t.plan.clone());
+        if let Some(plan) = &plan {
+            chat::consent(call, plan)?;
+        }
+        plan
+    } else {
+        None
+    };
+    Ok(approved)
+}
+fn selection(
+    physical: &str,
+    q: &api::RepositoryPreview,
+    mut available: Vec<Target>,
+) -> Result<Collection> {
+    let mut c = Collection {
+        parent: physical.into(),
+        manual: true,
+        targets: vec![],
+        routes: vec![],
+        plan: None,
+    };
+    c.manual = match q.mode.as_str() {
+        "manual" => true,
+        "agent" => false,
+        _ => return Err(Kind::Unsupported),
+    };
+    for i in &q.items {
+        let n = available
+            .iter()
+            .position(|a| a.repository_id == i.repository_id)
+            .ok_or(Kind::WrongProject)?;
+        let mut item = available.remove(n);
+        item.read_only = i.read_only;
+        c.targets.push(item);
+    }
+    if c.targets.is_empty() {
+        return Err(Kind::Unsupported);
+    }
+    Ok(c)
+}
+fn catalog(
+    project: &wire::ProjectId,
+    root: &Path,
+    task: Option<&Task>,
+    rules: &super::ProjectRules,
+    available: &[Target],
+    editable: bool,
+) -> Result<Answer> {
+    let selected = task.and_then(|t| t.collection.as_ref());
+    let repos = if let Some((t, s)) = task.zip(selected) {
+        json!(rows(t, s, true)?)
+    } else {
+        json!(available.iter().map(|t|json!({"repository_id":t.repository_id,"root":root.join(&t.relative),"base_sha":t.base_sha,"read_only":false,"complete":false,"changes":[],"checks":[]})).collect::<Vec<_>>())
+    };
+    review::bounded(
+        json!({"project_id":project,"task_id":task.map(|t|t.id.to_string()),"revision":task.map(|t|wire::Counter(t.revision)),"rules_revision":wire::Counter(rules.revision),"mode":selected.map(|s|if s.manual{"manual"}else{"agent"}),"repositories":repos,"allowed_actions":if editable{vec!["tasks.set_repositories"]}else{vec![]}}),
+    )
+}
+
 impl<C: Connector> Supervisor<C> {
     pub(super) fn repositories(
         &mut self,
@@ -165,7 +240,7 @@ impl<C: Connector> Supervisor<C> {
         key: Option<Key>,
         physical: &str,
     ) -> Result<Answer> {
-        if !call.extensions.repositories {
+        if !call.extensions.office.repositories {
             return Err(Kind::AccessDenied);
         }
         let root = self.request_root(call);
@@ -175,22 +250,8 @@ impl<C: Connector> Supervisor<C> {
         let task = query
             .task_id
             .as_deref()
-            .map(|s| {
-                let id = s.parse::<u64>().map_err(|_| Kind::WrongProject)?;
-                let t = book.get(id).map_err(|_| Kind::WrongProject)?;
-                if t.project != root || !book.created_here(physical, id) || s != id.to_string() {
-                    return Err(Kind::WrongProject);
-                }
-                Ok(t)
-            })
+            .map(|id| super::scoped_task(book, &root, physical, id))
             .transpose()?;
-        let mut c = Collection {
-            parent: physical.into(),
-            manual: true,
-            targets: vec![],
-            routes: vec![],
-            plan: None,
-        };
         let mut available = Vec::new();
         for rel in children(&root).into_iter().take(32) {
             if let Ok(t) = target(&root, &rel) {
@@ -207,40 +268,12 @@ impl<C: Connector> Supervisor<C> {
             && call.git.as_ref().is_some_and(|g| g().is_ok())
             && !available.is_empty();
         if call.method == "repositories.list" {
-            let selected = task.and_then(|t| t.collection.as_ref());
-            let repos = if let Some((t, s)) = task.zip(selected) {
-                json!(rows(t, s, true)?)
-            } else {
-                json!(available.iter().map(|t|json!({"repository_id":t.repository_id,"root":root.join(&t.relative),"base_sha":t.base_sha,"read_only":false,"complete":false,"changes":[],"checks":[]})).collect::<Vec<_>>())
-            };
-            return review::bounded(
-                json!({"project_id":project,"task_id":query.task_id,"revision":task.map(|t|wire::Counter(t.revision)),"rules_revision":wire::Counter(rules.revision),"mode":selected.map(|s|if s.manual{"manual"}else{"agent"}),"repositories":repos,"allowed_actions":if editable{vec!["tasks.set_repositories"]}else{vec![]}}),
-            );
+            return catalog(project, &root, task, &rules, &available, editable);
         }
         let t = task.ok_or(Kind::WrongProject)?;
         let q: api::RepositoryPreview = parse(&call.params)?;
-        // A different request body cannot spend the original ticket. Once
-        // the intended command arrives, consume it before rechecking live state.
         let intent = digest(&json!([physical, q]));
-        let approved = if call.method == "tasks.set_repositories" {
-            let plan = call
-                .ticket
-                .lock()
-                .map_err(|_| Kind::Unavailable)?
-                .as_ref()
-                .filter(|t| {
-                    t.plan.starts_with(&intent)
-                        && call.params.get("preview_id").and_then(serde_json::Value::as_str)
-                            == Some(t.id.as_str())
-                })
-                .map(|t| t.plan.clone());
-            if let Some(plan) = &plan {
-                chat::consent(call, plan)?;
-            }
-            plan
-        } else {
-            None
-        };
+        let approved = consume_ticket(call, &intent)?;
         if q.expected_revision.0 != t.revision {
             return Err(Kind::StaleRevision);
         }
@@ -253,36 +286,33 @@ impl<C: Connector> Supervisor<C> {
         if !editable {
             return Err(Kind::AccessDenied);
         }
-        c.manual = match q.mode.as_str() {
-            "manual" => true,
-            "agent" => false,
-            _ => return Err(Kind::Unsupported),
-        };
-        for i in &q.items {
-            let n = available
-                .iter()
-                .position(|a| a.repository_id == i.repository_id)
-                .ok_or(Kind::WrongProject)?;
-            let mut item = available.remove(n);
-            item.read_only = i.read_only;
-            c.targets.push(item);
-        }
-        if c.targets.is_empty() {
-            return Err(Kind::Unsupported);
-        }
+        let c = selection(physical, &q, available)?;
         let preview = json!({"project_id":project,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,"action":"tasks.set_repositories","prompt":t.prompt,"teams":[],"steps":[],"repositories":rows(t,&c,false)?,"checks":[],"limitations":["HEAD, isolated worktrees; read-only sources have no branch"],"allowed_actions":["tasks.set_repositories"],"preview_id":"pending"});
         let hash = intent + &digest(&preview);
         let Some(approved) = approved else { return chat::offer(call, hash, preview) };
         if approved != hash {
             return Err(Kind::StaleResult);
         }
+        self.save_selection(call, key, physical, t, c, &rules)
+    }
+    fn save_selection(
+        &self,
+        call: &Call,
+        key: Option<Key>,
+        physical: &str,
+        t: &Task,
+        c: Collection,
+        rules: &super::ProjectRules,
+    ) -> Result<Answer> {
+        let root = &t.project;
+        let project = &call.scope.project_id;
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let entry = service
-            .edit_if_idle(&root, Kind::Busy, |b| {
+            .edit_if_idle(root, Kind::Busy, |b| {
                 (call.check)()?;
                 call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
                 let now = b.get(t.id).map_err(|_| Kind::WrongProject)?;
-                if now.project != root || scope_key(&root)? != physical {
+                if now.project != *root || scope_key(root)? != physical {
                     return Err(Kind::WrongProject);
                 }
                 if now.revision != t.revision {
@@ -292,7 +322,7 @@ impl<C: Connector> Supervisor<C> {
                     return Err(Kind::Busy);
                 }
                 validate(now, &c)?;
-                if b.rules(&root) != rules {
+                if &b.rules(root) != rules {
                     return Err(Kind::StaleRules);
                 }
                 b.select_collection(t.id, t.revision, c).map_err(|_| Kind::Unsupported)?;

@@ -1355,8 +1355,8 @@ impl TaskBook {
             // A team failure records recovery instructions, not a provisional answer.
             if state == RunState::Interrupted
                 && last.workflow.is_some()
-                && !(task.team.as_ref().is_some_and(|team| team.attempt == run)
-                    && !last.diagnostic.is_empty())
+                && (last.diagnostic.is_empty()
+                    || task.team.as_ref().is_none_or(|team| team.attempt != run))
             {
                 last.result.clear();
             }

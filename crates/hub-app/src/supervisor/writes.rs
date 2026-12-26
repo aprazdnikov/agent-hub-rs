@@ -113,9 +113,13 @@ pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
                 && policy.git.as_ref().is_some_and(|g| g.remote == "origin" && g.base == "main")))
 }
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Extensions {
+pub(crate) struct OfficeRights {
     pub teams: bool,
     pub repositories: bool,
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Extensions {
+    pub office: OfficeRights,
     pub acp: bool,
     pub handoff: bool,
 }
@@ -337,6 +341,58 @@ fn legacy_collection(book: &TaskBook, entry: &hub_core::tasks::operations::Entry
     operation_digest("tasks.archive", &body).as_ref() != Ok(&entry.key.digest)
 }
 
+fn scoped_task<'a>(
+    book: &'a TaskBook,
+    root: &Path,
+    physical: &str,
+    number: &str,
+) -> Result<&'a Task> {
+    let id = number.parse::<u64>().map_err(|_| Kind::WrongProject)?;
+    let task = book.get(id).map_err(|_| Kind::WrongProject)?;
+    if task.project != root || !book.created_here(physical, id) || number != id.to_string() {
+        return Err(Kind::WrongProject);
+    }
+    Ok(task)
+}
+
+fn check_receipt_access(call: &Call, tag: &str, collection: bool) -> Result<()> {
+    if tag.starts_with("l:") || collection {
+        if !call.extensions.office.repositories {
+            return Err(Kind::AccessDenied);
+        }
+        call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+    }
+    if tag.starts_with("t:") || collection {
+        if !call.extensions.office.teams {
+            return Err(Kind::AccessDenied);
+        }
+        call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+    }
+    if (tag.starts_with("h:") || tag.starts_with("o:")) && !call.extensions.handoff
+        || tag.starts_with("c:") && !call.extensions.acp
+    {
+        return Err(Kind::AccessDenied);
+    }
+    if tag.starts_with("r:") || tag.starts_with("v:") {
+        call.review.as_ref().ok_or(Kind::AccessDenied)?()?;
+        if tag.starts_with("r:") {
+            call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+        }
+    }
+    if tag.starts_with("p:")
+        && (!call.prepared || call.git.as_ref().is_none_or(|check| check().is_err()))
+    {
+        return Err(Kind::AccessDenied);
+    }
+    if (tag.starts_with("g:") && call.git.as_ref().is_none_or(|check| check().is_err()))
+        || (tag.starts_with("i:") && !call.rights.interactions)
+        || (!tag.starts_with("i:") && !call.rights.write)
+        || (tag.starts_with("m:") && !call.rights.messages)
+    {
+        return Err(Kind::AccessDenied);
+    }
+    Ok(())
+}
 fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> {
     let p = &call.params;
     let method = call.method.as_str();
@@ -396,43 +452,7 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             if legacy && hash.starts_with(COLLECTION_TEAM) {
                 hash.replace_range(..2, "u:");
             }
-            if old.key.digest.starts_with("l:") || collection {
-                if !call.extensions.repositories {
-                    return Err(Kind::AccessDenied);
-                }
-                call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
-            }
-            if old.key.digest.starts_with("t:") || collection {
-                if !call.extensions.teams {
-                    return Err(Kind::AccessDenied);
-                }
-                call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
-            }
-            if (old.key.digest.starts_with("h:") || old.key.digest.starts_with("o:"))
-                && !call.extensions.handoff
-                || old.key.digest.starts_with("c:") && !call.extensions.acp
-            {
-                return Err(Kind::AccessDenied);
-            }
-            if old.key.digest.starts_with("r:") || old.key.digest.starts_with("v:") {
-                call.review.as_ref().ok_or(Kind::AccessDenied)?()?;
-                if old.key.digest.starts_with("r:") {
-                    call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
-                }
-            }
-            if old.key.digest.starts_with("p:")
-                && (!call.prepared || call.git.as_ref().is_none_or(|check| check().is_err()))
-            {
-                return Err(Kind::AccessDenied);
-            }
-            if (old.key.digest.starts_with("g:")
-                && call.git.as_ref().is_none_or(|check| check().is_err()))
-                || (old.key.digest.starts_with("i:") && !call.rights.interactions)
-                || (!old.key.digest.starts_with("i:") && !call.rights.write)
-                || (old.key.digest.starts_with("m:") && !call.rights.messages)
-            {
-                return Err(Kind::AccessDenied);
-            }
+            check_receipt_access(call, &old.key.digest, collection)?;
             if method != "operations.get" && hash != old.key.digest {
                 return Err(Kind::OperationConflict);
             }

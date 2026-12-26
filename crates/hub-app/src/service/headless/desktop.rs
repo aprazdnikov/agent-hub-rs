@@ -338,7 +338,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
                 interactions: false,
                 git: false,
                 review: false,
-                extras: extras.iter().map(|s| s.to_string()).collect(),
+                extras: extras.iter().map(ToString::to_string).collect(),
                 granted: label == "Отозвать доступ",
             }]))
             .unwrap();

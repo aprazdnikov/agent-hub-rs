@@ -7,6 +7,7 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
 pub(crate) enum TransferPhase {
     Desktop,
     Preview,
