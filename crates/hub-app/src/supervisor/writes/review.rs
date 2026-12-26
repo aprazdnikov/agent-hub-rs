@@ -24,10 +24,10 @@ const CAPTURE: &str = include_str!("capture.py");
 const CLI: &str = include_str!("../../../../../scripts/ferron-review-cli.py");
 pub(crate) type Tickets = Arc<Mutex<Option<Ticket>>>;
 pub(crate) struct Ticket {
-    grant: String,
-    plan: String,
-    id: String,
-    at: Instant,
+    pub(super) grant: String,
+    pub(super) plan: String,
+    pub(super) id: String,
+    pub(super) at: Instant,
 }
 
 fn store(home: &Path, physical: &str, id: uuid::Uuid) -> PathBuf {

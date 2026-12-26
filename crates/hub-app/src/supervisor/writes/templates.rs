@@ -14,6 +14,12 @@ fn valid(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
+pub(super) fn directory() -> Result<std::path::PathBuf> {
+    Ok(crate::dirs::AppDirs::locate()
+        .ok_or(Kind::Unavailable)?
+        .topics()
+        .with_file_name("templates-v1"))
+}
 impl Store {
     fn open(path: &Path) -> Result<Self> {
         match fs::read(path) {
@@ -98,7 +104,8 @@ impl<C: Connector> Supervisor<C> {
         if revision != rules.revision {
             return Err(Kind::StaleRules);
         }
-        if t.title.trim().is_empty()
+        if rules.isolate_new_tasks
+            || t.title.trim().is_empty()
             || t.title.len() > 120
             || t.instruction.trim().is_empty()
             || t.instruction.len() > 8192
@@ -118,18 +125,21 @@ impl<C: Connector> Supervisor<C> {
         if t.options.model.is_some() && t.options.model != s.model {
             return Err(Kind::StaleRules);
         }
-        let checks = if t.verification {
-            vec![rules.workflow.as_ref().ok_or(Kind::StaleRules)?.command()]
-        } else {
-            vec![]
-        };
+        if t.verification && rules.workflow.is_none() {
+            return Err(Kind::StaleRules);
+        }
+        let checks = rules
+            .workflow
+            .iter()
+            .map(hub_core::tasks::workflow::WorkflowChoice::command)
+            .collect::<Vec<_>>();
         Ok(
-            json!({"agent":t.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}),
+            json!({"workspace":t.git_mode,"source_writable":t.git_mode!="isolated","agent":t.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}),
         )
     }
     pub(super) fn templates(&self, call: &Call, book: &TaskBook, physical: &str) -> Result<Answer> {
         let root = self.request_root(call);
-        let path = self.home.join(".agent-hub/templates").join(format!("{physical}.json"));
+        let path = directory()?.join(format!("{physical}.json"));
         let mut store = Store::open(&path)?;
         let project = &call.scope.project_id;
         let rules = book.rules(&root);
@@ -217,7 +227,7 @@ fn template_revision_conflict() {
 }
 
 pub(super) fn check_unused(home: &Path, physical: &str, id: &str) -> Result<()> {
-    let path = home.join(".agent-hub/templates").join(format!("{physical}.json"));
+    let path = home.to_owned().join(format!("{physical}.json"));
     if Store::open(&path)?.receipts.contains_key(id) {
         return Err(Kind::OperationConflict);
     }
@@ -231,7 +241,7 @@ fn template_uuid_reserved_after_restart() {
     for method in ["templates.save", "templates.delete"] {
         let id = uuid::Uuid::new_v4().to_string();
         store.receipts.insert(id.clone(), (method.into(), json!({})));
-        store.persist(&root.path().join(".agent-hub/templates/p.json")).unwrap();
+        store.persist(&root.path().join("p.json")).unwrap();
         assert_eq!(check_unused(root.path(), "p", &id), Err(Kind::OperationConflict));
         assert_eq!(check_unused(root.path(), "other", &id), Ok(()));
     }

@@ -1,5 +1,7 @@
 //! Only the profile owner may admit a public task mutation.
+mod chat;
 mod selection;
+pub(crate) use chat::sandbox_available;
 mod templates;
 use super::Control;
 use super::{Connector, Supervisor};
@@ -109,6 +111,8 @@ pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
                 && policy.git.as_ref().is_some_and(|g| g.remote == "origin" && g.base == "main")))
 }
 pub struct Call {
+    pub(crate) chat: bool,
+    pub(crate) handoff: bool,
     pub(crate) admission: Option<Admitted>,
     pub(crate) git: Option<Guard>,
     pub(crate) prepared: bool,
@@ -306,8 +310,15 @@ enum Operation {
 fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> {
     let p = &call.params;
     let method = call.method.as_str();
-    let key = if matches!(method, "tasks.preview" | "messages.list" | "review.preview")
-        || method.starts_with("results.")
+    let key = if matches!(
+        method,
+        "tasks.preview"
+            | "messages.list"
+            | "review.preview"
+            | "acp.preview"
+            | "acp.state"
+            | "handoff.preview"
+    ) || method.starts_with("results.")
     {
         None
     } else {
@@ -335,6 +346,12 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             hash.replace_range(..2, "p:");
         }
         if let Some(old) = old {
+            if (old.key.digest.starts_with("h:") || old.key.digest.starts_with("o:"))
+                && !call.handoff
+                || old.key.digest.starts_with("c:") && !call.chat
+            {
+                return Err(Kind::AccessDenied);
+            }
             if old.key.digest.starts_with("r:") || old.key.digest.starts_with("v:") {
                 call.review.as_ref().ok_or(Kind::AccessDenied)?()?;
                 if old.key.digest.starts_with("r:") {
@@ -392,7 +409,7 @@ impl<C: Connector> Supervisor<C> {
             {
                 let op: wire::OperationId = parse(id)?;
                 templates::check_unused(
-                    &self.home,
+                    &templates::directory()?,
                     &scope_key(&self.request_root(&call))?,
                     &op.0.to_string(),
                 )?;
@@ -458,6 +475,34 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        if matches!(
+            method,
+            "acp.state"
+                | "acp.preview"
+                | "acp.start"
+                | "handoff.preview"
+                | "tasks.assign"
+                | "tasks.second_opinion"
+        ) {
+            return self.chat(call, &book, key, &physical);
+        }
+        if let Some(t) =
+            p["task_id"].as_str().and_then(|s| s.parse().ok()).and_then(|id| book.get(id).ok())
+            && t.project == root
+            && t.transfer.is_some()
+            && !matches!(
+                method,
+                "tasks.stop"
+                    | "tasks.archive"
+                    | "approvals.respond"
+                    | "questions.respond"
+                    | "tasks.accept"
+                    | "messages.list"
+            )
+            && !method.starts_with("results.")
+        {
+            return Err(Kind::Unsupported);
+        }
         if review_method(method) {
             return self.review_call(call, &book, key, &physical);
         }

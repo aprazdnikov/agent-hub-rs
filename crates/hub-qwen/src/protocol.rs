@@ -288,6 +288,7 @@ impl TurnTracker {
         if update.pointer("/content/type").and_then(Value::as_str) == Some("text")
             && let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
         {
+            hub_agent::cli::assistant_chunk(text);
             self.text.push_str(text);
         }
     }

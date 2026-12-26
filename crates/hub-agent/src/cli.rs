@@ -1,6 +1,19 @@
 //! Locating an agent CLI and asking it for its version.
 
 use std::fmt;
+pub type Transcript = std::sync::Arc<std::sync::Mutex<String>>;
+tokio::task_local! {pub static CHAT_OUTPUT:Option<Transcript>;}
+/// Collect only assistant prose from the explicitly subscribed turn.
+pub fn assistant_chunk(text: &str) {
+    let _ = CHAT_OUTPUT.try_with(|sink| {
+        if let Some(sink) = sink
+            && let Ok(mut buf) = sink.lock()
+            && buf.len().saturating_add(text.len()) <= 65536
+        {
+            buf.push_str(text);
+        }
+    });
+}
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -108,6 +121,8 @@ pub async fn with_foreground<F: Future>(future: F) -> std::io::Result<F::Output>
     Ok(future.await)
 }
 
+#[cfg(target_os = "linux")]
+tokio::task_local! {pub static OPINION: (PathBuf,PathBuf);}
 /// Keep the CLI as a direct child and arm SIGKILL before starting the monitor.
 #[cfg(target_os = "linux")]
 pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
@@ -153,8 +168,36 @@ exec "$@""#,
                     name
                 })
                 .unwrap_or_default(),
-        )
-        .arg(executable);
+        );
+    if let Ok((temp, project)) = OPINION.try_with(Clone::clone) {
+        command
+            .args([
+                "/usr/bin/bwrap",
+                "--die-with-parent",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+            ])
+            .arg(&project)
+            .arg("--remount-ro")
+            .arg(project)
+            .arg("--bind")
+            .arg(&temp)
+            .arg(&temp)
+            .arg("--chdir")
+            .arg(&temp)
+            .arg("--setenv")
+            .arg("TMPDIR")
+            .arg(&temp)
+            .arg("--");
+    }
+    command.arg(executable);
     Ok(command)
 }
 

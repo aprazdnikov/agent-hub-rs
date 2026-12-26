@@ -53,6 +53,20 @@ fn begin_step(
     {
         return Err("Каталог проекта был заменён".into());
     }
+    if task.transfer.is_some() {
+        if team.is_some()
+            || !IPC_PROMPT
+                .try_with(|v| {
+                    v.as_ref()
+                        .and_then(|(_, k)| k.as_ref())
+                        .is_some_and(|k| k.digest.starts_with("c:"))
+                })
+                .unwrap_or(false)
+        {
+            return Err("Нужен подтверждённый просмотр передачи".into());
+        }
+        return book.begin_transfer(task.id, task.revision, action, now, &roles);
+    }
     if team.is_some() {
         book.begin_team_step(task.id, task.revision, action, now, &roles)
     } else {
@@ -132,6 +146,7 @@ pub struct StartError {
 }
 
 struct Job {
+    transcript: Option<hub_agent::cli::Transcript>,
     token: Uuid,
     activity: watch::Sender<Activity>,
     cancel: CancellationToken,
@@ -416,18 +431,27 @@ impl Runtime {
         // run and its history keep the original step, never the IDE sources.
         let input = IPC_PROMPT.try_with(Clone::clone).unwrap_or_default();
         let gate = IPC_GATE.try_with(Clone::clone).unwrap_or_default();
-        let job = tokio::spawn(IPC_GATE.scope(
-            gate,
-            IPC_PROMPT.scope(input, async move {
-                let _cleanup = cleanup;
-                let mut task = task;
-                let outcome = worker
-                    .execute(&mut task, session, action, settings, rules_revision, lease)
-                    .await;
-                worker.finish(&task, outcome, queued.then_some(revision), starting);
-            }),
+        let transcript = input
+            .as_ref()
+            .and_then(|(_, key)| key.as_ref())
+            .filter(|k| k.digest.starts_with("c:"))
+            .map(|_| hub_agent::cli::Transcript::default());
+        let job = tokio::spawn(hub_agent::cli::CHAT_OUTPUT.scope(
+            transcript.clone(),
+            IPC_GATE.scope(
+                gate,
+                IPC_PROMPT.scope(input, async move {
+                    let _cleanup = cleanup;
+                    let mut task = task;
+                    let outcome = worker
+                        .execute(&mut task, session, action, settings, rules_revision, lease)
+                        .await;
+                    worker.finish(&task, outcome, queued.then_some(revision), starting);
+                }),
+            ),
         ));
-        self.job = Some(Job { token, activity: activity_tx, cancel, channel, task: job });
+        self.job =
+            Some(Job { transcript, token, activity: activity_tx, cancel, channel, task: job });
         Ok(())
     }
 }
@@ -634,7 +658,8 @@ impl Worker {
             Action::Start(next) => next,
             Action::Prepare(_) => return self.prepare_git(task).await,
         };
-        let policy = self.service.read()?.rules(&task.project).git;
+        let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
+        let policy = if opinion { None } else { self.service.read()?.rules(&task.project).git };
         let verify_preparation = policy.is_some() && !task.agent_worktrees;
         if verify_preparation {
             self.status("Проверка Git перед запуском…");
@@ -654,6 +679,17 @@ impl Worker {
             let workspace =
                 pin::Workspace::bind(&self.service, task, &mut session, &self.cancel).await?;
             (session, workspace)
+        };
+        #[cfg(target_os = "linux")]
+        let opinion_dir =
+            if opinion { Some(tempfile::tempdir().map_err(|e| e.to_string())?) } else { None };
+        #[cfg(target_os = "linux")]
+        let session = if let Some(dir) = &opinion_dir {
+            let mut session = session;
+            session.cwd = AbsolutePath::new(dir.path().to_owned()).ok_or("temporary directory")?;
+            session
+        } else {
+            session
         };
         #[cfg(test)]
         if task.project.join(".fixture-hold-preflight").exists() {
@@ -681,7 +717,9 @@ impl Worker {
             book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
-            let workflow = if ipc_check() {
+            let workflow = if opinion {
+                None
+            } else if ipc_check() {
                 host_check(book.rules(&task.project), session.backend)
             } else if let Some(team) = &self.team {
                 team.begin(book, task, run)?
@@ -724,6 +762,17 @@ impl Worker {
                 worktree_prompt(task, session.cwd.as_path(), prompt)?
             };
         Self::verify_input(session.cwd.as_path())?;
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = &opinion_dir {
+            let mut isolated = settings;
+            Arc::make_mut(&mut isolated).memory.enabled = false;
+            return hub_agent::cli::OPINION
+                .scope(
+                    (dir.path().to_owned(), task.project.clone()),
+                    self.execute_attempt(&session, prompt, isolated, attempt, None),
+                )
+                .await;
+        }
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
 

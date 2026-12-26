@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[cfg(target_os = "linux")]
+mod acp_server;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,14 @@ const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    #[cfg(target_os = "linux")]
+    if command.as_deref().is_some_and(|a| a == "--acp") {
+        return if args.next().is_none() && acp_server::run().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     #[cfg(target_os = "linux")]
     if command.as_deref().is_some_and(|a| a == "--project-rules") {
         let result = (|| -> anyhow::Result<()> {

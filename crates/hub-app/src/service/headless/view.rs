@@ -13,6 +13,8 @@ type Result<T> = std::result::Result<T, Kind>;
 use crate::supervisor::writes::{Rights, eligible, scope_key};
 #[derive(Default, Clone, Copy)]
 pub(super) struct OriginAccess {
+    pub acp: bool,
+    pub handoff: bool,
     pub git: bool,
     pub review: bool,
 }
@@ -161,10 +163,13 @@ impl Source {
                     return Err(Kind::WrongProject);
                 }
                 let card = for_lease(
-                    self.card(book, task, &physical, rights, access.git, &self.live_jobs(root)),
+                    self.card(book, task, &physical, rights, access, &self.live_jobs(root)),
                     busy,
                 );
-                let editable = card.allowed_actions.iter().any(|a| a == "tasks.edit");
+                let editable = card
+                    .allowed_actions
+                    .iter()
+                    .any(|a| a == "tasks.edit" || (a == "acp" && task.runs.is_empty()));
                 let mut attempts = vec![];
                 if self.prepared && rights.write && subscribed {
                     append_attempts(
@@ -188,7 +193,13 @@ impl Source {
                 let reply = serde_json::json!(wire::GetTaskReply {
                     prepared: None,
                     backend: selected.then(|| task.backend.clone()),
-                    git_mode: selected.then(|| if task.isolated {
+                    git_mode: selected.then(|| if task
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|x| x.opinion_of.is_some())
+                    {
+                        "workspace"
+                    } else if task.isolated {
                         "isolated"
                     } else if task.git.is_some() || book.rules(root).git.is_some() {
                         "shared"
@@ -247,9 +258,10 @@ impl Source {
         t: &Task,
         physical: &str,
         rights: Rights,
-        git: bool,
+        access: OriginAccess,
         jobs: &[local_execution::Live],
     ) -> wire::Card {
+        let git = access.git;
         let Rights { write, messages, .. } = rights;
         let inherited = self.tasks.inherited(t.id);
         let preparing = crate::supervisor::writes::preparing(t, inherited, jobs.iter());
@@ -331,6 +343,41 @@ impl Source {
                 _ => false,
             });
         }
+        let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);
+        if t.transfer.is_some() {
+            result.allowed_actions.retain(|a| matches!(a.as_str(), "tasks.stop" | "tasks.archive"));
+        }
+        if access.handoff || access.acp {
+            result.opinion_of = opinion.map(|id| id.to_string());
+        }
+        if write
+            && !preparing
+            && t.team.is_none()
+            && eligible(book, t, physical).is_ok()
+            && !matches!(t.status, tasks::TaskStatus::Accepted | tasks::TaskStatus::Deferred)
+        {
+            if access.acp
+                && crate::supervisor::writes::Selection::resolve(
+                    &self.snapshot.borrow(),
+                    &t.backend,
+                )
+                .is_ok()
+                && ((opinion.is_none() && !managed && !t.isolated && t.git.is_none())
+                    || opinion.is_some()
+                        && t.runs.is_empty()
+                        && crate::supervisor::writes::sandbox_available())
+            {
+                result.allowed_actions.push("acp".into());
+            }
+            if access.handoff && !t.runs.is_empty() && opinion.is_none() {
+                if !managed && !t.isolated && t.git.is_none() {
+                    result.allowed_actions.push("tasks.assign".into());
+                }
+                if crate::supervisor::writes::sandbox_available() {
+                    result.allowed_actions.push("tasks.second_opinion".into());
+                }
+            }
+        }
         result
     }
     pub fn project_view(
@@ -356,7 +403,7 @@ impl Source {
                 for t in book.tasks().iter().filter(|t| t.project == root && self.visible(book, t))
                 {
                     view.tasks.push(for_lease(
-                        self.card(book, t, &physical, rights, access.git, &jobs),
+                        self.card(book, t, &physical, rights, access, &jobs),
                         busy,
                     ));
                     if details {

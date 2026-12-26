@@ -272,6 +272,14 @@ impl TurnTracker {
     pub fn translate(&mut self, notification: &Notification) -> Result<Translation, RpcError> {
         let params = &notification.params;
         match notification.method.as_str() {
+            "item/agentMessage/delta" => {
+                if params.get("threadId").and_then(Value::as_str) == Some(self.thread.as_str())
+                    && let Some(delta) = params.get("delta").and_then(Value::as_str)
+                {
+                    hub_agent::cli::assistant_chunk(delta);
+                }
+                Ok(Translation::of(None))
+            }
             "item/started" => Ok(Translation::of(
                 params.get("item").and_then(tool_call).map(AgentEvent::ToolCall),
             )),

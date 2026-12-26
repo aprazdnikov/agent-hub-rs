@@ -175,7 +175,7 @@ fn preview_task<'a>(
     if policy.revision != q.rules_revision.0 {
         return Err(Kind::StaleRules);
     }
-    if !task.runs.is_empty() || policy.isolate_new_tasks {
+    if task.transfer.is_some() || !task.runs.is_empty() || policy.isolate_new_tasks {
         return Err(Kind::Unsupported);
     }
     Ok((q, task))
@@ -454,6 +454,7 @@ impl Ticket {
                                 || entry.chat
                                 || entry.origin.is_some()
                         }))
+                    || task.transfer.is_some()
                     || !task.runs.is_empty()
                     || task.isolated != (self.query.target.mode == "isolated")
                     || task.agent_worktrees

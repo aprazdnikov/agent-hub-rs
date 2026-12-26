@@ -119,7 +119,7 @@ impl Connection {
         self.session.g06 = version == "1.7";
         self.session.adapter &= self.session.g06 && q.client == "agent-hub-acp";
         if self.session.g06 {
-            capabilities.push("templates");
+            capabilities.extend(["templates", "handoff", "acp"]);
         }
         self.session.review = self.session.g06 || version == "1.6";
         if self.session.review {
@@ -366,6 +366,23 @@ impl Connection {
         scope.project_id.check(&id)?;
         if matches!(
             method,
+            "acp.state"
+                | "acp.preview"
+                | "acp.start"
+                | "handoff.preview"
+                | "tasks.assign"
+                | "tasks.second_opinion"
+        ) {
+            if !self.session.g06 {
+                return Err(Kind::Unsupported);
+            }
+            if method.starts_with("acp.") && !self.session.adapter {
+                return Err(Kind::AccessDenied);
+            }
+            return self.write(scope, method, p).await;
+        }
+        if matches!(
+            method,
             "templates.list" | "templates.preview" | "templates.save" | "templates.delete"
         ) {
             if !self.session.g06 {
@@ -485,7 +502,11 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if method.starts_with("templates.") {
+        let right = if method.starts_with("acp.") {
+            Right::Extra("acp")
+        } else if matches!(method, "handoff.preview" | "tasks.assign" | "tasks.second_opinion") {
+            Right::Extra("handoff")
+        } else if method.starts_with("templates.") {
             Right::Extra("templates")
         } else if crate::supervisor::writes::review_method(method) {
             Right::Review
@@ -532,6 +553,8 @@ impl Connection {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation(method.to_owned()));
         let call = crate::supervisor::writes::Call {
+            chat: self.origin_access(true).acp,
+            handoff: self.origin_access(true).handoff,
             admission,
             prepared: self.source.prepared,
             review: self.session.review.then(|| Arc::new(self.session.check(Right::Review)) as _),
@@ -567,6 +590,13 @@ impl Connection {
     }
     fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
         super::view::OriginAccess {
+            acp: subscribed
+                && self.session.g06
+                && self.session.check(Right::Extra("acp"))().is_ok()
+                && self.session.check(Right::Interactions)().is_ok(),
+            handoff: subscribed
+                && self.session.g06
+                && self.session.check(Right::Extra("handoff"))().is_ok(),
             git: subscribed && self.session.git && self.session.check(Right::Git)().is_ok(),
             review: subscribed
                 && self.session.review

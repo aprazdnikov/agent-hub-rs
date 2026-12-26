@@ -203,6 +203,15 @@ impl SharedRuntime {
             lanes: Arc::new(Mutex::new(Some(vec![runtime]))),
         }
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn transcript(&self, token: Uuid) -> Option<String> {
+        self.access(|lanes| {
+            let job = lanes.iter().filter_map(|r| r.job.as_ref()).find(|j| j.token == token)?;
+            Some(job.transcript.as_ref()?.lock().ok()?.clone())
+        })
+        .ok()
+        .flatten()
+    }
     pub(crate) fn start_errors(&self) -> Vec<super::StartError> {
         self.start_errors.borrow().clone()
     }

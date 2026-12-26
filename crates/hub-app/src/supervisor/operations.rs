@@ -44,9 +44,15 @@ pub(crate) fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option
     } else {
         vec![]
     };
-    Ok(Some(json!({"project_id":project,"operation_id":entry.key.id,
+    let mut reply = json!({"project_id":project,"operation_id":entry.key.id,
         "task":{"task_id":id,"revision":effect.revision.to_string(),"title":effect.title,
-                "status":effect.status,"archived":entry.key.digest.starts_with("a:"),"allowed_actions":allowed},"active":active})))
+                "status":effect.status,"archived":entry.key.digest.starts_with("a:"),"allowed_actions":allowed},"active":active});
+    if let Some(id) =
+        entry.key.digest.strip_prefix("o:").and_then(|s| s.split_once(':')).map(|(s, _)| s)
+    {
+        reply["task"]["opinion_of"] = json!(id);
+    }
+    Ok(Some(reply))
 }
 
 pub(super) fn digest(value: &Value) -> String {
@@ -63,6 +69,9 @@ pub(super) fn digest(value: &Value) -> String {
 pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
     let mut body = p.clone();
     body.as_object_mut().ok_or(Kind::Unsupported)?.remove("project_id");
+    if method == "acp.start" {
+        body = json!([p["task_id"], p["text"]]);
+    }
     body.sort_all_objects();
     let mut hash = digest(&json!([method, body]));
     // Fixed-width domain tags allow replay to enforce the original
@@ -74,6 +83,17 @@ pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
         hash.replace_range(..2, "q:");
     }
     match method {
+        "tasks.assign" => hash.replace_range(..2, "h:"),
+        "tasks.second_opinion" => {
+            let id = p["task_id"]
+                .as_str()
+                .ok_or(Kind::Unsupported)?
+                .parse::<u64>()
+                .map_err(|_| Kind::Unsupported)?;
+            let tag = format!("o:{id}:");
+            hash.replace_range(..tag.len(), &tag);
+        }
+        "acp.start" => hash.replace_range(..2, "c:"),
         "approvals.respond" | "questions.respond" => hash.replace_range(..2, "i:"),
         "tasks.rework" => hash.replace_range(..2, "r:"),
         "tasks.accept" => hash.replace_range(..2, "v:"),

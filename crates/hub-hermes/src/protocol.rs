@@ -126,6 +126,7 @@ impl TurnTracker {
                             "Hermes assistant text exceeded 8 MiB".to_owned(),
                         ));
                     }
+                    hub_agent::cli::assistant_chunk(text);
                     self.text.push_str(text);
                 }
                 Ok(Vec::new())
