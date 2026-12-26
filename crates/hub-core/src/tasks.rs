@@ -1336,7 +1336,12 @@ impl TaskBook {
         if let Some(last) = task.runs.last_mut() {
             last.state = state;
             // As in crash recovery, the implementer reply is still provisional.
-            if state == RunState::Interrupted && last.workflow.is_some() {
+            // A team failure records recovery instructions, not a provisional answer.
+            if state == RunState::Interrupted
+                && last.workflow.is_some()
+                && !(task.team.as_ref().is_some_and(|team| team.attempt == run)
+                    && !last.diagnostic.is_empty())
+            {
                 last.result.clear();
             }
             last.finished_at = Some(now);

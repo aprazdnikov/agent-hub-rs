@@ -193,6 +193,14 @@ impl Round<'_> {
         let numbers = ids.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ");
         self.worker.status(&format!("Параллельно · шаги {numbers}"));
         let batch = Batch::prepare(self.session.cwd.as_path(), &ids, &self.worker.cancel).await?;
+        let retained = |reason: &str| {
+            let paths = ids
+                .iter()
+                .map(|&i| batch.checkout(i).display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{}\n{paths}", batch.failure(reason))
+        };
         let results =
             futures::future::join_all(turns.iter().map(|t| self.implement(t, prior, Some(&batch))))
                 .await;
@@ -205,12 +213,12 @@ impl Round<'_> {
                         Err(e) => e,
                         _ => format!("Шаг {} не завершён.", turn.index + 1),
                     };
-                    return Err(batch.failure(&reason));
+                    return Err(retained(&reason));
                 }
             }
         }
         self.worker.status(&format!("Объединение шагов {numbers}"));
-        batch.integrate(&ids, &self.worker.cancel).await.map_err(|e| batch.failure(&e))?;
+        batch.integrate(&ids, &self.worker.cancel).await.map_err(|e| retained(&e))?;
         Ok((batch, reports))
     }
 }

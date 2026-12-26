@@ -199,6 +199,10 @@ async fn conflicts_and_cancellation_keep_unmerged_work_isolated(#[case] conflict
     assert!(!task.execution_dir().join("shared").exists());
     assert!(!task.execution_dir().join("file-1").exists());
     assert!(run.diagnostic.contains("steps-"), "{}", run.diagnostic);
+    for index in [1, 3, 4] {
+        assert!(run.result.lines().any(|line| line.ends_with(&format!("/step-{index}"))
+            || line.ends_with(&format!("\\step-{index}"))));
+    }
     assert!(run.workflow_report.review.is_empty());
 }
 

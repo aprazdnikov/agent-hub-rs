@@ -131,7 +131,7 @@ impl Worker {
     pub(super) fn team_failure(&self, attempt: &Attempt, error: &str) -> Result<RunState, String> {
         self.activity.send_modify(|activity| activity.error(error));
         self.service.access(Access::Internal, |book, _| {
-            book.unavailable(attempt.id, attempt.run, &hub_core::render::truncate(error, 128))
+            book.record_team_failure(attempt.id, attempt.run, error)
         })?;
         Ok(RunState::Failed)
     }
