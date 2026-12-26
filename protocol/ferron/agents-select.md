@@ -19,3 +19,8 @@ Ready.prepared_sha, repository_id and context.target.actual_root to
 results.get for the selected attempt. Check current registration with
 git worktree list --porcelain -z and branch/HEAD before live comparisons.
 Missing worktrees do not invalidate historical results.
+
+Creation receipts are planned and inactive with the submitted title. Revision
+is 1 for workspace/shared or 2 for isolated, plus 1 for an explicit model.
+Use Client::recover_selected after binding and subscribing again. Configured
+confirmation tokens use context:confirm:cli: or context:confirm:git:cli:.

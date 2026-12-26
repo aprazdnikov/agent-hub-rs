@@ -1061,3 +1061,71 @@ fn explicit_agent_is_never_sent_as_legacy_create() {
     selected.agent = "fixture".into();
     assert!(selected.validate().is_err());
 }
+
+#[test]
+fn g055_configured_preview_compat() {
+    use hub_protocol::context::{ConfirmPreview, ContextPlan};
+    let samples = include_str!("../../../protocol/ferron/v1/confirm.jsonl");
+    for (version, available) in [("1.3", false), ("1.6", false), ("1.6", true)] {
+        let mut frames =
+            [line(samples, 2), line(ACCESS, 12), grant(), line(EVENTS, 2), line(samples, 6)];
+        frames[0]["result"]["version"] = json!(version);
+        if available {
+            frames[0]["result"]["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("agents.select"));
+        }
+        frames[2]["result"]["actions"] = json!(["tasks.read", "tasks.write"]);
+        let options = json!({"model":null,"mode":null,"effort":null});
+        let mut raw = line(samples, 5)["params"].clone();
+        raw["agent"] = json!("codex");
+        raw["options"] = options.clone();
+        let q: ConfirmPreview = serde_json::from_value(raw).unwrap();
+        let p = &mut frames[4]["result"];
+        p["agent"] = json!("codex");
+        p["model"] = Value::Null;
+        p["policy"] = json!("configured");
+        p["context"]["options"] = options;
+        p["context"]["access"] =
+            json!({"profile":"configured","approval":"provider","network":true});
+        let plan: ContextPlan = serde_json::from_value(p.clone()).unwrap();
+        p["context"]["confirmation"]["snapshot_sha256"] =
+            json!(q.preview.snapshot_hash(&plan).unwrap());
+        let mut input = vec![];
+        for (i, mut frame) in frames.into_iter().enumerate() {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut input, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello_review().unwrap();
+        let mut a = request();
+        a.actions.truncate(2);
+        c.call(a).unwrap();
+        c.call(status()).unwrap();
+        c.subscribe(project()).unwrap();
+        let result = c.call(q);
+        assert_eq!(result.is_ok(), available);
+        assert_eq!(methods(&output).iter().any(|m| m == "tasks.preview"), available);
+    }
+}
+#[test]
+fn g055_creation_receipt() {
+    let mut params = line(TASKS, 1)["params"].clone();
+    params["agent"] = json!("codex");
+    params["options"] = json!({"model":null,"effort":null,"mode":null});
+    params["rules_revision"] = json!("1");
+    params["git_mode"] = json!("isolated");
+    let selected: git::SelectedCreate = serde_json::from_value(params.clone()).unwrap();
+    let mut legacy = params;
+    legacy.as_object_mut().unwrap().remove("agent");
+    legacy.as_object_mut().unwrap().remove("options");
+    let prev: git::Create = serde_json::from_value(legacy).unwrap();
+    for rev in ["1", "2", "999"] {
+        let mut r = line(TASKS, 2)["result"].clone();
+        r["task"]["revision"] = json!(rev);
+        let receipt: Receipt = serde_json::from_value(r).unwrap();
+        assert_eq!(selected.check(&receipt).is_ok(), prev.check(&receipt).is_ok());
+    }
+}
