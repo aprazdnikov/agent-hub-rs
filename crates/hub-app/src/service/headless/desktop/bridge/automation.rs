@@ -48,11 +48,11 @@ fn history(view: &View) -> View {
             let Ok(bytes) = serde_json::to_vec(job) else { break };
             let Some(left) = budget.checked_sub(bytes.len() + 1) else { break };
             budget = left;
-            selected.push(index);
+            selected.push((index, job));
         }
     }
-    selected.sort_unstable();
-    result.jobs = selected.into_iter().map(|i| view.jobs[i].clone()).collect();
+    selected.sort_unstable_by_key(|(index, _)| *index);
+    result.jobs = selected.into_iter().map(|(_, job)| job.clone()).collect();
     let hidden = view.jobs.len() - result.jobs.len();
     if hidden > 0 {
         let notice = result.notice.take().unwrap_or_default();

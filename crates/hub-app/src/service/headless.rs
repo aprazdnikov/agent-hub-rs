@@ -387,6 +387,17 @@ fn spawn_public(
         });
     }
 }
+#[cfg(any(feature = "g03", feature = "git-ipc"))]
+fn init_stand(repo: &Path, owner: &super::Owner) -> Result<()> {
+    #[cfg(feature = "g03")]
+    if env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console")) {
+        g03::attach(repo, owner)?;
+    }
+    #[cfg(feature = "git-ipc")]
+    seed_git(owner, repo)?;
+    Ok(())
+}
+
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
     let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
@@ -407,14 +418,9 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let commands = profile.commands.clone();
     let mut owner =
         profile.start(&tokio::runtime::Handle::current(), notifications, Arc::new(|| {}))?;
-    #[cfg(feature = "g03")]
-    if isolated && env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console"))
-    {
-        g03::attach(&repo, &owner)?;
-    }
-    #[cfg(feature = "git-ipc")]
+    #[cfg(any(feature = "g03", feature = "git-ipc"))]
     if isolated {
-        seed_git(&owner, &repo)?;
+        init_stand(&repo, &owner)?;
     }
     let feed = desktop::bridge::Feed {
         engine: owner.automation.clone(),
