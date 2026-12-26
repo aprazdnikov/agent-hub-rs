@@ -246,7 +246,7 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
-mod headless;
+pub(crate) mod headless;
 #[cfg(target_os = "linux")]
 pub use headless::{Desktop, isolated, run_isolated, start};
 

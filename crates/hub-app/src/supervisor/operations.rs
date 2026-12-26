@@ -75,6 +75,8 @@ pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
     }
     match method {
         "approvals.respond" | "questions.respond" => hash.replace_range(..2, "i:"),
+        "tasks.rework" => hash.replace_range(..2, "r:"),
+        "tasks.accept" => hash.replace_range(..2, "v:"),
         "tasks.stop" => hash.replace_range(..2, "s:"),
         "tasks.archive" if p.get("archived") == Some(&Value::Bool(true)) => {
             hash.replace_range(..2, "a:");

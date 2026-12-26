@@ -6,7 +6,7 @@ mod context;
 #[cfg(feature = "g03")]
 mod g03;
 mod rpc;
-mod view;
+pub(crate) mod view;
 use super::{AppDirs, Command, Notifications, Profile};
 use crate::{automation::Status, instance::InstanceLock, logging};
 use anyhow::{Context, Result, bail, ensure};
@@ -259,7 +259,7 @@ fn seed_git(owner: &super::Owner, repo: &Path) -> Result<()> {
 }
 
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
-    let repo = home.join("repo");
+    let repo = crate::local_execution::fixture::root(&home);
     let profile = Profile::open(super::Mode::Isolated, dirs.clone(), home, env::current_exe()?)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;

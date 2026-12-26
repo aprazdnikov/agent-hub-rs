@@ -166,7 +166,7 @@ impl<C: Connector> Supervisor<C> {
         method: &str,
     ) -> Result<Answer> {
         let p = &call.params;
-        let root = self.home.join("repo");
+        let root = crate::local_execution::fixture::root(&self.home);
         let project = call.scope.project_id.clone();
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let task_id = parse::<String>(p.get("task_id").ok_or(Kind::Unsupported)?)?;
@@ -390,7 +390,7 @@ impl<C: Connector> Supervisor<C> {
             return Err("stale_rules".into());
         }
         if !self.isolated
-            || pending.project != self.home.join("repo")
+            || pending.project != crate::local_execution::fixture::root(&self.home)
             || (!snapshot.prepared && !self.fixture_project(&pending.project))
             || !self.matches_fixture(&book, id)
             || task.queue.as_ref().is_none_or(|q| !q.context || q.revision != pending.revision)

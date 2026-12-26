@@ -37,6 +37,20 @@ pub(crate) fn wait_for(
     (slots_full.then_some("slots_full"), None)
 }
 
+#[cfg(feature = "review")]
+pub(crate) mod review;
+pub(crate) fn review_method(m: &str) -> bool {
+    matches!(
+        m,
+        "results.get"
+            | "results.file"
+            | "results.checks"
+            | "results.diff"
+            | "review.preview"
+            | "tasks.rework"
+            | "tasks.accept"
+    )
+}
 mod control;
 mod pending;
 pub(crate) use control::archivable;
@@ -96,6 +110,9 @@ pub struct Call {
     pub(crate) admission: Option<Admitted>,
     pub(crate) git: Option<Guard>,
     pub(crate) prepared: bool,
+    pub(crate) review: Option<Guard>,
+    #[cfg(feature = "review")]
+    pub(crate) ticket: review::Tickets,
     pub(crate) admission_preview: bool,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,
@@ -281,7 +298,9 @@ enum Operation {
 fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> {
     let p = &call.params;
     let method = call.method.as_str();
-    let key = if matches!(method, "tasks.preview" | "messages.list") {
+    let key = if matches!(method, "tasks.preview" | "messages.list" | "review.preview")
+        || method.starts_with("results.")
+    {
         None
     } else {
         let op: wire::OperationGet = parse(p)?;
@@ -299,14 +318,21 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
                 _ => {}
             }
         }
-        if p.get("git_mode").is_some()
-            || p.get("preview_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with("context:confirm:git:"))
+        if !review_method(method)
+            && (p.get("git_mode").is_some()
+                || p.get("preview_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with("context:confirm:git:")))
         {
             hash.replace_range(..2, "p:");
         }
         if let Some(old) = old {
+            if old.key.digest.starts_with("r:") || old.key.digest.starts_with("v:") {
+                call.review.as_ref().ok_or(Kind::AccessDenied)?()?;
+                if old.key.digest.starts_with("r:") {
+                    call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+                }
+            }
             if old.key.digest.starts_with("p:")
                 && (!call.prepared || call.git.as_ref().is_none_or(|check| check().is_err()))
             {
@@ -357,7 +383,7 @@ impl<C: Connector> Supervisor<C> {
             if call.method == "git.prepare" {
                 let admitted = call.admission.take().ok_or(Kind::Unsupported)?;
                 let key = admitted.reservation.operation.clone().ok_or(Kind::Unsupported)?;
-                let root = self.home.join("repo");
+                let root = crate::local_execution::fixture::root(&self.home);
                 if call.git.as_ref().is_none_or(|check| check().is_err())
                     || !self.isolated
                     || scope_key(&root)? != key.project
@@ -397,7 +423,7 @@ impl<C: Connector> Supervisor<C> {
     }
 
     fn apply_call(&mut self, call: &Call) -> Result<Answer> {
-        let root = self.home.join("repo");
+        let root = crate::local_execution::fixture::root(&self.home);
         let project = call.scope.project_id.clone();
         if !self.isolated
             || root != Path::new(&call.scope.canonical_root)
@@ -414,6 +440,10 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        #[cfg(feature = "review")]
+        if review_method(method) {
+            return self.review_call(call, &book, key, &physical);
+        }
         let confirmed = call.confirm.as_ref().map(|check| check(p)).transpose()?;
         if matches!(method, "approvals.respond" | "questions.respond") {
             return self.decide(call, &book, key.ok_or(Kind::Unsupported)?);
@@ -572,7 +602,7 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         let project = call.scope.project_id.clone();
-        let root = self.home.join("repo");
+        let root = crate::local_execution::fixture::root(&self.home);
         let rules = book.rules(&root);
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let q: wire::Preview = parse(p)?;

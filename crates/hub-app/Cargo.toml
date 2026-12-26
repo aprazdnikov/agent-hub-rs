@@ -97,4 +97,5 @@ workspace = true
 context-queue = []
 git-ipc = []
 git-context = ["git-ipc", "context-queue"]
+review = ["git-context"]
 g03 = ["hub-telegram/g03"]

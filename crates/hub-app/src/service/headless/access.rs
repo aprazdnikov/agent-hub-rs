@@ -33,6 +33,8 @@ pub(super) struct Row {
     pub interactions: bool,
     #[serde(default)]
     pub git: bool,
+    #[serde(default)]
+    pub review: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Action {
@@ -207,6 +209,7 @@ pub(super) struct Session {
     pub channel: Uuid,
     pub extended: bool,
     pub git: bool,
+    pub review: bool,
     pub id: Option<String>,
 }
 impl Drop for Session {
@@ -222,6 +225,7 @@ pub(super) enum Right {
     Messages,
     Interactions,
     Git,
+    Review,
 }
 impl Row {
     fn actions(&self) -> Vec<&'static str> {
@@ -237,6 +241,9 @@ impl Row {
         }
         if self.git {
             a.push("git.prepare");
+        }
+        if self.review {
+            a.push("review");
         }
         a
     }
@@ -296,9 +303,22 @@ impl Session {
             if git { actions.split_last().ok_or(Kind::Unsupported)?.1 } else { actions };
         Ok((git, requested))
     }
+    fn review_rights<'a>(&self, actions: &'a [String]) -> Result<(bool, &'a [String])> {
+        match actions.split_last() {
+            Some((name, rest)) if name == "review" => {
+                if self.review {
+                    Ok((true, rest))
+                } else {
+                    Err(Kind::Unsupported)
+                }
+            }
+            _ => Ok((false, actions)),
+        }
+    }
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
-        let (git, requested) = self.git_rights(&q.actions)?;
+        let (review, actions) = self.review_rights(&q.actions)?;
+        let (git, requested) = self.git_rights(actions)?;
         let interactions = requested.last().is_some_and(|a| a == "interactions");
         let actions = match requested.split_last() {
             Some((_, prefix)) if interactions => prefix,
@@ -306,7 +326,7 @@ impl Session {
         };
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
         let write = messages || actions == ["tasks.read", "tasks.write"];
-        if git && !write {
+        if (git || review) && !write {
             return Err(Kind::AccessDenied);
         }
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
@@ -368,6 +388,7 @@ impl Session {
                 messages,
                 interactions,
                 git,
+                review,
             },
             delivered: false,
             pins: Some((
@@ -399,7 +420,8 @@ impl Session {
             .grants
             .iter()
             .find(|g| {
-                (!g.row.git || self.git)
+                (!g.row.review || self.review)
+                    && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
                     && g.row.client == self.client
@@ -432,7 +454,8 @@ impl Session {
         let g = r
             .all()
             .find(|g| {
-                (!g.row.git || self.git)
+                (!g.row.review || self.review)
+                    && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
                     && g.resolved.project_id == q.project_id
@@ -504,6 +527,7 @@ impl Session {
                         Right::Write => g.row.write,
                         Right::Messages => g.row.messages,
                         Right::Interactions => g.row.interactions,
+                        Right::Review => g.row.write && g.row.review,
                         Right::Git => g.row.write && g.row.git,
                     }
                     && g.delivered

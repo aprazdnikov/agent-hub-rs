@@ -1,0 +1,452 @@
+//! Test owner only. The operation and physical project select an immutable
+//! sidecar. A saved path is metadata, never a request to read the live checkout.
+use super::{
+    Answer, BackendKind, Call, Connector, Duration, IPC_START, Key, Kind, Path, ProjectRules,
+    Request, Result, StepAction, Supervisor, Task, TaskBook, Value, digest, json, parse, scope_key,
+    supports_prepared, wire,
+};
+use hub_core::tasks::{Run, RunState, TaskStatus};
+use hub_protocol::review::{self as api, Scope};
+use std::io::Write;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::io::AsyncWriteExt;
+
+fn field<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v.get(name).unwrap_or(&Value::Null)
+}
+const CLI: &str = include_str!("../../../../../scripts/ferron-review-cli.py");
+pub(crate) type Tickets = Arc<Mutex<Option<Ticket>>>;
+pub(crate) struct Ticket {
+    grant: String,
+    plan: String,
+    id: String,
+    at: Instant,
+}
+
+fn store(home: &Path, physical: &str, id: uuid::Uuid) -> PathBuf {
+    home.join("review").join(physical).join(id.to_string())
+}
+
+pub(crate) async fn execute(cwd: &Path, key: Key, prompt: &str) -> bool {
+    let Some(home) = std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").map(PathBuf::from) else {
+        return false;
+    };
+    let Ok(id) = uuid::Uuid::parse_str(&key.id) else { return false };
+    let path = store(&home, &key.project, id);
+    let Some(dir) = path.parent() else { return false };
+    if fs::create_dir_all(dir).is_err() || dir.canonicalize().as_deref().ok() != Some(dir) {
+        return false;
+    }
+    let mut command = tokio::process::Command::new("/usr/bin/python3");
+    command
+        .args(["-I", "-B", "-c", CLI, "run"])
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .kill_on_drop(true);
+
+    let process = async {
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(prompt.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(15), process).await else {
+        return false;
+    };
+    if !out.status.success() || out.stdout.len() > 5 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(data) = serde_json::from_slice::<Value>(&out.stdout) else { return false };
+
+    let Ok(bytes) = serde_json::to_vec(&data) else { return false };
+
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir) else { return false };
+    temp.write_all(&bytes).is_ok()
+        && temp.as_file().sync_all().is_ok()
+        && temp.persist_noclobber(path).is_ok()
+}
+
+fn material(home: &Path, project: &str, id: uuid::Uuid) -> Result<Value> {
+    use std::io::Read;
+    let path = store(home, project, id);
+    if !path.try_exists().map_err(|_| Kind::Unavailable)? {
+        return Ok(Value::Null);
+    }
+    if path.canonicalize().ok().as_ref() != Some(&path) || !path.is_file() {
+        return Err(Kind::Unavailable);
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(5 * 1024 * 1024 + 1).read_to_end(&mut data))
+        .map_err(|_| Kind::Unavailable)?;
+    serde_json::from_slice(&data).map_err(|_| Kind::Unavailable)
+}
+
+fn stamp(cwd: &Path) -> Result<Value> {
+    let out = std::process::Command::new("/usr/bin/python3")
+        .args(["-I", "-B", "-c", CLI, "stamp"])
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .map_err(|_| Kind::Unavailable)?;
+    if !out.status.success() {
+        return Err(Kind::StaleResult);
+    }
+    serde_json::from_slice(&out.stdout).map_err(|_| Kind::StaleResult)
+}
+
+fn bounded(value: Value) -> Result<Answer> {
+    if serde_json::to_vec(&value).map_err(|_| Kind::Unavailable)?.len() > wire::MAX - 2048 {
+        return Err(Kind::LimitExceeded);
+    }
+    Ok(Answer::Plan(value))
+}
+fn patch(data: &Value, r: &Run, scope: Scope) -> Value {
+    let (name, text) = match scope {
+        Scope::RunDelta => ("run_delta", r.attempt_diff.as_deref()),
+        Scope::AllChanges => ("all_changes", Some(r.diff.as_str())),
+    };
+    if !data[name].is_null() {
+        return data[name].clone();
+    }
+    let state = if text.is_none() {
+        "legacy"
+    } else if text.is_some_and(str::is_empty) {
+        "unavailable"
+    } else {
+        "legacy"
+    };
+    json!({"state":state,"files":[],"text":text.unwrap_or_default()})
+}
+
+struct Saved<'a> {
+    task: &'a Task,
+    run: &'a Run,
+    data: Value,
+    address: Value,
+    history: Vec<wire::Attempt>,
+    rules: ProjectRules,
+}
+impl<'a> Saved<'a> {
+    fn load(home: &Path, book: &'a TaskBook, physical: &str, call: &Call) -> Result<Self> {
+        let q: api::Get = parse(&call.params)?;
+        let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
+        let task = book.get(id).map_err(|_| Kind::WrongProject)?;
+        if task.id.to_string() != q.task_id
+            || task.project != Path::new(&call.scope.canonical_root)
+            || !book.created_here(physical, id)
+        {
+            return Err(Kind::WrongProject);
+        }
+        let run = task.runs.iter().find(|r| r.id == q.run.get()).ok_or(Kind::StaleResult)?;
+        if run.state == RunState::Running {
+            return Err(Kind::Busy);
+        }
+        let git = call.git.as_ref().is_some_and(|check| check().is_ok());
+        let mut history = vec![];
+        crate::service::headless::view::append_attempts(
+            &mut history,
+            task,
+            Some((book, physical, git)),
+        );
+        let data = book
+            .context_origin(physical, id, run.id, true)
+            .map(|op| material(home, physical, op))
+            .transpose()?
+            .unwrap_or_default();
+        let snapshot = digest(&json!([physical, id, run, &data]));
+        if call.method != "results.get" && field(&call.params, "snapshot_id") != &snapshot {
+            return Err(Kind::StaleResult);
+        }
+        let address = json!({"project_id":call.scope.project_id,"task_id":q.task_id,"run":run.id,"snapshot_id":snapshot});
+        Ok(Self { task, run, data, address, history, rules: book.rules(&task.project) })
+    }
+    fn current(&self) -> bool {
+        self.task.runs.last().is_some_and(|r| r.id == self.run.id)
+            && self.run.state == RunState::Completed
+            && self.task.status == TaskStatus::NeedsReview
+            && !self.task.archived
+            && !self.task.active()
+            && self.task.queue.is_none()
+            && self.task.messages.is_empty()
+    }
+    fn live(&self) -> Result<crate::git::ready::ReadyPin> {
+        if self.data.pointer("/run_delta/state").ok_or(Kind::StaleResult)? != "complete"
+            || self.task.runs.len() >= hub_core::tasks::MAX_ATTEMPTS
+            || !supports_prepared(&self.rules)
+            || self.task.git.as_ref().is_none_or(|g| Some(&g.policy) != self.rules.git.as_ref())
+        {
+            return Err(Kind::StaleResult);
+        }
+        let pin =
+            crate::git::ready::ReadyPin::for_review(self.task).map_err(|_| Kind::StaleResult)?;
+        if &stamp(&self.task.execution_dir())? != field(&self.data, "stamp") {
+            return Err(Kind::StaleResult);
+        }
+        Ok(pin)
+    }
+    fn summary(&self, call: &Call, free: bool) -> Result<Value> {
+        let task = self.task;
+        let run = self.run;
+        let attempt =
+            self.history.iter().find(|a| a.run.get() == run.id).ok_or(Kind::StaleResult)?;
+        let mut actions = vec![];
+        if self.current() && free {
+            actions.push("tasks.accept");
+            if call.git.as_ref().is_some_and(|c| c().is_ok()) && self.live().is_ok() {
+                actions.push("review.preview");
+            }
+        }
+        let attachments:Vec<_>=field(&self.data,"blobs").as_object().into_iter().flatten().map(|(id,b)|{
+        json!({"id":id,"path":field(b,"path"),"size":field(b,"size"),"kind":field(b,"kind"),"sha256":field(b,"sha256")})
+    }).collect();
+        let stamp = field(&self.data, "stamp");
+        let delta = patch(&self.data, run, Scope::RunDelta);
+        Ok(
+            json!({"attempt":attempt,"history":self.history,"revision":wire::Counter(task.revision),"rules_revision":wire::Counter(self.rules.revision),
+    "summary":run.result,"base":if stamp.is_null(){"legacy"}else{"attempt_start"},"mode":if stamp.is_null(){"unknown"}else if task.isolated{"isolated"}else{"shared"},
+    "repository_id":(!stamp.is_null()).then_some(&call.scope.repository_id),"actual_root":field(stamp,"root"),"branch":field(stamp,"branch"),"sha":field(stamp,"sha"),
+    "started_at":run.started_at.map(|v|v.to_string()),"finished_at":run.finished_at.map(|v|v.to_string()),
+    "run_delta":field(&delta,"state"),"all_changes":patch(&self.data,run,Scope::AllChanges).get("state"),"files":field(&delta,"files"),"attachments":attachments,"allowed_actions":actions}),
+        )
+    }
+    fn read(&self, call: &Call, free: bool) -> Result<Answer> {
+        let mut value = match call.method.as_str() {
+            "results.get" => self.summary(call, free)?,
+            "results.checks" => {
+                let report = &self.run.workflow_report;
+                let mut checks: Vec<Value> = report
+                    .checks
+                    .iter()
+                    .map(|c| json!({"passed":c.passed,"output":c.output,"command":null}))
+                    .collect();
+                if let Some(extra) = field(&self.data, "checks").as_array() {
+                    checks.extend_from_slice(extra);
+                }
+                json!({"checks":checks,"review":report.review})
+            }
+            "results.diff" => {
+                let q: api::Diff = parse(&call.params)?;
+                let p = patch(&self.data, self.run, q.scope);
+                json!({"scope":q.scope,"state":field(&p,"state"),"text":field(&p,"text"),"files":field(&p,"files")})
+            }
+            "results.file" => chunk(&self.data, &parse(&call.params)?)?,
+            _ => return Err(Kind::Unsupported),
+        };
+        add_address(&mut value, &self.address)?;
+        bounded(value)
+    }
+}
+
+fn add_address(value: &mut Value, address: &Value) -> Result<()> {
+    value
+        .as_object_mut()
+        .ok_or(Kind::Unavailable)?
+        .extend(address.as_object().ok_or(Kind::Unavailable)?.clone());
+    Ok(())
+}
+fn chunk(data: &Value, q: &api::File) -> Result<Value> {
+    let b =
+        data.get("blobs").ok_or(Kind::StaleResult)?.get(&q.artifact_id).ok_or(Kind::StaleResult)?;
+    let hex = field(b, "hex").as_str().ok_or(Kind::Unavailable)?;
+    let from = q.offset as usize;
+    if q.limit.get() > 65536 || from > hex.len() / 2 {
+        return Err(Kind::LimitExceeded);
+    }
+    let to = (from + q.limit.get() as usize).min(hex.len() / 2);
+    Ok(
+        json!({"artifact_id":q.artifact_id,"offset":q.offset,"total":hex.len()/2,"hex":hex.get(from*2..to*2).ok_or(Kind::Unavailable)?}),
+    )
+}
+
+impl<C: Connector> Supervisor<C> {
+    pub(super) fn review_call(
+        &mut self,
+        call: &Call,
+        book: &TaskBook,
+        key: Option<Key>,
+        physical: &str,
+    ) -> Result<Answer> {
+        (call.check)()?;
+        let saved = Saved::load(&self.home, book, physical, call)?;
+        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
+        let task = saved.task;
+        let free = !self.preparing(call, task, service.inherited(task.id))
+            && service
+                .inspect_project(&task.project, |_, busy| !busy)
+                .map_err(|_| Kind::Unavailable)?;
+        if call.method.starts_with("results.") {
+            return saved.read(call, free);
+        }
+        if !saved.current() {
+            return Err(Kind::StaleResult);
+        }
+        if !free {
+            return Err(Kind::Busy);
+        }
+        let body = &call.params;
+        if parse::<wire::Counter>(field(body, "expected_revision"))?.0 != task.revision {
+            return Err(Kind::StaleRevision);
+        }
+        if parse::<wire::Counter>(field(body, "rules_revision"))?.0 != saved.rules.revision {
+            return Err(Kind::StaleRules);
+        }
+        if call.method == "tasks.accept" {
+            let _: api::Accept = parse(body)?;
+            let key = key.ok_or(Kind::Unsupported)?;
+            let entry = service
+                .edit_if_idle(&task.project, Kind::Busy, |b| {
+                    (call.check)()?;
+                    if scope_key(&task.project)? != physical || b.get(task.id).ok() != Some(task) {
+                        return Err(Kind::StaleResult);
+                    }
+                    if b.rules(&task.project) != saved.rules {
+                        return Err(Kind::StaleRules);
+                    }
+                    b.set_status(task.id, task.revision, TaskStatus::Accepted)
+                        .map_err(|_| Kind::StaleRevision)?;
+                    b.record_operation(key, task.id, false, None)
+                        .map_err(|_| Kind::OperationConflict)
+                })
+                .map_err(|_| Kind::OutcomeUnknown)??;
+            return Ok(Answer::Saved(call.scope.project_id.clone(), entry));
+        }
+        self.revise(call, &saved, key)
+    }
+}
+
+fn instructions(data: &Value, comments: &[api::Comment]) -> Result<String> {
+    if comments.is_empty() || comments.len() > 32 {
+        return Err(Kind::LimitExceeded);
+    }
+    let lines = data
+        .pointer("/run_delta/lines")
+        .ok_or(Kind::StaleResult)?
+        .as_array()
+        .ok_or(Kind::StaleResult)?;
+    for c in comments {
+        if c.text.trim().is_empty()
+            || c.text.contains('\0')
+            || c.path.is_empty()
+            || !lines.iter().any(|v| {
+                field(v, "path") == &c.path
+                    && field(v, "line") == c.line.get()
+                    && field(v, "side") == &json!(c.side)
+                    && field(v, "fragment") == &c.fragment
+            })
+        {
+            return Err(Kind::StaleResult);
+        }
+    }
+    let text = json!(comments).to_string();
+    if text.len() > 16384 {
+        return Err(Kind::LimitExceeded);
+    }
+    Ok(text)
+}
+
+impl<C: Connector> Supervisor<C> {
+    fn revise(&mut self, call: &Call, saved: &Saved<'_>, key: Option<Key>) -> Result<Answer> {
+        let git = call.git.as_ref().ok_or(Kind::AccessDenied)?.clone();
+        git()?;
+        let task = saved.task;
+        let q: api::Preview = parse(&call.params)?;
+        let instructions = instructions(&saved.data, &q.comments)?;
+        let pin = saved.live()?;
+        let action = StepAction::Rework { run: saved.run.id, instructions };
+        let prompt = task.preview_related(&action, &saved.rules).map_err(|_| Kind::Unsupported)?;
+        let plan = digest(&json!([q, prompt]));
+        let mut tickets = call.ticket.lock().map_err(|_| Kind::Unavailable)?;
+        if call.method == "review.preview" {
+            let id = format!("review:{}", uuid::Uuid::new_v4());
+            let mut result = json!(q);
+            let fields = result.as_object_mut().ok_or(Kind::Unsupported)?;
+            fields.insert("prompt".into(), json!(prompt));
+            fields.insert("preview_id".into(), json!(id));
+            fields.insert("allowed_actions".into(), json!(["tasks.rework"]));
+            let answer = bounded(result)?;
+            *tickets = Some(Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
+            return Ok(answer);
+        }
+        let cmd: api::Rework = parse(&call.params)?;
+        let ticket = tickets.take().ok_or(Kind::StaleResult)?;
+        drop(tickets);
+        if ticket.grant != call.grant
+            || ticket.plan != plan
+            || ticket.id != cmd.preview_id
+            || ticket.at.elapsed() >= Duration::from_secs(300)
+        {
+            return Err(Kind::StaleResult);
+        }
+        let key = key.ok_or(Kind::Unsupported)?;
+        let check = call.check.clone();
+        let expected = field(&saved.data, "stamp").clone();
+        let original = task.clone();
+        let guard: crate::local_execution::LaunchGuard = Arc::new(move |cwd| {
+            check()
+                .and_then(|()| git())
+                .and_then(|()| pin.check(&original, Some(cwd)))
+                .and_then(
+                    |()| if stamp(cwd)? == expected { Ok(()) } else { Err(Kind::StaleResult) },
+                )
+                .map_err(|_| "Изменились права или рабочая копия".to_owned())
+        });
+        let request = Request::StartRelated {
+            id: task.id,
+            revision: task.revision,
+            rules_revision: Some(saved.rules.revision),
+            action,
+        };
+        guard(&task.execution_dir()).map_err(|_| Kind::StaleResult)?;
+        let input = Some((prompt, Some(key.clone())));
+        crate::local_execution::IPC_GATE
+            .sync_scope(Some(guard), || {
+                IPC_START.sync_scope(key.clone(), || {
+                    crate::local_execution::IPC_PROMPT.sync_scope(input, || {
+                        self.local_request(&task.project, BackendKind::Qwen, request)
+                    })
+                })
+            })
+            .map_err(|_| Kind::Busy)?;
+        let entry = self
+            .connector
+            .task_service()
+            .ok_or(Kind::Unavailable)?
+            .operation(&key.project, &key.id)
+            .map_err(|_| Kind::OutcomeUnknown)?
+            .ok_or(Kind::OutcomeUnknown)?;
+        Ok(Answer::Saved(call.scope.project_id.clone(), entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delta_not_head_and_rename_old_side() {
+        let data = json!({"all_changes":{"lines":[{"side":"old","line":1,"path":"old","fragment":"a"}]},
+        "run_delta":{"lines":[{"side":"old","line":1,"path":"old","fragment":"b"},{"side":"new","line":1,"path":"new","fragment":"c"}]}});
+        let comments = |path: &str, text: &str| {
+            serde_json::from_value::<Vec<api::Comment>>(json!([
+        {"path":"new","line":1,"side":"new","fragment":"c","text":"first"},
+        {"path":path,"line":1,"side":"old","fragment":text,"text":"second"}]))
+            .unwrap()
+        };
+        assert!(instructions(&data, &comments("old", "b")).is_ok());
+        assert_eq!(instructions(&data, &comments("old", "a")), Err(Kind::StaleResult));
+        assert_eq!(instructions(&data, &comments("new", "b")), Err(Kind::StaleResult));
+    }
+}

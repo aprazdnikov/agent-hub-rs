@@ -395,7 +395,7 @@ fn card(t: &Task, writable: bool) -> wire::Card {
         allowed_actions,
     }
 }
-fn append_attempts(
+pub(crate) fn append_attempts(
     results: &mut Vec<wire::Attempt>,
     t: &Task,
     origin: Option<(&tasks::TaskBook, &str, bool)>,

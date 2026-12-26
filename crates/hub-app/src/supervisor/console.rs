@@ -128,7 +128,8 @@ impl<C: Connector> Supervisor<C> {
     pub(super) fn matches_fixture(&self, book: &hub_core::tasks::TaskBook, id: u64) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(key) = book.project_key(id) {
-            return super::writes::scope_key(&self.home.join("repo")).is_ok_and(|v| v == key);
+            return super::writes::scope_key(&crate::local_execution::fixture::root(&self.home))
+                .is_ok_and(|v| v == key);
         }
         let _ = (book, id);
         true
@@ -147,7 +148,7 @@ impl<C: Connector> Supervisor<C> {
             })
             .collect();
         let total = live.len();
-        let project = self.home.join("repo");
+        let project = crate::local_execution::fixture::root(&self.home);
         let errors = local.start_errors();
         let service = self.connector.task_service().ok_or("Нет хранилища")?;
         let mode = fixture::mode().map(str::to_owned);
@@ -214,7 +215,7 @@ impl<C: Connector> Supervisor<C> {
         })
     }
     fn execute_console(&mut self, input: Input) -> Result<(), String> {
-        let project = self.home.join("repo");
+        let project = crate::local_execution::fixture::root(&self.home);
         let local = self.local.as_ref().map_err(Clone::clone)?;
         let team = fixture::mode() == Some("team");
         let rules_revision = u64::from(fixture::mode().is_some());
@@ -321,7 +322,7 @@ impl<C: Connector> Supervisor<C> {
         Ok(())
     }
     pub(super) fn fixture_project(&self, project: &std::path::Path) -> bool {
-        project == self.home.join("repo")
+        project == crate::local_execution::fixture::root(&self.home)
             && project.canonicalize().is_ok_and(|p| p == project)
             && self.connector.task_service().is_some_and(|s| {
                 s.inspect(|book| {

@@ -159,6 +159,7 @@ impl AccessPanel {
                         ui.label(format!("{kind} {}", row.id));
                         ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
+                        if row.review {ui.strong("Ревью: чтение снимков и файлов, запуск доработки и принятие задачи");}
                         if row.git {ui.strong("Подготовка Git: fetch, изменение веток, индекса и файлов, создание worktree");}
                         if row.interactions {
                             ui.strong("Доступ к решениям по запросам инструментов и ответам на вопросы агентов");
@@ -300,6 +301,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             messages: false,
             interactions: false,
             git: false,
+            review: false,
             granted: label == "Отозвать доступ",
         }]))
         .unwrap();

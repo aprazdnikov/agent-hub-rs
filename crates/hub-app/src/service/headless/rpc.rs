@@ -57,6 +57,8 @@ struct Connection {
     #[cfg(feature = "git-ipc")]
     ticket: Option<git::Ticket>,
     reason: Option<&'static str>,
+    #[cfg(feature = "review")]
+    review_ticket: crate::supervisor::writes::review::Tickets,
     context: bool,
     confirm: bool,
     session: Session,
@@ -72,9 +74,17 @@ impl Connection {
         let mut version = if cfg!(feature = "git-ipc")
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
-            && (q.supports_git() || (cfg!(feature = "git-context") && q.supports_minor(5)))
+            && ((cfg!(feature = "review") && q.supports_minor(6))
+                || q.supports_git()
+                || (cfg!(feature = "git-context") && q.supports_minor(5)))
         {
-            if cfg!(feature = "git-context") && q.supports_minor(5) { "1.5" } else { "1.4" }
+            if cfg!(feature = "review") && q.supports_minor(6) {
+                "1.6"
+            } else if cfg!(feature = "git-context") && q.supports_minor(5) {
+                "1.5"
+            } else {
+                "1.4"
+            }
         } else {
             q.negotiate()?
         };
@@ -89,21 +99,25 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5");
+        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
-        self.source.prepared = version == "1.5";
-        self.session.git = matches!(version, "1.4" | "1.5");
+        self.session.review = version == "1.6";
+        if self.session.review {
+            capabilities.push("review");
+        }
+        self.source.prepared = matches!(version, "1.5" | "1.6");
+        self.session.git = matches!(version, "1.4" | "1.5" | "1.6");
         if self.source.prepared {
             capabilities.push("git.context");
         }
         if self.session.git {
             capabilities.push("git.prepare");
         }
-        self.confirm = matches!(version, "1.3" | "1.4" | "1.5");
+        self.confirm = matches!(version, "1.3" | "1.4" | "1.5" | "1.6");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
             if self.enqueue_enabled() {
@@ -270,19 +284,17 @@ impl Connection {
         if matches!(method, "git.preview" | "git.prepare" | "git.status") {
             return self.git_call(method, scope, p).await;
         }
+        if crate::supervisor::writes::review_method(method) {
+            if !self.session.review {
+                return Err(Kind::Unsupported);
+            }
+            return self.write(scope, method, p).await;
+        }
         if self.context_request(method, &p)? {
             return self.preview_context(method, scope, p).await;
         }
         match method {
-            "approvals.list" => {
-                if !self.session.extended {
-                    return Err(Kind::Unsupported);
-                }
-                self.session.check(Right::Interactions)()?;
-                let mut pending = self.project_view(&scope)?.pending;
-                pending.retain(|p| p.kind == wire::Decision::Approval);
-                Ok(json!(wire::ApprovalsReply { project_id: id, pending }))
-            }
+            "approvals.list" => self.approvals(&scope, id),
             "approvals.respond" | "questions.respond" | "tasks.stop" | "tasks.archive"
             | "tasks.create" | "tasks.edit" | "tasks.preview" | "tasks.start" | "tasks.retry"
             | "queue.enqueue" | "queue.dequeue" | "queue.resume" | "messages.list"
@@ -325,6 +337,15 @@ impl Connection {
             _ => Err(Kind::Unsupported),
         }
     }
+    fn approvals(&self, scope: &wire::Resolved, id: wire::ProjectId) -> Result<Value, Kind> {
+        if !self.session.extended {
+            return Err(Kind::Unsupported);
+        }
+        self.session.check(Right::Interactions)()?;
+        let mut pending = self.project_view(scope)?.pending;
+        pending.retain(|p| p.kind == wire::Decision::Approval);
+        Ok(json!(wire::ApprovalsReply { project_id: id, pending }))
+    }
     async fn write(
         &mut self,
         scope: wire::Resolved,
@@ -366,7 +387,9 @@ impl Connection {
         if prepared && !self.source.prepared {
             return Err(Kind::Unsupported);
         }
-        let right = if method == "git.prepare" || prepared {
+        let right = if crate::supervisor::writes::review_method(method) {
+            Right::Review
+        } else if method == "git.prepare" || prepared {
             Right::Git
         } else if matches!(method, "approvals.respond" | "questions.respond")
             || (method == "operations.get" && !write)
@@ -412,6 +435,9 @@ impl Connection {
             #[cfg(feature = "git-ipc")]
             admission,
             prepared: self.source.prepared,
+            review: self.session.review.then(|| Arc::new(self.session.check(Right::Review)) as _),
+            #[cfg(feature = "review")]
+            ticket: self.review_ticket.clone(),
             admission_preview: method == "prepared.preview",
             git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
             confirm,
@@ -493,6 +519,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         registry,
         extended: false,
         git: false,
+        review: false,
         client: String::new(),
         executable,
         channel: Uuid::new_v4(),
@@ -502,6 +529,8 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         #[cfg(feature = "git-ipc")]
         ticket: None,
         reason: None,
+        #[cfg(feature = "review")]
+        review_ticket: Arc::default(),
         context: false,
         confirm: false,
         session,

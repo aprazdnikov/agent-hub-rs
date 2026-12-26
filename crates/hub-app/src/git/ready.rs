@@ -5,6 +5,7 @@ use hub_protocol::Kind;
 use std::path::Path;
 
 pub(crate) struct ReadyPin {
+    continuation: bool,
     source: identity::Identity,
     target: identity::Identity,
     preparation: hub_core::tasks::git::Preparation,
@@ -28,10 +29,18 @@ fn inspect<T: Send>(future: impl Future<Output = Result<T, String>> + Send) -> R
 }
 impl ReadyPin {
     pub(crate) fn open(task: &Task) -> Result<Self, Kind> {
+        Self::inspect_task(task, false)
+    }
+    #[cfg(feature = "review")]
+    pub(crate) fn for_review(task: &Task) -> Result<Self, Kind> {
+        Self::inspect_task(task, true)
+    }
+    fn inspect_task(task: &Task, continuation: bool) -> Result<Self, Kind> {
         let preparation = task.git.clone().ok_or(Kind::Unsupported)?;
         inspect(async {
             let cancel = CancellationToken::new();
             let pin = Self {
+                continuation,
                 source: identity::Identity::open(&task.project, &cancel).await?,
                 target: identity::Identity::open(&task.execution_dir(), &cancel).await?,
                 preparation,
@@ -64,7 +73,7 @@ impl ReadyPin {
                 worktree_id: task.isolated.then_some(task.id),
                 preparation: self.preparation.clone(),
                 verify_only: true,
-                continuation: false,
+                continuation: self.continuation,
             },
             cancel.clone(),
         )

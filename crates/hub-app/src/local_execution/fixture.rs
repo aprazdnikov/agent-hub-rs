@@ -26,7 +26,10 @@ impl Executor for Fixture {
             if super::IPC_GATE.try_with(Option::is_some).unwrap_or_default() {
                 let _ = trace_input(session.cwd.as_path(), prompt.text());
             }
-            let _ = prompt;
+            #[cfg(all(feature = "review", target_os = "linux"))]
+            let review_input =
+                super::IPC_PROMPT.try_with(Clone::clone).ok().flatten().and_then(|(_, key)| key);
+            let _ = &prompt;
             let text = if session.cwd.as_path().join(".fixture-questions").exists() {
                 use hub_core::domain::{Question, QuestionOption, QuestionsOutcome, Selection};
                 let questions = [("Profile?", Selection::Single), ("Names?", Selection::Multiple)]
@@ -54,11 +57,32 @@ impl Executor for Fixture {
                     .channel
                     .request(ToolRequest {
                         tool: "fixture".into(),
-                        summary: "Подтвердить тестовый результат без изменения файлов".into(),
+                        summary: if cfg!(feature="review") && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some_and(|p|std::path::Path::new(&p).join("review-stand").exists()) {
+                            "Изменить тестовые файлы price.txt, label.txt, note.txt и проверить цену"
+                        } else { "Подтвердить тестовый результат без изменения файлов" }.into(),
                     })
                     .await;
 
-                if answer == Decision::Allowed { "fixture: allowed" } else { "fixture: denied" }
+                if answer == Decision::Allowed {
+                    #[cfg(all(feature = "review", target_os = "linux"))]
+                    if let Some(key) = review_input
+                        && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")
+                            .map(std::path::PathBuf::from)
+                            .is_some_and(|p| p.join("review-stand").is_file())
+                        && (super::Worker::verify_input(session.cwd.as_path()).is_err()
+                            || !crate::supervisor::writes::review::execute(
+                                session.cwd.as_path(),
+                                key,
+                                prompt.text(),
+                            )
+                            .await)
+                    {
+                        return;
+                    }
+                    "fixture: allowed"
+                } else {
+                    "fixture: denied"
+                }
             };
             let _ = conversation.events.send(AgentEvent::AssistantText(text.into())).await;
             if let Some(session) = SessionId::parse("fixture") {
@@ -126,7 +150,7 @@ impl External {
         if self.mode != "team" {
             use std::os::unix::fs::MetadataExt;
             let pinned = session.cwd.as_path().metadata()?;
-            let current = self.home.join("repo").metadata()?;
+            let current = crate::local_execution::fixture::root(&self.home).metadata()?;
             anyhow::ensure!(
                 (pinned.dev(), pinned.ino()) == (current.dev(), current.ino()),
                 "Каталог проекта был заменён"
@@ -251,4 +275,11 @@ fn trace_input(cwd: &std::path::Path, prompt: &str) -> Option<()> {
     let data = serde_json::json!({"cwd":cwd.canonicalize().ok()?,"prompt":prompt,"sha":git(&["rev-parse","HEAD"])?,"branch":git(&["branch","--show-current"])?});
     socket.send(data.to_string().as_bytes()).ok()?;
     Some(())
+}
+
+pub(crate) fn root(home: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(feature = "review") && home.join("review-stand").is_file() {
+        return home.join("A/магазин");
+    }
+    home.join("repo")
 }
