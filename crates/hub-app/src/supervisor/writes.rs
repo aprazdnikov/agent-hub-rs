@@ -315,6 +315,28 @@ enum Operation {
     New(Option<Key>),
     Replay(Answer),
 }
+const COLLECTION_TEAM: &str = "x:";
+
+// 47ce7e7 briefly used the unarchive tag for collection runs and live
+// transfers. A transfer has no token. On a collection retain the stronger
+// checks unless the stored effect proves the original unarchive request.
+fn legacy_collection(book: &TaskBook, entry: &hub_core::tasks::operations::Entry) -> bool {
+    if !entry.key.digest.starts_with("u:") {
+        return false;
+    }
+    if entry.effect.as_ref().is_some_and(|e| e.token.is_some()) {
+        return true;
+    }
+    if book.get(entry.task).is_ok_and(|t| t.collection.is_none()) {
+        return false;
+    }
+    let Some(rev) = entry.effect.as_ref().and_then(|e| e.revision.checked_sub(1)) else {
+        return true;
+    };
+    let body = json!({"operation_id":entry.key.id,"task_id":entry.task.to_string(),"expected_revision":rev.to_string(),"archived":false});
+    operation_digest("tasks.archive", &body).as_ref() != Ok(&entry.key.digest)
+}
+
 fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> {
     let p = &call.params;
     let method = call.method.as_str();
@@ -347,7 +369,7 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
                 .and_then(|id| book.get(id).ok())
                 .is_some_and(|t| t.collection.is_some())
         {
-            hash.replace_range(..2, "u:");
+            hash.replace_range(..2, COLLECTION_TEAM);
         }
         // Legacy draft receipts retain their original actions and full digest.
         if matches!(method, "tasks.create" | "tasks.edit") {
@@ -369,13 +391,18 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             hash.replace_range(..2, "p:");
         }
         if let Some(old) = old {
-            if old.key.digest.starts_with("l:") || old.key.digest.starts_with("u:") {
+            let legacy = legacy_collection(book, old);
+            let collection = legacy || old.key.digest.starts_with(COLLECTION_TEAM);
+            if legacy && hash.starts_with(COLLECTION_TEAM) {
+                hash.replace_range(..2, "u:");
+            }
+            if old.key.digest.starts_with("l:") || collection {
                 if !call.extensions.repositories {
                     return Err(Kind::AccessDenied);
                 }
                 call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
             }
-            if old.key.digest.starts_with("t:") || old.key.digest.starts_with("u:") {
+            if old.key.digest.starts_with("t:") || collection {
                 if !call.extensions.teams {
                     return Err(Kind::AccessDenied);
                 }
@@ -871,4 +898,23 @@ impl<C: Connector> Supervisor<C> {
         result.map_err(|_| Kind::Busy)?;
         Err(Kind::OutcomeUnknown)
     }
+}
+
+#[test]
+fn archive_and_collection_receipts_keep_distinct_permissions() {
+    let mut book = TaskBook::default();
+    let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+    let body = json!({"operation_id":"00000000-0000-4000-8000-000000000001","task_id":"1","expected_revision":"2","archived":false});
+    let hash = operation_digest("tasks.archive", &body).unwrap();
+    assert!(hash.starts_with("u:"));
+    assert!(!hash.starts_with(COLLECTION_TEAM));
+    let key = Key {
+        project: "a".repeat(64),
+        id: body["operation_id"].as_str().unwrap().into(),
+        digest: hash,
+    };
+    let mut entry = book.record_operation(key, task, false, None).unwrap();
+    assert!(!legacy_collection(&book, &entry));
+    entry.effect.as_mut().unwrap().token = Some(uuid::Uuid::new_v4().to_string());
+    assert!(legacy_collection(&book, &entry));
 }
