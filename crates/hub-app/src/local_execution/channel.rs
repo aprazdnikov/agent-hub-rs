@@ -29,6 +29,7 @@ pub(crate) enum Refusal {
 
 pub struct Channel {
     terminal: Arc<Mutex<std::collections::VecDeque<(Uuid, Refusal)>>>,
+    pub(super) manual: OnceLock<()>,
     pub(super) worktree_workspace: OnceLock<PathBuf>,
     pub(super) files: OnceLock<Arc<super::files::FileTarget>>,
     step: Option<(Group, String)>,
@@ -43,6 +44,7 @@ impl Channel {
         Self {
             terminal: Arc::default(),
             files: OnceLock::new(),
+            manual: OnceLock::new(),
             worktree_workspace: OnceLock::new(),
             step: None,
             queue: Arc::new(tokio::sync::Mutex::new(())),
@@ -70,6 +72,7 @@ impl Channel {
         }));
         Ok(Self {
             files,
+            manual: OnceLock::new(),
             worktree_workspace: OnceLock::new(),
             terminal: self.terminal.clone(),
             step: Some((group, label)),
@@ -216,6 +219,9 @@ impl hub_agent::repositories::RepositoryTool for Channel {
         action: hub_agent::repositories::Action,
     ) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
+            if self.manual.get().is_some() {
+                return Err("Репозитории выбраны вручную".into());
+            }
             let workspace =
                 self.worktree_workspace.get().ok_or("Репозитории не связаны с этой задачей")?;
             crate::worktree_tool::execute(workspace, action, &self.cancel).await
@@ -224,6 +230,9 @@ impl hub_agent::repositories::RepositoryTool for Channel {
 }
 impl UserChannel for Channel {
     fn repository_tool(&self) -> Option<&dyn hub_agent::repositories::RepositoryTool> {
+        if self.manual.get().is_some() {
+            return None;
+        }
         self.worktree_workspace.get().map(|_| self as &dyn hub_agent::repositories::RepositoryTool)
     }
     fn request(&self, tool: ToolRequest) -> BoxFuture<'_, Decision> {

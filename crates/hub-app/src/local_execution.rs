@@ -78,6 +78,16 @@ pub(crate) fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result
     if !task.isolated {
         return Ok(prompt);
     }
+    if let Some(c) = task.collection.as_ref().filter(|c| c.manual) {
+        let copies = c
+            .targets
+            .iter()
+            .filter(|t| !t.read_only)
+            .map(|t| task.execution_dir().join(&t.relative))
+            .collect::<Vec<_>>();
+        let paths = serde_json::to_string(&copies).map_err(|e| e.to_string())?;
+        return Ok(prompt.with_prefix(&format!("Manual selection. Prepared task directories: {paths}. Each routed step may edit only its assigned directory. Review is read-only. Preserve existing changes. Do not modify originals, other directories, branches, or external systems. No commits, merges or pushes.\n\n")));
+    }
     let prompt = if task.agent_worktrees {
         prompt.with_prefix(&format!(
             "{}\n\n",
@@ -814,6 +824,7 @@ impl Worker {
                 self.status("Подготовка рабочей области репозиториев…");
                 let workspace = crate::git::collection::open(task, policy, &self.cancel).await?;
                 if let Some(c) = task.collection.as_ref().filter(|c| c.manual) {
+                    self.channel.manual.set(()).map_err(|_| "Повторный выбор")?;
                     for t in &c.targets {
                         if !t.read_only {
                             crate::git::collection::attach(&workspace, &t.relative, &self.cancel)

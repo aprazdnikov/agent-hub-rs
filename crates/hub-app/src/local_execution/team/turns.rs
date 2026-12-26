@@ -210,8 +210,13 @@ impl Round<'_> {
         };
         let executor = TopicSession::fresh(position.backend, cwd);
         let step = self.plan.steps.get(turn.index).ok_or("Нет шага")?;
+        let assigned;
         let isolation = if self.collection.is_some() {
-            "Use only the current repository. No cross-repository merges, commits or pushes.\n"
+            assigned = format!(
+                "Use only the current repository. Assigned directory: {:?}. No cross-repository merges, commits or pushes.\n",
+                executor.cwd.as_path()
+            );
+            assigned.as_str()
         } else if batch.is_some() {
             "Параллельный шаг. Работай только в своей текущей рабочей копии. Не меняй другие каталоги, ветки и внешние системы. Не делай commit или push. Хаб объединит изменения файлов после завершения всех параллельных шагов.\n"
         } else {

@@ -675,3 +675,41 @@ fn acp_round_trip_handoff_preserves_steps_template_revision_conflict() -> std::i
     assert!(status.success());
     Ok(())
 }
+
+#[test]
+fn team_dependency_join() {
+    use hub_core::tasks::team::Plan;
+    let plan=Plan::parse(r#"{"steps":[
+        {"title":"alpha","instruction":"Edit alpha/src/total.py","expected_result":"alpha","depends_on":[]},
+        {"title":"beta","instruction":"Edit beta/src/total.py","expected_result":"beta","depends_on":[]},
+        {"title":"review","instruction":"Review both repositories","expected_result":"checked","depends_on":[1,2]}]}"#).unwrap();
+    for first in [0, 1] {
+        let mut completed = [false; 3];
+        for step in [first, 1 - first] {
+            assert!(plan.ready(step, |i| completed[i]));
+            assert!(!plan.ready(2, |i| completed[i]));
+            completed[step] = true;
+        }
+        assert!(plan.ready(2, |i| completed[i]));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_repo_outside_denied() {
+    use hub_core::tasks::repository::checked_child;
+    use std::{os::unix::fs::symlink, path::Path};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let parent = root.join("parent");
+    for repo in ["parent/alpha", "parent/beta", "outside/beta"] {
+        fs::create_dir_all(root.join(repo).join(".git")).unwrap();
+    }
+    let child = Path::new("beta");
+    assert_eq!(checked_child(&parent, child).unwrap(), parent.join(child));
+    fs::rename(parent.join(child), root.join("detached")).unwrap();
+    symlink(root.join("outside/beta"), parent.join(child)).unwrap();
+    assert!(checked_child(&parent, child).is_err());
+    assert!(checked_child(&parent, Path::new("../outside/beta")).is_err());
+    assert!(checked_child(&parent, Path::new("alpha")).is_ok());
+}
