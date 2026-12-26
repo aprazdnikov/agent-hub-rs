@@ -24,3 +24,23 @@ Creation receipts are planned and inactive with the submitted title. Revision
 is 1 for workspace/shared or 2 for isolated, plus 1 for an explicit model.
 Use Client::recover_selected after binding and subscribing again. Configured
 confirmation tokens use context:confirm:cli: or context:confirm:git:cli:.
+
+### Reopening an unstarted Git task (working IPC 1.6)
+
+After binding, granting tasks.read, tasks.write and git.prepare and subscribing,
+tasks.get can return prompt and options without granting tasks.edit.
+Null model denotes inheritance. Missing prepared means no verified checkout.
+Example after preparation (before preparation omit prepared, and follow the
+actual allowed_actions, never infer git.preview from missing data):
+
+```json
+{"jsonrpc":"2.0","id":"21","method":"tasks.get","params":{"project_id":"p1","task_id":"1"}}
+{"jsonrpc":"2.0","id":"21","result":{"project_id":"p1","task":{"task_id":"1","title":"Fix","status":"planned","revision":"3","archived":false,"allowed_actions":["tasks.preview","queue.enqueue"]},"backend":"qwen","git_mode":"isolated","prompt":"Fix test","options":{"model":null,"mode":null,"effort":null},"prepared":{"task_id":"1","revision":"3","rules_revision":"1","repository_id":"repo1","actual_root":"/tmp/A-worktrees/1","mode":"isolated","branch":"review/fix","sha":"0123456789abcdef0123456789abcdef01234567"}}}
+```
+
+GetTaskReply.prepared is Option<PreparedCheckout>. Check project_id and
+repository_id against projects.resolve and revisions against task and
+projects.rules. For tasks.preview use target={repository_id,mode,base:"prepared"}.
+Compare the resulting context.target actual_root, branch, sha, mode and
+repository_id with prepared before requesting separate confirmation.
+The IDE source root is unchanged. Only allowed_actions grant actions.
