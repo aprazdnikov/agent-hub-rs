@@ -155,6 +155,8 @@ impl QuotaReport {
 /// missing plan keeps the cached plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuotaUpdate {
+    /// Explicit primary limit only. Display percentages are rounded.
+    pub exhausted_until: Option<Timestamp>,
     pub backend: BackendKind,
     pub plan: Option<Label>,
     windows: Vec<UsageWindow>,
@@ -163,7 +165,7 @@ pub struct QuotaUpdate {
 impl QuotaUpdate {
     #[must_use]
     pub fn new(backend: BackendKind, plan: Option<Label>, windows: Vec<UsageWindow>) -> Self {
-        Self { backend, plan, windows: capped(windows) }
+        Self { backend, plan, windows: capped(windows), exhausted_until: None }
     }
 
     /// At most `WINDOW_LIMIT` windows.

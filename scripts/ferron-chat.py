@@ -68,6 +68,28 @@ def run(owner,home,env,rpc,task,create,start,stop):
                     assert meta["run"]==1,meta
                     break
     proc=None
+    primary=task
+    quota=rpc("tasks.create",dict(create,agent="codex",operation_id=uid()))
+    task=dict(**scope,task_id=quota["task"]["task_id"])
+    sid=open_session()
+    for i,text in enumerate(("Fix test","Check again")):
+        turn=send("session/prompt",dict(sessionId=sid,prompt=[dict(type="text",text=text)],_meta=dict(hub=dict(operation_id=uid()))))
+        allow(read())
+        while read().get("id")!=turn:pass
+        agents=rpc("agents.list",scope)["agents"]
+        codex=next(a for a in agents if a["backend"]=="codex")
+        print("LIMIT",codex)
+        assert codex["state"]==("unavailable" if i else "available"),codex
+        assert (codex.get("reason")=="quota_exhausted")==bool(i)
+    close()
+    detail=rpc("tasks.get",task)
+    assert detail["backend"]=="codex" and "tasks.assign" in detail["task"]["allowed_actions"],detail
+    assert (home/"codex-turns").read_text().splitlines()==["turn","turn"]
+    alternative=dict(**task,expected_revision=detail["task"]["revision"],rules_revision="1",backend="qwen",action="tasks.assign",summary="Check limit",runs=[2],options=create["options"],sources=[])
+    assert rpc("handoff.preview",alternative)["execution"]["agent"]=="qwen"
+    assert detail==rpc("tasks.get",task)
+    task=primary
+    print("PASS quota")
     session=open_session()
     cmd=dict(sessionId=session,prompt=[dict(type="text",text="Fix test")],_meta=dict(hub=dict(operation_id=uid())))
     turn=send("session/prompt",cmd)
@@ -96,6 +118,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     rpc,project=start()
     scope=dict(project_id=project)
     task.update(scope)
+    assert next(a for a in rpc("agents.list",scope)["agents"] if a["backend"]=="codex")["state"]=="available"
     for mutation,body in [("templates.save",save),("templates.delete",delete)]:
         rpc(mutation,dict(body,**scope))
         rpc("tasks.create",dict(create,**scope,operation_id=body["operation_id"]),expected="operation_conflict")

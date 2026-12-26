@@ -125,7 +125,10 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
 ''')
     cli.chmod(0o700)
-    if case=="workspace/g06":shutil.copy2(cli,home/"opencode")
+    if case=="workspace/g06":
+        shutil.copy2(cli,home/"opencode")
+        shutil.copyfile(Path(__file__).with_name("ferron-codex.py"),home/"codex")
+        (home/"codex").chmod(0o700)
     def cmd(*args):
         return sp.check_output(args,cwd=repo,env=env,timeout=12).decode().strip()
     (repo/"price.txt").write_text("41\n")

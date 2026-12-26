@@ -102,8 +102,14 @@ pub async fn read(client: &RpcClient) -> Result<QuotaReport, ProbeError> {
 pub fn update_from(params: &Value) -> Option<QuotaUpdate> {
     // A malformed rolling update is skipped: the next one, or a probe, brings the values.
     let (plan, windows) = parse_snapshot(params.get("rateLimits")?).ok()?;
-    (plan.is_some() || !windows.is_empty())
-        .then(|| QuotaUpdate::new(BackendKind::Codex, plan, windows))
+    let mut update = (plan.is_some() || !windows.is_empty())
+        .then(|| QuotaUpdate::new(BackendKind::Codex, plan, windows))?;
+    let primary = &params["rateLimits"]["primary"];
+    if primary["usedPercent"].as_f64() == Some(100.0) {
+        update.exhausted_until =
+            primary["resetsAt"].as_i64().and_then(|v| Timestamp::from_second(v).ok());
+    }
+    Some(update)
 }
 
 /// A `RateLimitSnapshot`: the plan and the windows it names; `null` or absent ones are left out.
@@ -376,5 +382,13 @@ mod tests {
     async fn a_missing_binary_is_a_spawn_error() {
         let outcome = probe(Path::new("definitely-not-codex-binary")).await;
         assert!(matches!(outcome, Err(ProbeError::Spawn(_))), "{outcome:?}");
+    }
+}
+
+#[test]
+fn exact_primary_limit_only() {
+    for (used, expected) in [(99.9, false), (100.0, true), (101.0, false)] {
+        let data = serde_json::json!({"rateLimits":{"primary":{"usedPercent":used,"resetsAt":2000000000}}});
+        assert_eq!(update_from(&data).unwrap().exhausted_until.is_some(), expected);
     }
 }

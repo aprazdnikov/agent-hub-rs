@@ -274,7 +274,14 @@ impl Connection {
             && self.subscription.is_some()
             && self.session.check(Right::Write)().is_ok()
         {
+            let limited =
+                self.origin_access(true).extensions.handoff && self.source.tasks.codex_exhausted();
             for agent in &mut agents {
+                if limited && agent["backend"] == "codex" && agent["state"] == "available" {
+                    agent["state"] = json!("unavailable");
+                    agent["reason"] = json!("quota_exhausted");
+                    continue;
+                }
                 if agent.get("state").is_some_and(|s| s == "available")
                     && let Some(name) = agent.get("backend").and_then(Value::as_str)
                     && let Ok(selected) = crate::supervisor::writes::Selection::project(

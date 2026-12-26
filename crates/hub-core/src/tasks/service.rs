@@ -48,6 +48,7 @@ pub struct PendingGrant {
     pub clear: bool,
 }
 pub struct TaskService {
+    codex_limit: Mutex<Option<(std::time::Instant, jiff::Timestamp)>>,
     pending_cleanup: Mutex<HashSet<TopicKey>>,
     inherited: Mutex<BTreeSet<u64>>,
     dispatcher: Mutex<()>,
@@ -97,6 +98,7 @@ impl TaskService {
             Ok(book)
         });
         Self {
+            codex_limit: Mutex::default(),
             pending_cleanup: Mutex::new(pending),
             inherited: Mutex::default(),
             dispatcher: Mutex::default(),
@@ -463,6 +465,26 @@ impl TaskService {
         }
         self.access(Access::Internal, |book, _| {
             book.pause_queue(pending.id, pending.revision, error)
+        })
+    }
+}
+
+impl TaskService {
+    /// Ephemeral advisory for the current owner. Never persisted as a task failure.
+    pub fn note_quota(&self, update: &crate::quota::QuotaUpdate) {
+        if update.backend == crate::domain::BackendKind::Codex
+            && let Ok(mut limit) = self.codex_limit.lock()
+        {
+            *limit = update.exhausted_until.map(|reset| (std::time::Instant::now(), reset));
+        }
+    }
+
+    #[must_use]
+    pub fn codex_exhausted(&self) -> bool {
+        self.codex_limit.lock().is_ok_and(|limit| {
+            limit.is_some_and(|(at, reset)| {
+                at.elapsed().as_secs() < 60 && reset > jiff::Timestamp::now()
+            })
         })
     }
 }

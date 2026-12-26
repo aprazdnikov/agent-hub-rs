@@ -1190,7 +1190,8 @@ impl Worker {
                 self.activity.send_modify(|activity| activity.tool(&label));
             }
             AgentEvent::BackgroundChanged(count) => self.note(&format!("Фоновых задач: {count}")),
-            AgentEvent::SessionStarted(_) | AgentEvent::Quota(_) => {}
+            AgentEvent::SessionStarted(_) => {}
+            AgentEvent::Quota(update) => self.service.note_quota(&update),
         }
         Ok(())
     }
