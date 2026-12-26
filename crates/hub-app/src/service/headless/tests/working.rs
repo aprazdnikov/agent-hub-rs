@@ -85,7 +85,14 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let program = home.join("test-desktop");
-        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        assert!(
+            Process::new("/bin/cp")
+                .arg(std::env::current_exe().unwrap())
+                .arg(&program)
+                .status()
+                .unwrap()
+                .success()
+        );
         let status = Process::new(program)
             .args([
                 "--exact",
@@ -111,6 +118,8 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
         timeout(Duration::from_secs(30), serve(dirs, home)).await.unwrap().unwrap();
         return;
     }
+    let lock = || crate::instance::InstanceLock::acquire(&dirs.window_lock()).unwrap();
+    let window_lock = lock();
     let mut child = Process::new(std::env::current_exe().unwrap())
         .args(std::env::args_os().skip(1))
         .env(CHILD, "owner")
@@ -132,7 +141,9 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
     let window = open().working(pid).await.unwrap();
     if mode == "updated" {
         wait(&window.automation, false).await;
-        assert_eq!(window.automation.snapshot().jobs.len(), 1);
+        let view = window.automation.snapshot();
+        assert!((1..521).contains(&view.jobs.len()));
+        assert!(view.notice.as_deref().unwrap().contains("истории"));
         window.shutdown.stop().await.unwrap();
         assert!(child.wait().unwrap().success());
         return;
@@ -162,13 +173,6 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
     wait(&reopened.automation, true).await;
     assert_eq!(reopened.automation.snapshot().bots[0].id, bot.id);
     assert!(request(&socket, STOP_IDLE).await.is_err());
-    skip_inbox(&reopened.automation).await;
-    bot.enabled = false;
-    save(&reopened.automation, bot).await;
-    wait(&reopened.automation, false).await;
-    reopened.automation.send(Command::Uninstall("review-inbox".into())).unwrap();
-    until(&reopened.automation, |v| v.plugins.iter().all(|p| p.id != "review-inbox")).await;
-    assert_eq!(reopened.automation.snapshot().jobs.len(), 1);
     // Replace only our private test executable. The running pair must still be
     // able to shut down over the old inode before starting the updated pair.
     let program = home.join("test-desktop");
@@ -177,8 +181,35 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
     std::fs::copy(&program, &next).unwrap();
     std::fs::rename(next, &program).unwrap();
     assert!(!same_file::is_same_file("/proc/self/exe", &program).unwrap());
+    drop(window_lock);
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(request(&socket, PING).await.unwrap(), pid);
+    assert!(request(&socket, STOP_IDLE).await.is_err());
+    let _window = lock();
+    skip_inbox(&reopened.automation).await;
+    bot.enabled = false;
+    save(&reopened.automation, bot).await;
+    wait(&reopened.automation, false).await;
+    reopened.automation.send(Command::Uninstall("review-inbox".into())).unwrap();
+    until(&reopened.automation, |v| v.plugins.iter().all(|p| p.id != "review-inbox")).await;
+    assert_eq!(reopened.automation.snapshot().jobs.len(), 1);
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(request(&socket, PING).await.unwrap(), pid);
     reopened.shutdown.stop().await.unwrap();
     assert!(child.wait().unwrap().success());
+    drop(_window);
+    let path = home.join("data/agent-hub/automation-v1.json");
+    let mut book: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut record = book["jobs"][0].clone();
+    record["summary"] = "x".repeat(65536).into();
+    for _ in 0..520 {
+        record["id"] = uuid::Uuid::new_v4().to_string().into();
+        book["jobs"].as_array_mut().unwrap().push(record.clone());
+    }
+    let bytes = serde_json::to_vec(&book).unwrap();
+    assert!(bytes.len() > 32 << 20);
+    std::fs::write(&path, &bytes).unwrap();
     assert!(
         Process::new(program)
             .args(std::env::args_os().skip(1))
@@ -187,4 +218,5 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
             .unwrap()
             .success()
     );
+    assert!(std::fs::read(path).unwrap() == bytes);
 }

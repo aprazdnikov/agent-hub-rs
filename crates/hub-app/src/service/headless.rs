@@ -89,7 +89,9 @@ pub fn run_isolated(mode: &str) -> Result<()> {
                 Ok(())
             }
             "--stop-idle-service" => {
-                request(&dirs.endpoint(), STOP_IDLE).await?;
+                if current_owner(&dirs).await?.is_some() {
+                    request(&dirs.endpoint(), STOP_IDLE).await?;
+                }
                 timeout(WAIT, async {
                     loop {
                         match InstanceLock::acquire(&dirs.lock()) {
@@ -131,9 +133,32 @@ async fn request(path: &Path, op: u8) -> Result<i32> {
     .await?
 }
 
+// Never send commands to a different executable. Wait for the previous owner
+// to release its own lock, or for a concurrent launcher to become ready.
+async fn current_owner(dirs: &AppDirs) -> Result<Option<i32>> {
+    timeout(WAIT, async {
+        loop {
+            if let Ok(pid) = request(&dirs.endpoint(), PING).await {
+                return Ok(Some(pid));
+            }
+            if !dirs.lock().exists() { return Ok(None); }
+            match InstanceLock::acquire(&dirs.lock()) {
+                Ok(_) => return Ok(None),
+                Err(crate::instance::InstanceError::Running) => sleep(Duration::from_millis(50)).await,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }).await.context("Профиль занят или сервис не отвечает. Завершите задачи, отключите ботов и закройте прежнее окно перед обновлением.")?
+}
+
+fn replaced(program: &Path) -> bool {
+    fs::symlink_metadata(program).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        && matches!(same_file::is_same_file("/proc/self/exe", program), Ok(false))
+}
+
 pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
     let path = dirs.endpoint();
-    if let Ok(pid) = request(&path, PING).await {
+    if let Some(pid) = current_owner(dirs).await? {
         return Ok(pid);
     }
     let mut cmd = std::process::Command::new(env::current_exe()?);
@@ -365,6 +390,8 @@ fn spawn_public(
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
     let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
+    let program = env::current_exe()?;
+    let mut updates = tokio::time::interval(Duration::from_millis(500));
     let profile = open_owner(&dirs, home, isolated)?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
@@ -400,6 +427,16 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     identity.extend(selected);
     loop {
         let (mut client, _) = tokio::select! {
+            _ = updates.tick(), if !isolated => {
+                if replaced(&program)
+                    && let Ok(_window) = InstanceLock::acquire(&dirs.window_lock())
+                    && stop_if_idle(&owner,&commands).await?
+                {
+                    owner.supervisor.await?;
+                    return Ok(());
+                }
+                continue;
+            }
             accepted = public.listener.accept() => {
                 let (stream, _) = accepted?;
                 spawn_public(stream,&slots,&registry,&source);

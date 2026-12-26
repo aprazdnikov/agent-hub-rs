@@ -1,7 +1,7 @@
 //! Private Desktop mirror. Only the owner runs the engine and displays OS notifications.
 use super::{Address, Duration, Input, Owner, exchange, mpsc, oneshot, timeout, watch};
 use crate::{
-    automation::{Command, Handle, View},
+    automation::{Command, Handle, Status, View},
     logging::{LogBuffer, LogLine},
     notifications::TaskTarget,
 };
@@ -19,10 +19,54 @@ pub(super) struct Update {
     logs: Vec<LogLine>,
     clicks: Vec<TaskTarget>,
 }
+// Project only complete records. Never truncate a command target or replace
+// the authoritative book with a Desktop projection.
+fn history(view: &View) -> View {
+    let mut result = View {
+        progress: view.progress.clone(),
+        registrations: view.registrations.clone(),
+        bots: view.bots.clone(),
+        hook_port: view.hook_port,
+        hooks_error: view.hooks_error.clone(),
+        binding_tokens: view.binding_tokens.clone(),
+        poll_errors: view.poll_errors.clone(),
+        plugins: view.plugins.clone(),
+        jobs: Vec::new(),
+        notice: view.notice.clone(),
+    };
+    let mut budget: usize = 2 << 20;
+    let mut selected = Vec::new();
+    for active in [true, false] {
+        for (index, job) in view.jobs.iter().enumerate().rev() {
+            let priority = !matches!(
+                job.status,
+                Status::Done | Status::Skipped | Status::Cancelled | Status::Stale
+            ) || job.needs_reconciliation();
+            if priority != active {
+                continue;
+            }
+            let Ok(bytes) = serde_json::to_vec(job) else { break };
+            let Some(left) = budget.checked_sub(bytes.len() + 1) else { break };
+            budget = left;
+            selected.push(index);
+        }
+    }
+    selected.sort_unstable();
+    result.jobs = selected.into_iter().map(|i| view.jobs[i].clone()).collect();
+    let hidden = view.jobs.len() - result.jobs.len();
+    if hidden > 0 {
+        let notice = result.notice.take().unwrap_or_default();
+        result.notice = Some(format!(
+            "В окне недоступны подробности части истории ({hidden}). Полная история сохранена. {notice}"
+        ));
+    }
+    result
+}
+
 impl Feed {
     pub(super) fn poll(&self) -> Update {
-        Update {
-            view: (*self.engine.snapshot()).clone(),
+        let mut update = Update {
+            view: history(&self.engine.snapshot()),
             logs: self.logs.lines(),
             clicks: self
                 .clicks
@@ -31,7 +75,15 @@ impl Feed {
                 .try_iter()
                 .take(32)
                 .collect(),
+        };
+        if !matches!(serde_json::to_vec(&update), Ok(bytes) if bytes.len() <= super::MAX) {
+            update.logs.clear();
+            update.view = View {
+                notice: Some("Данные автоматизаций и журнала слишком велики для окна. Подробности недоступны.".into()),
+                ..Default::default()
+            };
         }
+        update
     }
     pub(super) async fn apply(&self, command: Command) -> Result<(), String> {
         if let Command::SaveBot { bot, secrets, .. } = command {

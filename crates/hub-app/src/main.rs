@@ -167,6 +167,9 @@ fn alert(text: &str) {
 #[cfg(target_os = "linux")]
 fn profile_window() -> anyhow::Result<()> {
     let (dirs, home) = hub_app::service::profile_paths()?;
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
     let _window = match InstanceLock::acquire(&dirs.window_lock()) {
         Ok(window) => window,
         Err(InstanceError::Running) => {
@@ -174,9 +177,6 @@ fn profile_window() -> anyhow::Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    let runtime =
-        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
     let core = runtime.handle().clone();
     let desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
