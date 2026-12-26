@@ -203,6 +203,23 @@ impl<C: Connector> Supervisor<C> {
         }
         let t = task.ok_or(Kind::WrongProject)?;
         let q: api::RepositoryPreview = parse(&call.params)?;
+        // A different request body cannot spend the original ticket. Once
+        // the intended command arrives, consume it before rechecking live state.
+        let intent = digest(&json!([physical, q]));
+        let approved = if call.method == "tasks.set_repositories" {
+            let plan = call
+                .ticket
+                .lock()
+                .map_err(|_| Kind::Unavailable)?
+                .as_ref()
+                .filter(|t| t.plan.starts_with(&intent) && call.params["preview_id"] == t.id)
+                .map(|t| t.plan.clone())
+                .ok_or(Kind::StaleResult)?;
+            chat::consent(call, &plan)?;
+            Some(plan)
+        } else {
+            None
+        };
         if q.expected_revision.0 != t.revision {
             return Err(Kind::StaleRevision);
         }
@@ -230,20 +247,11 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::Unsupported);
         }
         let preview = json!({"project_id":project,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,"action":"tasks.set_repositories","prompt":t.prompt,"teams":[],"steps":[],"repositories":rows(t,&c,false)?,"checks":[],"limitations":["HEAD, isolated worktrees; read-only sources have no branch"],"allowed_actions":["tasks.set_repositories"],"preview_id":"pending"});
-        let hash = digest(&json!([physical, q, preview]));
-        if call.method == "repositories.preview" {
-            return chat::offer(call, hash, preview);
-        }
-        if call
-            .ticket
-            .lock()
-            .map_err(|_| Kind::Unavailable)?
-            .as_ref()
-            .is_none_or(|t| t.plan != hash)
-        {
+        let hash = intent + &digest(&preview);
+        let Some(approved) = approved else { return chat::offer(call, hash, preview) };
+        if approved != hash {
             return Err(Kind::StaleResult);
         }
-        chat::consent(call, &hash)?;
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let entry = service
             .edit_if_idle(&root, Kind::Busy, |b| {
