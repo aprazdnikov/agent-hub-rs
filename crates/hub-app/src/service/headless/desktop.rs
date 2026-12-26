@@ -162,7 +162,10 @@ impl AccessPanel {
                         ui.label(format!("{kind} {}", row.id));
                         ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
-                        for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff"=>"Передача задачи и второе мнение",_=>"Чтение и изменение шаблонов"});}
+                        for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff"=>"Передача задачи и второе мнение","templates"=>"Чтение и изменение шаблонов",
+                        "teams"=>"Команды агентов, запуск, передача и продолжение шагов",
+                        "repositories"=>"Просмотр и выбор репозиториев для задачи",
+                        _=>"Неизвестное право"});}
                         if row.review {ui.strong("Ревью: чтение снимков и файлов, запуск доработки и принятие задачи");}
                         if row.git {ui.strong("Подготовка Git: fetch, изменение веток, индекса и файлов, создание worktree");}
                         if row.interactions {
@@ -315,61 +318,77 @@ fn desktop_consent_clicks_target_only_displayed_request() {
         out.textures_delta.clear();
         out
     };
-    for label in ["Отказать", "Разрешить чтение", "Отозвать доступ"]
-    {
-        tx.send(Some(vec![Row {
-            id: "req".into(),
-            client: "ferron".into(),
-            executable: "/bin/test".into(),
-            root: "/tmp/A".into(),
-            selected: "/tmp/A/src".into(),
-            write: false,
-            messages: false,
-            interactions: false,
-            git: false,
-            review: false,
-            extras: vec![],
-            granted: label == "Отозвать доступ",
-        }]))
-        .unwrap();
-        let frame = draw(vec![]);
-        for expected in ["/tmp/A/src", r#""/tmp/A""#, "req"] {
-            assert!(frame.shapes.iter().any(
+    for extras in [
+        vec!["teams"],
+        vec!["repositories"],
+        vec!["teams", "repositories"],
+        vec!["future"],
+        vec!["templates"],
+    ] {
+        for label in ["Отказать", "Разрешить чтение", "Отозвать доступ"]
+        {
+            tx.send(Some(vec![Row {
+                id: "req".into(),
+                client: "ferron".into(),
+                executable: "/bin/test".into(),
+                root: "/tmp/A".into(),
+                selected: "/tmp/A/src".into(),
+                write: false,
+                messages: false,
+                interactions: false,
+                git: false,
+                review: false,
+                extras: extras.iter().map(|s| s.to_string()).collect(),
+                granted: label == "Отозвать доступ",
+            }]))
+            .unwrap();
+            let frame = draw(vec![]);
+            for (right, caption) in [
+                ("teams", "Команды агентов"),
+                ("repositories", "Просмотр и выбор репозиториев"),
+                ("future", "Неизвестное право"),
+                ("templates", "Чтение и изменение шаблонов"),
+            ] {
+                assert_eq!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(caption))),extras.contains(&right));
+            }
+            for expected in ["/tmp/A/src", r#""/tmp/A""#, "req"] {
+                assert!(frame.shapes.iter().any(
                 |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(expected))
             ));
+            }
+            let point = draw(vec![])
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape
+                        && t.galley.text() == label
+                    {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert!(rx.try_recv().is_err());
+            for pressed in [true, false] {
+                draw(vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            let (("Отказать", Action::Deny(id))
+            | ("Разрешить чтение", Action::Approve(id))
+            | ("Отозвать доступ", Action::Revoke(id))) = (label, rx.try_recv().unwrap())
+            else {
+                panic!("wrong action")
+            };
+            assert_eq!(id, "req");
         }
-        let point = draw(vec![])
-            .shapes
-            .iter()
-            .find_map(|s| {
-                if let egui::Shape::Text(t) = &s.shape
-                    && t.galley.text() == label
-                {
-                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        assert!(rx.try_recv().is_err());
-        for pressed in [true, false] {
-            draw(vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
-        let (("Отказать", Action::Deny(id))
-        | ("Разрешить чтение", Action::Approve(id))
-        | ("Отозвать доступ", Action::Revoke(id))) = (label, rx.try_recv().unwrap())
-        else {
-            panic!("wrong action")
-        };
-        assert_eq!(id, "req");
     }
 }
 
