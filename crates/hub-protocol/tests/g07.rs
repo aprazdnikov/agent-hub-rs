@@ -145,8 +145,10 @@ fn resume_points_are_granted_and_bounded_by_accepted_prefix() {
     let mut preview: Preview = serde_json::from_value(frames[25]["result"].clone()).unwrap();
     let query: PlanQuery = serde_json::from_value(frames[36]["params"].clone()).unwrap();
     for (i, n) in [(37, 2), (39, 0)] {
+        let query: PlanQuery = serde_json::from_value(frames[i - 1]["params"].clone()).unwrap();
         let mut plan: Plan = serde_json::from_value(frames[i]["result"].clone()).unwrap();
         preview.revision = plan.revision;
+        preview.task_id = plan.task_id.clone();
         preview.steps.truncate(n);
         query.check(&plan).unwrap();
         let mut q = plan.resume_preview(n).unwrap();
