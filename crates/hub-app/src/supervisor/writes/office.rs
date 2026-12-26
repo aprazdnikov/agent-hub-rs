@@ -205,7 +205,10 @@ impl<C: Connector> Supervisor<C> {
                         title: s.title.clone(),
                         instruction: s.instruction.clone(),
                         expected_result: s.expected_result.clone(),
-                        repository_id: None,
+                        repository_id: task
+                            .collection
+                            .as_ref()
+                            .and_then(|c| c.routes.get(i).cloned()),
                         group: name(owner),
                         depends_on: s.depends_on.as_ref().map_or_else(
                             || (0..i).collect(),
@@ -245,10 +248,11 @@ impl<C: Connector> Supervisor<C> {
             && settings.team_alpha
             && !task.archived
             && task.queue.is_none()
-            && task.git.as_ref().is_some_and(|g| {
-                g.state == hub_core::tasks::git::PreparationState::Ready
-                    && Some(&g.policy) == rules.git.as_ref()
-            })
+            && (task.collection.is_some() && rules.git.is_none()
+                || task.git.as_ref().is_some_and(|g| {
+                    g.state == hub_core::tasks::git::PreparationState::Ready
+                        && Some(&g.policy) == rules.git.as_ref()
+                }))
         {
             if token.is_some() {
                 if active.is_some_and(|a| a.boundary.is_some()) {
@@ -270,6 +274,16 @@ impl<C: Connector> Supervisor<C> {
         let mut dispatches = vec!["manual"];
         if Group::ALL.into_iter().any(|g| settings.teams.specialists(g).next().is_some()) {
             dispatches.extend(["sequential", "parallel"]);
+        }
+        let collection = task.collection.as_ref();
+        if let Some(c) = collection {
+            if !c.manual || c.targets.len() != 2 || c.targets.iter().any(|t| t.read_only) {
+                dispatches.retain(|d| *d != "parallel");
+            }
+            if !c.routes.is_empty() {
+                points.truncate(1);
+                actions.retain(|a| *a != "teams.handoff");
+            }
         }
         if method == "teams.plan" {
             let last = task.runs.last();
@@ -321,7 +335,11 @@ impl<C: Connector> Supervisor<C> {
         if !git {
             return Err(Kind::AccessDenied);
         }
-        if !actions.contains(&q.action.as_str()) || !q.steps.is_empty() {
+        if !actions.contains(&q.action.as_str())
+            || !dispatches.contains(&q.dispatch.as_str())
+            || (!q.steps.is_empty()
+                && (q.action != "teams.start" || q.dispatch != "parallel" || collection.is_none()))
+        {
             return Err(Kind::Unsupported);
         }
         let selected: Group = parse(&json!(q.group))?;
@@ -393,15 +411,58 @@ impl<C: Connector> Supervisor<C> {
         if q.step.is_some_and(|i| points.first() != Some(&i)) {
             limits.push("Работа с выбранного шага будет повторена на текущих файлах. Отката файлов не будет.".into());
         }
-        let pin = if task.runs.is_empty() {
-            crate::git::ready::ReadyPin::open(task)?
+        let routes = if collection.is_some() && q.action == "teams.start" && d == Dispatch::Parallel
+        {
+            if q.steps.len() != 2 {
+                return Err(Kind::Unsupported);
+            }
+            let mut plan = hub_core::tasks::team::Plan { steps: vec![] };
+            let mut routes = vec![];
+            for s in &q.steps {
+                let floor: Group = parse(&json!(s.group))?;
+                if !settings.teams.specialists(selected).any(|g| g == floor) {
+                    return Err(Kind::Unsupported);
+                }
+                routes.push(s.repository_id.clone().ok_or(Kind::Unsupported)?);
+                plan.steps.push(hub_core::tasks::team::Step {
+                    title: s.title.clone(),
+                    instruction: s.instruction.clone(),
+                    expected_result: s.expected_result.clone(),
+                    delegate: Some(hub_core::tasks::team::Delegation {
+                        floor: floor.floor(),
+                        reason: String::new(),
+                    }),
+                    depends_on: Some(vec![]),
+                });
+            }
+            let plan = hub_core::tasks::team::Plan::parse(&json!(plan).to_string())
+                .map_err(|_| Kind::Unsupported)?;
+            Some((plan, routes))
         } else {
-            crate::git::ready::ReadyPin::for_review(task)?
+            None
         };
-        pin.check_team(task)?;
-        let prep = task.git.as_ref().ok_or(Kind::StaleResult)?;
         let cwd = task.execution_dir();
-        let repo = json!({"repository_id":call.scope.repository_id,"root":root,"worktree":cwd,"branch":prep.branch,"base_sha":prep.sha,"read_only":false,"complete":false,"checks":[],"changes":[]});
+        let (pins, repos, stamp) = if let Some(c) = collection {
+            repositories::validate(task, c)?;
+            let rows = repositories::rows(task, c, false)?;
+            limits.push("Independent repositories. No cross-repository merge. Run checks in each attached copy after all steps.".into());
+            (None, json!(rows), physical.to_owned())
+        } else {
+            let pin = if task.runs.is_empty() {
+                crate::git::ready::ReadyPin::open(task)?
+            } else {
+                crate::git::ready::ReadyPin::for_review(task)?
+            };
+            pin.check_team(task)?;
+            let prep = task.git.as_ref().ok_or(Kind::StaleResult)?;
+
+            let repo = json!({"repository_id":call.scope.repository_id,"root":root,"worktree":cwd,"branch":prep.branch,"base_sha":prep.sha,"read_only":false,"complete":false,"checks":[],"changes":[]});
+            (
+                Some((pin, crate::git::ready::ReadyPin::for_review(task)?)),
+                json!([repo]),
+                scope_key(&cwd)?,
+            )
+        };
         let prompt = if handoff {
             limits.push("Live transfer only. Future prompts depend on unfinished work.".into());
             task.prompt.clone()
@@ -414,7 +475,7 @@ impl<C: Connector> Supervisor<C> {
                 Prompt::new(text, vec![]).ok_or(Kind::Unsupported)?,
             )
             .map_err(|_| Kind::Unavailable)?;
-            if steps.is_empty() {
+            if steps.is_empty() && routes.is_none() {
                 original
                     .with_prefix(&settings.teams.planning_prompt(selected, d.automatic()))
                     .text()
@@ -425,10 +486,9 @@ impl<C: Connector> Supervisor<C> {
             }
         };
         let checks = rules.workflow.iter().map(|w| w.command()).collect::<Vec<_>>();
-        let preview = json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"action":q.action,"prompt":prompt,"teams":teams,"steps":steps.iter().map(|s|&s.step).collect::<Vec<_>>(),"repositories":[repo],"checks":checks,"limitations":limits,"allowed_actions":[q.action],"preview_id":"pending"});
+        let preview = json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"action":q.action,"prompt":prompt,"teams":teams,"steps":if routes.is_some(){json!(q.steps)}else{json!(steps.iter().map(|s|&s.step).collect::<Vec<_>>())},"repositories":repos,"checks":checks,"limitations":limits,"allowed_actions":[q.action],"preview_id":"pending"});
         wire::Method::check(&q, &parse(&preview)?)?;
-        let hash =
-            digest(&json!([physical, q, preview, selections, steps, transfer, scope_key(&cwd)?]));
+        let hash = digest(&json!([physical, q, preview, selections, steps, transfer, stamp]));
         if method == "teams.preview" {
             return chat::offer(call, hash, preview);
         }
@@ -463,7 +523,7 @@ impl<C: Connector> Supervisor<C> {
         let state = call.snapshot.clone();
         let progress = service.clone();
         let expected_rules = rules.clone();
-        let follow = crate::git::ready::ReadyPin::for_review(task)?;
+
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
             check().map_err(|_| "access_denied")?;
             if selections
@@ -477,6 +537,10 @@ impl<C: Connector> Supervisor<C> {
             if book.rules(&original.project) != expected_rules || current.git != original.git {
                 return Err("stale_rules".into());
             }
+            let Some((pin, follow)) = &pins else {
+                let c = original.collection.as_ref().ok_or("stale_result")?;
+                return repositories::validate(current, c).map_err(|_| "stale_result".into());
+            };
             let gate = if current.team.as_ref().is_some_and(|t| t.plan.is_some()) {
                 &follow
             } else {
@@ -495,12 +559,14 @@ impl<C: Connector> Supervisor<C> {
         };
         crate::local_execution::IPC_GATE
             .sync_scope(Some(guard), || {
-                IPC_START.sync_scope(key.clone(), || {
-                    self.local_request(
-                        &root,
-                        BackendKind::parse(&task.backend).ok_or("backend")?,
-                        request,
-                    )
+                crate::local_execution::IPC_ROUTES.sync_scope(routes, || {
+                    IPC_START.sync_scope(key.clone(), || {
+                        self.local_request(
+                            &root,
+                            BackendKind::parse(&task.backend).ok_or("backend")?,
+                            request,
+                        )
+                    })
                 })
             })
             .map_err(|_| Kind::Busy)?;

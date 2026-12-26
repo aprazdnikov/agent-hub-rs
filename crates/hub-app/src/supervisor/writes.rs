@@ -340,6 +340,15 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
         let id = op.operation_id.0.to_string();
         let old = book.operation(physical, &id);
         let mut hash = operation_digest(method, p)?;
+        if method.starts_with("teams.")
+            && p["task_id"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .and_then(|id| book.get(id).ok())
+                .is_some_and(|t| t.collection.is_some())
+        {
+            hash.replace_range(..2, "u:");
+        }
         // Legacy draft receipts retain their original actions and full digest.
         if matches!(method, "tasks.create" | "tasks.edit") {
             match old.map(|e| e.key.digest.as_str()) {

@@ -79,7 +79,13 @@ pub(crate) fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result
         return Ok(prompt);
     }
     let prompt = if task.agent_worktrees {
-        prompt.with_prefix(&format!("{}\n\n", crate::worktree_tool::instructions(cwd)?))
+        prompt.with_prefix(&format!(
+            "{}\n\n",
+            match &task.collection {
+                Some(c) => crate::worktree_tool::instructions_for(c.targets.len()),
+                None => crate::worktree_tool::instructions(cwd)?,
+            }
+        ))
     } else {
         prompt
     };
@@ -166,6 +172,7 @@ pub(crate) type LaunchGuard = Arc<dyn Fn(&std::path::Path) -> Result<(), String>
 tokio::task_local! {
     pub(crate) static IPC_GATE:Option<LaunchGuard>;
     pub(crate) static IPC_PROMPT:Option<(String, Option<hub_core::tasks::operations::Key>)>;
+    pub(crate) static IPC_ROUTES:Option<(hub_core::tasks::team::Plan,Vec<String>)>;
     pub(crate) static IPC_START: hub_core::tasks::operations::Key;
 }
 // One move transfers the lease, the verified runner and the operation key.
@@ -388,6 +395,9 @@ impl Runtime {
                 }
             }
             if let Ok(key) = IPC_START.try_with(Clone::clone) {
+                if let Ok(Some((plan, routes))) = IPC_ROUTES.try_with(Clone::clone) {
+                    book.route_collection(id, plan, routes)?;
+                }
                 book.record_operation(key, id, false, Some(token.to_string()))?;
             }
             Ok(book.get(id)?.clone())
@@ -803,6 +813,14 @@ impl Worker {
             let cwd = if task.agent_worktrees {
                 self.status("Подготовка рабочей области репозиториев…");
                 let workspace = crate::git::collection::open(task, policy, &self.cancel).await?;
+                if let Some(c) = task.collection.as_ref().filter(|c| c.manual) {
+                    for t in &c.targets {
+                        if !t.read_only {
+                            crate::git::collection::attach(&workspace, &t.relative, &self.cancel)
+                                .await?;
+                        }
+                    }
+                }
                 self.channel
                     .worktree_workspace
                     .set(workspace.clone())

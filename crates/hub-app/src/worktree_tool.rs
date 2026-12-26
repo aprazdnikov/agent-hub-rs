@@ -10,9 +10,12 @@ const STOPPED: &str = "Запуск задачи остановлен.";
 
 pub(crate) fn instructions(workspace: &Path) -> Result<String, String> {
     let count = collection::catalog(workspace)?.len();
-    Ok(format!(
+    Ok(instructions_for(count))
+}
+pub(crate) fn instructions_for(count: usize) -> String {
+    format!(
         "This task has a private workspace with {count} available repositories. Use the Agent Hub task_repositories tool (action list) to discover them. Inspect committed files with files, search and read to decide what the task touches. Before editing a project, call attach and use the returned directory under your current workspace. Attach additional repositories whenever needed. Use these working copies for all edits, tests and commits. Leave the original checkouts alone."
-    ))
+    )
 }
 
 pub(crate) async fn execute(

@@ -54,7 +54,10 @@ impl Assignment {
             group,
             dispatch: Dispatch::new(
                 dispatch.automatic() && settings.teams.specialists(group).next().is_some(),
-                dispatch == Dispatch::Parallel && !task.agent_worktrees,
+                dispatch == Dispatch::Parallel
+                    && (!task.agent_worktrees
+                        || task.collection.as_ref().is_some_and(|c| c.plan.is_some())
+                        || super::IPC_ROUTES.try_with(Option::is_some).unwrap_or(false)),
             ),
             lineup,
             resume,
@@ -99,6 +102,12 @@ impl Assignment {
                 lineup: None,
             }
         };
+        if self.resume.is_none()
+            && let Some(p) = task.collection.as_ref().and_then(|c| c.plan.clone())
+        {
+            team.plan = Some(p);
+            team.stage = Stage::Executing { index: 0 };
+        }
         team.auto_delegate = self.dispatch.automatic();
         team.parallel = self.dispatch == Dispatch::Parallel;
         team.workflow.clone_from(&workflow);
@@ -229,7 +238,38 @@ impl Worker {
     ) -> Result<RunState, String> {
         let TeamReview { session, original, baseline, preset } = flow;
         let reviewer = Arc::new(roles.reviewer.execution(base)?);
-        let state = if let Some(check) = preset {
+        let collection = self.service.read()?.get(attempt.id)?.collection.clone();
+        let mut outcome = "Команда проверки проекта не задана.".to_owned();
+        if let (Some(c), Some(check)) = (&collection, preset) {
+            let cwd = self.channel.worktree_workspace.get().ok_or("Нет рабочей области")?;
+            let attached = crate::git::collection::attached(cwd)?;
+            if attached.is_empty() {
+                return Err("Нет рабочих копий для проверки".into());
+            }
+            for relative in attached {
+                let target = c
+                    .targets
+                    .iter()
+                    .find(|t| t.relative == relative && !t.read_only)
+                    .ok_or("Нет доступа к копии")?;
+                let path = crate::git::collection::attach(cwd, &relative, &self.cancel).await?;
+                let result = crate::actions::run(&check.command, &path, self.cancel.clone()).await;
+                let passed =
+                    matches!(result.status, crate::actions::ProcessStatus::Completed(Some(0)));
+                self.service.access(Access::Internal, |b, _| {
+                    b.collection_check(attempt.id, &target.repository_id, &check.command, passed)
+                })?;
+                if !passed {
+                    return Ok(if self.cancel.is_cancelled() {
+                        RunState::Interrupted
+                    } else {
+                        RunState::Failed
+                    });
+                }
+            }
+            outcome = format!("Проверка {} прошла во всех подключённых копиях", check.command);
+        }
+        let state = if let Some(check) = preset.filter(|_| collection.is_none()) {
             let preset = WorkflowPreset {
                 command: check.command.clone(),
                 implementer: roles.implementer.backend,
@@ -247,15 +287,7 @@ impl Worker {
             self.verify(flow, implementation, attempt).await?
         } else {
             let session = TopicSession::fresh(roles.reviewer.backend, session.cwd.clone());
-            self.review(
-                original,
-                baseline,
-                &session,
-                reviewer,
-                attempt,
-                "Команда проверки проекта не задана.",
-            )
-            .await?
+            self.review(original, baseline, &session, reviewer, attempt, &outcome).await?
         };
         if state == RunState::Completed {
             self.update_team(attempt, |team| team.stage = Stage::AwaitingAcceptance)?;

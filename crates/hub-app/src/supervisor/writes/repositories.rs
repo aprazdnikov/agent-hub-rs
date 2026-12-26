@@ -94,7 +94,7 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
                         .iter()
                         .position(|v| v == &id)
                         .and_then(|i| task.team.as_ref()?.report(i)?.author.as_ref())
-                        .map(|a| a.group);
+                        .map(|a| a.position.backend.name().to_owned());
                     let observed = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -105,9 +105,7 @@ pub(super) fn rows(task: &Task, c: &Collection, live: bool) -> Result<Vec<api::R
                         .take(256)
                         .map(|p| api::Change {
                             task_id: task.id.to_string(),
-                            backend: backend
-                                .map(|g| format!("{g:?}"))
-                                .unwrap_or_else(|| task.backend.clone()),
+                            backend: backend.clone().unwrap_or_else(|| task.backend.clone()),
                             source: "git".into(),
                             path: p.into(),
                             observed_at: wire::Counter(observed),
@@ -217,6 +215,15 @@ impl<C: Connector> Supervisor<C> {
         if call.method == "repositories.preview" {
             return chat::offer(call, hash, preview);
         }
+        if call
+            .ticket
+            .lock()
+            .map_err(|_| Kind::Unavailable)?
+            .as_ref()
+            .is_none_or(|t| t.plan != hash)
+        {
+            return Err(Kind::StaleResult);
+        }
         chat::consent(call, &hash)?;
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let entry = service
@@ -233,4 +240,17 @@ impl<C: Connector> Supervisor<C> {
             .map_err(|_| Kind::OutcomeUnknown)??;
         Ok(Answer::Saved(project.clone(), entry))
     }
+}
+
+pub(super) fn validate(task: &Task, c: &Collection) -> Result<()> {
+    if scope_key(&task.project)? != c.parent {
+        return Err(Kind::WrongProject);
+    }
+    for t in &c.targets {
+        let v = target(&task.project, &t.relative)?;
+        if v.repository_id != t.repository_id || v.base_sha != t.base_sha {
+            return Err(Kind::StaleResult);
+        }
+    }
+    Ok(())
 }

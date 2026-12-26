@@ -759,7 +759,10 @@ impl eframe::App for HubApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("office.request"))).is_some()
+        if ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("office.request")))
+            .is_some()
             && self.office_enabled()
         {
             self.navigate(Tab::Office);

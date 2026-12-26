@@ -22,6 +22,7 @@ struct Round<'a> {
     base: &'a ExecutionSettings,
     attempt: &'a Attempt,
     plan: &'a Plan,
+    collection: Option<hub_core::tasks::repository::Selection>,
 }
 
 fn summary(plan: &Plan, reports: &[StepReport]) -> Result<String, String> {
@@ -43,7 +44,15 @@ impl Worker {
         plan: &Plan,
         mut reports: Vec<StepReport>,
     ) -> Result<Result<Arc<Assignment>, RunState>, String> {
-        let round = Round { worker: self, session, original, base, attempt, plan };
+        let collection = self
+            .service
+            .read()?
+            .get(attempt.id)?
+            .collection
+            .clone()
+            .filter(|c| !c.routes.is_empty());
+        let routed = collection.is_some();
+        let round = Round { worker: self, session, original, base, attempt, plan, collection };
         for (i, r) in reports.iter_mut().enumerate() {
             r.index.get_or_insert(i);
         }
@@ -52,8 +61,9 @@ impl Worker {
             self.service
                 .access(Access::Internal, |book, _| book.record(attempt.id, attempt.run, &text))?;
         }
-        let parallel = self.channel.worktree_workspace.get().is_none()
-            && !session.cwd.as_path().join(".gitmodules").exists();
+        let parallel = routed
+            || self.channel.worktree_workspace.get().is_none()
+                && !session.cwd.as_path().join(".gitmodules").exists();
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Err(RunState::Interrupted));
@@ -64,7 +74,31 @@ impl Worker {
             if first.index == plan.steps.len() {
                 return Ok(Ok(first.team.clone()));
             }
-            let batch = if turns.len() == 1 {
+            let batch = if routed {
+                if turns.len() != plan.steps.len() - done.len()
+                    || turns.iter().any(|t| {
+                        plan.steps[t.index]
+                            .delegate
+                            .as_ref()
+                            .is_none_or(|d| d.floor != t.team.group.floor())
+                    })
+                {
+                    return Err("Выбранная команда занята".into());
+                }
+                let mut results = if let [a, b] = turns.as_slice() {
+                    let (x, y) = tokio::join!(round.route(a, &text), round.route(b, &text));
+                    vec![x, y]
+                } else {
+                    vec![round.route(first, &text).await]
+                };
+                for result in results.drain(..) {
+                    match result? {
+                        Ok(report) => reports.push(report),
+                        Err(state) => return Ok(Err(state)),
+                    }
+                }
+                None
+            } else if turns.len() == 1 {
                 self.status(&first.label);
                 match round.implement(first, &text, None).await? {
                     Ok(report) => reports.push(report),
@@ -113,6 +147,31 @@ impl Worker {
 }
 
 impl Round<'_> {
+    async fn route(
+        &self,
+        turn: &Turn,
+        prior: &str,
+    ) -> Result<Result<StepReport, RunState>, String> {
+        let result = self.implement(turn, prior, None).await?;
+        if let Ok(report) = &result {
+            self.worker.update_team(self.attempt, |team| {
+                team.reports.push(report.clone());
+                team.reports.sort_by_key(|r| r.index);
+                let index = team.next_step();
+                team.stage = if index == self.plan.steps.len() {
+                    Stage::Checking
+                } else {
+                    Stage::Executing { index }
+                };
+            })?;
+            self.worker.activity.send_modify(|a| {
+                if let Some(t) = a.parallel.iter_mut().find(|t| t.index == turn.index) {
+                    t.finished = true;
+                }
+            });
+        }
+        Ok(result)
+    }
     async fn implement(
         &self,
         turn: &Turn,
@@ -121,7 +180,22 @@ impl Round<'_> {
     ) -> Result<Result<StepReport, RunState>, String> {
         let position = &turn.team.lineup.implementer;
         let settings = Arc::new(position.execution(self.base)?);
-        let (cwd, channel) = if let Some(batch) = batch {
+        let (cwd, channel) = if let Some(c) = &self.collection {
+            let id = c.routes.get(turn.index).ok_or("Нет привязки шага")?;
+            let t = c
+                .targets
+                .iter()
+                .find(|t| !t.read_only && t.repository_id == *id)
+                .ok_or("Нет доступа к копии")?;
+            let workspace =
+                self.worker.channel.worktree_workspace.get().ok_or("Нет рабочей области")?;
+            let dir =
+                crate::git::collection::attach(workspace, &t.relative, &self.worker.cancel).await?;
+            let path = AbsolutePath::new(dir).ok_or("Нет каталога шага")?;
+            let channel =
+                self.worker.channel.for_step(path.clone(), turn.team.group, turn.label.clone())?;
+            (path, Arc::new(channel))
+        } else if let Some(batch) = batch {
             let path =
                 AbsolutePath::new(batch.checkout(turn.index)).ok_or("Не найден каталог шага.")?;
             let label = format!(
@@ -136,7 +210,9 @@ impl Round<'_> {
         };
         let executor = TopicSession::fresh(position.backend, cwd);
         let step = self.plan.steps.get(turn.index).ok_or("Нет шага")?;
-        let isolation = if batch.is_some() {
+        let isolation = if self.collection.is_some() {
+            "Use only the current repository. No cross-repository merges, commits or pushes.\n"
+        } else if batch.is_some() {
             "Параллельный шаг. Работай только в своей текущей рабочей копии. Не меняй другие каталоги, ветки и внешние системы. Не делай commit или push. Хаб объединит изменения файлов после завершения всех параллельных шагов.\n"
         } else {
             ""

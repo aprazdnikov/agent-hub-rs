@@ -23,6 +23,8 @@ pub(super) struct State {
     pub project: PathBuf,
     pub id: u64,
     pub policy: Option<GitPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<hub_core::tasks::repository::Selection>,
     pub eligible: Vec<PathBuf>,
     pub attached: BTreeMap<PathBuf, Repository>,
 }

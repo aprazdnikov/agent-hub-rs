@@ -25,7 +25,24 @@ pub(crate) async fn open(
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let first = task.runs.is_empty();
-    let candidates = first.then(|| children(&task.project));
+    let mut selection = task.collection.clone();
+    if let Some(c) = &mut selection {
+        c.plan = None;
+        c.routes.clear();
+        for t in &mut c.targets {
+            t.check = None;
+        }
+    }
+    let candidates = first.then(|| {
+        selection.as_ref().map_or_else(
+            || children(&task.project),
+            |c| {
+                let mut items = c.targets.iter().map(|t| t.relative.clone()).collect::<Vec<_>>();
+                items.sort();
+                items
+            },
+        )
+    });
     if candidates.as_ref().is_some_and(Vec::is_empty) {
         return Err("В папке проекта не найдены вложенные Git-репозитории.".into());
     }
@@ -48,6 +65,7 @@ pub(crate) async fn open(
                 id: task.id,
                 project: layout.project.clone(),
                 eligible,
+                selection: selection.clone(),
                 policy: policy.clone(),
                 attached: BTreeMap::new(),
             };
@@ -61,10 +79,13 @@ pub(crate) async fn open(
             );
         }
     };
+    if state.selection != selection {
+        return Err("Изменился выбор репозиториев".into());
+    }
     directory(&layout.workspace, first && state.attached.is_empty())?;
     for (relative, repo) in &state.attached {
         if repo.ready {
-            let origin = checked_child(&layout.project, relative)?;
+            let origin = origin(&layout, &state, relative)?;
             verify(&layout, relative, &origin, cancel).await?;
         }
     }
@@ -88,7 +109,7 @@ pub(crate) async fn validate_result(
     let state = layout.state()?;
     for relative in &state.eligible {
         if state.attached.get(relative).is_some_and(|repo| repo.ready) {
-            let origin = checked_child(&layout.project, relative)?;
+            let origin = origin(&layout, &state, relative)?;
             verify(&layout, relative, &origin, cancel).await?;
         } else {
             match fs::symlink_metadata(layout.workspace.join(relative)) {
@@ -132,6 +153,20 @@ pub fn source(workspace: &Path, repo: &Path) -> Result<PathBuf, String> {
 fn origin(layout: &Layout, state: &State, repo: &Path) -> Result<PathBuf, String> {
     if state.eligible.binary_search_by(|path| path.as_path().cmp(repo)).is_err() {
         return Err("Репозиторий не входит в каталог этой задачи.".into());
+    }
+    if let Some(c) = &state.selection {
+        let item =
+            c.targets.iter().find(|t| t.relative == repo).ok_or("Нет доступа к репозиторию")?;
+        if identity(&layout.project, repo)? != item.repository_id {
+            return Err("Изменился репозиторий".into());
+        }
+        let head = super::repository_command(&layout.project.join(repo))
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !head.status.success() || String::from_utf8_lossy(&head.stdout).trim() != item.base_sha {
+            return Err("Изменилась база".into());
+        }
     }
     checked_child(&layout.project, repo)
 }
@@ -226,6 +261,11 @@ async fn materialize(
     let _lock = layout.lock(cancel).await?;
     let mut state = layout.state()?;
     let origin = origin(&layout, &state, repo)?;
+    let selected =
+        state.selection.as_ref().and_then(|c| c.targets.iter().find(|i| i.relative == repo));
+    if selected.is_some_and(|t| t.read_only) {
+        return Err("Репозиторий только для чтения".into());
+    }
     let branch = format!("hub/task-{}", layout.id);
     let dst = layout.workspace.join(repo);
     if !state.attached.contains_key(repo) {
@@ -237,6 +277,12 @@ async fn materialize(
             return Err(format!("Ветка {branch} уже существует в {}.", repo.display()));
         }
         let sha = base(&origin, &branch, state.policy.as_ref(), cancel).await?;
+        if selected.is_some_and(|t| {
+            t.base_sha != sha
+                || identity(&layout.project, repo).ok().as_ref() != Some(&t.repository_id)
+        }) {
+            return Err("Изменилась база".into());
+        }
         state.attached.insert(repo.to_owned(), Repository { base: sha, ready: false });
         layout.save(&state)?;
     }
