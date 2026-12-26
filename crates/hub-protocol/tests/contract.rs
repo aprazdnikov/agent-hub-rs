@@ -389,3 +389,32 @@ fn attempt_origin_fits_full_task_and_legacy_results_are_unlinked() {
     let old: View = serde_json::from_value(event["params"].clone()).unwrap();
     assert!(old.results[0].operation_id.is_none());
 }
+
+#[test]
+fn prepared_checkout_matches_card_and_legacy_omission() {
+    let example = include_str!("../../../protocol/ferron/agents-select.md")
+        .split("### Reopening")
+        .nth(1)
+        .unwrap();
+    let mut frames = example.split("```json\n").nth(1).unwrap().lines();
+    let q: Request<GetTask> = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let answer: Reply<GetTaskReply> = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let mut reply = answer.result;
+    q.params.check(&reply).unwrap();
+    let valid = reply.prepared.take().unwrap();
+    q.params.check(&reply).unwrap();
+    for (field, wrong) in [
+        ("revision", "2"),
+        ("task_id", "9"),
+        ("sha", "short"),
+        ("actual_root", "relative"),
+        ("mode", "shared"),
+        ("branch", ""),
+        ("repository_id", ""),
+    ] {
+        let mut bad = serde_json::to_value(&valid).unwrap();
+        bad[field] = wrong.into();
+        reply.prepared = Some(serde_json::from_value(bad).unwrap());
+        assert!(q.params.check(&reply).is_err(), "{field}");
+    }
+}

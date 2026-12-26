@@ -281,6 +281,27 @@ impl Connection {
         }
         agents
     }
+    fn task_card(&self, scope: &wire::Resolved, p: Value) -> Result<Value, Kind> {
+        let q: wire::GetTask = parse(p)?;
+        let write = self.session.extended && self.session.check(Right::Write)().is_ok();
+        let messages = write && self.session.check(Right::Messages)().is_ok();
+        let access = self.origin_access(self.subscription.is_some());
+        let detail = self.source.task_detail(
+            scope,
+            &q.task_id,
+            crate::supervisor::writes::Rights { write, messages, ..Default::default() },
+            access,
+            self.subscription.is_some(),
+        )?;
+        self.session.authorized()?.project_id.check(&scope.project_id)?;
+        if write {
+            self.session.check(Right::Write)()?;
+        }
+        if access.git {
+            self.session.check(Right::Git)()?;
+        }
+        Ok(detail)
+    }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
             if method != "system.hello" {
@@ -350,26 +371,7 @@ impl Connection {
             }
             "tasks.list" => Ok(json!({"project_id":id,"tasks":self.project_view(&scope)?.tasks})),
             "queue.list" => Ok(json!({"project_id":id,"queue":self.project_view(&scope)?.queue})),
-            "tasks.get" => {
-                let q: wire::GetTask = parse(p)?;
-                let write = self.session.extended && self.session.check(Right::Write)().is_ok();
-                let messages = write && self.session.check(Right::Messages)().is_ok();
-                let detail = self.source.task_detail(
-                    &scope,
-                    &q.task_id,
-                    crate::supervisor::writes::Rights { write, messages, ..Default::default() },
-                    self.origin_access(self.subscription.is_some()),
-                    self.subscription.is_some(),
-                )?;
-                self.session.authorized()?.project_id.check(&id)?;
-                if write {
-                    self.session.check(Right::Write)()?;
-                }
-                if detail.get("prepared").is_some() {
-                    self.session.check(Right::Git)()?;
-                }
-                Ok(detail)
-            }
+            "tasks.get" => self.task_card(&scope, p),
             "events.subscribe" => {
                 // Arm both watches before reading. A concurrent commit either appears
                 // in the initial view or leaves an unread wakeup for the next turn.

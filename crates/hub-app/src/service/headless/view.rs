@@ -226,9 +226,9 @@ impl Source {
                 })
                 .map_err(|_| Kind::Unavailable)?
         {
-            reply["prepared"] = serde_json::json!({"task_id":id,"revision":task.revision.to_string(),
+            reply.as_object_mut().ok_or(Kind::Unavailable)?.insert("prepared".into(), serde_json::json!({"task_id":id,"revision":task.revision.to_string(),
                 "rules_revision":rules.revision.to_string(),"mode":if task.isolated{"isolated"}else{"shared"},
-                "repository_id":scope.repository_id,"actual_root":task.execution_dir(),"branch":git.branch,"sha":git.sha});
+                "repository_id":scope.repository_id,"actual_root":task.execution_dir(),"branch":git.branch,"sha":git.sha}));
         }
         Ok(reply)
     }
