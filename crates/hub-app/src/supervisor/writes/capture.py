@@ -41,6 +41,10 @@ def compare(old, new, left_modes, right_modes):
         header = f"diff --git a/{source} b/{path}\n"
         if kind == "renamed":
             header += f"rename from {source}\nrename to {path}\n"
+        if kind == "added":
+            header += f"new file mode {right_modes[path]}\n"
+        elif kind == "deleted":
+            header += f"deleted file mode {left_modes[source]}\n"
         if mode_change:
             header += f"old mode {left_modes[source]}\nnew mode {right_modes[path]}\n"
         patches.append(header)
