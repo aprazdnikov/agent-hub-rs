@@ -36,7 +36,7 @@ impl Assignment {
         let profile = settings.teams.profile(group);
         let lineup = if let Some(index) = resume {
             let team = task.resumable_team().ok_or("Нет прерванного командного запуска")?;
-            if team.group != group || index > team.next_step() {
+            if team.group != group || !team.resume_steps().contains(&index) {
                 return Err("Обновите задачу и выберите её команду и доступный шаг.".into());
             }
             if team.plan.is_some() {

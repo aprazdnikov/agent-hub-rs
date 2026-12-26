@@ -453,6 +453,13 @@ impl Team {
         self.indexed_reports().enumerate().take_while(|(i, (at, _))| i == at).count()
     }
 
+    /// Current files are retained. The first point keeps all accepted reports,
+    /// including parallel work beyond a gap. Earlier choices deliberately replay.
+    #[must_use]
+    pub fn resume_steps(&self) -> Vec<usize> {
+        (0..=self.next_step()).rev().collect()
+    }
+
     /// Older reports inherited the original owner. Freeze their authors before switching.
     pub fn assign(&mut self, group: Group, lineup: &Lineup) {
         if group != self.group

@@ -527,7 +527,7 @@ async fn resume_planning_then_review_without_repeating_accepted_steps() {
     let saved = office.saved();
     let team = saved.resumable_team().unwrap();
     assert!(team.plan.is_none());
-    assert_eq!(team.next_step(), 0);
+    assert_eq!(team.resume_steps(), [0]);
     office.launch(&saved, North, None).unwrap();
     office.allow(office.gate("planner", North).await);
     for _ in 0..4 {
@@ -538,7 +538,7 @@ async fn resume_planning_then_review_without_repeating_accepted_steps() {
     wait_for_finish(&office.runtime).await;
     let saved = office.saved();
     let team = saved.resumable_team().unwrap();
-    assert_eq!(team.next_step(), 4);
+    assert_eq!(team.resume_steps(), [4, 3, 2, 1, 0]);
     office.launch(&saved, North, None).unwrap();
     office.allow(office.gate("north-review", North).await);
     wait_for_finish(&office.runtime).await;
