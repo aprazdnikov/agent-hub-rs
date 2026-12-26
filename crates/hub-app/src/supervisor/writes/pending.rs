@@ -251,7 +251,7 @@ impl<C: Connector> Supervisor<C> {
                     json!({"project_id":project,"task_id":task_id,"revision":revision.to_string(),
                 "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":if self.isolated{"fixture"}else{task.backend.as_str()},
                 "model":if task.options.model.is_empty(){self.isolated.then_some("scripted")}else{Some(task.options.model.as_str())},"policy":if !self.isolated{"configured"}else if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
-                "provider":null,"base":"workspace","allowed_actions":[method],"wait_reason":wait,
+                "provider":null,"base":"workspace","allowed_actions":if self.isolated || call.admission_preview {vec![method]}else{vec![]},"wait_reason":wait,
                 "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
                 ));
             }

@@ -111,6 +111,9 @@ fn root_id(cwd: &Path) -> Option<Value> {
         json!({"device":meta.dev().to_string(),"inode":meta.ino().to_string(),"birth_ns":birth.to_string()}),
     )
 }
+fn verify_stamp(cwd: &Path, expected: &Value) -> Result<()> {
+    if &stamp(cwd)? == expected { Ok(()) } else { Err(Kind::StaleResult) }
+}
 fn stamp(cwd: &Path) -> Result<Value> {
     let script = CAPTURE;
     #[cfg(feature = "review")]
@@ -508,19 +511,20 @@ impl<C: Connector> Supervisor<C> {
         let settings = call.snapshot.clone();
         let policy = saved.rules.clone();
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |cwd| {
+            check()
+                .and_then(|()| git())
+                .and_then(|()| pin.check(&original, Some(cwd)))
+                .and_then(|()| verify_stamp(cwd, &expected))
+                .map_err(|_| "Изменились права или рабочая копия".to_owned())?;
+            check().map_err(|_| "Изменились права".to_owned())?;
+            // Settings and CLI identity may change while Python captures the tree.
             if let Some(ref expected) = selection
                 && super::Selection::task(&settings.borrow(), &original, &policy).as_ref()
                     != Ok(expected)
             {
                 return Err("stale_rules".into());
             }
-            check()
-                .and_then(|()| git())
-                .and_then(|()| pin.check(&original, Some(cwd)))
-                .and_then(
-                    |()| if stamp(cwd)? == expected { Ok(()) } else { Err(Kind::StaleResult) },
-                )
-                .map_err(|_| "Изменились права или рабочая копия".to_owned())
+            Ok(())
         });
         let request = Request::StartRelated {
             id: task.id,

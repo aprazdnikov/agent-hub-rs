@@ -80,3 +80,24 @@ approval, network, checks. Без него исключите подтвержд
 создания в наносекундах от UNIX_EPOCH. Если метаданные неизвестны или
 отличаются, используйте только сохранённые результаты. Сверяйте также
 проект, регистрацию worktree, путь, ветку и SHA.
+
+В рабочем профиле обычный tasks.preview без параметров контекста не даёт
+разрешения на запуск. Для задачи без фрагментов передайте sources=[],
+agent, options и confirm_method через SDK. При settings_invalid исправьте
+настройки до нового просмотра.
+
+В run_delta и all_changes заголовки new file mode и deleted file mode
+содержат 100644 или 100755, в том числе для пустого файла. При смене режима
+используются old mode и new mode. Проверяйте исходный режим до переноса.
+Если перенести режим нельзя, отклоните операцию до любой записи.
+
+Для автономных проверок из каталога пакета на Linux с Xvfb и xdotool
+выполните следующие команды. В последней пробе барьер приостанавливает
+процесс снимка одноразового сервиса и заменяет локальный имитатор CLI.
+
+```bash
+export SDK_REPLAY="$PWD/working"
+python3 -I scripts/ferron-working.py "$PWD/agent-hub" workspace/tasks.start workspace/queue.enqueue
+DESKTOP_FIRST=1 ASK=1 python3 -I scripts/ferron-working.py "$PWD/agent-hub" isolated/queue.enqueue
+CHANGE_CLI=1 python3 -I scripts/ferron-working.py "$PWD/agent-hub" isolated/tasks.start
+```

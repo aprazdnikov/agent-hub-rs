@@ -18,10 +18,41 @@ spec.loader.exec_module(owner)
 
 
 # Exercise the ordinary owner with an offline ACP process on a private PATH.
-import hashlib
-import uuid
 def uid():
     return str(uuid.uuid4())
+
+def replace_cli_during_final_stamp(pid, cli):
+    """Linux-only barrier on this temporary owner's rework capture subprocess."""
+    deadline = time.monotonic() + 15
+    before = False
+    while time.monotonic() < deadline:
+        for thread in Path(f"/proc/{pid}/task").iterdir():
+            try:
+                children = (thread/"children").read_text().split()
+            except FileNotFoundError:
+                continue
+            for child in children:
+                try:
+                    argv = Path(f"/proc/{child}/cmdline").read_bytes().split(b"\0")
+                    if argv[:4] != [b"/usr/bin/python3", b"-I", b"-B", b"-c"]:
+                        continue
+                    if argv[-2] == b"before":
+                        before = True
+                    elif before and argv[-2] == b"stamp":
+                        with os.fdopen(os.pidfd_open(int(child)), "rb") as handle:
+                            signal.pidfd_send_signal(handle.fileno(), signal.SIGSTOP)
+                            try:
+                                replacement = cli.with_suffix(".replacement")
+                                shutil.copy2(cli, replacement)
+                                replacement.replace(cli)
+                            finally:
+                                signal.pidfd_send_signal(handle.fileno(), signal.SIGCONT)
+                        return
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+        time.sleep(.002)
+    raise AssertionError("final stamp barrier missed")
+
 
 def run(root,case):
     home=root/"profile"
@@ -32,6 +63,11 @@ def run(root,case):
              XDG_CACHE_HOME=str(home/"cache"),XDG_RUNTIME_DIR=str(home),DISPLAY=os.environ["DISPLAY"],
              PATH=str(home)+":/usr/bin:/bin",GIT_CONFIG_NOSYSTEM="1",GIT_ALLOW_PROTOCOL="file",
              LIBGL_ALWAYS_SOFTWARE="1",LANG="C.UTF-8",DBUS_SESSION_BUS_ADDRESS="disabled:")
+    if os.getenv("BROKEN_SETTINGS"):
+        cfg=home/"config/agent-hub"
+        cfg.mkdir(parents=True)
+        (cfg/"settings.toml").write_text("deliberately incomplete = [" if os.getenv("BROKEN_SETTINGS")=="parse" else 'workspace_root = ""\n')
+    if os.getenv("ASK"):env["ASK"]="1"
     cli=home/"qwen"
     cli.write_text('''#!/usr/bin/python3 -I
 import sys,json,os
@@ -49,6 +85,12 @@ for line in sys.stdin:
         p=Path("price.txt")
         assert p.is_file()
         first=p.read_text().strip()=="41"
+        if first and os.getenv("ASK"):
+            print(json.dumps(dict(jsonrpc="2.0",id=700,method="session/request_permission",params=dict(
+                sessionId="s-1",options=[dict(optionId="proceed_once",name="Allow",kind="allow_once"),dict(optionId="cancel",name="Reject",kind="reject_once")],
+                toolCall=dict(toolCallId="c-1",status="pending",title="edit",kind="execute",rawInput=dict(command="test"))))),flush=True)
+            answer=json.loads(next(sys.stdin))
+            assert answer["result"]["outcome"]["optionId"]=="proceed_once",answer
         p.write_text("42\\n" if first else "042\\n")
         Path("label.txt").write_text("total\\n" if first else "Total\\n")
         with (Path.home()/"calls").open("a") as out:
@@ -75,9 +117,13 @@ for line in sys.stdin:
     pid=gui=None
     def start():
         nonlocal pid,gui
+        first=os.getenv("DESKTOP_FIRST")
+        if first:
+            gui=sp.Popen([owner.binary],env=env,cwd=home)
+            owner.until(lambda:(home/"data/agent-hub/run/ferron.sock").is_socket(),"GUI owner")
         pid=int(cmd(owner.binary,"--start-service"))
         assert pid==int(cmd(owner.binary,"--start-service"))
-        gui=sp.Popen([owner.binary],env=env,cwd=home)
+        if not first:gui=sp.Popen([owner.binary],env=env,cwd=home)
         owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
         time.sleep(.7)
         return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True)
@@ -95,6 +141,12 @@ for line in sys.stdin:
         print("rules",cmd(owner.binary,"--project-rules",repo,json.dumps(rules)))
         scope=dict(project_id=project)
         agents=rpc("agents.list",scope)["agents"]
+        if os.getenv("BROKEN_SETTINGS"):
+            assert all(a["state"]!="available" and a["reason"]=="settings_invalid" for a in agents),agents
+            rpc("tasks.create",dict(**scope,title="Fix",prompt="Test",agent="qwen",options=dict(model=None,mode=None,effort=None),operation_id=uid(),rules_revision="1",git_mode="shared"),expected="unavailable")
+            assert not (home/"calls").exists()
+            print("PASS invalid settings",os.environ["BROKEN_SETTINGS"])
+            return
         assert next(a for a in agents if a["backend"]=="qwen")["cli"]==str(cli)
         print(agents)
         mode,method=case.split("/")
@@ -107,6 +159,14 @@ for line in sys.stdin:
         rpc("tasks.create",dict(create,agent="codex"),expected="operation_conflict")
         task=dict(**scope,task_id=receipt["task"]["task_id"])
         detail=rpc("tasks.get",task)
+        if mode=="workspace":
+            plain=dict(**task,expected_revision=receipt["task"]["revision"])
+            for action in ("start","queue.enqueue"):
+                preview=rpc("tasks.preview", dict(**plain,action=action))
+                assert preview["allowed_actions"]==[],preview
+                command=dict(**plain,operation_id=uid(),preview_id=preview["preview_id"],rules_revision=preview["rules_revision"])
+                rpc("tasks.start" if action=="start" else action,command,expected="unsupported")
+            assert not (home/"calls").exists()
         assert detail["backend"]=="qwen" and detail["git_mode"]==mode,detail
         if mode=="workspace":
             status=dict(revision=receipt["task"]["revision"],prepared_sha=cmd("git","rev-parse","HEAD"))
@@ -130,13 +190,23 @@ for line in sys.stdin:
         plan=rpc("tasks.preview",query)
         if not query["sources"]:assert "Контекст IDE" not in plan["prompt"] and plan["context"]["sources_bytes"]==0
         if os.getenv("SDK_REPLAY"):
-            if os.getenv("TRANSCRIPT"):Path(os.environ["TRANSCRIPT"]).write_text(json.dumps(rpc.transcript))
-            sp.run([os.environ["SDK_REPLAY"]],input=json.dumps(rpc.transcript).encode(),env=env,check=True,timeout=10)
+            if os.getenv("TRANSCRIPT"):Path(os.environ["TRANSCRIPT"]).write_text(json.dumps(rpc.transcript[:4]+rpc.transcript[-1:]))
+            sp.run([os.environ["SDK_REPLAY"]],input=json.dumps(rpc.transcript[:4]+rpc.transcript[-1:]).encode(),env=env,check=True,timeout=10)
         print(plan["agent"],plan["policy"],plan["preview_id"])
         cwd=Path(plan["context"]["target"]["actual_root"])
         start_cmd=owner.confirmation_body(query,plan)
         accepted=rpc(method,start_cmd)
         assert accepted["operation_id"]==start_cmd["operation_id"]
+        if os.getenv("ASK"):
+            request=owner.until(lambda:next(iter(rpc("approvals.list",scope)["pending"]),None),"permission")
+            gui.terminate()
+            gui.wait(timeout=5)
+            assert pid==int(cmd(owner.binary,"--start-service"))
+            gui=sp.Popen([owner.binary],env=env,cwd=home)
+            owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--pid",str(gui.pid)],capture_output=True).returncode==0,"reopen")
+            assert request==rpc("approvals.list",scope)["pending"][0]
+            rpc("approvals.respond",dict(**task,run_token=request["run_token"],request_id=request["request_id"],expected_revision=request["revision"],allow=True,operation_id=uid()))
+            print("permission retained",pid)
         def get(run):
             return rpc("results.get",dict(**task,run=run))
         def completed(run):
@@ -175,11 +245,19 @@ for line in sys.stdin:
         assert revision["execution"]["agent"]=="qwen" and revision["execution"]["checks"]==["python3 -I -B test.py"]
         redo=dict(**review,operation_id=uid(),preview_id=revision["preview_id"])
         rpc("tasks.rework",redo,drop=True)
+        if os.getenv("CHANGE_CLI"):
+            replace_cli_during_final_stamp(pid, cli)
         rpc,project=owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,binding=rpc.binding)
         task.update(project_id=project)
         rpc("events.subscribe",dict(project_id=project))
         owner.until(lambda:completed(2),"rework")
         time.sleep(.5)
+        if os.getenv("CHANGE_CLI"):
+            attempt=completed(2)["attempts"][-1]
+            assert attempt["state"]!="completed",attempt
+            assert len((home/"calls").read_text().splitlines())==1
+            print("PASS rework CLI replaced at final stamp",attempt)
+            return
         b=get(2)
         assert b["attempt"]["rework_of"]==1 and b["attempt"]["state"]=="completed",b
         redo.update(project_id=project)
