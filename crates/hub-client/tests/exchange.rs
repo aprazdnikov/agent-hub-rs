@@ -1083,6 +1083,7 @@ fn g055_configured_preview_compat() {
         raw["options"] = options.clone();
         let q: ConfirmPreview = serde_json::from_value(raw).unwrap();
         let p = &mut frames[4]["result"];
+        p["preview_id"] = json!("context:confirm:cli:abc");
         p["agent"] = json!("codex");
         p["model"] = Value::Null;
         p["policy"] = json!("configured");
@@ -1127,5 +1128,44 @@ fn g055_creation_receipt() {
         r["task"]["revision"] = json!(rev);
         let receipt: Receipt = serde_json::from_value(r).unwrap();
         assert_eq!(selected.check(&receipt).is_ok(), prev.check(&receipt).is_ok());
+    }
+}
+#[test]
+fn more55_tokens() {
+    use hub_protocol::context::{ConfirmPreview, ContextPlan, EnqueuePreview};
+    for (sample, offset, action) in [
+        (include_str!("../../../protocol/ferron/v1/confirm.jsonl"), 5, "tasks.start"),
+        (include_str!("../../../protocol/ferron/v1/enqueue.jsonl"), 3, "queue.enqueue"),
+    ] {
+        for prefix in ["context:confirm:", "context:confirm:cli:", "context:confirm:git:cli:"] {
+            let options = json!({"model":null,"mode":null,"effort":null});
+            let mut raw = line(sample, offset)["params"].clone();
+            raw["agent"] = json!("codex");
+            raw["options"] = options.clone();
+            let mut p = line(sample, offset + 1)["result"].clone();
+            p["agent"] = json!("codex");
+            p["model"] = Value::Null;
+            p["policy"] = json!("configured");
+            p["context"]["options"] = options;
+            p["context"]["access"] =
+                json!({"profile":"configured","approval":"provider","network":true});
+            p["preview_id"] = json!(format!("{prefix}00000000-0000-4000-8000-000000000022"));
+            let mut plan: ContextPlan = serde_json::from_value(p).unwrap();
+            let id: OperationId =
+                serde_json::from_value(line(sample, offset + 2)["params"]["operation_id"].clone())
+                    .unwrap();
+            let valid = if action == "tasks.start" {
+                let q: ConfirmPreview = serde_json::from_value(raw).unwrap();
+                plan.context.confirmation.as_mut().unwrap().snapshot_sha256 =
+                    q.preview.snapshot_hash_for(&plan, action).unwrap();
+                q.confirm(&plan, id).is_ok()
+            } else {
+                let q: EnqueuePreview = serde_json::from_value(raw).unwrap();
+                plan.context.confirmation.as_mut().unwrap().snapshot_sha256 =
+                    q.preview.snapshot_hash_for(&plan, action).unwrap();
+                q.confirm(&plan, id).is_ok()
+            };
+            assert_eq!(valid, prefix == "context:confirm:cli:");
+        }
     }
 }
