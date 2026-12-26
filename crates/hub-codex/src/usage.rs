@@ -104,10 +104,13 @@ pub fn update_from(params: &Value) -> Option<QuotaUpdate> {
     let (plan, windows) = parse_snapshot(params.get("rateLimits")?).ok()?;
     let mut update = (plan.is_some() || !windows.is_empty())
         .then(|| QuotaUpdate::new(BackendKind::Codex, plan, windows))?;
-    let primary = &params["rateLimits"]["primary"];
-    if primary["usedPercent"].as_f64() == Some(100.0) {
-        update.exhausted_until =
-            primary["resetsAt"].as_i64().and_then(|v| Timestamp::from_second(v).ok());
+    if let Some(primary) = params.pointer("/rateLimits/primary")
+        && primary.get("usedPercent").and_then(Value::as_f64) == Some(100.0)
+    {
+        update.exhausted_until = primary
+            .get("resetsAt")
+            .and_then(Value::as_i64)
+            .and_then(|v| Timestamp::from_second(v).ok());
     }
     Some(update)
 }
