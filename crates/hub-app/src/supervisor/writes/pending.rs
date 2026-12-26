@@ -166,7 +166,7 @@ impl<C: Connector> Supervisor<C> {
         method: &str,
     ) -> Result<Answer> {
         let p = &call.params;
-        let root = crate::local_execution::fixture::root(&self.home);
+        let root = self.request_root(call);
         let project = call.scope.project_id.clone();
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let task_id = parse::<String>(p.get("task_id").ok_or(Kind::Unsupported)?)?;
@@ -249,8 +249,8 @@ impl<C: Connector> Supervisor<C> {
                 );
                 return Ok(Answer::Plan(
                     json!({"project_id":project,"task_id":task_id,"revision":revision.to_string(),
-                "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":"fixture",
-                "model":if task.options.model.is_empty(){"scripted"}else{&task.options.model},"policy":if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
+                "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":if self.isolated{"fixture"}else{task.backend.as_str()},
+                "model":if task.options.model.is_empty(){self.isolated.then_some("scripted")}else{Some(task.options.model.as_str())},"policy":if !self.isolated{"configured"}else if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
                 "provider":null,"base":"workspace","allowed_actions":[method],"wait_reason":wait,
                 "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
                 ));
@@ -386,13 +386,16 @@ impl<C: Connector> Supervisor<C> {
         guard().map_err(|_| "access_denied")?;
         let book = service.read()?;
         let task = book.get(id)?;
-        if !snapshot.prepared && book.rules(&pending.project) != ProjectRules::default() {
+        if self.isolated
+            && !snapshot.prepared
+            && book.rules(&pending.project) != ProjectRules::default()
+        {
             return Err("stale_rules".into());
         }
-        if !self.isolated
-            || pending.project != crate::local_execution::fixture::root(&self.home)
-            || (!snapshot.prepared && !self.fixture_project(&pending.project))
-            || !self.matches_fixture(&book, id)
+        if (self.isolated
+            && (pending.project != crate::local_execution::fixture::root(&self.home)
+                || (!snapshot.prepared && !self.fixture_project(&pending.project))
+                || !self.matches_fixture(&book, id)))
             || task.queue.as_ref().is_none_or(|q| !q.context || q.revision != pending.revision)
         {
             return Err("stale_result".into());
@@ -405,8 +408,12 @@ impl<C: Connector> Supervisor<C> {
         let input = (snapshot.prompt.clone(), snapshot.origin.clone());
         crate::local_execution::IPC_GATE.sync_scope(gate, || {
             crate::local_execution::IPC_PROMPT.sync_scope(Some(input), || {
-                self.local_request(&pending.project, hub_core::domain::BackendKind::Qwen, request)
-                    .map(|_| ())
+                self.local_request(
+                    &pending.project,
+                    hub_core::domain::BackendKind::parse(&task.backend).ok_or("backend")?,
+                    request,
+                )
+                .map(|_| ())
             })
         })
     }

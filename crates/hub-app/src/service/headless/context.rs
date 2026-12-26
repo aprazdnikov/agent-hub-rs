@@ -141,7 +141,7 @@ fn validate(q: &ContextPreview, scope: &Resolved) -> Result<()> {
     {
         return Err(Kind::Unsupported);
     }
-    if !q.fixture_options() {
+    if !q.fixture_options() && !wire::context::configured(&q.agent, &q.options) {
         return Err(Kind::Unavailable);
     }
     Ok(())
@@ -196,10 +196,7 @@ pub(super) fn read(
     intent: Option<&'static str>,
 ) -> Result<(Value, Option<Ticket>)> {
     let path = Path::new(&scope.actual_root);
-    if !scope.confirmed
-        || scope.actual_root != scope.canonical_root
-        || source.writer.as_ref().is_none_or(|(dir, _)| dir != path)
-    {
+    if !scope.confirmed || scope.actual_root != scope.canonical_root || !source.writes_to(path) {
         return Err(Kind::WrongProject);
     }
     let physical = checked_root(path, root)?;
@@ -212,6 +209,29 @@ pub(super) fn read(
         return Ok((json!(applied), None));
     }
     let (q, task) = preview_task(p, scope, &book, &physical, &policy)?;
+    let configured = source.working();
+    if configured == q.fixture_options() {
+        return Err(Kind::Unavailable);
+    }
+    let selection = if configured {
+        let s = crate::supervisor::writes::Selection::resolve(&source.snapshot.borrow(), &q.agent)?;
+        let draft = source.snapshot.borrow().saved.clone().unwrap_or_default();
+        let settings = draft
+            .task_execution(task, &policy, &crate::gui::home_or_root())
+            .map_err(|_| Kind::Unavailable)?;
+        let effective = hub_core::options::Effective::global(s.backend, &settings);
+        let model = effective.model;
+        if task.backend != q.agent
+            || q.options.model != model
+            || !task.options.mode.is_empty()
+            || !task.options.effort.is_empty()
+        {
+            return Err(Kind::StaleRules);
+        }
+        Some((s, source.snapshot.clone()))
+    } else {
+        None
+    };
     let prepared = q.target.base == "prepared";
     if policy.git.is_some() && !prepared {
         return Err(Kind::Unsupported);
@@ -251,7 +271,7 @@ pub(super) fn read(
     let verification = json!({"mode":if check.is_some(){"configured"}else{"disabled"},"checks":check.into_iter().collect::<Vec<_>>(),"reviewer":null});
     let hash = text_hash(&prompt);
     let preview_id = format!("context:{}", uuid::Uuid::new_v4());
-    let answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
+    let mut answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
         "preview_id":preview_id,"prompt":prompt,"agent":"fixture","model":"scripted","provider":null,"policy":"offline","base":q.target.base,
         "allowed_actions":[],"wait_reason":null,"occupied_by":null,"last_run":null,
         "context":{"prompt_bytes":prompt.len(),"prompt_sha256":hash,"sources_bytes":total,"sources":sources,"rules":applied,
@@ -259,6 +279,14 @@ pub(super) fn read(
         "verification":verification,"target":{"repository_id":scope.repository_id,"actual_root":execution,
         "mode":q.target.mode,"base":q.target.base,"branch":checkout.map(|g|&g.branch),"sha":checkout.map(|g|&g.sha),"dirty":checkout.map(|_|false),"includes":null,"excludes":["unsaved_buffers"]},
         "limits":{"prompt_bytes":MAX_PROMPT,"frame_bytes":wire::MAX},"warnings":warnings}});
+    if let Some((s, _)) = &selection {
+        answer["agent"] = json!(q.agent);
+        answer["model"] = json!(q.options.model);
+        answer["policy"] = json!("configured");
+        answer["context"]["options"] = json!(q.options);
+        answer["context"]["access"] =
+            json!({"profile":"configured","approval":"provider","network":true,"cli":s.path});
+    }
     if scope_key(path)? != physical {
         return Err(Kind::WrongProject);
     }
@@ -269,8 +297,16 @@ pub(super) fn read(
         return Err(Kind::StaleResult);
     }
     let mut plan: wire::context::ContextPlan = parse(answer)?;
-    plan.plan.preview_id =
-        format!("context:confirm:{}{}", if prepared { "git:" } else { "" }, uuid::Uuid::new_v4());
+    plan.plan.preview_id = format!(
+        "context:confirm:{}{}",
+        match (prepared, configured) {
+            (true, true) => "git:cli:",
+            (true, false) => "git:",
+            (false, true) => "cli:",
+            _ => "",
+        },
+        uuid::Uuid::new_v4()
+    );
     plan.plan.allowed_actions = Some(vec![method.into()]);
     plan.context.warnings.retain(|w| w != "preview_only");
     let snapshot_sha256 = q.snapshot_hash_for(&plan, method)?;
@@ -278,6 +314,7 @@ pub(super) fn read(
     answer["context"]["confirmation"] =
         json!({"method":method,"ttl_ms":300_000,"snapshot_sha256":snapshot_sha256});
     let ticket = Ticket {
+        selection,
         method,
         pin,
         policy,
@@ -314,6 +351,10 @@ fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
 
 // Owned by one connection. No task, event or receipt stores the source bytes.
 pub(super) struct Ticket {
+    selection: Option<(
+        crate::supervisor::writes::Selection,
+        tokio::sync::watch::Receiver<crate::supervisor::Snapshot>,
+    )>,
     pub method: &'static str,
     pin: Option<crate::git::ready::ReadyPin>,
     policy: ProjectRules,
@@ -365,6 +406,13 @@ impl Ticket {
             prompt,
             prepared: self.pin.is_some(),
             validate: std::sync::Arc::new(move |task, policy, queued, cwd| {
+                if let Some((expected, watch)) = &self.selection
+                    && crate::supervisor::writes::Selection::resolve(&watch.borrow(), &self.backend)
+                        .as_ref()
+                        != Ok(expected)
+                {
+                    return Err(Kind::StaleRules);
+                }
                 if *policy != self.policy {
                     return Err(Kind::StaleRules);
                 }
@@ -407,7 +455,7 @@ impl Ticket {
 
 pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) -> Result<()> {
     let valid = match &policy.git {
-        None => *policy == ProjectRules::default() && task.git.is_none() && !task.isolated,
+        None => !policy.isolate_new_tasks && task.git.is_none() && !task.isolated,
         Some(base) => {
             crate::supervisor::writes::supports_prepared(policy)
                 && task.git.as_ref().is_some_and(|g| {
@@ -416,10 +464,10 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
         }
     };
     if !valid
-        || (policy.git.is_some() && task.backend != "qwen")
+        || (std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
+            && (task.backend != "qwen" || !task.options.is_empty()))
         || task.team.is_some()
         || task.memory == Some(true)
-        || !task.options.is_empty()
         || !crate::chat_files::split(&task.prompt).1.is_empty()
     {
         return Err(Kind::Unsupported);

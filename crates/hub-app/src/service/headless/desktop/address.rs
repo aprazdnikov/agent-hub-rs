@@ -16,12 +16,16 @@ pub(super) struct Address {
 }
 impl Address {
     pub fn pin(path: PathBuf) -> Result<Self> {
-        let home = path.ancestors().nth(4).context("Нет профиля")?;
-        ensure!(path == home.join("data/agent-hub/run/owner.sock"), "Неверный адрес");
+        let regular = crate::dirs::AppDirs::locate().is_some_and(|d| d.endpoint() == path)
+            && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none();
+        if !regular {
+            let home = path.ancestors().nth(4).context("Нет профиля")?;
+            ensure!(path == home.join("data/agent-hub/run/owner.sock"), "Неверный адрес");
+        }
         let directories = path
             .ancestors()
             .skip(1)
-            .take(4)
+            .take(if regular { 3 } else { 4 })
             .map(|dir| Ok((dir.to_owned(), File::open(dir)?)))
             .collect::<Result<Vec<_>>>()?;
         let address = Self { path, directories: Arc::new(directories) };

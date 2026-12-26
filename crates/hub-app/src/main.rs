@@ -25,6 +25,28 @@ const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    #[cfg(target_os = "linux")]
+    if command.as_deref().is_some_and(|a| a == "--project-rules") {
+        let result = (|| -> anyhow::Result<()> {
+            let (dirs, _) = hub_app::service::profile_paths()?;
+            let root = args.next().context("project")?;
+            let rules = args
+                .next()
+                .context("rules JSON")?
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("UTF-8"))?;
+            anyhow::ensure!(args.next().is_none(), "extra arguments");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(hub_app::service::set_rules(dirs.endpoint(), root.into(), rules))
+        })();
+        if let Err(e) = result {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if let Some(mode @ ("--service" | "--start-service" | "--stop-idle-service")) =
         command.as_deref().and_then(std::ffi::OsStr::to_str)
     {
@@ -52,7 +74,7 @@ fn main() -> ExitCode {
             "{}",
             serde_json::json!({
                 "app_version":env!("CARGO_PKG_VERSION"),
-                "ipc_versions":if cfg!(target_os="linux"){vec!["1.0","1.1","1.2","1.3"]}else{vec![]},
+                "ipc_versions":if cfg!(target_os="linux"){vec!["1.0","1.1","1.2","1.3","1.4","1.5","1.6"]}else{vec![]},
                 "features":features
             })
         );
@@ -111,7 +133,10 @@ fn main() -> ExitCode {
 
 fn start_desktop() -> ExitCode {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+    if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
+        || AppDirs::locate()
+            .is_some_and(|dirs| std::os::unix::net::UnixStream::connect(dirs.endpoint()).is_ok())
+    {
         return match isolated_window() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -140,7 +165,7 @@ fn alert(text: &str) {
 
 #[cfg(target_os = "linux")]
 fn isolated_window() -> anyhow::Result<()> {
-    let (dirs, home) = hub_app::service::isolated()?;
+    let (dirs, home) = hub_app::service::profile_paths()?;
     let _window = match InstanceLock::acquire(&dirs.window_lock()) {
         Ok(window) => window,
         Err(InstanceError::Running) => {
@@ -155,7 +180,7 @@ fn isolated_window() -> anyhow::Result<()> {
     let desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
     let mut options = window_options();
     options.viewport =
-        options.viewport.with_decorations(true).with_title(format!("Agent Hub · isolated {pid}"));
+        options.viewport.with_decorations(true).with_title(format!("Agent Hub · {pid}"));
     eframe::run_native(
         "agent-hub",
         options,

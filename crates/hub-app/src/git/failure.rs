@@ -24,7 +24,7 @@ impl Code {
         let _ = ERROR.try_with(|current| current.set(self));
         message.into()
     }
-    #[cfg(any(test, feature = "git-ipc"))]
+    #[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
     pub(crate) fn tag(self, sha: Option<&str>, message: &str) -> String {
         let mut text = format!(
             "[git1 {} {}] {message}",
@@ -34,7 +34,7 @@ impl Code {
         text.truncate(text.floor_char_boundary(512));
         text
     }
-    #[cfg(any(test, feature = "git-ipc"))]
+    #[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
     pub(crate) fn parse(text: &str) -> Option<(Self, Option<&str>)> {
         let (fields, _) = text.strip_prefix("[git1 ")?.split_once("] ")?;
         let (code, sha) = fields.split_once(' ')?;

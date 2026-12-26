@@ -24,6 +24,12 @@ pub(super) struct Source {
     pub commits: watch::Receiver<()>,
 }
 impl Source {
+    pub(super) fn working(&self) -> bool {
+        self.writer.as_ref().is_some_and(|(path, _)| path.as_os_str().is_empty())
+    }
+    pub(super) fn writes_to(&self, root: &std::path::Path) -> bool {
+        self.working() || self.writer.as_ref().is_some_and(|(path, _)| path == root)
+    }
     pub fn new(tasks: Arc<TaskService>, snapshot: watch::Receiver<Snapshot>) -> Self {
         let (tx, commits) = watch::channel(());
         assert!(tasks.observe_commits(move || {
@@ -51,13 +57,10 @@ impl Subscription {
         Some(view)
     }
 }
-#[cfg(feature = "git-ipc")]
 mod git;
 struct Connection {
-    #[cfg(feature = "git-ipc")]
     ticket: Option<git::Ticket>,
     reason: Option<&'static str>,
-    #[cfg(feature = "review")]
     review_ticket: crate::supervisor::writes::review::Tickets,
     context: bool,
     confirm: bool,
@@ -67,20 +70,25 @@ struct Connection {
 }
 impl Connection {
     fn enqueue_enabled(&self) -> bool {
-        cfg!(feature = "context-queue") && (!cfg!(feature = "git-context") || self.source.prepared)
+        (self.source.working() && self.source.prepared)
+            || cfg!(feature = "context-queue")
+                && (!cfg!(feature = "git-context") || self.source.prepared)
     }
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
-        let mut version = if cfg!(feature = "git-ipc")
+        let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
-            && ((cfg!(feature = "review") && q.supports_minor(6))
+            && (((self.source.working() || cfg!(feature = "review")) && q.supports_minor(6))
                 || q.supports_git()
-                || (cfg!(feature = "git-context") && q.supports_minor(5)))
+                || ((self.source.working() || cfg!(feature = "git-context"))
+                    && q.supports_minor(5)))
         {
-            if cfg!(feature = "review") && q.supports_minor(6) {
+            if (self.source.working() || cfg!(feature = "review")) && q.supports_minor(6) {
                 "1.6"
-            } else if cfg!(feature = "git-context") && q.supports_minor(5) {
+            } else if (self.source.working() || cfg!(feature = "git-context"))
+                && q.supports_minor(5)
+            {
                 "1.5"
             } else {
                 "1.4"
@@ -108,6 +116,9 @@ impl Connection {
         self.session.review = version == "1.6";
         if self.session.review {
             capabilities.push("review");
+            if self.source.working() {
+                capabilities.push("agents.select");
+            }
         }
         self.source.prepared = matches!(version, "1.5" | "1.6");
         self.session.git = matches!(version, "1.4" | "1.5" | "1.6");
@@ -144,7 +155,11 @@ impl Connection {
         scope: wire::Resolved,
         p: Value,
     ) -> Result<Value, Kind> {
-        if !self.context {
+        if !self.context
+            || (self.source.working()
+                && method == "tasks.preview"
+                && (!self.session.review || self.subscription.is_none()))
+        {
             return Err(Kind::Unsupported);
         }
         let mut p = p;
@@ -220,7 +235,8 @@ impl Connection {
         {
             return Ok(true);
         }
-        if contextual {
+        if contextual && !(self.source.working() && self.session.review && method == "tasks.create")
+        {
             return Err(Kind::Unsupported);
         }
         if (p.get("snapshot_sha256").is_some()
@@ -255,7 +271,6 @@ impl Connection {
             let result = self.session.access(method, p, &self.source);
             if previous != self.session.id {
                 self.subscription = None;
-                #[cfg(feature = "git-ipc")]
                 {
                     self.ticket = None;
                 }
@@ -280,7 +295,6 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
-        #[cfg(feature = "git-ipc")]
         if matches!(method, "git.preview" | "git.prepare" | "git.status") {
             return self.git_call(method, scope, p).await;
         }
@@ -352,23 +366,31 @@ impl Connection {
         method: &str,
         p: Value,
     ) -> Result<Value, Kind> {
-        self.write_inner(
-            scope,
-            method,
-            p,
-            #[cfg(feature = "git-ipc")]
-            None,
-        )
-        .await
+        self.write_inner(scope, method, p, None).await
     }
     async fn write_inner(
         &mut self,
         scope: wire::Resolved,
         method: &str,
         p: Value,
-        #[cfg(feature = "git-ipc")] admission: Option<crate::supervisor::writes::Admitted>,
+        admission: Option<crate::supervisor::writes::Admitted>,
     ) -> Result<Value, Kind> {
         if !self.session.extended {
+            return Err(Kind::Unsupported);
+        }
+        if self.source.working()
+            && matches!(
+                method,
+                "tasks.start"
+                    | "tasks.retry"
+                    | "tasks.resume"
+                    | "queue.enqueue"
+                    | "queue.resume"
+                    | "messages.enqueue"
+                    | "messages.resume"
+            )
+            && p.get("prompt_sha256").is_none()
+        {
             return Err(Kind::Unsupported);
         }
         let messages = method.starts_with("messages.")
@@ -378,9 +400,14 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
+        if self.source.working() && (!self.session.review && method == "tasks.create") {
+            return Err(Kind::Unsupported);
+        }
         let prepared = method == "prepared.preview"
             || p.get("git_mode").is_some()
-            || (method == "tasks.create" && p.get("rules_revision").is_some())
+            || (method == "tasks.create"
+                && !self.source.working()
+                && p.get("rules_revision").is_some())
             || p.get("preview_id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.starts_with("context:confirm:git:"));
@@ -432,11 +459,9 @@ impl Connection {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation(method.to_owned()));
         let call = crate::supervisor::writes::Call {
-            #[cfg(feature = "git-ipc")]
             admission,
             prepared: self.source.prepared,
             review: self.session.review.then(|| Arc::new(self.session.check(Right::Review)) as _),
-            #[cfg(feature = "review")]
             ticket: self.review_ticket.clone(),
             admission_preview: method == "prepared.preview",
             git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
@@ -531,10 +556,8 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         id: None,
     };
     let mut c = Connection {
-        #[cfg(feature = "git-ipc")]
         ticket: None,
         reason: None,
-        #[cfg(feature = "review")]
         review_ticket: Arc::default(),
         context: false,
         confirm: false,
@@ -605,6 +628,12 @@ fn agent_list(snapshot: &Snapshot) -> Vec<Value> {
         ).collect::<Vec<_>>();
         agents.push(json!({"backend":"fixture","state":"available","authorization":"not_required","mode":"offline","model":"scripted","limits":{"parallel":1,"prompt_bytes":16384}}));
         return agents;
+    }
+    if snapshot.agents.is_empty() {
+        return hub_core::domain::BackendKind::ALL.into_iter().map(|kind|match crate::supervisor::writes::Selection::resolve(snapshot,kind.name()){
+            Ok(s)=>json!({"backend":kind.name(),"state":"available","authorization":"unknown","model":s.model,"limits":{"parallel":5,"prompt_bytes":16384}}),
+            Err(_)=>json!({"backend":kind.name(),"state":"unavailable","authorization":"unknown","reason":"cli_unavailable"})
+        }).collect();
     }
     snapshot.agents.iter().map(|a|match &a.state{
         AgentState::Ready{auth,..}=>{

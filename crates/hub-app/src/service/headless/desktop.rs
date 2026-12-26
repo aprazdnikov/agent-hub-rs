@@ -103,7 +103,8 @@ impl AccessPanel {
         owner: Owner,
         mut connection: watch::Receiver<Option<Owner>>,
     ) -> Self {
-        let tasks = Some(tasks::Panel::new(core, path.clone(), owner, connection.clone()));
+        let tasks = std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")
+            .map(|_| tasks::Panel::new(core, path.clone(), owner, connection.clone()));
         let (tx, rows) = watch::channel(None);
         let (actions, mut rx) = mpsc::channel(8);
         core.spawn(async move {
@@ -261,17 +262,18 @@ impl Desktop {
 }
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let isolated = std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
         egui::CentralPanel::default().show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
-                ui.heading("Изолированный профиль");
+                ui.heading(if isolated {"Изолированный профиль"}else{"Доступ к Agent Hub"});
                 ui.label("Закрытие окна оставит сервис запущенным.");
                 if ui.button("Закрыть окно").clicked(){ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);}
             });
-            ui.label("Тестовый исполнитель fixture работает без сети. Настройки действуют до остановки сервиса.");
+            if isolated {ui.label("Тестовый исполнитель fixture работает без сети. Настройки действуют до остановки сервиса.");}
             self.refresh();
             ui.ctx().request_repaint_after(Duration::from_millis(250));
             if let (Some((owner,panel)),Some((_,draft)))=(&mut self.current,&mut self.draft){
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Agent Hub · isolated {}",owner.pid)));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Agent Hub · {}{}",if isolated{"isolated "}else{""},owner.pid)));
                 ui.push_id(panel.session,|ui|panel.show(ui,draft));
             }else{ui.label("Нет связи с сервисом. После запуска подключение восстановится автоматически.");}
         });
@@ -348,3 +350,29 @@ fn desktop_consent_clicks_target_only_displayed_request() {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) const RULES: u8 = 8;
+type Rules = (PathBuf, hub_core::tasks::ProjectRules);
+pub async fn set_rules(path: PathBuf, root: PathBuf, body: String) -> Result<()> {
+    let rules: Rules = (root.canonicalize()?, serde_json::from_str(&body)?);
+    let (mut client, _) = connect(&Address::pin(path)?, RULES).await?;
+    send(&mut client, &rules).await?;
+    let result: Result<u64, String> = receive(&mut client, 8192).await?;
+    println!("{}", result.map_err(anyhow::Error::msg)?);
+    Ok(())
+}
+pub(super) async fn configure(
+    stream: &mut UnixStream,
+    owner: &crate::service::Owner,
+) -> Result<()> {
+    let (root, rules): Rules = receive(stream, 65536).await?;
+    ensure!(root.is_dir() && root.canonicalize()? == root, "project");
+    let result = owner
+        .tasks
+        .edit_if_idle(&root, String::from("busy"), |book| {
+            book.configure_rules(root.clone(), rules.revision, rules)?;
+            Ok(book.rules(&root).revision)
+        })
+        .and_then(|r| r);
+    send(stream, &result).await
+}

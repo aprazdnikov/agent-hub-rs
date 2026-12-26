@@ -31,7 +31,7 @@ impl ReadyPin {
     pub(crate) fn open(task: &Task) -> Result<Self, Kind> {
         Self::inspect_task(task, false)
     }
-    #[cfg(feature = "review")]
+    #[cfg(any(target_os = "linux", feature = "review"))]
     pub(crate) fn for_review(task: &Task) -> Result<Self, Kind> {
         Self::inspect_task(task, true)
     }

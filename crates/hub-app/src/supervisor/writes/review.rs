@@ -1,4 +1,4 @@
-//! Test owner only. The operation and physical project select an immutable
+//! The operation and physical project select an immutable
 //! sidecar. A saved path is metadata, never a request to read the live checkout.
 use super::{
     Answer, BackendKind, Call, Connector, Duration, IPC_START, Key, Kind, Path, ProjectRules,
@@ -19,6 +19,8 @@ use tokio::io::AsyncWriteExt;
 fn field<'a>(v: &'a Value, name: &str) -> &'a Value {
     v.get(name).unwrap_or(&Value::Null)
 }
+const CAPTURE: &str = include_str!("capture.py");
+#[cfg(feature = "review")]
 const CLI: &str = include_str!("../../../../../scripts/ferron-review-cli.py");
 pub(crate) type Tickets = Arc<Mutex<Option<Ticket>>>;
 pub(crate) struct Ticket {
@@ -29,9 +31,15 @@ pub(crate) struct Ticket {
 }
 
 fn store(home: &Path, physical: &str, id: uuid::Uuid) -> PathBuf {
-    home.join("review").join(physical).join(id.to_string())
+    let root = if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+        home.to_owned()
+    } else {
+        crate::dirs::AppDirs::locate().map_or_else(|| home.join(".agent-hub"), |d| d.task_files())
+    };
+    root.join("review").join(physical).join(id.to_string())
 }
 
+#[cfg(feature = "review")]
 pub(crate) async fn execute(cwd: &Path, key: Key, prompt: &str) -> bool {
     let Some(home) = std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").map(PathBuf::from) else {
         return false;
@@ -94,8 +102,12 @@ fn material(home: &Path, project: &str, id: uuid::Uuid) -> Result<Value> {
 }
 
 fn stamp(cwd: &Path) -> Result<Value> {
+    let script = CAPTURE;
+    #[cfg(feature = "review")]
+    let script =
+        if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() { CLI } else { script };
     let out = std::process::Command::new("/usr/bin/python3")
-        .args(["-I", "-B", "-c", CLI, "stamp"])
+        .args(["-I", "-B", "-c", script, "stamp"])
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -434,7 +446,12 @@ impl<C: Connector> Supervisor<C> {
         let pin = saved.live()?;
         let action = StepAction::Rework { run: saved.run.id, instructions };
         let prompt = task.preview_related(&action, &saved.rules).map_err(|_| Kind::Unsupported)?;
-        let plan = digest(&json!([q, prompt]));
+        let selection = if self.isolated {
+            None
+        } else {
+            Some(super::Selection::resolve(&self.state, &task.backend)?)
+        };
+        let plan = digest(&json!([q, prompt, saved.rules, selection]));
 
         if call.method == "review.preview" {
             let id = format!("review:{}", uuid::Uuid::new_v4());
@@ -461,7 +478,14 @@ impl<C: Connector> Supervisor<C> {
         let check = call.check.clone();
         let expected = field(&saved.data, "stamp").clone();
         let original = task.clone();
+        let settings = call.snapshot.clone();
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |cwd| {
+            if let Some(ref expected) = selection
+                && super::Selection::resolve(&settings.borrow(), &original.backend).as_ref()
+                    != Ok(expected)
+            {
+                return Err("stale_rules".into());
+            }
             check()
                 .and_then(|()| git())
                 .and_then(|()| pin.check(&original, Some(cwd)))
@@ -482,7 +506,11 @@ impl<C: Connector> Supervisor<C> {
             .sync_scope(Some(guard), || {
                 IPC_START.sync_scope(key.clone(), || {
                     crate::local_execution::IPC_PROMPT.sync_scope(input, || {
-                        self.local_request(&task.project, BackendKind::Qwen, request)
+                        self.local_request(
+                            &task.project,
+                            BackendKind::parse(&task.backend).ok_or("backend")?,
+                            request,
+                        )
                     })
                 })
             })
@@ -531,5 +559,54 @@ mod tests {
         assert!(instructions(&data, &comments("old", "b")).is_ok());
         assert_eq!(instructions(&data, &comments("old", "a")), Err(Kind::StaleResult));
         assert_eq!(instructions(&data, &comments("new", "b")), Err(Kind::StaleResult));
+    }
+}
+
+pub(crate) struct Capture {
+    before: Vec<u8>,
+    path: PathBuf,
+}
+async fn capture(cwd: &Path, mode: &str, data: &[u8]) -> Option<Vec<u8>> {
+    let run = async {
+        let mut child = tokio::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-B", "-c", CAPTURE, mode])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(data).await.ok()?;
+        let out = child.wait_with_output().await.ok()?;
+        (out.status.success() && out.stdout.len() <= 5 * 1024 * 1024).then_some(out.stdout)
+    };
+    tokio::time::timeout(Duration::from_secs(12), run).await.ok().flatten()
+}
+impl Capture {
+    pub(crate) async fn begin(cwd: &Path) -> Option<Self> {
+        if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+            return None;
+        }
+        let key = crate::local_execution::IPC_PROMPT.try_with(|v| v.as_ref()?.1.clone()).ok()??;
+        let id = uuid::Uuid::parse_str(&key.id).ok()?;
+        let path = store(&crate::gui::home_or_root(), &key.project, id);
+        Some(Self { path, before: capture(cwd, "before", &[]).await? })
+    }
+    pub(crate) async fn finish(self, cwd: &Path) -> Option<()> {
+        let bytes = capture(cwd, "after", &self.before).await?;
+        let dir = self.path.parent()?;
+        fs::create_dir_all(dir).ok()?;
+        if dir.canonicalize().ok()?.as_path() != dir {
+            return None;
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(dir).ok()?;
+        temp.write_all(&bytes).ok()?;
+        temp.as_file().sync_all().ok()?;
+        temp.persist_noclobber(self.path.clone()).ok()?;
+        fs::File::open(dir).ok()?.sync_all().ok()
     }
 }

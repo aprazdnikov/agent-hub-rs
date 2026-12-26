@@ -87,7 +87,7 @@ pub(super) async fn status(
     .await
 }
 
-#[cfg(any(test, feature = "git-ipc"))]
+#[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
 pub(super) async fn tree(
     cwd: &Path,
     sha: &str,

@@ -67,9 +67,7 @@ impl Connection {
         }
         let grant = self.session.id.clone().ok_or(Kind::AccessDenied)?;
         let root = Path::new(&scope.actual_root);
-        if scope.canonical_root != scope.actual_root
-            || self.source.writer.as_ref().is_none_or(|(path, _)| path != root)
-        {
+        if scope.canonical_root != scope.actual_root || !self.source.writes_to(root) {
             return Err(Kind::WrongProject);
         }
         let physical = operations::scope_key(root)?;

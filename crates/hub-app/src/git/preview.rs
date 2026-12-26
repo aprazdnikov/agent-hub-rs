@@ -267,7 +267,7 @@ impl GitRunner for Preview {
     }
 }
 
-#[cfg(feature = "git-ipc")]
+#[cfg(any(target_os = "linux", feature = "git-ipc"))]
 impl Preview {
     pub(crate) fn wire(
         &self,

@@ -44,7 +44,7 @@ pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::from(repository_command(cwd));
-    #[cfg(feature = "git-ipc")]
+    #[cfg(any(target_os = "linux", feature = "git-ipc"))]
     command
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -338,7 +338,7 @@ struct Confirmation<'a> {
     head: &'a str,
     base: &'a str,
     local: Option<(&'a str, Option<&'a str>)>,
-    #[cfg(any(test, feature = "git-ipc"))]
+    #[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
     observed: &'a std::sync::Mutex<Option<String>>,
 }
 impl Confirmation<'_> {
@@ -388,7 +388,7 @@ async fn execute(
         check_copy().await?;
         let sha =
             fetch_base(cwd, &git.policy, cancel).await.map_err(|e| Code::FetchFailed.note(e))?;
-        #[cfg(any(test, feature = "git-ipc"))]
+        #[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
         if let Some(snapshot) = &confirmation {
             *snapshot.observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(sha.clone());
@@ -533,7 +533,7 @@ mod paths;
 mod registry;
 pub(crate) use isolated::worktree;
 
-#[cfg(any(test, feature = "git-ipc"))]
+#[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
 pub(crate) mod preview;
 
 #[cfg(target_os = "linux")]

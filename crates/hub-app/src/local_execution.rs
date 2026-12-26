@@ -669,7 +669,17 @@ impl Worker {
             book.record_activity(task.id, run, &self.activity.borrow().history())?;
             // Roles resolve once, at the start of the attempt: a later edit of the shared
             // roles cannot change a run that is already under way.
-            let workflow = if let Some(team) = &self.team {
+            let workflow = if IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+                && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none()
+            {
+                book.rules(&task.project).workflow.map(|w| {
+                    hub_core::tasks::workflow::WorkflowPreset {
+                        command: w.command().to_owned(),
+                        implementer: session.backend,
+                        reviewer: session.backend,
+                    }
+                })
+            } else if let Some(team) = &self.team {
                 team.begin(book, task, run)?
             } else {
                 book.rules(&task.project)
@@ -854,6 +864,8 @@ impl Worker {
         };
         attempt.check_workspace()?;
         let mut baseline = self.attempt_baseline(cwd).await;
+        #[cfg(target_os = "linux")]
+        let capture = crate::supervisor::writes::review::Capture::begin(cwd).await;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
             let outcome =
@@ -892,6 +904,10 @@ impl Worker {
         attempt.check_workspace()?;
         self.status("Сохранение результата…");
         let diff = crate::task_diff::capture_for_task(cwd, &baseline).await;
+        #[cfg(target_os = "linux")]
+        if let Some(snapshot) = capture {
+            let _ = snapshot.finish(cwd).await;
+        }
         if let Err(error) = self.service.access(Access::Internal, |book, _| {
             book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))
         }) {

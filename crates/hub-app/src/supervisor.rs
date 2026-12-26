@@ -902,6 +902,10 @@ impl<C: Connector> Supervisor<C> {
             let task = snapshot.tasks.first().ok_or("Задача не найдена")?;
             let project = task.project.clone();
             let mut draft = self.state.saved.clone().unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            if crate::local_execution::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default() {
+                draft.memory.enabled = false;
+            }
             if self.isolated && crate::local_execution::fixture::mode() == Some("team") {
                 draft.team_alpha = true;
             }

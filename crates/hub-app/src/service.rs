@@ -248,7 +248,7 @@ mod tests {
 #[cfg(target_os = "linux")]
 pub(crate) mod headless;
 #[cfg(target_os = "linux")]
-pub use headless::{Desktop, isolated, run_isolated, start};
+pub use headless::{Desktop, isolated, profile_paths, run_isolated, set_rules, start};
 
 #[cfg(not(target_os = "linux"))]
 pub fn run_isolated(_mode: &str) -> anyhow::Result<()> {

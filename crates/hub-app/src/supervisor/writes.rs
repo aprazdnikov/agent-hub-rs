@@ -1,4 +1,5 @@
-//! Only the isolated supervisor may admit a public task mutation.
+//! Only the profile owner may admit a public task mutation.
+mod selection;
 use super::Control;
 use super::{Connector, Supervisor};
 use crate::local_execution::{IPC_START, fixture};
@@ -13,6 +14,7 @@ use hub_core::{
 };
 use hub_protocol::{self as wire, Kind};
 use hub_telegram::hub::tasks::{Request, manage::apply_draft};
+pub(crate) use selection::Selection;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -37,9 +39,7 @@ pub(crate) fn wait_for(
     (slots_full.then_some("slots_full"), None)
 }
 
-#[cfg(feature = "review")]
 pub(crate) mod review;
-#[cfg(feature = "review")]
 pub(crate) mod review_files;
 pub(crate) fn review_method(m: &str) -> bool {
     matches!(
@@ -74,7 +74,7 @@ impl Confirmed {
         rules: &ProjectRules,
         guard: Guard,
     ) -> Option<crate::local_execution::LaunchGuard> {
-        if !self.prepared {
+        if !self.prepared && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
             return None;
         }
         let task = task.clone();
@@ -88,7 +88,6 @@ impl Confirmed {
     }
 }
 pub(crate) type Confirm = Box<dyn Fn(&Value) -> Result<Confirmed> + Send + Sync>;
-#[cfg(feature = "git-ipc")]
 pub(crate) struct Admitted {
     pub request: Request,
     pub reservation: crate::local_execution::GitAdmission,
@@ -101,19 +100,18 @@ pub(crate) struct Rights {
 }
 
 pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
-    cfg!(feature = "git-context")
-        && !policy.enabled
-        && !policy.isolate_new_tasks
-        && policy.workflow.is_none()
-        && policy.git.as_ref().is_some_and(|g| g.remote == "origin" && g.base == "main")
+    !policy.isolate_new_tasks
+        && policy.git.is_some()
+        && (std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none()
+            || (!policy.enabled
+                && policy.workflow.is_none()
+                && policy.git.as_ref().is_some_and(|g| g.remote == "origin" && g.base == "main")))
 }
 pub struct Call {
-    #[cfg(feature = "git-ipc")]
     pub(crate) admission: Option<Admitted>,
     pub(crate) git: Option<Guard>,
     pub(crate) prepared: bool,
     pub(crate) review: Option<Guard>,
-    #[cfg(feature = "review")]
     pub(crate) ticket: review::Tickets,
     pub(crate) admission_preview: bool,
     pub(crate) confirm: Option<Confirm>,
@@ -182,6 +180,13 @@ pub(crate) fn preparing<'a>(
 }
 
 impl<C: Connector> Supervisor<C> {
+    fn request_root(&self, call: &Call) -> std::path::PathBuf {
+        if self.isolated {
+            fixture::root(&self.home)
+        } else {
+            call.scope.canonical_root.clone().into()
+        }
+    }
     fn preparing(&self, call: &Call, task: &Task, inherited: bool) -> bool {
         let snapshot = call.snapshot.borrow();
         preparing(task, inherited, snapshot.local_jobs.iter().chain(snapshot.local.iter()))
@@ -200,7 +205,7 @@ pub(crate) fn eligible(book: &TaskBook, t: &Task, physical: &str) -> Result<()> 
         return Err(Kind::Busy);
     }
     let mode = fixture::mode();
-    if (t.isolated && !(cfg!(feature = "git-context") && book.rules(&t.project).git.is_some()))
+    if (t.isolated && !(book.rules(&t.project).git.is_some()))
         || t.repository.is_some()
         || t.agent_worktrees
         || mode == Some("team")
@@ -354,7 +359,6 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             if old.effect.is_none() {
                 return Err(Kind::OutcomeUnknown);
             }
-            #[cfg(feature = "git-ipc")]
             if old.key.digest.starts_with("g:") {
                 return Ok(Operation::Replay(Answer::Plan(super::operations::git::snapshot(
                     &call.scope.project_id,
@@ -378,16 +382,13 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
 }
 impl<C: Connector> Supervisor<C> {
     pub(super) fn ferron(&mut self, call: Call) {
-        #[cfg(feature = "git-ipc")]
         let mut call = call;
         let result = (call.check)().and_then(|()| {
-            #[cfg(feature = "git-ipc")]
             if call.method == "git.prepare" {
                 let admitted = call.admission.take().ok_or(Kind::Unsupported)?;
                 let key = admitted.reservation.operation.clone().ok_or(Kind::Unsupported)?;
-                let root = crate::local_execution::fixture::root(&self.home);
+                let root = self.request_root(&call);
                 if call.git.as_ref().is_none_or(|check| check().is_err())
-                    || !self.isolated
                     || scope_key(&root)? != key.project
                     || call.scope.actual_root != root.to_string_lossy()
                 {
@@ -425,10 +426,9 @@ impl<C: Connector> Supervisor<C> {
     }
 
     fn apply_call(&mut self, call: &Call) -> Result<Answer> {
-        let root = crate::local_execution::fixture::root(&self.home);
+        let root = self.request_root(&call);
         let project = call.scope.project_id.clone();
-        if !self.isolated
-            || root != Path::new(&call.scope.canonical_root)
+        if root != Path::new(&call.scope.canonical_root)
             || root.canonicalize().ok().as_ref() != Some(&root)
         {
             return Err(Kind::WrongProject);
@@ -442,7 +442,6 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
-        #[cfg(feature = "review")]
         if review_method(method) {
             return self.review_call(call, &book, key, &physical);
         }
@@ -478,6 +477,48 @@ impl<C: Connector> Supervisor<C> {
         };
         let remove_context = method == "queue.dequeue"
             && target.and_then(|t| t.queue.as_ref()).is_some_and(|q| q.context);
+        if create && !self.isolated {
+            let q: wire::git::SelectedCreate = parse(p)?;
+            q.validate()?;
+            if !call.prepared
+                || q.git_mode.is_some() != rules.git.is_some()
+                || rules.isolate_new_tasks
+            {
+                return Err(Kind::Unsupported);
+            }
+            if rules.revision != q.rules_revision.0 {
+                return Err(Kind::StaleRules);
+            }
+            let selection = Selection::resolve(&self.state, &q.agent)?;
+            if q.options.model.is_none() && selection.model.is_some() {
+                return Err(Kind::StaleRules);
+            }
+            let key = key.ok_or(Kind::Unsupported)?;
+            let entry = service
+                .edit_if_idle(&root, Kind::Busy, |b| {
+                    (call.check)()?;
+                    if scope_key(&root)? != physical {
+                        return Err(Kind::WrongProject);
+                    }
+                    if b.rules(&root) != rules {
+                        return Err(Kind::StaleRules);
+                    }
+                    let id = b
+                        .create(root.clone(), &q.agent, &q.title, &q.prompt)
+                        .map_err(|_| Kind::Unsupported)?;
+                    if q.git_mode == Some(wire::git::Mode::Isolated) {
+                        b.set_workspace(id, 1, true).map_err(|_| Kind::Unsupported)?;
+                    }
+                    if let Some(model) = q.options.model {
+                        let revision = b.get(id).map_err(|_| Kind::Unavailable)?.revision;
+                        b.set_options(id, revision, &OptionsDraft { model, ..Default::default() })
+                            .map_err(|_| Kind::Unsupported)?;
+                    }
+                    b.record_operation(key, id, true, None).map_err(|_| Kind::OperationConflict)
+                })
+                .map_err(|_| Kind::OutcomeUnknown)??;
+            return Ok(Answer::Saved(project, entry));
+        }
         if create && (p.get("git_mode").is_some() || p.get("rules_revision").is_some()) {
             let q: wire::git::Create = parse(p)?;
             if !call.prepared || rules.git.is_none() {
@@ -516,6 +557,12 @@ impl<C: Connector> Supervisor<C> {
         let prepared = call.prepared
             && managed
             && (call.admission_preview || confirmed.as_ref().is_some_and(|c| c.prepared));
+        if !self.isolated
+            && !prepared
+            && let Some(input) = &confirmed
+        {
+            (input.validate)(target.ok_or(Kind::WrongProject)?, &rules, false, None)?;
+        }
         if prepared {
             let check = call.git.as_ref().ok_or(Kind::AccessDenied)?;
             check()?;
@@ -534,7 +581,7 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::Unsupported);
         }
         let default_create = create && rules == ProjectRules::default();
-        if rules != expected && !default_create && !prepared && !remove_context {
+        if self.isolated && rules != expected && !default_create && !prepared && !remove_context {
             return Err(Kind::StaleRules);
         }
         let action = if method == "tasks.preview" {
@@ -604,7 +651,7 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         let project = call.scope.project_id.clone();
-        let root = crate::local_execution::fixture::root(&self.home);
+        let root = self.request_root(&call);
         let rules = book.rules(&root);
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let q: wire::Preview = parse(p)?;
@@ -616,6 +663,10 @@ impl<C: Connector> Supervisor<C> {
         } else {
             method.strip_prefix("tasks.").ok_or(Kind::Unsupported)?
         };
+        let backend = BackendKind::parse(&task.backend).ok_or(Kind::Unsupported)?;
+        if !self.isolated {
+            Selection::resolve(&self.state, &task.backend)?;
+        }
         let step = action(kind, p, task)?;
         let prompt = task.preview_related(&step, &rules).map_err(|_| Kind::Unsupported)?;
         let preview = digest(&json!([
@@ -643,14 +694,14 @@ impl<C: Connector> Supervisor<C> {
             if let StepAction::Next(next) = step
                 && !call.admission_preview
             {
-                self.local_request(&root, BackendKind::Qwen, Request::Preview { id, next })
+                self.local_request(&root, backend, Request::Preview { id, next })
                     .map_err(|_| Kind::Unavailable)?;
             }
             let allowed = if wait.is_some() { vec![] } else { vec![format!("tasks.{kind}")] };
             return Ok(Answer::Plan(
                 json!({"project_id":project,"task_id":q.task_id,"revision":q.expected_revision,
-                "rules_revision":rules.revision.to_string(),"preview_id":preview,"prompt":prompt,"agent":"fixture",
-                "model":if task.options.model.is_empty(){"scripted"}else{&task.options.model},"policy":if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
+                "rules_revision":rules.revision.to_string(),"preview_id":preview,"prompt":prompt,"agent":if self.isolated{"fixture"}else{task.backend.as_str()},
+                "model":if task.options.model.is_empty(){self.isolated.then_some("scripted")}else{Some(task.options.model.as_str())},"policy":if !self.isolated{"configured"}else if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
                 "provider":null,"base":"workspace","allowed_actions":allowed,"wait_reason":wait,
                 "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
             ));
@@ -662,7 +713,7 @@ impl<C: Connector> Supervisor<C> {
         if confirmed.is_some() {
             if kind != "start"
                 || fixture::mode().is_some()
-                || !task.options.is_empty()
+                || (self.isolated && !task.options.is_empty())
                 || task.team.is_some()
                 || task.git.is_some() != confirmed.as_ref().is_some_and(|c| c.prepared)
                 || task.memory == Some(true)
@@ -692,7 +743,7 @@ impl<C: Connector> Supervisor<C> {
         let result = crate::local_execution::IPC_GATE.sync_scope(guard, || {
             IPC_START.sync_scope(key.clone(), || {
                 crate::local_execution::IPC_PROMPT
-                    .sync_scope(input, || self.local_request(&root, BackendKind::Qwen, request))
+                    .sync_scope(input, || self.local_request(&root, backend, request))
             })
         });
         let entry = service.operation(physical, &key.id).map_err(|_| Kind::OutcomeUnknown)?;

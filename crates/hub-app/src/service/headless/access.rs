@@ -358,9 +358,7 @@ impl Session {
             if !self.extended {
                 return Err(Kind::Unsupported);
             }
-            if resolved.canonical_root != q.root
-                || source.writer.as_ref().is_none_or(|(path, _)| path != Path::new(&q.root))
-            {
+            if resolved.canonical_root != q.root || !source.writes_to(Path::new(&q.root)) {
                 return Err(Kind::WrongProject);
             }
         }

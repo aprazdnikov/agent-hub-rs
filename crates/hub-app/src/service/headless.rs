@@ -1,6 +1,6 @@
-//! Linux test profile only. Owner commands require the same executable and UID.
+//! Linux profile owner. Owner commands require the same executable and UID.
 mod desktop;
-pub use desktop::Desktop;
+pub use desktop::{Desktop, set_rules};
 mod access;
 mod context;
 #[cfg(feature = "g03")]
@@ -67,8 +67,16 @@ pub fn isolated() -> Result<(AppDirs, PathBuf)> {
     Ok((dirs, home))
 }
 
+pub fn profile_paths() -> Result<(AppDirs, PathBuf)> {
+    if env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+        return isolated();
+    }
+    let home = PathBuf::from(env::var_os("HOME").context("HOME")?);
+    ensure!(home.is_absolute(), "HOME");
+    Ok((AppDirs::locate().context("XDG")?, home))
+}
 pub fn run_isolated(mode: &str) -> Result<()> {
-    let (dirs, home) = isolated()?;
+    let (dirs, home) = profile_paths()?;
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     runtime.block_on(async {
@@ -127,16 +135,21 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
     if let Ok(pid) = request(&path, PING).await {
         return Ok(pid);
     }
-    let mut child = std::process::Command::new(env::current_exe()?)
+    let mut cmd = std::process::Command::new(env::current_exe()?);
+    if env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("AGENT_HUB_ISOLATED_PROFILE", home)
+            .env("AGENT_HUB_FIXTURE", crate::local_execution::fixture::mode().unwrap_or_default())
+            .env("PATH", "/usr/bin:/bin");
+    } else {
+        cmd.env_remove("AGENT_HUB_FIXTURE");
+    }
+    let mut child = cmd
         .arg("--service")
         .current_dir(home)
-        .env_clear()
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("AGENT_HUB_ISOLATED_PROFILE", home)
-        .env("AGENT_HUB_FIXTURE", crate::local_execution::fixture::mode().unwrap_or_default())
-        .env("PATH", "/usr/bin:/bin")
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -219,7 +232,7 @@ async fn read_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> 
             .ok()?
             .ok()
             .filter(|v| matches!(*v, PING | STOP_IDLE)),
-        desktop::ADMIN | desktop::TASKS | desktop::SETTINGS => Some(op),
+        desktop::RULES | desktop::ADMIN | desktop::TASKS | desktop::SETTINGS => Some(op),
         _ => None,
     }
 }
@@ -259,8 +272,14 @@ fn seed_git(owner: &super::Owner, repo: &Path) -> Result<()> {
 }
 
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
-    let repo = crate::local_execution::fixture::root(&home);
-    let profile = Profile::open(super::Mode::Isolated, dirs.clone(), home, env::current_exe()?)?;
+    let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
+    let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
+    let profile = Profile::open(
+        if isolated { super::Mode::Isolated } else { super::Mode::Desktop },
+        dirs.clone(),
+        home,
+        env::current_exe()?,
+    )?;
     let guard = profile.guard();
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
     let public = Endpoint::bind(dirs.endpoint().with_file_name("ferron.sock"), &guard).await?;
@@ -276,11 +295,14 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         Arc::new(|| {}),
     )?;
     #[cfg(feature = "g03")]
-    if env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console")) {
+    if isolated && env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console"))
+    {
         g03::attach(&repo, &owner)?;
     }
     #[cfg(feature = "git-ipc")]
-    seed_git(&owner, &repo)?;
+    if isolated {
+        seed_git(&owner, &repo)?;
+    }
     let mut source = rpc::Source::new(owner.tasks.clone(), watched);
     source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();
@@ -310,11 +332,15 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             let _ = client.write_u8(PING).await;
             continue;
         }
+        if !isolated && op == desktop::RULES {
+            let _ = timeout(WAIT, desktop::configure(&mut client, &owner)).await;
+            continue;
+        }
         if op == desktop::ADMIN {
             let _ = timeout(Duration::from_secs(1), desktop::serve(&mut client, &registry)).await;
             continue;
         }
-        if matches!(op, desktop::TASKS | desktop::SETTINGS) {
+        if isolated && matches!(op, desktop::TASKS | desktop::SETTINGS) {
             if let Ok(Ok(true)) =
                 timeout(Duration::from_secs(20), desktop::command(&mut client, op, &commands)).await
             {

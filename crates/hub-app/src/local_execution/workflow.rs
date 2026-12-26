@@ -59,6 +59,12 @@ impl Worker {
             if self.cancel.is_cancelled() || interrupted {
                 return Ok(RunState::Interrupted);
             }
+            // The IPC plan authorizes one host check, never an implicit repair or reviewer.
+            if super::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+                && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none()
+            {
+                return Ok(if passed { RunState::Completed } else { RunState::Failed });
+            }
             if passed {
                 let session = TopicSession::fresh(flow.preset.reviewer, flow.session.cwd.clone());
                 return self

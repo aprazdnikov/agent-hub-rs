@@ -52,7 +52,7 @@ impl<C: Connector> Supervisor<C> {
             }
             (q.task_id, q.run_token, q.request_id, q.expected_revision, Reply::Text(texts))
         };
-        let root = crate::local_execution::fixture::root(&self.home);
+        let root = self.request_root(call);
         let task = bound(book, &root, &key.project, &task_id)?;
         let token_id = uuid::Uuid::parse_str(&token.0).map_err(|_| Kind::StaleRun)?;
         let id = uuid::Uuid::parse_str(&request).map_err(|_| Kind::Unsupported)?;
@@ -106,7 +106,7 @@ impl<C: Connector> Supervisor<C> {
     }
 
     pub(super) fn control_call(&self, call: &Call, book: &TaskBook, key: Key) -> Result<Answer> {
-        let root = crate::local_execution::fixture::root(&self.home);
+        let root = self.request_root(call);
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
         let entry = if call.method == "tasks.stop" {
             let q: wire::Stop = parse(&call.params)?;

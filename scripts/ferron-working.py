@@ -1,0 +1,183 @@
+"""Private Linux Git IPC acceptance. Local files and private Xvfb only."""
+import shutil
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("owner", Path(__file__).with_name("ferron-owner-tests.py"))
+owner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(owner)
+
+
+# Exercise the ordinary owner with an offline ACP process on a private PATH.
+import hashlib
+import uuid
+def uid():
+    return str(uuid.uuid4())
+
+def run(root,case):
+    home=root/"profile"
+    home.mkdir(mode=0o700)
+    repo=home/"A/магазин"
+    repo.mkdir(parents=True)
+    env=dict(HOME=str(home),XDG_DATA_HOME=str(home/"data"),XDG_CONFIG_HOME=str(home/"config"),
+             XDG_CACHE_HOME=str(home/"cache"),XDG_RUNTIME_DIR=str(home),DISPLAY=os.environ["DISPLAY"],
+             PATH=str(home)+":/usr/bin:/bin",GIT_CONFIG_NOSYSTEM="1",GIT_ALLOW_PROTOCOL="file",
+             LIBGL_ALWAYS_SOFTWARE="1",LANG="C.UTF-8",DBUS_SESSION_BUS_ADDRESS="disabled:")
+    cli=home/"qwen"
+    cli.write_text('''#!/usr/bin/python3 -I
+import sys,json,os
+from pathlib import Path
+if "--version" in sys.argv:
+    print("0.25.0")
+    sys.exit()
+for line in sys.stdin:
+    msg=json.loads(line)
+    method=msg["method"]
+    with (Path(__file__).parent/"acp").open("a") as out:print(method,file=out)
+    if method=="initialize": result={"protocolVersion":1,"agentInfo":{"name":"offline","version":"0.25.0"}}
+    elif method in ("session/new","session/load"): os.chdir(msg["params"]["cwd"]); result={"sessionId":"s-1"}
+    elif method=="session/prompt":
+        p=Path("price.txt")
+        assert p.is_file()
+        first=p.read_text().strip()=="41"
+        p.write_text("42\\n" if first else "042\\n")
+        Path("label.txt").write_text("total\\n" if first else "Total\\n")
+        with (Path.home()/"calls").open("a") as out:
+            print(json.dumps([os.getcwd(),msg["params"]["prompt"]]),file=out)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}),flush=True)
+        result={"stopReason":"end_turn"}
+    else: continue
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
+''')
+    cli.chmod(0o700)
+    def cmd(*args):
+        return sp.check_output(args,cwd=repo,env=env,timeout=12).decode().strip()
+    (repo/"price.txt").write_text("41\n")
+    (repo/"label.txt").write_text("sum\n")
+    (repo/"sample.txt").write_text("old\n")
+    (repo/"test.py").write_text('from pathlib import Path\nassert int(Path("price.txt").read_text())==42\n')
+    cmd("git","init","-q","-b","main")
+    cmd("git","add",".")
+    cmd("git","-c","user.name=Test","-c","user.email=t@example.invalid","commit","-qm","init")
+    cmd("git","clone","-q","--bare",".",str(home/"remote"))
+    cmd("git","remote","add","origin",str(home/"remote"))
+    cmd("git","fetch","origin")
+    assert sp.run(["python3","test.py"],env=env,cwd=repo,capture_output=True).returncode
+    pid=gui=None
+    def start():
+        nonlocal pid,gui
+        pid=int(cmd(owner.binary,"--start-service"))
+        assert pid==int(cmd(owner.binary,"--start-service"))
+        gui=sp.Popen([owner.binary],env=env,cwd=home)
+        owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
+        time.sleep(.7)
+        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True)
+    def stop():
+        if gui and gui.poll() is None:
+            gui.terminate()
+            gui.wait(timeout=5)
+        if pid and not owner.gone(pid):
+            os.kill(pid,signal.SIGKILL)
+            owner.until(lambda:owner.gone(pid),"owner exit")
+    try:
+        rpc,project=start()
+        rules=dict(revision=0,enabled=False,text="",workflow=dict(command="python3 -I -B test.py"),git=dict(remote="origin",base="main"))
+        print("rules",cmd(owner.binary,"--project-rules",repo,json.dumps(rules)))
+        scope=dict(project_id=project)
+        print(rpc("agents.list",scope))
+        mode,method=case.split("/")
+        options=dict(model=None,mode=None,effort=None)
+        create=dict(**scope,title="Fix",prompt="Fix test",agent="qwen",options=options,operation_id=uid(),rules_revision="1",git_mode=mode)
+        receipt=rpc("tasks.create",create)
+        print(receipt)
+        assert receipt==rpc("tasks.create",create)
+        rpc("tasks.create",dict(create,agent="codex"),expected="operation_conflict")
+        task=dict(**scope,task_id=receipt["task"]["task_id"])
+        prep=dict(**task,expected_revision=receipt["task"]["revision"],rules_revision="1",branch="review/fix")
+        plan=rpc("git.preview",prep)
+        commit=dict(**prep,operation_id=uid(),confirmed=True,preview_id=plan["preview_id"],expected_sha=plan["base"]["cached_sha"])
+        rpc("git.prepare",commit)
+        def ready():
+            r=rpc("git.status",dict(**scope,operation_id=commit["operation_id"]))
+            return r if r["state"]!="Preparing" else None
+        status=owner.until(ready,"ready")
+        print(status)
+        assert status["state"]=="Ready"
+        owner.until(lambda:"tasks.preview" in rpc("tasks.get",task)["task"]["allowed_actions"],"release Git reservation")
+        query=owner.confirmation_query(rpc,home,dict(**task,expected_revision=status["revision"],rules_revision="1"),repo)
+        query["target"].update(mode=mode,base="prepared")
+        text="test failed, expected 42"
+        query.update(agent="qwen",options=options,confirm_method=method,sources=[dict(kind="file",path="sample.txt",text=text,unsaved=True,sha256=hashlib.sha256(text.encode()).hexdigest())])
+        plan=rpc("tasks.preview",query)
+        print(plan["agent"],plan["policy"],plan["preview_id"])
+        cwd=Path(plan["context"]["target"]["actual_root"])
+        start_cmd=owner.confirmation_body(query,plan)
+        accepted=rpc(method,start_cmd)
+        assert accepted["operation_id"]==start_cmd["operation_id"]
+        def get(run):
+            return rpc("results.get",dict(**task,run=run))
+        def completed(run):
+            current=rpc("tasks.get",task)
+            return current if len(current.get("attempts",[]))>=run and current["attempts"][-1]["state"]!="running" else None
+        owner.until(lambda:completed(1),"attempt")
+        a=get(1)
+        print(a["attempt"],a["allowed_actions"])
+        assert a["actual_root"]==str(cwd) and a["run_delta"]=="complete"
+        assert (cwd/"price.txt").read_text().strip()=="42"
+        assert len(a["files"])==2 and a["sha"]==status["prepared_sha"]
+        first=json.loads((home/"calls").read_text().splitlines()[0])
+        assert first[0]==str(cwd) and any(t.get("text")==plan["prompt"] for t in first[1]),first
+        stop()
+        rpc,project=start()
+        task.update(project_id=project)
+        def lookup(op):
+            return rpc("operations.get",dict(project_id=project,operation_id=op["operation_id"]))
+        assert lookup(create)["task"]==receipt["task"]
+        assert lookup(start_cmd)["operation_id"]==start_cmd["operation_id"]
+        recovered=get(1)
+        assert recovered["snapshot_id"]==a["snapshot_id"]
+        print("after restart",recovered["allowed_actions"])
+        assert rpc("results.checks",dict(**task,run=1,snapshot_id=a["snapshot_id"]))["checks"][-1]["passed"]
+        def target(result):
+            return dict(**task,run=result["run"],snapshot_id=result["snapshot_id"],expected_revision=result["revision"],rules_revision=result["rules_revision"])
+        comments=[dict(path=name,side="new",line=1,fragment=value,text="Revise "+name) for name,value in [("price.txt","42"),("label.txt","total")]]
+        review=dict(**target(recovered),comments=comments)
+        revision=rpc("review.preview",review)
+        redo=dict(**review,operation_id=uid(),preview_id=revision["preview_id"])
+        rpc("tasks.rework",redo,drop=True)
+        rpc,project=owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,binding=rpc.binding)
+        task.update(project_id=project)
+        rpc("events.subscribe",dict(project_id=project))
+        owner.until(lambda:completed(2),"rework")
+        time.sleep(.5)
+        b=get(2)
+        assert b["attempt"]["rework_of"]==1 and b["attempt"]["state"]=="completed",b
+        redo.update(project_id=project)
+        assert lookup(redo)==rpc("tasks.rework",redo)
+        assert get(1)["snapshot_id"]==a["snapshot_id"]
+        assert len((home/"calls").read_text().splitlines())==2
+        def state():
+            return [cmd("git","-C",cwd,*args) for args in [("diff","--binary"),("ls-files","-s"),("rev-parse","HEAD"),("worktree","list","--porcelain")]]
+        before=state()
+        rpc("tasks.accept",dict(**target(b),operation_id=uid()))
+        assert before==state()
+        print("PASS",case,"restart, loss, rework, accept",flush=True)
+    finally:
+        if sys.exc_info()[0]:
+            for f in [home/"acp",*home.glob("data/agent-hub/logs/*")]:
+                if f.is_file():print(f.name,f.read_text()[-1200:])
+            book=home/"data/agent-hub/topics.tasks.json"
+            if book.exists():print(book.read_text()[-2500:])
+        stop()
+
+for case in sys.argv[2:] or ["isolated/tasks.start"]:
+    owner.isolated(case,run)

@@ -20,7 +20,7 @@ impl Source {
     fn visible(&self, book: &tasks::TaskBook, t: &Task) -> bool {
         match book.project_key(t.id) {
             Some(key) => scope_key(&t.project).is_ok_and(|current| current == key),
-            None => self.writer.as_ref().is_none_or(|(root, _)| root != &t.project),
+            None => !self.writes_to(&t.project),
         }
     }
 
@@ -269,6 +269,22 @@ impl Source {
             } else if !preparing && crate::supervisor::writes::archivable(t) {
                 result.allowed_actions.push("tasks.archive".into());
             }
+        }
+        if self.working() {
+            let ready = self.prepared
+                && crate::supervisor::writes::Selection::resolve(
+                    &self.snapshot.borrow(),
+                    &t.backend,
+                )
+                .is_ok()
+                && t.runs.is_empty();
+            result.allowed_actions.retain(|a| match a.as_str() {
+                "tasks.stop" | "tasks.archive" | "queue.dequeue" | "git.preview" | "tasks.edit" => {
+                    true
+                }
+                "tasks.preview" | "queue.enqueue" => ready,
+                _ => false,
+            });
         }
         result
     }

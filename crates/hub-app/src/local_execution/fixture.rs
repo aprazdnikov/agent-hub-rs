@@ -101,6 +101,7 @@ impl Executor for Fixture {
 }
 
 pub(crate) fn mode() -> Option<&'static str> {
+    std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")?;
     match std::env::var("AGENT_HUB_FIXTURE").as_deref() {
         Ok("run") => Some("run"),
         Ok("before-cli") => Some("before-cli"),
