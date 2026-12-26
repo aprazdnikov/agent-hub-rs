@@ -44,7 +44,7 @@ def gone(pid):
         return True
 
 
-def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False):
+def write_session(root, home, decisions=False, context=False, confirm=False, binding=None, git=False, subscribe=True, prepared=False, review=False, height=900):
     import socket
     import uuid
     conn = socket.socket(socket.AF_UNIX)
@@ -83,7 +83,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
 
     rpc.last_event = None
     confirm |= git
-    version = "1.5" if prepared else "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
+    version = "1.6" if review else "1.5" if prepared else "1.4" if git else "1.3" if confirm else "1.2" if context else "1.1"
     hello = rpc("system.hello", dict(client="ferron", min_version="1.0", max_version=version))
     rpc.enqueue = "context.enqueue" in hello["capabilities"]
     if prepared:
@@ -94,7 +94,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     assert ("context.snapshot" in hello["capabilities"]) == confirm
     assert hello["version"] == version and "tasks.write" in hello["capabilities"]
     if binding:
-        grant = rpc("access.bind", dict(root=str(home / "repo"), operation_id=str(uuid.uuid4()), binding_id=binding))
+        grant = rpc("access.bind", dict(root=str(home / ("A/магазин" if review else "repo")), operation_id=str(uuid.uuid4()), binding_id=binding))
         return rpc, grant["project_id"]
     actions = ["tasks.read", "tasks.write"]
     if decisions:
@@ -103,10 +103,12 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     if git:
         assert "git.prepare" in hello["capabilities"]
         actions.append("git.prepare")
-    request = rpc("access.request", dict(root=str(home / "repo"), operation_id=str(uuid.uuid4()),
+    if review:
+        actions.append("review")
+    request = rpc("access.request", dict(root=str(home / ("A/магазин" if review else "repo")), operation_id=str(uuid.uuid4()),
                                          actions=actions))
     assert request["state"] == "pending", request
-    approve(root)
+    approve(root,height)
     grant = rpc("access.status", dict(request_id=request["request_id"]))
     assert grant["state"] == "granted" and "tasks.write" in grant["actions"], grant
     assert grant["actions"] == actions
@@ -117,14 +119,14 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     return rpc, project
 
 
-def approve(root):
+def approve(root, height=900):
     x("mousemove", 10, 10)
     time.sleep(.8)
     # The report changes the vertical position. Locate the paired horizontal
     # edges of the wide grant button on the private Xvfb display.
-    pixels = (root / "Xvfb_screen0").read_bytes()[-1200 * 900 * 4:]
+    pixels = (root / "Xvfb_screen0").read_bytes()[-1200 * height * 4:]
     edges = set()
-    for y in range(200, 870):
+    for y in range(200, height-30):
         row = pixels[y*4800:(y+1)*4800]
         if row[480:1080] == row[600:604] * 150 and row[:4] != row[600:604]:
             edges.add(y)
@@ -188,11 +190,11 @@ class Panel:
         return live
 
 
-def confirmation_query(rpc, home, target):
+def confirmation_query(rpc, home, target, repo=None):
     examples = Path(__file__).resolve().parents[1] / "protocol/ferron/v1/confirm.jsonl"
     query = json.loads(examples.read_text().splitlines()[4])["params"]
     query.update(target)
-    query["target"]["repository_id"] = rpc("projects.resolve", dict(root=str(home / "repo")))["repository_id"]
+    query["target"]["repository_id"] = rpc("projects.resolve", dict(root=str(repo or home / "repo")))["repository_id"]
     return query
 
 
@@ -989,12 +991,12 @@ def run(root, case):
                 raise
 
 
-def isolated(case, scenario_runner=run):
+def isolated(case, scenario_runner=run, height=900):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         r, w = os.pipe()
         server = sp.Popen(["Xvfb", "-noreset", "-displayfd", str(w), "-nolisten", "tcp", "-screen", "0",
-                           "1200x900x24", "-fbdir", temp], pass_fds=(w,))
+                           f"1200x{height}x24", "-fbdir", temp], pass_fds=(w,))
         os.close(w)
         try:
             with os.fdopen(r) as display:

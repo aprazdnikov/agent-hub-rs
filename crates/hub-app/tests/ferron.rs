@@ -605,3 +605,21 @@ fn prepared_git_ipc() -> std::io::Result<()> {
     assert!(status.success());
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", feature = "review"))]
+#[test]
+#[ignore = "build hub-client --example review first, requires Xvfb and xdotool"]
+fn review_after_worktree_removed_and_accept_preserves_git() -> std::io::Result<()> {
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_agent-hub"));
+    let status = Command::new("python3")
+        .args([
+            "-I",
+            "-u",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-review-tests.py"),
+        ])
+        .arg(binary)
+        .arg(binary.with_file_name("examples").join("review"))
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
