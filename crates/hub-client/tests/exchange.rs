@@ -1150,6 +1150,11 @@ fn more55_tokens() {
             p["context"]["access"] =
                 json!({"profile":"configured","approval":"provider","network":true});
             p["preview_id"] = json!(format!("{prefix}00000000-0000-4000-8000-000000000022"));
+            p["context"]["rules"]["workflow"] = json!({"command":"python3 -B test.py"});
+            p["context"]["verification"] =
+                json!({"mode":"configured","checks":["python3 -B test.py"],"reviewer":null});
+            p["model"] = json!("effective");
+            p["context"]["options"]["model"] = json!("effective");
             let mut plan: ContextPlan = serde_json::from_value(p).unwrap();
             let id: OperationId =
                 serde_json::from_value(line(sample, offset + 2)["params"]["operation_id"].clone())
