@@ -87,6 +87,7 @@ pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
         hash.replace_range(..2, "q:");
     }
     match method {
+        "teams.start" | "teams.resume" | "teams.handoff" => hash.replace_range(..2, "t:"),
         "tasks.assign" => hash.replace_range(..2, "h:"),
         "tasks.second_opinion" => {
             let id = p["task_id"]

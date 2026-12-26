@@ -109,6 +109,7 @@ def write_session(root, home, decisions=False, context=False, confirm=False, bin
     if review and review_grant:
         actions.append("review")
     if review_version=="1.7": actions.extend(["acp","handoff","templates"])
+    if review_version=="1.8": actions.append("teams")
     request = rpc("access.request", dict(root=str(home / ("A/магазин" if review else "repo")), operation_id=str(uuid.uuid4()),
                                          actions=actions))
     assert request["state"] == "pending", request

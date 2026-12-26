@@ -79,13 +79,15 @@ impl Connection {
         let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
-            && ((self.source.working() && q.supports_minor(7))
+            && ((self.source.working() && (q.supports_minor(8) || q.supports_minor(7)))
                 || ((self.source.working() || cfg!(feature = "review")) && q.supports_minor(6))
                 || q.supports_git()
                 || ((self.source.working() || cfg!(feature = "git-context"))
                     && q.supports_minor(5)))
         {
-            if self.source.working() && q.supports_minor(7) {
+            if self.source.working() && q.supports_minor(8) {
+                "1.8"
+            } else if self.source.working() && q.supports_minor(7) {
                 "1.7"
             } else if (self.source.working() || cfg!(feature = "review")) && q.supports_minor(6) {
                 "1.6"
@@ -110,13 +112,17 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7");
+        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
-        self.session.extensions.negotiated = version == "1.7";
+        self.session.extensions.office = version == "1.8";
+        if self.session.extensions.office {
+            capabilities.push("teams");
+        }
+        self.session.extensions.negotiated = matches!(version, "1.7" | "1.8");
         self.session.extensions.adapter &=
             self.session.extensions.negotiated && q.client == "agent-hub-acp";
         if self.session.extensions.negotiated {
@@ -130,15 +136,16 @@ impl Connection {
             }
         }
         let execution = !self.source.working() || self.session.review;
-        self.source.prepared = execution && matches!(version, "1.5" | "1.6" | "1.7");
-        self.session.git = matches!(version, "1.4" | "1.5" | "1.6" | "1.7");
+        self.source.prepared = execution && matches!(version, "1.5" | "1.6" | "1.7" | "1.8");
+        self.session.git = matches!(version, "1.4" | "1.5" | "1.6" | "1.7" | "1.8");
         if self.source.prepared {
             capabilities.push("git.context");
         }
         if self.session.git {
             capabilities.push("git.prepare");
         }
-        self.confirm = execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6" | "1.7");
+        self.confirm =
+            execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
             if self.enqueue_enabled() {
@@ -381,6 +388,20 @@ impl Connection {
         scope.project_id.check(&id)?;
         if matches!(
             method,
+            "teams.list"
+                | "teams.plan"
+                | "teams.preview"
+                | "teams.start"
+                | "teams.resume"
+                | "teams.handoff"
+        ) {
+            if !self.session.extensions.office {
+                return Err(Kind::Unsupported);
+            }
+            return self.write(scope, method, p).await;
+        }
+        if matches!(
+            method,
             "acp.state"
                 | "acp.preview"
                 | "acp.start"
@@ -517,7 +538,9 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if method.starts_with("acp.") {
+        let right = if method.starts_with("teams.") {
+            Right::Extra("teams")
+        } else if method.starts_with("acp.") {
             Right::Extra("acp")
         } else if matches!(method, "handoff.preview" | "tasks.assign" | "tasks.second_opinion") {
             Right::Extra("handoff")
@@ -605,6 +628,9 @@ impl Connection {
     fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
         super::view::OriginAccess {
             extensions: crate::supervisor::writes::Extensions {
+                teams: subscribed
+                    && self.session.extensions.office
+                    && self.session.check(Right::Extra("teams"))().is_ok(),
                 acp: subscribed
                     && self.session.extensions.negotiated
                     && self.session.check(Right::Extra("acp"))().is_ok()
@@ -671,6 +697,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         review: false,
         extensions: super::access::Extensions {
             negotiated: false,
+            office: false,
             adapter: super::peer(&stream).is_ok(),
         },
         client: String::new(),

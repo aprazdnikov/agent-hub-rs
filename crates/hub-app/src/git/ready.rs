@@ -52,6 +52,22 @@ impl ReadyPin {
     pub(crate) fn check(&self, task: &Task, cwd: Option<&Path>) -> Result<(), Kind> {
         inspect(self.verify(task, cwd))
     }
+    /// Dirty files are expected between team turns. The prepared ref and commit stay pinned.
+    pub(crate) fn check_team(&self, task: &Task) -> Result<(), Kind> {
+        inspect(async {
+            self.verify(task, None).await?;
+            let dir = task.execution_dir();
+            let cancel = CancellationToken::new();
+            if super::root_head(&dir, &cancel).await?
+                != format!("refs/heads/{}", self.preparation.branch)
+                || super::required(&dir, &["rev-parse", "HEAD"], &cancel, "HEAD").await?
+                    != self.preparation.sha
+            {
+                return Err("Изменились ветка или HEAD команды".into());
+            }
+            self.target.verify(&dir, &cancel).await
+        })
+    }
     async fn verify(&self, task: &Task, cwd: Option<&Path>) -> Result<(), String> {
         let cancel = CancellationToken::new();
         let dir = task.execution_dir();

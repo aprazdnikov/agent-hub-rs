@@ -1,5 +1,6 @@
 //! Only the profile owner may admit a public task mutation.
 mod chat;
+mod office;
 mod selection;
 pub(crate) use chat::sandbox_available;
 mod templates;
@@ -112,6 +113,7 @@ pub(crate) fn supports_prepared(policy: &ProjectRules) -> bool {
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Extensions {
+    pub teams: bool,
     pub acp: bool,
     pub handoff: bool,
 }
@@ -322,6 +324,9 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             | "acp.preview"
             | "acp.state"
             | "handoff.preview"
+            | "teams.list"
+            | "teams.plan"
+            | "teams.preview"
     ) || method.starts_with("results.")
     {
         None
@@ -350,6 +355,12 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             hash.replace_range(..2, "p:");
         }
         if let Some(old) = old {
+            if old.key.digest.starts_with("t:") {
+                if !call.extensions.teams {
+                    return Err(Kind::AccessDenied);
+                }
+                call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+            }
             if (old.key.digest.starts_with("h:") || old.key.digest.starts_with("o:"))
                 && !call.extensions.handoff
                 || old.key.digest.starts_with("c:") && !call.extensions.acp
@@ -479,6 +490,9 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        if method.starts_with("teams.") {
+            return self.office_call(call, &book, key, &physical);
+        }
         if matches!(
             method,
             "acp.state"

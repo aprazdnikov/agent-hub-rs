@@ -31,7 +31,7 @@ pub(crate) fn sandbox_available() -> bool {
     })
 }
 
-fn offer(call: &Call, plan: String, mut result: Value) -> Result<Answer> {
+pub(super) fn offer(call: &Call, plan: String, mut result: Value) -> Result<Answer> {
     let id = format!("{}:{}", call.method, uuid::Uuid::new_v4());
     result.as_object_mut().ok_or(Kind::Unavailable)?.insert("preview_id".into(), json!(id));
     let response = review::bounded(result)?;
@@ -39,7 +39,7 @@ fn offer(call: &Call, plan: String, mut result: Value) -> Result<Answer> {
         Some(review::Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
     Ok(response)
 }
-fn consent(call: &Call, plan: &str) -> Result<()> {
+pub(super) fn consent(call: &Call, plan: &str) -> Result<()> {
     let t = call.ticket.lock().map_err(|_| Kind::Unavailable)?.take().ok_or(Kind::StaleResult)?;
     if t.grant != call.grant
         || t.plan != plan

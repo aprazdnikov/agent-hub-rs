@@ -914,7 +914,10 @@ impl<C: Connector> Supervisor<C> {
             let project = task.project.clone();
             let mut draft = self.state.saved.clone().unwrap_or_default();
             #[cfg(target_os = "linux")]
-            if crate::local_execution::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default() {
+            if crate::local_execution::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+                || matches!(request, Request::StartTeam { .. })
+                    && crate::local_execution::IPC_START.try_with(|_| ()).is_ok()
+            {
                 draft.memory.enabled = false;
             }
             if self.isolated && crate::local_execution::fixture::mode() == Some("team") {

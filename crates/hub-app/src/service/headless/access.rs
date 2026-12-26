@@ -207,6 +207,7 @@ impl Registry {
 #[derive(Default)]
 pub(super) struct Extensions {
     pub negotiated: bool,
+    pub office: bool,
     pub adapter: bool,
 }
 pub(super) struct Session {
@@ -328,11 +329,13 @@ impl Session {
     fn extension_rights<'a>(&self, actions: &'a [String]) -> Result<(Vec<String>, &'a [String])> {
         let mut prefix = actions;
         let mut extras = Vec::new();
-        for name in ["templates", "handoff", "acp"] {
+        for name in ["repositories", "teams", "templates", "handoff", "acp"] {
             if let Some((last, rest)) = prefix.split_last()
                 && last == name
             {
-                if !self.extensions.negotiated {
+                if !self.extensions.negotiated
+                    || matches!(name, "teams" | "repositories") && !self.extensions.office
+                {
                     return Err(Kind::Unsupported);
                 }
                 extras.push(last.clone());
@@ -448,6 +451,12 @@ impl Session {
             .iter()
             .find(|g| {
                 (g.row.extras.is_empty() || self.extensions.negotiated)
+                    && (self.extensions.office
+                        || !g
+                            .row
+                            .extras
+                            .iter()
+                            .any(|e| matches!(e.as_str(), "teams" | "repositories")))
                     && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
@@ -486,6 +495,12 @@ impl Session {
             .all()
             .find(|g| {
                 (g.row.extras.is_empty() || self.extensions.negotiated)
+                    && (self.extensions.office
+                        || !g
+                            .row
+                            .extras
+                            .iter()
+                            .any(|e| matches!(e.as_str(), "teams" | "repositories")))
                     && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)

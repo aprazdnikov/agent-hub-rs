@@ -366,6 +366,9 @@ impl Source {
         available: bool,
         result: &mut wire::Card,
     ) {
+        if access.teams && t.isolated && !t.agent_worktrees {
+            result.allowed_actions.push("teams.plan".into());
+        }
         let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);
         if t.transfer.is_some() {
             result
@@ -514,7 +517,10 @@ impl Source {
 fn for_lease(mut card: wire::Card, busy: bool) -> wire::Card {
     if busy {
         card.allowed_actions.retain(|a| {
-            matches!(a.as_str(), "tasks.preview" | "tasks.stop" | "acp.resume" | "messages.list")
+            matches!(
+                a.as_str(),
+                "tasks.preview" | "tasks.stop" | "teams.plan" | "acp.resume" | "messages.list"
+            )
         });
     }
     card

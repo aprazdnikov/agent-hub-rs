@@ -74,7 +74,7 @@ fn begin_step(
     }
 }
 
-fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result<Prompt, String> {
+pub(crate) fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result<Prompt, String> {
     if !task.isolated {
         return Ok(prompt);
     }

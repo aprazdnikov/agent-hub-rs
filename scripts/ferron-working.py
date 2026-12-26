@@ -84,6 +84,20 @@ for line in sys.stdin:
     if method=="initialize": result={"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"offline","version":"0.25.0"}}
     elif method in ("session/new","session/load"): os.chdir(msg["params"]["cwd"]); result={"sessionId":"s-1"}
     elif method=="session/prompt":
+        if os.getenv("TEAM"):
+            import time
+            H=Path.home()
+            n=len(list(H.glob("turn-*")))
+            (H/f"turn-{n}").write_text(msg["params"]["prompt"][0]["text"])
+            if n==0:
+                while not (H/"release").exists():time.sleep(.02)
+                answer=json.dumps(dict(steps=[dict(title="Fix",instruction="Fix price",expected_result="Green")]))
+            else:
+                Path("price.txt").write_text("42"+chr(10))
+                answer="done"
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}}}),flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}),flush=True)
+            continue
         p=Path("price.txt")
         if not p.is_file() and os.getenv("G06"):
             assert "unsaved42" in str(msg["params"]["prompt"])
@@ -142,6 +156,18 @@ for line in sys.stdin:
     cmd("git","remote","add","origin",str(home/"remote"))
     cmd("git","fetch","origin")
     assert sp.run(["python3","test.py"],env=env,cwd=repo,capture_output=True).returncode
+    if case=="isolated/g07":
+        cfg=home/"config/agent-hub"
+        cfg.mkdir(parents=True)
+        text='[telegram]\nusers=[]\n[workspace]\nroot="'+str(home)+'"\n[agents]\nteam_alpha=true\n'
+        for group in ("north","south","lobby"):
+            text+=f'[agents.teams.{group}]\nname="{group}"\n'
+            for role in ("planner","implementer","reviewer"):
+                text+=f'[agents.teams.{group}.lineup.{role}]\nbackend="qwen"\n'
+        text+=f'[qwen]\ncli="{cli}"\n'
+        (cfg/"settings.toml").write_text(text)
+        env["TEAM"]="1"
+        env["DBUS_SESSION_BUS_ADDRESS"]=os.environ["DBUS_SESSION_BUS_ADDRESS"]
     pid=gui=None
     def start():
         nonlocal pid,gui
@@ -154,7 +180,7 @@ for line in sys.stdin:
         if not first:gui=sp.Popen([owner.binary],env=env,cwd=home)
         owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
         time.sleep(.7)
-        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.7" if case=="workspace/g06" else None)
+        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" else None)
     def stop():
         if gui and gui.poll() is None:
             gui.terminate()
@@ -223,6 +249,41 @@ for line in sys.stdin:
             status=owner.until(ready,"ready")
             print(status)
             assert status["state"]=="Ready"
+            if case=="isolated/g07":
+                print(rpc("teams.list",scope))
+                def plan():
+                    return rpc("teams.plan",task)
+                def command(action,**args):
+                    info=plan()
+                    print(info)
+                    query=dict(**task,expected_revision=info["revision"],rules_revision=info["rules_revision"],group="north",dispatch="manual",action=action,steps=[],**args)
+                    preview=rpc("teams.preview",query)
+                    print(preview)
+                    return dict(query,preview_id=preview["preview_id"],operation_id=uid()),preview
+                call,preview=command("teams.start")
+                receipt=rpc("teams.start",call)
+                print(receipt)
+                owner.until(lambda:(home/"turn-0").exists(),"planner")
+                assert (home/"turn-0").read_text()==preview["prompt"]
+                assert rpc("teams.start",call)==receipt
+                live=receipt["active"]["run_token"]
+                transfer,_=command("teams.handoff",run_token=live,transfer=dict(target="south",steps=None))
+                accepted=rpc("teams.handoff",transfer)
+                assert accepted.get("active") is None
+                assert rpc("teams.handoff",transfer)==accepted
+                assert plan()["transfer"]["target"]=="south"
+                (home/"release").touch()
+                owner.until(lambda:not plan().get("run_token"),"finish")
+                print(plan())
+                assert len(list(home.glob("turn-*")))==3
+                stop()
+                rpc,project=start()
+                for req,original in [(call,receipt),(transfer,accepted)]:
+                    result=rpc("operations.get",dict(project_id=project,operation_id=req["operation_id"]))
+                    assert result==dict(original,project_id=project),(result,original)
+                assert len(list(home.glob("turn-*")))==3
+                print("PASS G07")
+                return
             owner.until(lambda:"tasks.preview" in rpc("tasks.get",task)["task"]["allowed_actions"],"release Git reservation")
             if os.getenv("REOPEN"):
                 stop()
