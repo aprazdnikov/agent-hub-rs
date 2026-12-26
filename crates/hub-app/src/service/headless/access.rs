@@ -201,6 +201,7 @@ impl Registry {
             }
         }
         self.retire();
+        rows.sort_by_key(|row| row.granted);
         rows
     }
 }
