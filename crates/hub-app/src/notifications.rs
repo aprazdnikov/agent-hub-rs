@@ -15,14 +15,14 @@ use tokio::runtime::Handle;
 #[derive(Clone, Default)]
 pub struct Notifications(Option<mpsc::Sender<Notice>>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Destination {
     Chat,
     Run(u32),
     Parameters,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskTarget {
     pub(crate) project: PathBuf,
     pub(crate) id: u64,

@@ -1,5 +1,6 @@
 //! Linux profile owner. Owner commands require the same executable and UID.
 mod desktop;
+pub use desktop::bridge::Working;
 pub use desktop::{Desktop, set_rules};
 mod access;
 mod context;
@@ -297,6 +298,7 @@ fn spawn_window(
     op: u8,
     permit: tokio::sync::OwnedSemaphorePermit,
     owner: &super::Owner,
+    feed: desktop::bridge::Feed,
     commands: tokio::sync::mpsc::Sender<Command>,
     snapshot: tokio::sync::watch::Receiver<crate::supervisor::Snapshot>,
 ) {
@@ -309,11 +311,56 @@ fn spawn_window(
         } else {
             let _ = timeout(
                 Duration::from_secs(35),
-                desktop::bridge::serve(client, commands, snapshot),
+                desktop::bridge::serve(client, commands, snapshot, feed),
             )
             .await;
         }
     });
+}
+fn notification_channel(
+    dirs: &AppDirs,
+    isolated: bool,
+) -> (Notifications, std::sync::mpsc::Receiver<crate::notifications::TaskTarget>) {
+    if isolated {
+        (Notifications::default(), std::sync::mpsc::channel().1)
+    } else {
+        let lock = dirs.window_lock();
+        Notifications::desktop(
+            tokio::runtime::Handle::current(),
+            Arc::new(move || {
+                let _ = crate::instance::request_desktop(&lock);
+            }),
+        )
+    }
+}
+async fn stop_if_idle(
+    owner: &super::Owner,
+    commands: &tokio::sync::mpsc::Sender<Command>,
+) -> Result<bool> {
+    if automation_busy(owner) {
+        return Ok(false);
+    }
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    commands
+        .send(Command::QuitIfIdle(reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("Нет диспетчера"))?;
+    Ok(rx.await?)
+}
+fn spawn_public(
+    stream: UnixStream,
+    slots: &Arc<tokio::sync::Semaphore>,
+    registry: &access::Shared,
+    source: &rpc::Source,
+) {
+    if let Ok(permit) = slots.clone().try_acquire_owned() {
+        let registry = registry.clone();
+        let source = source.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = rpc::serve(stream, registry, source).await;
+        });
+    }
 }
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
@@ -327,13 +374,12 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let registry = access::Shared::default();
     let windows = Arc::new(tokio::sync::Semaphore::new(32));
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
-    let _logs = logging::init(&dirs.logs(), logging::LogBuffer::default())?;
+    let logs = logging::LogBuffer::default();
+    let _logs = logging::init(&dirs.logs(), logs.clone())?;
+    let (notifications, clicks) = notification_channel(&dirs, isolated);
     let commands = profile.commands.clone();
-    let mut owner = profile.start(
-        &tokio::runtime::Handle::current(),
-        Notifications::default(),
-        Arc::new(|| {}),
-    )?;
+    let mut owner =
+        profile.start(&tokio::runtime::Handle::current(), notifications, Arc::new(|| {}))?;
     #[cfg(feature = "g03")]
     if isolated && env::var_os("AGENT_HUB_G03").as_deref() == Some(std::ffi::OsStr::new("console"))
     {
@@ -343,6 +389,11 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     if isolated {
         seed_git(&owner, &repo)?;
     }
+    let feed = desktop::bridge::Feed {
+        engine: owner.automation.clone(),
+        logs,
+        clicks: Arc::new(std::sync::Mutex::new(clicks)),
+    };
     let mut source = rpc::Source::new(owner.tasks.clone(), watched);
     source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();
@@ -351,14 +402,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         let (mut client, _) = tokio::select! {
             accepted = public.listener.accept() => {
                 let (stream, _) = accepted?;
-                if let Ok(permit) = slots.clone().try_acquire_owned() {
-                    let registry = registry.clone();
-                    let source = source.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = rpc::serve(stream, registry, source).await;
-                    });
-                }
+                spawn_public(stream,&slots,&registry,&source);
                 continue;
             },
             accepted=endpoint.listener.accept()=>accepted?,
@@ -374,7 +418,15 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         }
         if !isolated && matches!(op, desktop::bridge::UPLOAD | desktop::bridge::WINDOW) {
             if let Ok(permit) = windows.clone().try_acquire_owned() {
-                spawn_window(client, op, permit, &owner, commands.clone(), source.snapshot.clone());
+                spawn_window(
+                    client,
+                    op,
+                    permit,
+                    &owner,
+                    feed.clone(),
+                    commands.clone(),
+                    source.snapshot.clone(),
+                );
             }
             continue;
         }
@@ -398,16 +450,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         if op != STOP_IDLE {
             continue;
         }
-        if automation_busy(&owner) {
-            let _ = client.write_u8(0).await;
-            continue;
-        }
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        commands
-            .send(Command::QuitIfIdle(reply))
-            .await
-            .map_err(|_| anyhow::anyhow!("Нет диспетчера"))?;
-        if rx.await? {
+        if stop_if_idle(&owner, &commands).await? {
             owner.supervisor.await?;
             let _ = client.write_u8(STOP_IDLE).await;
             return Ok(());

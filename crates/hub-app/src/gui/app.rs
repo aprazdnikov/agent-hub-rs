@@ -84,6 +84,7 @@ pub struct HubApp {
     tab: Tab,
     diagnostic_page: DiagnosticPage,
     exit: ExitChoice,
+    exit_guard: Option<Box<dyn Fn(Exit) -> bool>>,
     office: super::agents::Office,
     restart: Confirm,
     tray_quit: bool,
@@ -368,6 +369,7 @@ impl HubApp {
             restart: Confirm::Hidden,
             tray_quit: false,
             pending_exit: None,
+            exit_guard: None,
             save_requested: None,
             tasks: super::tasks::TasksView::default(),
             topics: TopicsView::default(),
@@ -432,7 +434,17 @@ impl HubApp {
         }
     }
 
+    #[must_use]
+    pub fn with_exit_guard(mut self, guard: impl Fn(Exit) -> bool + 'static) -> Self {
+        self.exit_guard = Some(Box::new(guard));
+        self
+    }
+
     fn leave_now(&self, ctx: &egui::Context, how: Exit) {
+        if self.exit_guard.as_ref().is_some_and(|guard| !guard(how)) {
+            reveal_window(ctx);
+            return;
+        }
         *self.exit.lock().unwrap_or_else(PoisonError::into_inner) = how;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1022,6 +1034,19 @@ mod tests {
                     "{label} should fit in the title bar at 960 points"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tray_and_restart_keep_window_on_owner_refusal() {
+        for how in [Exit::Quitting, Exit::Restarting] {
+            let mut app = app().with_exit_guard(|_| false);
+            let ctx = egui::Context::default();
+            app.leave(&ctx, how);
+            assert_eq!(app.exit(), Exit::Staying);
+            let mut app = app.with_exit_guard(move |requested| requested == how);
+            app.leave(&ctx, how);
+            assert_eq!(app.exit(), how);
         }
     }
 

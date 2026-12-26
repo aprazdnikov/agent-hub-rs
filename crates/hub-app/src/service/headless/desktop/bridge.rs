@@ -15,10 +15,44 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+mod automation;
+pub(crate) use automation::Feed;
+pub struct Working {
+    pub commands: mpsc::Sender<Command>,
+    pub snapshot: watch::Receiver<Snapshot>,
+    pub uploads: Uploads,
+    pub automation: crate::automation::Handle,
+    pub logs: crate::logging::LogBuffer,
+    pub clicks: std::sync::mpsc::Receiver<crate::notifications::TaskTarget>,
+    pub shutdown: Shutdown,
+}
+pub struct Shutdown(Address, Owner);
+impl Shutdown {
+    pub async fn stop(&self) -> Result<()> {
+        use super::super::STOP_IDLE;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        timeout(Duration::from_secs(10), async {
+            let mut socket = channel(&self.0, self.1, super::BOOTSTRAP).await?;
+            socket.write_u8(STOP_IDLE).await?;
+            ensure!(
+                socket.read_u8().await? == STOP_IDLE,
+                "Сервис занят. Завершите задачи и отключите ботов перед остановкой."
+            );
+            while self.0.path.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        })
+        .await?
+    }
+}
 pub(crate) const WINDOW: u8 = 9;
 const MAX: usize = 32 << 20;
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Input {
+    Feed,
+    Automation(Box<crate::automation::Command>),
+    Hook(String),
     Poll,
     Refresh,
     Stop(Uuid),
@@ -41,6 +75,7 @@ pub(crate) async fn serve(
     mut stream: UnixStream,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<Snapshot>,
+    feed: Feed,
 ) -> Result<()> {
     macro_rules! respond {
         ($make:expr) => {{
@@ -50,6 +85,9 @@ pub(crate) async fn serve(
         }};
     }
     let command = match receive(&mut stream, MAX).await? {
+        Input::Feed => return send(&mut stream, &feed.poll()).await,
+        Input::Automation(cmd) => return send(&mut stream, &feed.apply(*cmd).await).await,
+        Input::Hook(id) => return send(&mut stream, &feed.hook(id).await).await,
         Input::Poll => {
             let snapshot = state.borrow().clone();
             return send(&mut stream, &snapshot).await;
@@ -137,13 +175,12 @@ async fn forward(path: &Address, owner: Owner, command: Command) -> Result<()> {
     exchange(path, owner, input).await
 }
 impl Desktop {
-    pub async fn working(
-        &self,
-        pid: i32,
-    ) -> Result<(mpsc::Sender<Command>, watch::Receiver<Snapshot>, Uploads)> {
+    pub async fn working(&self, pid: i32) -> Result<Working> {
         let path = self.path.clone();
         let (_, owner) = connect(&path, super::IDENTITY).await?;
         ensure!(owner.pid == pid, "Сервис перезапущен");
+        let shutdown = Shutdown(path.clone(), owner);
+        let (automation, logs, clicks) = automation::mirror(path.clone(), owner).await?;
         let initial = exchange(&path, owner, Input::Poll).await?;
         let (tx, watched) = watch::channel(initial);
         let (commands, mut rx) = mpsc::channel(32);
@@ -157,22 +194,38 @@ impl Desktop {
                     .map_err(|e| e.to_string())
             })
         })?;
-        self.core.spawn(async move{
- let mut interval=tokio::time::interval(Duration::from_millis(300));
- loop{
- tokio::select!{
- cmd=rx.recv()=>{let Some(cmd)=cmd else{break};
- if !matches!(timeout(Duration::from_secs(30),forward(&path,owner,cmd)).await,Ok(Ok(()))){
- tx.send_modify(|s:&mut Snapshot|s.notice=Some("Нет подтверждения команды. Проверьте состояние задачи.".into()));
- }},
- _=interval.tick()=>match timeout(Duration::from_secs(4),exchange::<Snapshot>(&path,owner,Input::Poll)).await{
- Ok(Ok(s))=>{tx.send_if_modified(|old|if *old==s{false}else{*old=s;true});}
- _=>{tx.send_modify(|s|s.notice=Some("Нет связи с владельцем. Откройте окно заново.".into()));}
- }
- }
- }
- });
-        Ok((commands, watched, uploads))
+        self.core.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    command = rx.recv() => {
+                        let Some(command) = command else { break };
+                        let response = timeout(Duration::from_secs(30), forward(&path, owner, command)).await;
+                        if !matches!(response, Ok(Ok(()))) {
+                            tx.send_modify(|s:&mut Snapshot| {
+                                s.notice = Some("Нет подтверждения команды. Проверьте состояние задачи.".into());
+                            });
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let request = exchange::<Snapshot>(&path, owner, Input::Poll);
+                        if let Ok(Ok(next)) = timeout(Duration::from_secs(4), request).await {
+                            tx.send_if_modified(|old| {
+                                if *old == next {return false;}
+                                *old = next;
+                                true
+                            });
+                        } else {
+                            tx.send_modify(|s| {
+                                s.notice = Some("Нет связи с владельцем. Откройте окно заново.".into());
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Working { commands, snapshot: watched, uploads, automation, logs, clicks, shutdown })
     }
 }
 

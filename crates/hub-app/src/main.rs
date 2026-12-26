@@ -15,7 +15,9 @@ use hub_app::gui::home_or_root;
 use hub_app::gui::tray::{Tray, app_icon};
 use hub_app::instance::{InstanceError, InstanceLock};
 use hub_app::logging::{LogBuffer, Repaint};
-use hub_app::supervisor::{Command, Snapshot};
+#[cfg(not(target_os = "linux"))]
+use hub_app::supervisor::Command;
+use hub_app::supervisor::Snapshot;
 use hub_app::updater::{self, UpdateCommand, UpdateState, UpdaterSetup};
 use hub_app::updates::{Target, Version};
 use tokio::sync::{mpsc, watch};
@@ -141,7 +143,7 @@ fn main() -> ExitCode {
 
 fn start_desktop() -> ExitCode {
     #[cfg(target_os = "linux")]
-    let result = isolated_window();
+    let result = profile_window();
     #[cfg(not(target_os = "linux"))]
     let result = run();
     match result {
@@ -163,7 +165,7 @@ fn alert(text: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn isolated_window() -> anyhow::Result<()> {
+fn profile_window() -> anyhow::Result<()> {
     let (dirs, home) = hub_app::service::profile_paths()?;
     let _window = match InstanceLock::acquire(&dirs.window_lock()) {
         Ok(window) => window,
@@ -179,7 +181,12 @@ fn isolated_window() -> anyhow::Result<()> {
     let desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
         let connection = runtime.block_on(desktop.working(pid))?;
-        return working_window(&core, dirs, home, pid, desktop, connection);
+        let restart = working_window(&core, dirs, home, pid, desktop, connection)?;
+        drop(_window);
+        if let Some(program) = restart {
+            std::process::Command::new(program).spawn()?;
+        }
+        return Ok(());
     }
     let mut options = window_options();
     options.viewport =
@@ -207,6 +214,7 @@ struct Connected {
 #[cfg(target_os = "linux")]
 impl eframe::App for Connected {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(300));
         self.app.logic(ctx, frame);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -230,14 +238,26 @@ fn working_window(
     home: std::path::PathBuf,
     pid: i32,
     desktop: hub_app::service::Desktop,
-    connection: (mpsc::Sender<Command>, watch::Receiver<Snapshot>, hub_app::service::Uploads),
-) -> anyhow::Result<()> {
+    connection: hub_app::service::Working,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     let core = core.clone();
     let program = std::env::current_exe()?;
     let launch = Launch::from_args(std::env::args_os().skip(1));
-    let (commands, snapshot, uploads) = connection;
+    let hub_app::service::Working {
+        commands,
+        snapshot,
+        uploads,
+        automation,
+        logs,
+        clicks: notification_clicks,
+        shutdown,
+    } = connection;
+    let exit = Arc::new(Mutex::new(Exit::Staying));
+    let choice = exit.clone();
+    let restart_path = program.clone();
+    let save = snapshot.clone();
+    let driver = core.clone();
     let configured = snapshot.borrow().saved.is_some();
-    let logs = LogBuffer::default();
     let (update_commands, update_inbox) = mpsc::channel(UPDATE_COMMANDS);
     let (update_state, updates) = watch::channel(UpdateState::Idle);
     let window_lock = dirs.window_lock();
@@ -248,8 +268,7 @@ fn working_window(
             let repaint =
                 window_repaint(&core, creation.egui_ctx.clone(), &dirs.ui_settings(), &logs);
             core.spawn(watch_desktop(window_lock, creation.egui_ctx.clone()));
-            let (_, notification_clicks) =
-                hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
+
             spawn_updater(
                 &core,
                 snapshot.clone(),
@@ -271,13 +290,27 @@ fn working_window(
                 ui_settings: dirs.ui_settings(),
                 updates,
                 update_commands,
-                exit: Arc::new(Mutex::new(Exit::Staying)),
+                exit: choice,
             })
-            .with_task_storage(&dirs, uploads);
+            .with_task_storage(&dirs, uploads)
+            .with_automation(automation)
+            .with_exit_guard(move |how| {
+                if how == Exit::Restarting && !restart_allowed(true, save.borrow().save_status) {
+                    alert("Сохранение настроек ещё не завершено");
+                    return false;
+                }
+                if let Err(error) = driver.block_on(shutdown.stop()) {
+                    alert(&format!("{error:#}"));
+                    return false;
+                }
+                true
+            });
             Ok(Box::new(Connected { app, desktop, access: false, pid }))
         }),
     )
-    .map_err(|error| anyhow::anyhow!("{error}"))
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let requested = *exit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok((requested == Exit::Restarting).then_some(restart_path))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -397,7 +430,6 @@ fn restart_after_shutdown(
     Ok(())
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
 fn restart_allowed(requested: bool, save_status: hub_app::supervisor::SaveStatus) -> bool {
     requested
         && !matches!(

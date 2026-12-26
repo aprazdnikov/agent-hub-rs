@@ -154,6 +154,7 @@ pub struct Job {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
 pub struct PluginView {
     pub id: String,
     pub name: String,
@@ -162,7 +163,9 @@ pub struct PluginView {
     pub publish_kinds: Vec<String>,
 }
 #[derive(Clone, Default)]
+#[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
 pub struct View {
+    #[cfg_attr(target_os = "linux", serde(with = "progress::wire"))]
     pub(crate) progress: std::collections::BTreeMap<String, watch::Receiver<progress::Progress>>,
     pub(crate) registrations: std::collections::BTreeMap<String, String>,
     pub bots: Vec<Bot>,
@@ -175,15 +178,18 @@ pub struct View {
     pub notice: Option<String>,
 }
 
+#[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
 pub enum Command {
     SaveBot {
         bot: Box<Bot>,
         secrets: SecretEdits,
+        #[cfg_attr(target_os = "linux", serde(skip))]
         reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     },
     RemoveBot(String),
     PollBinding(String),
     RunBot(String),
+    #[cfg_attr(target_os = "linux", serde(skip))]
     HookSecret {
         binding: String,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
@@ -192,6 +198,7 @@ pub enum Command {
         revision: String,
         command: Box<Command>,
     },
+    #[cfg_attr(target_os = "linux", serde(skip))]
     Remote {
         scope: hub_telegram::review_control::Scope,
         owner: hub_core::domain::UserId,
@@ -207,6 +214,7 @@ pub enum Command {
         enabled: bool,
     },
     #[cfg(test)]
+    #[cfg_attr(target_os = "linux", serde(skip))]
     SaveRule(Box<Rule>),
     Start(String),
     Skip(String),
@@ -226,6 +234,10 @@ pub struct Handle {
     commands: mpsc::Sender<Command>,
 }
 impl Handle {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn proxy(view: watch::Receiver<Arc<View>>, commands: mpsc::Sender<Command>) -> Self {
+        Self { view, commands }
+    }
     pub(crate) fn disconnected() -> Self {
         Self { view: watch::channel(Arc::new(View::default())).1, commands: mpsc::channel(1).0 }
     }

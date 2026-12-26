@@ -22,15 +22,16 @@ const REJECTED: &str = "rejected update";
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rejected {
     pub chat: Option<i64>,
     pub user: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LogLine {
     pub time: String,
+    #[serde(with = "level")]
     pub level: Level,
     pub text: String,
     pub rejected: Option<Rejected>,
@@ -52,6 +53,19 @@ impl LogBuffer {
     pub fn on_change(&self, repaint: Repaint) {
         // A second subscriber is never registered; ignoring it keeps the first.
         let _ = self.repaint.set(repaint);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replace(&self, next: Vec<LogLine>) {
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        if lines.iter().eq(&next) {
+            return;
+        }
+        *lines = next.into();
+        drop(lines);
+        if let Some(repaint) = self.repaint.get() {
+            repaint();
+        }
     }
 
     fn push(&self, line: LogLine) {
@@ -242,5 +256,18 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(buffer.clone());
         tracing::subscriber::with_default(subscriber, || tracing::info!("one"));
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+mod level {
+    use tracing::Level;
+    pub fn serialize<S: serde::Serializer>(
+        level: impl std::fmt::Display,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_str(&level)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Level, D::Error> {
+        <String as serde::Deserialize>::deserialize(d)?.parse().map_err(serde::de::Error::custom)
     }
 }

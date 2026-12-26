@@ -32,3 +32,45 @@ pub(super) fn stage(message: impl Into<String>) {
         });
     });
 }
+
+#[cfg(target_os = "linux")]
+pub(super) mod wire {
+    use super::{Instant, Progress, watch};
+    use serde::{Deserialize, Serialize};
+    use std::{collections::BTreeMap, time::Duration};
+    type Live = BTreeMap<String, watch::Receiver<Progress>>;
+    type Times = BTreeMap<String, (Duration, Vec<(Duration, String)>)>;
+    pub fn serialize<S: serde::Serializer>(live: &Live, s: S) -> Result<S::Ok, S::Error> {
+        let now = Instant::now();
+        live.iter()
+            .map(|(id, rx)| {
+                let p = rx.borrow();
+                (
+                    id.clone(),
+                    (
+                        now.duration_since(p.started),
+                        p.events
+                            .iter()
+                            .map(|(at, msg)| (now.duration_since(*at), msg.clone()))
+                            .collect(),
+                    ),
+                )
+            })
+            .collect::<Times>()
+            .serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Live, D::Error> {
+        let now = Instant::now();
+        let ago = |age| now.checked_sub(age).unwrap_or(now);
+        Ok(Times::deserialize(d)?
+            .into_iter()
+            .map(|(id, (start, events))| {
+                let p = Progress {
+                    started: ago(start),
+                    events: events.into_iter().map(|(age, msg)| (ago(age), msg)).collect(),
+                };
+                (id, watch::channel(p).1)
+            })
+            .collect())
+    }
+}

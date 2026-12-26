@@ -101,3 +101,18 @@ python3 -I scripts/ferron-working.py "$PWD/agent-hub" workspace/tasks.start work
 DESKTOP_FIRST=1 ASK=1 python3 -I scripts/ferron-working.py "$PWD/agent-hub" isolated/queue.enqueue
 CHANGE_CLI=1 python3 -I scripts/ferron-working.py "$PWD/agent-hub" isolated/tasks.start
 ```
+
+### Повторное открытие и остановка
+
+На Linux в обычной сборке закрытие окна оставляет владельца работающим.
+Откройте тот же бинарник для управления автоматизациями, плагинами и
+входящими. Явный выход и перезапуск требуют свободного сервиса. Сначала
+отключите ботов и завершите активные задания. При отказе окно остаётся
+доступным. Через публичный ferron.sock команды автоматизаций не передаются.
+
+Для повторного доступа до первого запуска Git-задачи см. пример в конце
+protocol/ferron/agents-select.md. Воспроизведение на временном профиле
+
+```bash
+REOPEN=1 SDK_REPLAY=$PWD/working python3 -I scripts/ferron-working.py "$PWD/agent-hub" isolated/tasks.start shared/queue.enqueue
+```

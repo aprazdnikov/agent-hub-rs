@@ -655,3 +655,5 @@ async fn fixture_inventory_and_no_public_admin() {
         assert!(client.call(method, params.clone()).await.get("error").is_some());
     }
 }
+
+mod working;
