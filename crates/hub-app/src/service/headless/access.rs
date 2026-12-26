@@ -35,6 +35,8 @@ pub(super) struct Row {
     pub git: bool,
     #[serde(default)]
     pub review: bool,
+    #[serde(default)]
+    pub extras: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Action {
@@ -210,6 +212,8 @@ pub(super) struct Session {
     pub extended: bool,
     pub git: bool,
     pub review: bool,
+    pub g06: bool,
+    pub adapter: bool,
     pub id: Option<String>,
 }
 impl Drop for Session {
@@ -226,9 +230,10 @@ pub(super) enum Right {
     Interactions,
     Git,
     Review,
+    Extra(&'static str),
 }
 impl Row {
-    fn actions(&self) -> Vec<&'static str> {
+    fn actions(&self) -> Vec<&str> {
         let mut a = vec!["tasks.read"];
         if self.write {
             a.push("tasks.write");
@@ -245,6 +250,7 @@ impl Row {
         if self.review {
             a.push("review");
         }
+        a.extend(self.extras.iter().map(String::as_str));
         a
     }
 }
@@ -317,7 +323,21 @@ impl Session {
     }
     fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
-        let (review, actions) = self.review_rights(&q.actions)?;
+        let mut prefix = q.actions.as_slice();
+        let mut extras = Vec::new();
+        for name in ["templates", "handoff", "acp"] {
+            if let Some((last, rest)) = prefix.split_last()
+                && last == name
+            {
+                if !self.g06 {
+                    return Err(Kind::Unsupported);
+                }
+                extras.push(last.clone());
+                prefix = rest;
+            }
+        }
+        extras.reverse();
+        let (review, actions) = self.review_rights(prefix)?;
         let (git, requested) = self.git_rights(actions)?;
         let interactions = requested.last().is_some_and(|a| a == "interactions");
         let actions = match requested.split_last() {
@@ -326,7 +346,7 @@ impl Session {
         };
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
         let write = messages || actions == ["tasks.read", "tasks.write"];
-        if (git || review) && !write {
+        if (git || review || !extras.is_empty()) && !write {
             return Err(Kind::AccessDenied);
         }
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
@@ -387,6 +407,7 @@ impl Session {
                 interactions,
                 git,
                 review,
+                extras,
             },
             delivered: false,
             pins: Some((
@@ -418,12 +439,16 @@ impl Session {
             .grants
             .iter()
             .find(|g| {
-                (!g.row.review || self.review)
+                (g.row.extras.is_empty() || self.g06)
+                    && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
-                    && g.row.client == self.client
-                    && g.row.executable == self.executable
+                    && (if self.adapter {
+                        g.row.interactions && g.row.extras.iter().any(|a| a == "acp")
+                    } else {
+                        g.row.client == self.client && g.row.executable == self.executable
+                    })
                     && g.resolved.actual_root == q.root
                     && g.state == State::Granted
                     && g.delivered
@@ -452,7 +477,8 @@ impl Session {
         let g = r
             .all()
             .find(|g| {
-                (!g.row.review || self.review)
+                (g.row.extras.is_empty() || self.g06)
+                    && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
                     && g.binding == q.binding_id
@@ -522,6 +548,7 @@ impl Session {
             if r.grants.iter().any(|g| {
                 Some(&g.row.id) == id.as_ref()
                     && match right {
+                        Right::Extra(name) => g.row.write && g.row.extras.iter().any(|a| a == name),
                         Right::Write => g.row.write,
                         Right::Messages => g.row.messages,
                         Right::Interactions => g.row.interactions,

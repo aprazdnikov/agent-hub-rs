@@ -140,7 +140,7 @@ fn stamp(cwd: &Path) -> Result<Value> {
     Ok(stamp)
 }
 
-fn bounded(value: Value) -> Result<Answer> {
+pub(super) fn bounded(value: Value) -> Result<Answer> {
     if serde_json::to_vec(&value).map_err(|_| Kind::Unavailable)?.len() > wire::MAX - 2048 {
         return Err(Kind::LimitExceeded);
     }

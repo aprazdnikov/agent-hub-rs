@@ -79,12 +79,15 @@ impl Connection {
         let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
-            && (((self.source.working() || cfg!(feature = "review")) && q.supports_minor(6))
+            && ((self.source.working() && q.supports_minor(7))
+                || ((self.source.working() || cfg!(feature = "review")) && q.supports_minor(6))
                 || q.supports_git()
                 || ((self.source.working() || cfg!(feature = "git-context"))
                     && q.supports_minor(5)))
         {
-            if (self.source.working() || cfg!(feature = "review")) && q.supports_minor(6) {
+            if self.source.working() && q.supports_minor(7) {
+                "1.7"
+            } else if (self.source.working() || cfg!(feature = "review")) && q.supports_minor(6) {
                 "1.6"
             } else if (self.source.working() || cfg!(feature = "git-context"))
                 && q.supports_minor(5)
@@ -107,13 +110,18 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6");
+        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
-        self.session.review = version == "1.6";
+        self.session.g06 = version == "1.7";
+        self.session.adapter &= self.session.g06 && q.client == "agent-hub-acp";
+        if self.session.g06 {
+            capabilities.push("templates");
+        }
+        self.session.review = self.session.g06 || version == "1.6";
         if self.session.review {
             capabilities.push("review");
             if self.source.working() {
@@ -121,15 +129,15 @@ impl Connection {
             }
         }
         let execution = !self.source.working() || self.session.review;
-        self.source.prepared = execution && matches!(version, "1.5" | "1.6");
-        self.session.git = matches!(version, "1.4" | "1.5" | "1.6");
+        self.source.prepared = execution && matches!(version, "1.5" | "1.6" | "1.7");
+        self.session.git = matches!(version, "1.4" | "1.5" | "1.6" | "1.7");
         if self.source.prepared {
             capabilities.push("git.context");
         }
         if self.session.git {
             capabilities.push("git.prepare");
         }
-        self.confirm = execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6");
+        self.confirm = execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6" | "1.7");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
             if self.enqueue_enabled() {
@@ -312,6 +320,21 @@ impl Connection {
         if method == "system.health" {
             return Ok(json!({"ok":true}));
         }
+        if self.session.adapter
+            && !matches!(
+                method,
+                "access.bind"
+                    | "events.subscribe"
+                    | "acp.state"
+                    | "acp.preview"
+                    | "acp.start"
+                    | "approvals.list"
+                    | "approvals.respond"
+                    | "tasks.stop"
+            )
+        {
+            return Err(Kind::AccessDenied);
+        }
         if method.starts_with("access.") {
             let previous = self.session.id.clone();
             let result = self.session.access(method, p, &self.source);
@@ -341,6 +364,15 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
+        if matches!(
+            method,
+            "templates.list" | "templates.preview" | "templates.save" | "templates.delete"
+        ) {
+            if !self.session.g06 {
+                return Err(Kind::Unsupported);
+            }
+            return self.write(scope, method, p).await;
+        }
         if matches!(method, "git.preview" | "git.prepare" | "git.status") {
             return self.git_call(method, scope, p).await;
         }
@@ -453,7 +485,9 @@ impl Connection {
                     .is_some_and(|s| s.starts_with("messages.")));
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if crate::supervisor::writes::review_method(method) {
+        let right = if method.starts_with("templates.") {
+            Right::Extra("templates")
+        } else if crate::supervisor::writes::review_method(method) {
             Right::Review
         } else if method == "git.prepare" || prepared {
             Right::Git
@@ -589,6 +623,8 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         extended: false,
         git: false,
         review: false,
+        g06: false,
+        adapter: super::peer(&stream).is_ok(),
         client: String::new(),
         executable,
         channel: Uuid::new_v4(),

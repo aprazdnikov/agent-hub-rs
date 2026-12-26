@@ -1,5 +1,6 @@
 //! Only the profile owner may admit a public task mutation.
 mod selection;
+mod templates;
 use super::Control;
 use super::{Connector, Supervisor};
 use crate::local_execution::{IPC_START, fixture};
@@ -438,6 +439,9 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         let physical = scope_key(&root)?;
+        if method.starts_with("templates.") {
+            return self.templates(call, &book, &physical);
+        }
         let key = match operation(call, &book, &physical)? {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
