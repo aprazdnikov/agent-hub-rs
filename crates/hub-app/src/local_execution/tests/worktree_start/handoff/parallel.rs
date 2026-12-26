@@ -145,6 +145,19 @@ async fn three_teams_join_before_dependencies_and_resume_skips_noncontiguous_rep
     assert!(!team.report(2).unwrap().diff.contains("file-1"));
     assert!(office.runtime.activities()[&token].parallel.is_empty());
     assert_eq!(second.token, token);
+    let at = office.runtime.activities()[&token].boundary.unwrap();
+    for index in [1, 2, 3] {
+        use crate::local_execution::shared::TransferPhase::{Confirm, Preview};
+        for phase in [Preview, Confirm] {
+            let request = Handoff { target: South, scope: Scope::Steps([index, 4].into()) };
+            assert!(
+                office
+                    .runtime
+                    .team_transfer(token, North, at, Some(request), &office.settings, phase)
+                    .is_err()
+            );
+        }
+    }
     office.runtime.stop(token).unwrap();
     wait_for_finish(&office.runtime).await;
     office.launch(&office.saved(), North, None).unwrap();

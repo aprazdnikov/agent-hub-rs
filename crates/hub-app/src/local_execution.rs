@@ -6,7 +6,7 @@ pub(crate) mod fixture;
 mod handoff;
 #[cfg(target_os = "linux")]
 mod pin;
-mod shared;
+pub(crate) mod shared;
 mod team;
 mod workflow;
 pub use activity::Activity;

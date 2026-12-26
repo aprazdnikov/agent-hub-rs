@@ -7,6 +7,12 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) enum TransferPhase {
+    Desktop,
+    Preview,
+    Confirm,
+}
+
 pub(super) type Lanes = Mutex<Option<Vec<Runtime>>>;
 
 /// Automatic dispatch uses exactly the lock used by starts and manual handoffs.
@@ -146,6 +152,27 @@ impl SharedRuntime {
         transfer: Option<Handoff>,
         settings: &ExecutionSettings,
     ) -> Result<(), String> {
+        self.team_transfer(token, from, boundary, transfer, settings, TransferPhase::Desktop)
+    }
+
+    pub(crate) fn team_transfer(
+        &self,
+        token: Uuid,
+        from: Group,
+        boundary: Boundary,
+        transfer: Option<Handoff>,
+        settings: &ExecutionSettings,
+        phase: TransferPhase,
+    ) -> Result<(), String> {
+        if !matches!(phase, TransferPhase::Desktop)
+            && boundary.total.is_none()
+            && matches!(
+                transfer.as_ref().map(|t| &t.scope),
+                Some(hub_core::tasks::team::Scope::Steps(_))
+            )
+        {
+            return Err("Дождитесь плана для выбора отдельных шагов.".into());
+        }
         self.access(|lanes| {
             let job = lanes
                 .iter()
@@ -158,6 +185,9 @@ impl SharedRuntime {
                 && claimed(lanes, request.target, Some(token))
             {
                 return Err("Эта команда уже занята другой задачей.".into());
+            }
+            if matches!(phase, TransferPhase::Preview) {
+                return job.activity.borrow().clone().schedule(from, boundary, transfer, settings);
             }
             let mut result = Ok(());
             job.activity.send_modify(|activity| {

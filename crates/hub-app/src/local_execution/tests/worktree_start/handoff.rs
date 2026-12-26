@@ -482,3 +482,36 @@ async fn pinning_a_suggested_step_to_the_owner_keeps_other_assignments() {
     assert_eq!(team.reports[1].author.as_ref().unwrap().group, North);
     assert_eq!(team.reports[3].author.as_ref().unwrap().group, South);
 }
+
+#[tokio::test]
+async fn ipc_transfer_before_plan_requires_remaining_and_rechecks_at_confirmation() {
+    use crate::local_execution::shared::TransferPhase::{Confirm, Preview};
+    use Group::{North, South};
+    let office = Office::new();
+    office.launch(&office.task, North, None).unwrap();
+    let live = office.gate("planner", North).await;
+    let at = Boundary { next: 0, total: None };
+    let issue = |phase, scope: Option<Scope>| {
+        office.runtime.team_transfer(
+            live.token,
+            North,
+            at,
+            scope.map(|scope| Handoff { target: South, scope }),
+            &office.settings,
+            phase,
+        )
+    };
+    for phase in [Preview, Confirm] {
+        assert!(issue(phase, Some(Scope::Steps([0].into()))).is_err());
+    }
+    issue(Preview, Some(Scope::Remaining)).unwrap();
+    assert!(office.runtime.activities()[&live.token].transfer.is_none());
+    issue(Confirm, Some(Scope::Remaining)).unwrap();
+    issue(Preview, None).unwrap();
+    issue(Confirm, None).unwrap();
+    office.allow(live.clone());
+    office.gate("north-worker", North).await;
+    assert!(issue(Confirm, Some(Scope::Remaining)).is_err());
+    office.runtime.stop_teams().unwrap();
+    wait_for_finish(&office.runtime).await;
+}
