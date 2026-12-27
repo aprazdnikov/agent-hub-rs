@@ -210,8 +210,10 @@ impl Connection {
             capabilities.push("remote".into());
             capabilities.push(super::desktop::profile_id().map_err(|_| Kind::Unavailable)?);
         }
-        if !self.remote && version == "1.9" {
-            let profile = super::desktop::profile_id().map_err(|_| Kind::Unavailable)?;
+        if !self.remote
+            && version == "1.9"
+            && let Ok(profile) = super::desktop::profile_id()
+        {
             capabilities.push(profile.replacen("remote.profile.", "local.profile.", 1));
         }
         self.session.client = q.client;
@@ -442,6 +444,7 @@ impl Connection {
         let need_publish = action == "automation.publish";
         let need_write = matches!(action, "automation.create_task" | "automation.stop");
         let rights = crate::automation::ipc::Access {
+            tasks: self.source.tasks.clone(),
             write: write().is_ok(),
             publish: publish().is_ok(),
             check: Arc::new(move || {

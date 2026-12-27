@@ -197,6 +197,9 @@ impl<C: Connector> Supervisor<C> {
             r.as_object_mut().ok_or(Kind::Unavailable)?.insert("project_id".into(), json!(project));
             return review::bounded(r);
         }
+        if !self.isolated {
+            crate::automation::ipc::check_unused(physical, &op.operation_id)?;
+        }
         let (id, expected, t) = match method {
             "templates.save" => {
                 let q: Save = parse(p)?;

@@ -1339,3 +1339,67 @@ fn nil_template_operation_matches_exact_save_or_delete_receipt() {
     query.check(&change).unwrap();
     assert!(save.check(&change).is_err());
 }
+
+#[test]
+fn automation_lookup_needs_the_original_grant_and_subscription() {
+    let rows = include_str!("../../../protocol/ferron/g08/extensions.jsonl");
+    for (row, grant_name) in [(9, "automation.publish"), (11, "tasks.write"), (13, "tasks.write")] {
+        for case in ["legacy", "limited", "full", "wrong-job"] {
+            let query: g08::ReceiptQuery =
+                serde_json::from_value(line(rows, row)["params"].take()).unwrap();
+            let mut response = line(rows, row + 1);
+            if case == "wrong-job" {
+                response["result"]["job_id"] = json!("another");
+            }
+            let mut actions = vec!["tasks.read", "automation.read"];
+            if case != "limited" {
+                actions.push(grant_name);
+            }
+            let mut hello = line(HELLO, 2);
+            hello["result"]["version"] = json!("1.9");
+            let mut approval = grant();
+            approval["result"]["actions"] = json!(actions);
+            let mut access = request();
+            access.actions = actions.iter().map(ToString::to_string).collect();
+            if case != "legacy" {
+                actions.push("automation.receipt");
+            }
+            hello["result"]["capabilities"] = json!(actions);
+            let mut data = vec![];
+            for (i, mut frame) in [hello, line(ACCESS, 12), approval, line(EVENTS, 2), response]
+                .into_iter()
+                .enumerate()
+            {
+                frame["id"] = json!((i + 1).to_string());
+                write(&mut data, &frame).unwrap();
+            }
+            let mut output = vec![];
+            let mut c = client(&data, &mut output);
+            c.hello_g08().unwrap();
+            c.call(access).unwrap();
+            c.call(status()).unwrap();
+            assert!(c.call(query.clone()).is_err());
+            c.subscribe(project()).unwrap();
+            assert_eq!(c.call(query).is_ok(), case == "full");
+            assert_eq!(
+                methods(&output).len(),
+                if matches!(case, "limited" | "legacy") { 4 } else { 5 }
+            );
+        }
+    }
+}
+
+#[test]
+fn require_unambiguous_local_profile() {
+    let mut welcome: Welcome = serde_json::from_value(line(HELLO, 2)["result"].take()).unwrap();
+    welcome.version = "1.9".into();
+    let id = format!("local.profile.{}", "a".repeat(64));
+    assert!(g08::local_profile(&welcome).is_none());
+    welcome.capabilities.push(id.clone());
+    assert_eq!(g08::local_profile(&welcome), Some(id.as_str()));
+    for foreign in ["remote", "local.profile.bad", &id] {
+        welcome.capabilities.push(foreign.to_string());
+        assert!(g08::local_profile(&welcome).is_none());
+        welcome.capabilities.pop();
+    }
+}

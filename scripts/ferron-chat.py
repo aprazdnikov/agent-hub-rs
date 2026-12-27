@@ -139,6 +139,8 @@ def run(owner,home,env,rpc,task,create,start,stop):
     assert plan["execution"]["checks"]==[] and not plan["execution"]["source_writable"]
     command=dict(preview,operation_id=uid(),preview_id=plan["preview_id"])
     saved=rpc("tasks.second_opinion",command)
+    opinion_id=command["operation_id"]
+    opinion_receipt=saved
     assert saved==rpc("operations.get",dict(**scope,operation_id=command["operation_id"]))
     assert saved["task"]["opinion_of"]==task["task_id"]
     task=dict(**scope,task_id=saved["task"]["task_id"])
@@ -269,6 +271,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     first_env={k:env[k] for k in keys}
     env.update({k:v+"-b" for k,v in first_env.items()})
     other,b=start()
+    other("operations.get",dict(project_id=b,operation_id=opinion_id),expected="outcome_unknown")
     assert all(t["builtin"] for t in other("templates.list",dict(project_id=b))["items"])
     assert not other("events.subscribe",dict(project_id=b))["tasks"]
     second=dict(save,project_id=b,rules_revision="0",template=dict(t,title="B",verification=False))
@@ -276,6 +279,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     stop()
     env.update(first_env)
     rpc,a=start()
+    assert rpc("operations.get",dict(project_id=a,operation_id=opinion_id))==dict(opinion_receipt,project_id=a)
     assert rpc("templates.save",dict(save,project_id=a))["revision"]=="1"
     old=next(x for x in rpc("templates.list",dict(project_id=a))["items"] if x["template_id"]=="local")
     assert old["revision"]=="2" and old["template"] is None

@@ -4,6 +4,7 @@ mod office;
 mod repositories;
 mod selection;
 pub(crate) use chat::sandbox_available;
+pub(crate) mod claims;
 mod templates;
 use super::Control;
 use super::{Connector, Supervisor};
@@ -484,18 +485,25 @@ impl<C: Connector> Supervisor<C> {
     pub(super) fn ferron(&mut self, call: Call) {
         let mut call = call;
         let result = (call.check)().and_then(|()| {
-            if !self.isolated
-                && !call.method.starts_with("templates.")
-                && call.method != "operations.get"
+            let _claim = if !self.isolated
+                && !matches!(call.method.as_str(), "operations.get" | "templates.receipt")
                 && let Some(id) = call.params.get("operation_id")
             {
                 let op: wire::OperationId = parse(id)?;
-                templates::check_unused(
-                    &templates::directory()?,
-                    &scope_key(&self.request_root(&call))?,
-                    &op.0.to_string(),
-                )?;
-            }
+                let uuid = op.0.to_string();
+                let physical = scope_key(&self.request_root(&call))?;
+                let claim = claims::Claim::acquire(&physical, &uuid)?;
+                if !call.method.starts_with("templates.") {
+                    claim.check_templates()?;
+                    let tasks = self.connector.task_service().ok_or(Kind::Unavailable)?;
+                    if tasks.operation(&physical, &uuid).map_err(|_| Kind::Unavailable)?.is_none() {
+                        crate::automation::ipc::check_unused(&physical, &op)?;
+                    }
+                }
+                Some(claim)
+            } else {
+                None
+            };
             if call.method == "git.prepare" {
                 let admitted = call.admission.take().ok_or(Kind::Unsupported)?;
                 let key = admitted.reservation.operation.clone().ok_or(Kind::Unsupported)?;

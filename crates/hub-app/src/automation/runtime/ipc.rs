@@ -18,6 +18,7 @@ impl Request {
     }
 }
 pub(crate) struct Access {
+    pub tasks: Arc<hub_core::tasks::service::TaskService>,
     pub write: bool,
     pub publish: bool,
     pub check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
@@ -365,31 +366,7 @@ impl Handle {
             return Ok(result);
         }
         if method == api::ReceiptQuery::NAME {
-            let query: api::ReceiptQuery = parse(p)?;
-            id.check(&query.project_id)?;
-            let job = book
-                .jobs
-                .iter()
-                .find(|j| j.id == query.job_id && source_job(&book, j))
-                .ok_or(Kind::OutcomeUnknown)?;
-            let binding = Binding::pin(&home, root, job).map_err(|_| Kind::OutcomeUnknown)?;
-            let entry = book
-                .automation_operations
-                .iter()
-                .find(|op| {
-                    op.scope == binding.scope
-                        && op.receipt.operation_id == query.operation_id
-                        && op.receipt.job_id == job.id
-                        && op.receipt.action == query.action
-                        && op.receipt.version == job.event.version
-                })
-                .ok_or(Kind::OutcomeUnknown)?;
-            let mut receipt = entry.receipt.clone();
-            receipt.project_id = id.clone();
-            query.check(&receipt)?;
-            binding.check()?;
-            (rights.check)()?;
-            return Ok(json!(receipt));
+            return stored_receipt(&book, &home, root, id, &parse(p)?, &rights);
         }
         let query: api::Get = parse(p.clone())?;
         let job = book
@@ -416,7 +393,7 @@ impl Handle {
         let digest = crate::updates::sha256_hex(
             json!([method, p, binding.host, binding.repo, binding.scope]).to_string().as_bytes(),
         );
-        if let Some(old) = lookup(&book, &cmd.operation_id, &digest, id)? {
+        if let Some(old) = lookup(&book, &binding.scope, &cmd.operation_id, &digest, id)? {
             if matches!(job.status, Status::Failed | Status::Stale)
                 && job.in_flight.is_some()
                 && method == api::Publish::NAME
@@ -455,13 +432,67 @@ impl Handle {
         self.serialized(move |e| admission.commit(e, &snapshot, binding, &rights)).await
     }
 }
+fn stored_receipt(
+    book: &Book,
+    home: &Path,
+    root: &Path,
+    id: &ProjectId,
+    query: &api::ReceiptQuery,
+    rights: &Access,
+) -> Result<Value> {
+    id.check(&query.project_id)?;
+    let job = book
+        .jobs
+        .iter()
+        .find(|j| j.id == query.job_id && source_job(book, j))
+        .ok_or(Kind::OutcomeUnknown)?;
+    let binding = Binding::pin(home, root, job).map_err(|_| Kind::OutcomeUnknown)?;
+    let entry = book
+        .automation_operations
+        .iter()
+        .find(|op| {
+            op.scope == binding.scope
+                && op.receipt.operation_id == query.operation_id
+                && op.receipt.job_id == job.id
+                && op.receipt.action == query.action
+                && op.receipt.version == job.event.version
+        })
+        .ok_or(Kind::OutcomeUnknown)?;
+    let mut receipt = entry.receipt.clone();
+    receipt.project_id = id.clone();
+    query.check(&receipt)?;
+    binding.check()?;
+    (rights.check)()?;
+    Ok(json!(receipt))
+}
+fn physical(scope: &str) -> Result<&str> {
+    scope.split_once(':').map(|(root, _)| root).ok_or(Kind::Unavailable)
+}
+pub(crate) fn check_unused(project: &str, id: &OperationId) -> Result<()> {
+    let path = crate::dirs::AppDirs::locate().ok_or(Kind::Unavailable)?.automation();
+    let book = Book::load(&path).map_err(|_| Kind::Unavailable)?;
+    if book
+        .automation_operations
+        .iter()
+        .any(|op| op.receipt.operation_id == *id && physical(&op.scope) == Ok(project))
+    {
+        return Err(Kind::OperationConflict);
+    }
+    Ok(())
+}
 fn lookup(
     book: &Book,
+    scope: &str,
     id: &OperationId,
     digest: &str,
     project: &ProjectId,
 ) -> Result<Option<api::Receipt>> {
-    let Some(o) = book.automation_operations.iter().find(|o| o.receipt.operation_id == *id) else {
+    let project_key = physical(scope)?;
+    let Some(o) = book
+        .automation_operations
+        .iter()
+        .find(|o| o.receipt.operation_id == *id && physical(&o.scope) == Ok(project_key))
+    else {
         return Ok(None);
     };
     if o.digest != digest {
@@ -535,10 +566,21 @@ impl Admission {
     fn commit(self, e: &mut Engine, job: &Job, b: Binding, rights: &Access) -> Result<Value> {
         (rights.check)()?;
         b.check()?;
-        if let Some(old) =
-            lookup(&e.book, &self.receipt.operation_id, &self.digest, &self.receipt.project_id)?
-        {
+        if let Some(old) = lookup(
+            &e.book,
+            &b.scope,
+            &self.receipt.operation_id,
+            &self.digest,
+            &self.receipt.project_id,
+        )? {
             return Ok(json!(old));
+        }
+        let project = physical(&b.scope)?;
+        let uuid = self.receipt.operation_id.0.to_string();
+        let claim = crate::supervisor::writes::claims::Claim::acquire(project, &uuid)?;
+        claim.check_templates()?;
+        if rights.tasks.operation(project, &uuid).map_err(|_| Kind::Unavailable)?.is_some() {
+            return Err(Kind::OperationConflict);
         }
         if e.book.automation_operations.len() >= 4096 {
             return Err(Kind::LimitExceeded);
@@ -703,4 +745,37 @@ mod page_tests {
             Err(Kind::LimitExceeded)
         ));
     }
+}
+
+#[test]
+fn same_uuid_in_separate_projects_survives_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation.json");
+    let rows = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/ferron/g08/examples.jsonl"
+    ));
+    let frame: Value = serde_json::from_str(rows.lines().nth(11).unwrap()).unwrap();
+    let receipt: api::Receipt = serde_json::from_value(frame["result"].clone()).unwrap();
+    let id = &receipt.operation_id;
+    let project = &receipt.project_id;
+    let mut book = Book::default();
+    for root in ["alpha", "beta"] {
+        let scope = format!("{root}:git");
+        assert!(lookup(&book, &scope, id, root, project).unwrap().is_none());
+        book.automation_operations.push(Operation {
+            scope: scope.clone(),
+            receipt: receipt.clone(),
+            digest: root.into(),
+            author: None,
+        });
+        book.save(&path).unwrap();
+        book = Book::load(&path).unwrap();
+        assert!(lookup(&book, &scope, id, root, project).unwrap().is_some());
+        assert!(matches!(
+            lookup(&book, &scope, id, "different", project),
+            Err(Kind::OperationConflict)
+        ));
+    }
+    assert!(lookup(&book, "alpha:git", id, "alpha", project).unwrap().is_some());
 }
