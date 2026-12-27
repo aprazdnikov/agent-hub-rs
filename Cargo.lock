@@ -2116,10 +2116,12 @@ name = "hub-protocol"
 version = "1.6.0"
 dependencies = [
  "hub-core",
+ "jiff",
  "schemars 1.2.1",
  "serde",
  "serde_json",
  "sha2",
+ "url",
  "uuid",
 ]
 

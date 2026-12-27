@@ -32,3 +32,26 @@ fn automation_examples() {
         }
     }
 }
+#[test]
+fn reject_ambiguous_destinations_and_actions() {
+    let rows: Vec<Value> = include_str!("../../../protocol/ferron/g08/examples.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for (i, key, text) in [
+        (2, "/event_id", "8"),
+        (2, "/repository", "other"),
+        (2, "/author", "0"),
+        (2, "/status", "done"),
+        (2, "/status", "stale"),
+        (2, "/findings/0/position/new_path", "a\0b"),
+        (2, "/root", "/../x"),
+        (6, "/findings/0/url", "https://other.invalid"),
+        (8, "/version", "bad"),
+    ] {
+        let q: Get = serde_json::from_value(rows[i]["params"].clone()).unwrap();
+        let mut r = rows[i + 1]["result"].clone();
+        *r.pointer_mut(key).unwrap() = Value::from(text);
+        assert!(q.check(&serde_json::from_value(r).unwrap()).is_err());
+    }
+}
