@@ -93,7 +93,7 @@ fn requires_initialization_before_exposing_tools() -> TestResult {
             (Some(json!(0)), Some(json!(-32002)), None),
             (Some(json!(1)), None, None),
             (Some(json!(2)), Some(json!(-32002)), None),
-            (Some(json!(3)), None, Some(3))
+            (Some(json!(3)), None, Some(4))
         ]
     );
     Ok(())
@@ -370,7 +370,7 @@ fn status_filter_is_explicit_and_admin_tools_stay_absent() -> TestResult {
         result[2]["result"]["structuredContent"]["hits"].as_array().ok_or("expected array")?.len(),
         1
     );
-    assert_eq!(result[3]["result"]["tools"].as_array().ok_or("expected array")?.len(), 3);
+    assert_eq!(result[3]["result"]["tools"].as_array().ok_or("expected array")?.len(), 4);
     Ok(())
 }
 
@@ -432,11 +432,44 @@ fn all_backend_actors_read_bound_project_and_mcp_cannot_change_binding() -> Test
             .and_then(|reply| reply.pointer("/result/tools"))
             .and_then(Value::as_array)
             .ok_or("missing tools")?;
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert!(tools.iter().all(|tool| matches!(
             tool.get("name").and_then(Value::as_str),
-            Some("memory_get" | "memory_write" | "memory_search")
+            Some("memory_confirm" | "memory_get" | "memory_write" | "memory_search")
         )));
     }
+    Ok(())
+}
+
+#[test]
+fn confirmation_preserves_evidence_and_requires_stale_revision() -> TestResult {
+    use hub_memory::{AdminAction, MemoryStatus};
+    let temp = fixture()?;
+    let db = store(&temp, "writer")?;
+    let mut args = write_args();
+    args["sources"] = json!((0..8).map(|i| format!("source {i}")).collect::<Vec<_>>());
+    let entry = db.write(serde_json::from_value(args)?)?;
+    let set = |status| {
+        db.apply(db.preview(AdminAction::SetStatus { key: "architecture".into(), status })?)
+    };
+    set(MemoryStatus::Stale)?;
+    let confirm = |revision| -> Result<Value, Box<dyn Error>> {
+        let args =
+            json!({"key":"architecture","expected_revision":revision,"expected_status":"stale"});
+        Ok(exchange(
+            store(&temp, "reader")?,
+            &[initialization("2025-11-25"), initialized(), call(2, "memory_confirm", &args)],
+        )?[1]["result"]
+            .clone())
+    };
+    assert_eq!(confirm(2)?["isError"], true);
+    assert_eq!(confirm(1)?["structuredContent"]["status"], "active");
+    assert_eq!(confirm(1)?["isError"], true);
+    assert_eq!(
+        serde_json::to_value(db.details("architecture", None)?.entry)?,
+        serde_json::to_value(entry)?
+    );
+    set(MemoryStatus::Archived)?;
+    assert_eq!(confirm(1)?["isError"], true);
     Ok(())
 }

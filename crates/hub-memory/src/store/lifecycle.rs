@@ -147,6 +147,27 @@ impl Snapshot {
     }
 }
 impl Store {
+    pub(crate) fn confirm(&self, key: &str, expected: u32) -> Result<EntryDetails, Error> {
+        super::validate_key(key)?;
+        let _lock = self.acquire_lock()?;
+        let mut snapshot = self.load()?;
+        self.check_incarnation(&snapshot)?;
+        let current = snapshot.details(key, None)?;
+        if current.status == MemoryStatus::Archived {
+            return Err(Error::Archived);
+        }
+        let actual = current.entry.revision;
+        if actual != expected {
+            return Err(Error::Conflict { key: key.into(), expected, actual });
+        }
+        if current.status != MemoryStatus::Stale {
+            return Err(Error::StalePreview);
+        }
+        snapshot.metadata.entry(key.into()).or_default().status = MemoryStatus::Active;
+        self.persist_snapshot(&mut snapshot)?;
+        snapshot.details(key, None)
+    }
+
     pub fn preview(&self, action: AdminAction) -> Result<AdminPreview, Error> {
         let mut snapshot = self.load()?;
         self.check_incarnation(&snapshot)?;

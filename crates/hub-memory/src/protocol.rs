@@ -94,6 +94,7 @@ impl Session {
                 let mut tools = vec![search_tool(), get_tool()];
                 if matches!(self.store, Access::Write(_)) {
                     tools.push(write_tool());
+                    tools.push(json!({"name":"memory_confirm","description":"Only with explicit human consent, confirm a stale entry without changing text or sources. After a lost reply use memory_get.","inputSchema":{"type":"object","additionalProperties":false,"required":["key","expected_revision","expected_status"],"properties":{"key":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"expected_status":{"type":"string","const":"stale"}}}}));
                 }
                 Ok(json!({"tools":tools}))
             }
@@ -161,6 +162,22 @@ impl Session {
                     Access::Read(reader) => reader.details(&arguments.key, arguments.revision),
                     Access::Write(store) => store.details(&arguments.key, arguments.revision),
                 })
+            }
+            "memory_confirm" => {
+                let Access::Write(store) = &self.store else { return Err(RpcError::InvalidParams) };
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Confirm {
+                    key: String,
+                    expected_revision: std::num::NonZeroU32,
+                    expected_status: crate::MemoryStatus,
+                }
+                let q: Confirm =
+                    serde_json::from_value(arguments).map_err(|_| RpcError::InvalidParams)?;
+                if q.expected_status != crate::MemoryStatus::Stale {
+                    return Err(RpcError::InvalidParams);
+                }
+                tool_result(store.confirm(&q.key, q.expected_revision.get()))
             }
             "memory_write" => {
                 let Access::Write(store) = &self.store else { return Err(RpcError::InvalidParams) };
