@@ -382,6 +382,9 @@ impl Office<'_> {
             let mut plan = hub_core::tasks::team::Plan { steps: vec![] };
             let mut routes = vec![];
             for s in &q.steps {
+                if !s.depends_on.is_empty() {
+                    return Err(Kind::Unsupported);
+                }
                 let floor: Group = parse(&json!(s.group))?;
                 if !settings.teams.specialists(selected).any(|g| g == floor) {
                     return Err(Kind::Unsupported);
@@ -400,6 +403,7 @@ impl Office<'_> {
             }
             let plan = hub_core::tasks::team::Plan::parse(&json!(plan).to_string())
                 .map_err(|_| Kind::Unsupported)?;
+            repositories::validate_pair(collection.ok_or(Kind::Unsupported)?, &routes)?;
             Some((plan, routes))
         } else {
             None

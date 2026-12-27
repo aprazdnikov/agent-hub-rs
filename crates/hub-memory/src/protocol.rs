@@ -164,7 +164,6 @@ impl Session {
                 })
             }
             "memory_confirm" => {
-                let Access::Write(store) = &self.store else { return Err(RpcError::InvalidParams) };
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Confirm {
@@ -172,6 +171,7 @@ impl Session {
                     expected_revision: std::num::NonZeroU32,
                     expected_status: crate::MemoryStatus,
                 }
+                let Access::Write(store) = &self.store else { return Err(RpcError::InvalidParams) };
                 let q: Confirm =
                     serde_json::from_value(arguments).map_err(|_| RpcError::InvalidParams)?;
                 if q.expected_status != crate::MemoryStatus::Stale {

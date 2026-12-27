@@ -339,12 +339,46 @@ impl<C: Connector> Supervisor<C> {
     }
 }
 
+pub(super) fn validate_pair(c: &Collection, routes: &[String]) -> Result<()> {
+    let [a, b] = c.targets.as_slice() else { return Err(Kind::Unsupported) };
+    let [first, second] = routes else { return Err(Kind::Unsupported) };
+    if !c.manual
+        || a.read_only
+        || b.read_only
+        || first == second
+        || a.relative.starts_with(&b.relative)
+        || b.relative.starts_with(&a.relative)
+        || ![first, second].into_iter().all(|id| id == &a.repository_id || id == &b.repository_id)
+    {
+        return Err(Kind::Unsupported);
+    }
+    Ok(())
+}
+
 pub(super) fn validate(task: &Task, c: &Collection) -> Result<()> {
     if scope_key(&task.project)? != c.parent {
         return Err(Kind::WrongProject);
     }
+    if !c.routes.is_empty() {
+        validate_pair(c, &c.routes)?;
+    }
+    let mut copies = std::collections::HashSet::new();
     for t in &c.targets {
         let v = target(&task.project, &t.relative)?;
+        let dir = task.execution_dir().join(&t.relative);
+        if !c.routes.is_empty() && dir.try_exists().map_err(|_| Kind::Unavailable)? {
+            let expected = task.project.join(&t.relative).join(".git");
+            let common = git(&dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .ok_or(Kind::StaleResult)?;
+            if dir.canonicalize().as_ref().ok() != Some(&dir)
+                || Path::new(common.trim_end()) != expected
+                || !copies.insert(scope_key(&dir)?)
+                || git(&dir, &["branch", "--show-current"]).as_deref().map(str::trim)
+                    != Some(&format!("hub/task-{}", task.id))
+            {
+                return Err(Kind::StaleResult);
+            }
+        }
         if v.repository_id != t.repository_id || v.base_sha != t.base_sha {
             return Err(Kind::StaleResult);
         }
@@ -417,4 +451,30 @@ fn markers_follow_reported_implementers_not_draft_or_planned_group() {
         assert_eq!(step_backend(&task, &selection, "beta"), Some("codex"));
         assert_eq!(step_backend(&task, &selection, "other"), None);
     }
+}
+
+#[test]
+fn parallel_pair_requires_two_separate_writable_targets() {
+    let targets = ["alpha", "beta"].map(|id| Target {
+        repository_id: id.into(),
+        relative: id.into(),
+        base_sha: "a".repeat(40),
+        read_only: false,
+        check: None,
+    });
+    let mut c = Collection {
+        parent: "root".into(),
+        targets: targets.into(),
+        manual: true,
+        routes: vec![],
+        plan: None,
+    };
+    let pair = ["beta".into(), "alpha".into()];
+    assert!(validate_pair(&c, &pair).is_ok());
+    assert!(validate_pair(&c, &["alpha".into(), "alpha".into()]).is_err());
+    c.targets[1].read_only = true;
+    assert!(validate_pair(&c, &pair).is_err());
+    c.targets[1].read_only = false;
+    c.targets[1].relative = "alpha/nested".into();
+    assert!(validate_pair(&c, &pair).is_err());
 }
