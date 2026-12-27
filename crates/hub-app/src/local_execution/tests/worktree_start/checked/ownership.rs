@@ -190,13 +190,13 @@ async fn bare_common_supports_only_verified_linked_projects() {
     }
     fs::rename(&repo.work, base.join("previous")).unwrap();
     git(base, &["clone", "--bare", "origin.git", "hub.git"]);
-    let bare = base.join("hub.git");
-    git(&bare, &["worktree", "add", "../work", "main"]);
+    let common_dir = base.join("hub.git");
+    git(&common_dir, &["worktree", "add", "../work", "main"]);
     let fetch =
         || git(&repo.work, &["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
     fetch();
     let mut invalid = repo.task();
-    invalid.project = bare.clone();
+    invalid.project = common_dir.clone();
     let rules = repo.service.read().unwrap().rules(&repo.work);
     assert!(
         Preview::inspect(&invalid, &rules, "review/checked", &CancellationToken::new())
@@ -204,7 +204,7 @@ async fn bare_common_supports_only_verified_linked_projects() {
             .is_err()
     );
     git(&repo.work, &["switch", "-c", "feature"]);
-    git(&bare, &["worktree", "add", "../linked", "main"]);
+    git(&common_dir, &["worktree", "add", "../linked", "main"]);
     let linked = base.join("linked");
     git(&linked, &["bisect", "start", "HEAD", "HEAD~4"]);
     Fixture::publish(&repo.seed, "advance");

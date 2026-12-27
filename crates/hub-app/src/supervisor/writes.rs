@@ -539,7 +539,6 @@ impl<C: Connector> Supervisor<C> {
 
     fn apply_call(&mut self, call: &Call) -> Result<Answer> {
         let root = self.request_root(call);
-        let project = call.scope.project_id.clone();
         if root != Path::new(&call.scope.canonical_root)
             || root.canonicalize().ok().as_ref() != Some(&root)
         {
@@ -601,12 +600,26 @@ impl<C: Connector> Supervisor<C> {
         if matches!(method, "tasks.stop" | "tasks.archive") {
             return self.control_call(call, &book, key.ok_or(Kind::Unsupported)?);
         }
+        self.task_action(call, &book, &service, &physical, key, confirmed)
+    }
+    fn task_action(
+        &mut self,
+        call: &Call,
+        book: &TaskBook,
+        service: &TaskService,
+        physical: &str,
+        key: Option<Key>,
+        confirmed: Option<Confirmed>,
+    ) -> Result<Answer> {
+        let root = self.request_root(call);
+        let p = &call.params;
+        let method = call.method.as_str();
         let target = p
             .get("task_id")
             .and_then(Value::as_str)
             .and_then(|v| v.parse().ok())
             .and_then(|id| book.get(id).ok())
-            .filter(|task| task.project == root && book.created_here(&physical, task.id));
+            .filter(|task| task.project == root && book.created_here(physical, task.id));
         if let Some(task) = target
             && method != "messages.list"
             && self.preparing(call, task, service.inherited(task.id))
@@ -626,81 +639,10 @@ impl<C: Connector> Supervisor<C> {
         };
         let remove_context = method == "queue.dequeue"
             && target.and_then(|t| t.queue.as_ref()).is_some_and(|q| q.context);
-        if create && !self.isolated {
-            let q: wire::git::SelectedCreate = parse(p)?;
-            q.validate()?;
-            if !call.prepared
-                || q.git_mode.is_some() != rules.git.is_some()
-                || rules.isolate_new_tasks
-            {
-                return Err(Kind::Unsupported);
-            }
-            if rules.revision != q.rules_revision.0 {
-                return Err(Kind::StaleRules);
-            }
-            let selection = Selection::project(&self.state, &q.agent, &root)?;
-            if q.options.model.is_some() && q.options.model != selection.model {
-                return Err(Kind::StaleRules);
-            }
-            let key = key.ok_or(Kind::Unsupported)?;
-            let entry = service
-                .edit_if_idle(&root, Kind::Busy, |b| {
-                    (call.check)()?;
-                    if scope_key(&root)? != physical {
-                        return Err(Kind::WrongProject);
-                    }
-                    if b.rules(&root) != rules {
-                        return Err(Kind::StaleRules);
-                    }
-                    let id = b
-                        .create(root.clone(), &q.agent, &q.title, &q.prompt)
-                        .map_err(|_| Kind::Unsupported)?;
-                    if q.git_mode == Some(wire::git::Mode::Isolated) {
-                        b.set_workspace(id, 1, true).map_err(|_| Kind::Unsupported)?;
-                    }
-                    if let Some(model) = q.options.model {
-                        let revision = b.get(id).map_err(|_| Kind::Unavailable)?.revision;
-                        b.set_options(id, revision, &OptionsDraft { model, ..Default::default() })
-                            .map_err(|_| Kind::Unsupported)?;
-                    }
-                    b.record_operation(key, id, true, None).map_err(|_| Kind::OperationConflict)
-                })
-                .map_err(|_| Kind::OutcomeUnknown)??;
-            return Ok(Answer::Saved(project, entry));
-        }
-        if create && (p.get("git_mode").is_some() || p.get("rules_revision").is_some()) {
-            let q: wire::git::Create = parse(p)?;
-            if !call.prepared || rules.git.is_none() {
-                return Err(Kind::Unsupported);
-            }
-            if q.rules_revision.0 != rules.revision {
-                return Err(Kind::StaleRules);
-            }
-            if !supports_prepared(&rules) {
-                return Err(Kind::Unsupported);
-            }
-            if q.prompt.len() > 16384 || q.title.len() > 256 {
-                return Err(Kind::LimitExceeded);
-            }
-            let key = key.ok_or(Kind::Unsupported)?;
-            let entry = service
-                .edit_if_idle(&root, Kind::Busy, |b| {
-                    (call.check)()?;
-                    if scope_key(&root)? != physical {
-                        return Err(Kind::WrongProject);
-                    }
-                    if b.rules(&root) != rules {
-                        return Err(Kind::StaleRules);
-                    }
-                    let id = b
-                        .create(root.clone(), "qwen", &q.title, &q.prompt)
-                        .map_err(|_| Kind::Unsupported)?;
-                    b.set_workspace(id, 1, q.git_mode == wire::git::Mode::Isolated)
-                        .map_err(|_| Kind::Unsupported)?;
-                    b.record_operation(key, id, true, None).map_err(|_| Kind::OperationConflict)
-                })
-                .map_err(|_| Kind::OutcomeUnknown)??;
-            return Ok(Answer::Saved(project, entry));
+        if create
+            && (!self.isolated || p.get("git_mode").is_some() || p.get("rules_revision").is_some())
+        {
+            return self.create_selected(call, service, physical, key, &rules);
         }
         let managed = rules.git.is_some();
         let prepared = call.prepared
@@ -742,7 +684,7 @@ impl<C: Connector> Supervisor<C> {
             if external.is_some() {
                 return Err(Kind::Unsupported);
             }
-            let answer = self.pending_call(call, &book, key, &physical, action)?;
+            let answer = self.pending_call(call, book, key, physical, action)?;
             if let Answer::Saved(_, entry) = &answer {
                 if let Some(mut snapshot) = confirmed {
                     snapshot.origin = call.prepared.then(|| entry.key.clone());
@@ -754,41 +696,144 @@ impl<C: Connector> Supervisor<C> {
             return Ok(answer);
         }
         if create || method == "tasks.edit" {
-            let request = draft(method, p)?;
+            return self.save_draft(call, service, physical, key, expected);
+        }
+        self.preview_or_start(call, book, key, physical, confirmed)
+    }
+
+    fn create_selected(
+        &self,
+        call: &Call,
+        service: &TaskService,
+        physical: &str,
+        key: Option<Key>,
+        rules: &ProjectRules,
+    ) -> Result<Answer> {
+        let root = self.request_root(call);
+        let project = call.scope.project_id.clone();
+        let p = &call.params;
+        if !self.isolated {
+            let q: wire::git::SelectedCreate = parse(p)?;
+            q.validate()?;
+            if !call.prepared
+                || q.git_mode.is_some() != rules.git.is_some()
+                || rules.isolate_new_tasks
+            {
+                return Err(Kind::Unsupported);
+            }
+            if rules.revision != q.rules_revision.0 {
+                return Err(Kind::StaleRules);
+            }
+            let selection = Selection::project(&self.state, &q.agent, &root)?;
+            if q.options.model.is_some() && q.options.model != selection.model {
+                return Err(Kind::StaleRules);
+            }
             let key = key.ok_or(Kind::Unsupported)?;
             let entry = service
                 .edit_if_idle(&root, Kind::Busy, |b| {
-                    if create {
-                        if b.tasks().len() >= 100 {
-                            return Err(Kind::LimitExceeded);
-                        }
-                        if external.is_some() {
-                            if !b.tasks().is_empty() {
-                                return Err(Kind::Busy);
-                            }
-                            if b.rules(&root) != expected {
-                                b.configure_rules(root.clone(), 0, expected)
-                                    .map_err(|_| Kind::StaleRules)?;
-                            }
-                        }
-                    } else {
-                        let q: wire::Edit = parse(p)?;
-                        let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
-                        current(b, &root, &physical, id, q.expected_revision.0)?;
+                    (call.check)()?;
+                    if scope_key(&root)? != physical {
+                        return Err(Kind::WrongProject);
                     }
-                    let task = apply_draft(b, &root, request).map_err(|_| Kind::Unsupported)?;
-                    b.record_operation(key, task.id, create, None)
-                        .map_err(|_| Kind::OperationConflict)
+                    if &b.rules(&root) != rules {
+                        return Err(Kind::StaleRules);
+                    }
+                    let id = b
+                        .create(root.clone(), &q.agent, &q.title, &q.prompt)
+                        .map_err(|_| Kind::Unsupported)?;
+                    if q.git_mode == Some(wire::git::Mode::Isolated) {
+                        b.set_workspace(id, 1, true).map_err(|_| Kind::Unsupported)?;
+                    }
+                    if let Some(model) = q.options.model {
+                        let revision = b.get(id).map_err(|_| Kind::Unavailable)?.revision;
+                        b.set_options(id, revision, &OptionsDraft { model, ..Default::default() })
+                            .map_err(|_| Kind::Unsupported)?;
+                    }
+                    b.record_operation(key, id, true, None).map_err(|_| Kind::OperationConflict)
                 })
                 .map_err(|_| Kind::OutcomeUnknown)??;
-            if create {
-                self.fixture_tasks.insert(entry.task);
-            }
             return Ok(Answer::Saved(project, entry));
         }
-        self.preview_or_start(call, &book, key, &physical, confirmed)
+        {
+            let q: wire::git::Create = parse(p)?;
+            if !call.prepared || rules.git.is_none() {
+                return Err(Kind::Unsupported);
+            }
+            if q.rules_revision.0 != rules.revision {
+                return Err(Kind::StaleRules);
+            }
+            if !supports_prepared(rules) {
+                return Err(Kind::Unsupported);
+            }
+            if q.prompt.len() > 16384 || q.title.len() > 256 {
+                return Err(Kind::LimitExceeded);
+            }
+            let key = key.ok_or(Kind::Unsupported)?;
+            let entry = service
+                .edit_if_idle(&root, Kind::Busy, |b| {
+                    (call.check)()?;
+                    if scope_key(&root)? != physical {
+                        return Err(Kind::WrongProject);
+                    }
+                    if &b.rules(&root) != rules {
+                        return Err(Kind::StaleRules);
+                    }
+                    let id = b
+                        .create(root.clone(), "qwen", &q.title, &q.prompt)
+                        .map_err(|_| Kind::Unsupported)?;
+                    b.set_workspace(id, 1, q.git_mode == wire::git::Mode::Isolated)
+                        .map_err(|_| Kind::Unsupported)?;
+                    b.record_operation(key, id, true, None).map_err(|_| Kind::OperationConflict)
+                })
+                .map_err(|_| Kind::OutcomeUnknown)??;
+            Ok(Answer::Saved(project, entry))
+        }
     }
-
+    fn save_draft(
+        &mut self,
+        call: &Call,
+        service: &TaskService,
+        physical: &str,
+        key: Option<Key>,
+        expected: ProjectRules,
+    ) -> Result<Answer> {
+        let root = self.request_root(call);
+        let project = call.scope.project_id.clone();
+        let p = &call.params;
+        let method = call.method.as_str();
+        let create = method == "tasks.create";
+        let external = fixture::mode();
+        let request = draft(method, p)?;
+        let key = key.ok_or(Kind::Unsupported)?;
+        let entry = service
+            .edit_if_idle(&root, Kind::Busy, |b| {
+                if create {
+                    if b.tasks().len() >= 100 {
+                        return Err(Kind::LimitExceeded);
+                    }
+                    if external.is_some() {
+                        if !b.tasks().is_empty() {
+                            return Err(Kind::Busy);
+                        }
+                        if b.rules(&root) != expected {
+                            b.configure_rules(root.clone(), 0, expected)
+                                .map_err(|_| Kind::StaleRules)?;
+                        }
+                    }
+                } else {
+                    let q: wire::Edit = parse(p)?;
+                    let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
+                    current(b, &root, physical, id, q.expected_revision.0)?;
+                }
+                let task = apply_draft(b, &root, request).map_err(|_| Kind::Unsupported)?;
+                b.record_operation(key, task.id, create, None).map_err(|_| Kind::OperationConflict)
+            })
+            .map_err(|_| Kind::OutcomeUnknown)??;
+        if create {
+            self.fixture_tasks.insert(entry.task);
+        }
+        Ok(Answer::Saved(project, entry))
+    }
     fn launch_digest(
         call: &Call,
         task: &Task,

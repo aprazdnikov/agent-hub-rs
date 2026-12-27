@@ -115,7 +115,7 @@ async fn marker_directory(
     let cmd = git_command(cwd, &["rev-parse", "--absolute-git-dir"]);
     let mut raw = Vec::new();
     let result = crate::actions::observe_stdout(cmd, cancel.clone(), |chunk| {
-        raw.extend_from_slice(&chunk[..chunk.len().min(LIMIT - raw.len())]);
+        raw.extend(chunk.iter().take(LIMIT - raw.len()));
     })
     .await;
     let error = "Не удалось проверить служебный каталог Git.";
@@ -149,7 +149,7 @@ fn check_markers(admin: &Path) -> Result<(), String> {
         "BISECT_START",
     ] {
         match std::fs::symlink_metadata(admin.join(marker)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(format!("Не удалось проверить {marker}: {e}")),
             Ok(_) => {
                 return Err("В репозитории не завершена операция Git (merge/rebase/cherry-pick/bisect). Завершите её самостоятельно.".into());
@@ -449,8 +449,21 @@ async fn execute(
         return Err("Ветка изменилась во время подготовки; повторите после проверки Git.".into());
     }
     check_copy().await?;
+    finish_shared(request, cancel, confirmation.as_ref(), &head, &base, old, sha).await
+}
+async fn finish_shared(
+    request: &Request,
+    cancel: &CancellationToken,
+    confirmation: Option<&Confirmation<'_>>,
+    head: &str,
+    base: &str,
+    old: (bool, String),
+    sha: String,
+) -> Result<String, String> {
+    let cwd = &request.project;
+    let git = &request.preparation;
     if head == base {
-        if required(cwd, &["rev-parse", "--verify", &base], cancel, "Не удалось прочитать базу.")
+        if required(cwd, &["rev-parse", "--verify", base], cancel, "Не удалось прочитать базу.")
             .await?
             != old.1
         {
@@ -467,21 +480,20 @@ async fn execute(
         let expected = if old.0 { old.1 } else { "0".repeat(sha.len()) };
         required(
             cwd,
-            &["update-ref", &base, &sha, &expected],
+            &["update-ref", base, &sha, &expected],
             cancel,
             "Базовая ветка изменилась во время подготовки. Проверьте Git.",
         )
         .await
         .map_err(|e| Code::LocalBaseChanged.note(e))?;
     }
-    if required(cwd, &["rev-parse", "--verify", &base], cancel, "Не удалось проверить базу.")
-        .await?
+    if required(cwd, &["rev-parse", "--verify", base], cancel, "Не удалось проверить базу.").await?
         != sha
     {
         return Err("База изменилась во время подготовки. Рабочая ветка не создавалась.".into());
     }
     clean(cwd, cancel).await?;
-    if let Some(snapshot) = &confirmation {
+    if let Some(snapshot) = confirmation {
         snapshot.identity.verify(cwd, cancel).await?;
     }
     required(

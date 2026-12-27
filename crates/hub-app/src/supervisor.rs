@@ -505,7 +505,7 @@ impl<C: Connector> Supervisor<C> {
             isolated: false,
             auto_queue: true,
             #[cfg(target_os = "linux")]
-            context_queue: Default::default(),
+            context_queue: std::collections::BTreeMap::new(),
             fixture_tasks: std::collections::BTreeSet::new(),
             connector,
             local,
@@ -642,47 +642,42 @@ impl<C: Connector> Supervisor<C> {
                     .unwrap_or(false)
             })
     }
+    fn local_tick(&mut self) {
+        if self.auto_queue {
+            self.pump_queue();
+        }
+        #[cfg(target_os = "linux")]
+        self.prune_context_queue();
+        if Instant::now() >= self.task_index_next {
+            self.refresh_task_index();
+        }
+        let (jobs, slots_full) =
+            self.local.as_ref().ok().and_then(|r| r.admission_snapshot().ok()).unwrap_or_default();
+        let local = jobs.iter().max_by_key(|v| (v.active, v.interaction.is_some())).cloned();
+        let start_errors = self.local.as_ref().map(|r| r.start_errors()).unwrap_or_default();
+        let activity = self.local.as_ref().map(|r| r.activities()).unwrap_or_default();
+        if local != self.state.local
+            || jobs != self.state.local_jobs
+            || slots_full != self.state.slots_full
+            || start_errors != self.state.start_errors
+            || activity != self.state.task_activity
+        {
+            self.notifications.requests(
+                &self.state.local_jobs,
+                &jobs,
+                self.state.task_index.as_deref().unwrap_or_default(),
+            );
+            self.state.local_jobs = jobs;
+            self.state.slots_full = slots_full;
+            self.state.start_errors = start_errors;
+            self.state.local = local;
+            self.state.task_activity = activity;
+            self.publish();
+        }
+    }
     async fn apply_event(&mut self, event: Event<C::Error>) -> bool {
         match event {
-            Event::LocalTick => {
-                if self.auto_queue {
-                    self.pump_queue();
-                }
-                #[cfg(target_os = "linux")]
-                self.prune_context_queue();
-                if Instant::now() >= self.task_index_next {
-                    self.refresh_task_index();
-                }
-                let (jobs, slots_full) = self
-                    .local
-                    .as_ref()
-                    .ok()
-                    .and_then(|r| r.admission_snapshot().ok())
-                    .unwrap_or_default();
-                let local =
-                    jobs.iter().max_by_key(|v| (v.active, v.interaction.is_some())).cloned();
-                let start_errors =
-                    self.local.as_ref().map(|r| r.start_errors()).unwrap_or_default();
-                let activity = self.local.as_ref().map(|r| r.activities()).unwrap_or_default();
-                if local != self.state.local
-                    || jobs != self.state.local_jobs
-                    || slots_full != self.state.slots_full
-                    || start_errors != self.state.start_errors
-                    || activity != self.state.task_activity
-                {
-                    self.notifications.requests(
-                        &self.state.local_jobs,
-                        &jobs,
-                        self.state.task_index.as_deref().unwrap_or_default(),
-                    );
-                    self.state.local_jobs = jobs;
-                    self.state.slots_full = slots_full;
-                    self.state.start_errors = start_errors;
-                    self.state.local = local;
-                    self.state.task_activity = activity;
-                    self.publish();
-                }
-            }
+            Event::LocalTick => self.local_tick(),
             Event::Command(Some(Command::QuitIfIdle(reply))) => {
                 // Check in the dispatcher so the queue cannot start between check and shutdown.
                 if !self.idle_for_shutdown() {

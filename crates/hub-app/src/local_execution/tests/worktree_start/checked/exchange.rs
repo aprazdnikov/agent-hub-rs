@@ -176,6 +176,22 @@ async fn draft_matches_checked_preparation() {
         if cfg!(not(unix)) && name == "partial_add" {
             continue;
         }
+        PreparationCase::prepare(name).await.dispatch().await;
+    }
+}
+struct PreparationCase<'a> {
+    name: &'a str,
+    rows: Vec<Value>,
+    repo: Fixture,
+    plan: Preview,
+    initial: String,
+    cached: String,
+    reference: String,
+    before: (String, String, String, String),
+    draft: Task,
+}
+impl<'a> PreparationCase<'a> {
+    async fn prepare(name: &'a str) -> Self {
         let rows = trace(name);
         let view = &rows[1]["result"];
 
@@ -237,6 +253,12 @@ async fn draft_matches_checked_preparation() {
                 summary.records.iter().map(|b| String::from_utf8_lossy(b)).collect();
             assert_eq!(view[key]["sample"], json!(records));
         }
+        Self { name, rows, repo, plan, initial, cached, reference, before, draft }
+    }
+    async fn dispatch(self) {
+        let Self { name, ref rows, ref repo, ref plan, ref draft, .. } = self;
+        let view = &rows[1]["result"];
+        let work = &repo.work;
         let cancel = CancellationToken::new();
         let scope = crate::supervisor::operations::scope_key(work).unwrap();
         let initial_book = repo.service.read().unwrap();
@@ -246,10 +268,10 @@ async fn draft_matches_checked_preparation() {
             assert_eq!(view["changes"]["total"], plan.local_changes.total);
             assert_eq!(plan.local_changes.records, [b" M tracked"]);
             assert_eq!(plan.preflight(&cancel).await, Err("dirty_changed"));
-            assert_eq!(repo.original(), before);
-            assert_eq!(repo.task(), draft);
+            assert_eq!(repo.original(), self.before);
+            assert_eq!(&repo.task(), draft);
             assert_eq!(initial_book, repo.service.read().unwrap());
-            continue;
+            return;
         }
         let confirm = &rows[2]["params"];
         assert_eq!(confirm["branch"], plan.branch);
@@ -265,21 +287,21 @@ async fn draft_matches_checked_preparation() {
                 | "base_busy"
         );
         if refused {
-            interfere(&repo, name, &plan);
+            interfere(repo, name, plan);
         }
-        let snapshot = evidence(&repo);
+        let snapshot = evidence(repo);
         let hold = (name == "busy").then(|| repo.service.reserve_project(work).unwrap());
-        let admission = Admission::check(&repo, &plan, &cancel).await;
+        let admission = Admission::check(repo, plan, &cancel).await;
         if refused || name == "busy" {
             let rejection = admission.err().expect("expected refusal");
             assert_eq!(rows[3]["error"]["data"]["reason"], rejection);
-            assert_eq!(repo.task(), draft);
-            assert_eq!(evidence(&repo), snapshot);
+            assert_eq!(&repo.task(), draft);
+            assert_eq!(evidence(repo), snapshot);
             assert_eq!(initial_book, repo.service.read().unwrap());
             drop(hold);
             assert!(repo.service.reserve_project(work).is_ok());
             println!("{name}: rejected before Preparing, no receipt");
-            continue;
+            return;
         }
         let admission = admission.unwrap();
         match name {
@@ -299,6 +321,38 @@ async fn draft_matches_checked_preparation() {
             _ => (),
         }
         let latest = git(&repo.seed, &["rev-parse", "HEAD"]);
+        let runtime = SharedRuntime::new(Runtime::new(
+            repo.service.clone(),
+            Arc::new(MustNotRun),
+            Arc::new(plan.clone()),
+        ));
+        receipts::commit(admission, &runtime, receipts::key(&scope, confirm).unwrap()).unwrap();
+        // Dispatch persists Preparing synchronously. No yield until the snapshot is taken.
+        let accepted = repo.task();
+        assert_eq!(accepted.git.as_ref().unwrap().state, PreparationState::Preparing);
+        assert!(accepted.runs.is_empty());
+
+        assert_eq!(accepted.status, hub_core::tasks::TaskStatus::Planned);
+        let late = name.ends_with("_late") || name == "conflict";
+        if late {
+            interfere(repo, name, plan);
+        }
+        let snapshot = late.then(|| evidence(repo));
+        wait_for_finish(&runtime).await;
+        assert!(repo.service.reserve_project(work).is_ok());
+        if let Some(snapshot) = snapshot {
+            assert_eq!(evidence(repo), snapshot);
+        }
+        self.finish(&scope, &latest, accepted.revision);
+    }
+    fn finish(self, scope: &str, latest: &str, accepted_revision: u64) {
+        let Self { name, rows, repo, plan, before, draft, initial, cached, reference } = self;
+        let work = &repo.work;
+        let confirm = &rows[2]["params"];
+        let project = confirm["project_id"].as_str().unwrap();
+        let op = confirm["operation_id"].as_str().unwrap();
+        let isolated = rows[1]["result"]["mode"] == "isolated";
+        let late = name.ends_with("_late") || name == "conflict";
         let symbolic = |sha: &str| {
             if sha == initial {
                 "a".repeat(40)
@@ -313,29 +367,6 @@ async fn draft_matches_checked_preparation() {
                 "c".repeat(40)
             }
         };
-        let runtime = SharedRuntime::new(Runtime::new(
-            repo.service.clone(),
-            Arc::new(MustNotRun),
-            Arc::new(plan.clone()),
-        ));
-        receipts::commit(admission, &runtime, receipts::key(&scope, confirm).unwrap()).unwrap();
-        // Dispatch persists Preparing synchronously. No yield until the snapshot is taken.
-        let accepted = repo.task();
-        assert_eq!(accepted.git.as_ref().unwrap().state, PreparationState::Preparing);
-        assert!(accepted.runs.is_empty());
-        let op = confirm["operation_id"].as_str().unwrap();
-        let project = confirm["project_id"].as_str().unwrap();
-        assert_eq!(accepted.status, hub_core::tasks::TaskStatus::Planned);
-        let late = name.ends_with("_late") || name == "conflict";
-        if late {
-            interfere(&repo, name, &plan);
-        }
-        let snapshot = late.then(|| evidence(&repo));
-        wait_for_finish(&runtime).await;
-        assert!(repo.service.reserve_project(work).is_ok());
-        if let Some(snapshot) = snapshot {
-            assert_eq!(evidence(&repo), snapshot);
-        }
         let task = repo.task();
         let preparation = task.git.as_ref().unwrap();
         let key = |i: usize| {
@@ -346,7 +377,7 @@ async fn draft_matches_checked_preparation() {
         };
         let (query_project, query_id) = key(if name == "lost_ack" { 3 } else { 2 });
         assert_eq!(query_project, project);
-        let saved = &receipts::lookup(&repo, &scope, query_id, None).unwrap();
+        let saved = &receipts::lookup(&repo, scope, query_id, None).unwrap();
         assert_eq!(saved, &rows[rows.len() - 3]["result"]);
         let _: hub_protocol::Receipt = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(key(rows.len() - 2), (project, op));
@@ -355,7 +386,7 @@ async fn draft_matches_checked_preparation() {
         let ready = preparation.state == PreparationState::Ready;
         let mut status = crate::supervisor::operations::git::status(
             &repo.service.read().unwrap(),
-            &scope,
+            scope,
             &hub_protocol::ProjectId(project.into()),
             query_id,
         )
@@ -399,7 +430,7 @@ async fn draft_matches_checked_preparation() {
         } else {
             assert_eq!(branch_present, ready || name == "conflict");
         }
-        println!("{name}: {} -> {} ({reason:?})", accepted.revision, task.revision);
+        println!("{name}: {} -> {} ({reason:?})", accepted_revision, task.revision);
         assert_eq!(status, rows.last().unwrap()["result"], "{name}");
     }
 }

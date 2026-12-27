@@ -169,12 +169,8 @@ impl<C: Connector> Supervisor<C> {
         let root = self.request_root(call);
         let project = call.scope.project_id.clone();
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
-        let task_id = parse::<String>(p.get("task_id").ok_or(Kind::Unsupported)?)?;
-        let id = task_id.parse().map_err(|_| Kind::WrongProject)?;
-        let task = book.get(id).map_err(|_| Kind::WrongProject)?;
-        if task.project != root || !book.created_here(physical, id) || id.to_string() != task_id {
-            return Err(Kind::WrongProject);
-        }
+        let (task_id, task) = pending_target(p, book, &root, physical)?;
+        let id = task.id;
         let rules = book.rules(&root);
         let inherited = service.inherited(id);
         let mut actions = pending_actions(task, inherited, call.rights.messages);
@@ -417,4 +413,19 @@ impl<C: Connector> Supervisor<C> {
             })
         })
     }
+}
+
+fn pending_target<'a>(
+    p: &Value,
+    book: &'a TaskBook,
+    root: &std::path::Path,
+    physical: &str,
+) -> Result<(String, &'a Task)> {
+    let task_id = parse::<String>(p.get("task_id").ok_or(Kind::Unsupported)?)?;
+    let id = task_id.parse().map_err(|_| Kind::WrongProject)?;
+    let task = book.get(id).map_err(|_| Kind::WrongProject)?;
+    if task.project != root || !book.created_here(physical, id) || id.to_string() != task_id {
+        return Err(Kind::WrongProject);
+    }
+    Ok((task_id, task))
 }

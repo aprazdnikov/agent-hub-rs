@@ -146,5 +146,5 @@ pub(super) async fn record(
 ) -> Result<(), String> {
     let (path, proof) = evidence(project, dir, id, branch, sha, checkout, cancel).await?;
     let mut file = fs::File::create_new(path).map_err(|e| e.to_string())?;
-    file.write_all(proof.stamp.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
+    file.write_all(proof.stamp.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())
 }

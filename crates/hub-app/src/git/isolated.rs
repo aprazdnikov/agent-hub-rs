@@ -102,35 +102,16 @@ pub(super) async fn resolve(
     }
     // A previous worktree may be a valid interrupted preparation. For a new
     // checkout reject an occupied branch before writing even the home marker.
-    if base.is_some() && !dir.try_exists().map_err(|e| e.to_string())? {
-        if branch_exists(project, branch, cancel).await? {
-            return Err(super::Code::Conflict.note(format!(
-                "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
-            )));
-        }
+    if base.is_some()
+        && !dir.try_exists().map_err(|e| e.to_string())?
+        && branch_exists(project, branch, cancel).await?
+    {
+        return Err(super::Code::Conflict.note(format!(
+            "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
+        )));
     }
     prepare_home(project, home, base.is_some(), cancel).await?;
-    let mut created = false;
-    if let Some(sha) = &base {
-        match fs::symlink_metadata(&dir) {
-            Ok(_) if resume => (),
-            Ok(_) => {
-                return Err(
-                    "Каталог worktree появился при подготовке. Требуется новый просмотр.".into()
-                );
-            }
-            Err(_) if resume => return Err("Копия Hub исчезла. Требуется новый просмотр.".into()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
-                let add = ["worktree", "add", "-b", branch, "--", path, sha];
-                if !matches!(command(project, &add, cancel).await, Ok((true, _))) {
-                    return Err(failed_add(project, &dir, branch, cancel).await);
-                }
-                created = true;
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
+    let created = add_checkout(project, &dir, branch, base.as_deref(), resume, cancel).await?;
     let verified = async {
         verify_home(home, project)?;
         let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(id.to_string());
@@ -140,16 +121,15 @@ pub(super) async fn resolve(
         registered(project, &expected, cancel).await?;
         if base.is_none()
             && let Some(git) = preparation
-        {
-            if !matches!(
+            && !matches!(
                 super::ownership::inspect(project, id, branch, &git.sha, checkout, cancel).await?,
                 super::ownership::Target::Owned(_)
-            ) {
-                return Err(
-                    "Не подтверждена принадлежность подготовленного worktree. Запуск остановлен."
-                        .into(),
-                );
-            }
+            )
+        {
+            return Err(
+                "Не подтверждена принадлежность подготовленного worktree. Запуск остановлен."
+                    .into(),
+            );
         }
         if let Some(sha) = base {
             super::verify_worktree_branch(&dir, branch, cancel).await?;
@@ -279,4 +259,36 @@ pub(super) async fn common(cwd: &Path, cancel: &CancellationToken) -> Result<Pat
     )
     .await?;
     fs::canonicalize(common).map_err(|e| e.to_string())
+}
+
+async fn add_checkout(
+    project: &Path,
+    dir: &Path,
+    branch: &str,
+    base: Option<&str>,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> Result<bool, String> {
+    let mut created = false;
+    if let Some(sha) = base {
+        match fs::symlink_metadata(dir) {
+            Ok(_) if resume => (),
+            Ok(_) => {
+                return Err(
+                    "Каталог worktree появился при подготовке. Требуется новый просмотр.".into()
+                );
+            }
+            Err(_) if resume => return Err("Копия Hub исчезла. Требуется новый просмотр.".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
+                let add = ["worktree", "add", "-b", branch, "--", path, sha];
+                if !matches!(command(project, &add, cancel).await, Ok((true, _))) {
+                    return Err(failed_add(project, dir, branch, cancel).await);
+                }
+                created = true;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(created)
 }

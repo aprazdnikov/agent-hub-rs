@@ -214,6 +214,27 @@ impl<C: Connector> Supervisor<C> {
             ..Dashboard::default()
         })
     }
+    fn prepare_fixture_project(&self, project: &std::path::Path) -> Result<(), String> {
+        if !project.exists() {
+            std::fs::create_dir(project).map_err(|e| e.to_string())?;
+        }
+        if fixture::mode().is_some() {
+            if project.canonicalize().as_deref().ok() != Some(project) {
+                return Err("Проверьте repo".into());
+            }
+            let service = self.connector.task_service().ok_or("Нет хранилища")?;
+            service.access(Access::Edit, |book, _| {
+                if !book.tasks().is_empty() {
+                    return Err("Для сценария нужен новый профиль".into());
+                }
+                if book.rules(project) == external_rules() {
+                    return Ok(());
+                }
+                book.configure_rules(project.to_path_buf(), 0, external_rules())
+            })?;
+        }
+        Ok(())
+    }
     fn execute_console(&mut self, input: Input) -> Result<(), String> {
         let project = crate::local_execution::fixture::root(&self.home);
         let local = self.local.as_ref().map_err(Clone::clone)?;
@@ -231,24 +252,7 @@ impl<C: Connector> Supervisor<C> {
                 return local.respond(token, id, if allow { Answer::Allow } else { Answer::Deny });
             }
             Input::Create { title, prompt } => {
-                if !project.exists() {
-                    std::fs::create_dir(&project).map_err(|e| e.to_string())?;
-                }
-                if fixture::mode().is_some() {
-                    if project.canonicalize().as_ref().ok() != Some(&project) {
-                        return Err("Проверьте repo".into());
-                    }
-                    let service = self.connector.task_service().ok_or("Нет хранилища")?;
-                    service.access(Access::Edit, |book, _| {
-                        if !book.tasks().is_empty() {
-                            return Err("Для сценария нужен новый профиль".into());
-                        }
-                        if book.rules(&project) == external_rules() {
-                            return Ok(());
-                        }
-                        book.configure_rules(project.clone(), 0, external_rules())
-                    })?;
-                }
+                self.prepare_fixture_project(&project)?;
                 (
                     None,
                     Request::CreateConfigured {

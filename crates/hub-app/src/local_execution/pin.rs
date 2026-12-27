@@ -28,7 +28,7 @@ impl Workspace {
         let prepared = task.isolated && task.git.is_some();
         if key.is_none() && !prepared {
             return Ok(None);
-        };
+        }
         let root = &task.project;
         let mut file = File::options()
             .read(true)

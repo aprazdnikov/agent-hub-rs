@@ -1,4 +1,4 @@
-//! PrepareGitChecked against a private, file-backed remote. No agent or network.
+//! `PrepareGitChecked` against a private, file-backed remote. No agent or network.
 use super::*;
 use crate::git::preview::Preview;
 use hub_core::tasks::git::{GitPolicy, PreparationState};
@@ -36,7 +36,7 @@ impl Fixture {
         let id = book.create(work.clone(), "qwen", "Draft", "Keep this instruction").unwrap();
         book.set_workspace(id, 1, isolated).unwrap();
         let service = Arc::new(TaskService::new(Box::new(Store(book))));
-        Self { dir, seed, work, service, id }
+        Self { dir, work, seed, service, id }
     }
     fn publish(seed: &Path, text: &str) {
         fs::write(seed.join("tracked"), text).unwrap();

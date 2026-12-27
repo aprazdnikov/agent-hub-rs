@@ -351,11 +351,7 @@ impl Runtime {
         activity.git_only = matches!(action, Action::Prepare(_));
         let team = activity.team.clone();
         check_target(task, project, queued)?;
-        let backend = BackendKind::parse(&task.backend).ok_or("Неизвестный агент задачи")?;
-        let session = TopicSession::fresh(
-            backend,
-            AbsolutePath::new(project.to_path_buf()).ok_or("Нужен абсолютный каталог")?,
-        );
+        let session = task_session(task, project)?;
         let workspace = hub_telegram::execution::Workspace::from(task);
         workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
@@ -371,47 +367,17 @@ impl Runtime {
             None => (self.service.reserve_project(project)?, self.git.clone(), None),
         };
         let token = Uuid::new_v4();
-        let task = self.service.access(Access::Internal, |book, _| {
-            if book.get(id)?.revision != revision || book.rules(project).revision != rules_revision
-            {
-                return Err(
-                    "Задача или правила изменились. Обновите карточку и проверьте контекст.".into(),
-                );
-            }
-            if queued {
-                book.claim_with_context(
-                    id,
-                    revision,
-                    IPC_PROMPT.try_with(Option::is_some).unwrap_or_default(),
-                )?;
-            }
-            match &action {
-                Action::Prepare(branch) => {
-                    book.prepare_git(id, revision, branch)?;
-                    if let Some(key) = operation {
-                        book.record_operation(key, id, false, None)?;
-                    }
-                }
-                Action::Start(next) => {
-                    let mut probe = book.clone();
-                    begin_step(
-                        &mut probe,
-                        task,
-                        next,
-                        Timestamp::now(),
-                        settings.roles,
-                        team.as_deref(),
-                    )?;
-                }
-            }
-            if let Ok(key) = IPC_START.try_with(Clone::clone) {
-                if let Ok(Some((plan, routes))) = IPC_ROUTES.try_with(Clone::clone) {
-                    book.route_collection(id, plan, routes)?;
-                }
-                book.record_operation(key, id, false, Some(token.to_string()))?;
-            }
-            Ok(book.get(id)?.clone())
-        })?;
+        let task = StartAdmission {
+            task,
+            action: &action,
+            revision,
+            rules_revision,
+            project,
+            queued,
+            operation,
+            token,
+        }
+        .commit(&self.service, settings.roles, team.as_deref())?;
         freeze_task_settings(Arc::make_mut(&mut settings), &task, &session, team.is_some())?;
         let cancel = CancellationToken::new();
         let channel = Arc::new(Channel::new(approval_timeout(project, &settings), cancel.clone()));
@@ -1261,4 +1227,70 @@ fn host_check(
         implementer: backend,
         reviewer: backend,
     })
+}
+
+struct StartAdmission<'a> {
+    task: &'a Task,
+    action: &'a Action,
+    revision: u64,
+    rules_revision: u64,
+    project: &'a Path,
+    queued: bool,
+    operation: Option<hub_core::tasks::operations::Key>,
+    token: Uuid,
+}
+impl StartAdmission<'_> {
+    fn commit(
+        self,
+        service: &TaskService,
+        roles: hub_core::settings::AgentRoles,
+        team: Option<&team::Assignment>,
+    ) -> Result<Task, String> {
+        let Self { task, action, revision, rules_revision, project, queued, operation, token } =
+            self;
+        let id = task.id;
+        service.access(Access::Internal, |book, _| {
+            if book.get(id)?.revision != revision || book.rules(project).revision != rules_revision
+            {
+                return Err(
+                    "Задача или правила изменились. Обновите карточку и проверьте контекст.".into(),
+                );
+            }
+            if queued {
+                book.claim_with_context(
+                    id,
+                    revision,
+                    IPC_PROMPT.try_with(Option::is_some).unwrap_or_default(),
+                )?;
+            }
+            match action {
+                Action::Prepare(branch) => {
+                    book.prepare_git(id, revision, branch)?;
+                    if let Some(key) = operation {
+                        book.record_operation(key, id, false, None)?;
+                    }
+                }
+                Action::Start(next) => {
+                    let mut probe = book.clone();
+                    begin_step(&mut probe, task, next, Timestamp::now(), roles, team)?;
+                }
+            }
+            if let Ok(key) = IPC_START.try_with(Clone::clone) {
+                if let Ok(Some((plan, routes))) = IPC_ROUTES.try_with(Clone::clone) {
+                    book.route_collection(id, plan, routes)?;
+                }
+                book.record_operation(key, id, false, Some(token.to_string()))?;
+            }
+            Ok(book.get(id)?.clone())
+        })
+    }
+}
+
+fn task_session(task: &Task, project: &Path) -> Result<TopicSession, String> {
+    let backend = BackendKind::parse(&task.backend).ok_or("Неизвестный агент задачи")?;
+    let session = TopicSession::fresh(
+        backend,
+        AbsolutePath::new(project.to_path_buf()).ok_or("Нужен абсолютный каталог")?,
+    );
+    Ok(session)
 }

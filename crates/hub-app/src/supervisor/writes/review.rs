@@ -558,42 +558,6 @@ impl<C: Connector> Supervisor<C> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn saved_status_uses_metadata_not_patch_content() {
-        assert_eq!(saved_state(None), "legacy");
-        assert_eq!(saved_state(Some("Снимок Git недоступен: ошибка")), "unavailable");
-        assert_eq!(
-            saved_state(Some(
-                "Рабочий каталог относительно начала запуска.\nОтслеживаемые файлы не изменились.\n"
-            )),
-            "empty"
-        );
-        assert_eq!(saved_state(Some("Отслеживаемые файлы не изменились.\nnew.txt")), "legacy");
-        assert_eq!(
-            saved_state(Some("diff --git a/x b/x\n+Снимок Git недоступен: ошибка")),
-            "legacy"
-        );
-        assert_eq!(saved_state(Some(crate::task_diff::TRUNCATED)), "truncated");
-    }
-    #[test]
-    fn delta_not_head_and_rename_old_side() {
-        let data = json!({"all_changes":{"lines":[{"side":"old","line":1,"path":"old","fragment":"a"}]},
-        "run_delta":{"lines":[{"side":"old","line":1,"path":"old","fragment":"b"},{"side":"new","line":1,"path":"new","fragment":"c"}]}});
-        let comments = |path: &str, text: &str| {
-            serde_json::from_value::<Vec<api::Comment>>(json!([
-        {"path":"new","line":1,"side":"new","fragment":"c","text":"first"},
-        {"path":path,"line":1,"side":"old","fragment":text,"text":"second"}]))
-            .unwrap()
-        };
-        assert!(instructions(&data, &comments("old", "b")).is_ok());
-        assert_eq!(instructions(&data, &comments("old", "a")), Err(Kind::StaleResult));
-        assert_eq!(instructions(&data, &comments("new", "b")), Err(Kind::StaleResult));
-    }
-}
-
 pub(crate) struct Capture {
     identity: Option<Value>,
     before: Vec<u8>,
@@ -649,5 +613,41 @@ impl Capture {
         temp.as_file().sync_all().ok()?;
         temp.persist_noclobber(self.path.clone()).ok()?;
         fs::File::open(dir).ok()?.sync_all().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saved_status_uses_metadata_not_patch_content() {
+        assert_eq!(saved_state(None), "legacy");
+        assert_eq!(saved_state(Some("Снимок Git недоступен: ошибка")), "unavailable");
+        assert_eq!(
+            saved_state(Some(
+                "Рабочий каталог относительно начала запуска.\nОтслеживаемые файлы не изменились.\n"
+            )),
+            "empty"
+        );
+        assert_eq!(saved_state(Some("Отслеживаемые файлы не изменились.\nnew.txt")), "legacy");
+        assert_eq!(
+            saved_state(Some("diff --git a/x b/x\n+Снимок Git недоступен: ошибка")),
+            "legacy"
+        );
+        assert_eq!(saved_state(Some(crate::task_diff::TRUNCATED)), "truncated");
+    }
+    #[test]
+    fn delta_not_head_and_rename_old_side() {
+        let data = json!({"all_changes":{"lines":[{"side":"old","line":1,"path":"old","fragment":"a"}]},
+        "run_delta":{"lines":[{"side":"old","line":1,"path":"old","fragment":"b"},{"side":"new","line":1,"path":"new","fragment":"c"}]}});
+        let comments = |path: &str, text: &str| {
+            serde_json::from_value::<Vec<api::Comment>>(json!([
+        {"path":"new","line":1,"side":"new","fragment":"c","text":"first"},
+        {"path":path,"line":1,"side":"old","fragment":text,"text":"second"}]))
+            .unwrap()
+        };
+        assert!(instructions(&data, &comments("old", "b")).is_ok());
+        assert_eq!(instructions(&data, &comments("old", "a")), Err(Kind::StaleResult));
+        assert_eq!(instructions(&data, &comments("new", "b")), Err(Kind::StaleResult));
     }
 }

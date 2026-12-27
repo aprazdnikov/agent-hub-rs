@@ -307,7 +307,7 @@ impl Tail {
             if count == 0 {
                 return Ok(());
             }
-            observe(&buffer[..count]);
+            observe(buffer.get(..count).ok_or(io::ErrorKind::InvalidData)?);
             for byte in buffer.iter().take(count) {
                 if self.bytes.len() == OUTPUT_LIMIT {
                     self.bytes.pop_front();

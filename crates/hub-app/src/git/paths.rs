@@ -53,7 +53,7 @@ async fn collect(
 ) -> Result<Summary, String> {
     let mut stream = Stream::default();
     let result = crate::actions::observe_stdout(git_command(cwd, args), cancel.clone(), |chunk| {
-        stream.push(chunk)
+        stream.push(chunk);
     })
     .await;
     match result.status {
