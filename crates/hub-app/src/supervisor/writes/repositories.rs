@@ -227,8 +227,13 @@ fn catalog(
     } else {
         json!(available.iter().map(|t|json!({"repository_id":t.repository_id,"root":root.join(&t.relative),"base_sha":t.base_sha,"read_only":false,"complete":false,"changes":[],"checks":[]})).collect::<Vec<_>>())
     };
+    let observed_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .map(wire::Counter);
     review::bounded(
-        json!({"project_id":project,"task_id":task.map(|t|t.id.to_string()),"revision":task.map(|t|wire::Counter(t.revision)),"rules_revision":wire::Counter(rules.revision),"mode":selected.map(|s|if s.manual{"manual"}else{"agent"}),"repositories":repos,"allowed_actions":if editable{vec!["tasks.set_repositories"]}else{vec![]}}),
+        json!({"project_id":project,"task_id":task.map(|t|t.id.to_string()),"revision":task.map(|t|wire::Counter(t.revision)),"rules_revision":wire::Counter(rules.revision),"mode":selected.map(|s|if s.manual{"manual"}else{"agent"}),"observed_at_ms":observed_at_ms,"repositories":repos,"allowed_actions":if editable{vec!["tasks.set_repositories"]}else{vec![]}}),
     )
 }
 
