@@ -27,12 +27,12 @@ fn mr(origin: &str) -> Value {
         "draft": false, "work_in_progress": false
     })
 }
-fn event() -> Event {
+fn event(origin: &str) -> Event {
     Event {
         id: "7".into(),
         version: format!("{A}:{B}:{C}"),
         title: "Feature".into(),
-        url: String::new(),
+        url: format!("{origin}/group/sub/project/-/merge_requests/7"),
         source_branch: Some("feature".into()),
         target_branch: Some("main".into()),
     }
@@ -219,7 +219,7 @@ async fn first_poll_only_checkpoints_and_next_pages_filter_draft_and_target() {
         panic!("page")
     };
     assert_eq!(second.events.len(), 1);
-    assert_eq!(second.events[0].version, event().version);
+    assert_eq!(second.events[0].version, event(&url).version);
     assert!(second.next_cursor.is_some());
     let Reply::Page(back) = plugin.call(&request(second.next_cursor)).await.unwrap() else {
         panic!("page")
@@ -259,7 +259,7 @@ async fn exact_snapshot_and_stale_or_truncated_versions() {
         .await;
         let reply = GitLab::new(&url, "private-test")
             .unwrap()
-            .call(&Request::Inspect { subscription: sub(MR), event: event() })
+            .call(&Request::Inspect { subscription: sub(MR), event: event(&url) })
             .await;
         if partial {
             assert_eq!(reply.unwrap_err().kind, ErrorKind::Unavailable);
@@ -323,7 +323,7 @@ async fn publish_inline_and_general_once_and_reconcile_without_writing() {
     let plugin = GitLab::new(&url, "private-test").unwrap();
     let request = |key: &str, reconcile_only, position| Request::Publish {
         subscription: sub(MR),
-        event: event(),
+        event: event(&url),
         finding: Finding { severity: None, body: "fix\n/label".into(), position },
         signature: "signed".into(),
         key: key.into(),
@@ -372,7 +372,7 @@ async fn pipeline_reads_failed_jobs_and_preserves_a_missing_log() {
     })
     .await;
     let plugin = GitLab::new(&url, "private-test").unwrap();
-    let e = Event { version: format!("{A}:{timestamp}"), ..event() };
+    let e = Event { version: format!("{A}:{timestamp}"), ..event(&url) };
     let Reply::Material(mat) =
         plugin.call(&Request::Inspect { subscription: sub(CI), event: e }).await.unwrap()
     else {
@@ -429,7 +429,7 @@ async fn reconciles_a_delivered_post_after_gitlab_reports_a_server_error() {
     let plugin = GitLab::new(&url, "private-test").unwrap();
     let request = |reconcile_only| Request::Publish {
         subscription: sub(MR),
-        event: event(),
+        event: event(&url),
         finding: Finding { severity: None, body: "Review".into(), position: None },
         signature: String::new(),
         key: "stable".into(),

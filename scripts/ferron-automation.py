@@ -23,6 +23,12 @@ def uid():
 def exercise(root):
     home=root/"profile"
     sp.check_call([sys.executable,"-IB",mock,"prepare",home,"--policy","Local" if case=="local" else "Manual"])
+    if case=="wrong-origin":
+        path=home/"data/agent-hub/automation-v1.json"
+        book=json.loads(path.read_text())
+        for job in book["jobs"]:
+            job["origin"]="http://127.0.0.1:18809"
+        path.write_text(json.dumps(book))
     server=sp.Popen([sys.executable,"-IB",mock,"serve",home])
     env=dict(HOME=str(home),XDG_DATA_HOME=str(home/"data"),XDG_CONFIG_HOME=str(home/"config"),
              XDG_CACHE_HOME=str(home/"cache"),XDG_RUNTIME_DIR=str(home),DISPLAY=os.environ["DISPLAY"],
@@ -71,7 +77,18 @@ def exercise(root):
         if case!="readonly":
             actions.append("automation.publish")
         req=rpc("access.request",root=str(home/"repo"),operation_id=uid(),actions=actions)
-        owner.approve(root)
+        if case=="readonly":
+            # The read-only grant button is narrower than the write grant.
+            owner.x("mousemove",10,10)
+            time.sleep(.8)
+            pixels=(root/"Xvfb_screen0").read_bytes()[-1200*900*4:]
+            rows=[pixels[y*4800:(y+1)*4800] for y in range(900)]
+            edges={y for y in range(172,860) if rows[y][480:888]==rows[y][600:604]*102
+                   and rows[y][:4]!=rows[y][600:604]}
+            owner.click(180,min(y for y in edges if y+31 in edges)+16)
+            time.sleep(.5)
+        else:
+            owner.approve(root)
         grant=rpc("access.status",request_id=req["request_id"])
         assert grant["state"]=="granted" and grant["actions"]==actions,grant
         project=grant["project_id"]
@@ -83,6 +100,10 @@ def exercise(root):
         if case=="old":return
         jobs=rpc("automation.list")["jobs"]
         print("jobs",jobs,flush=True)
+        if case=="wrong-origin":
+            assert not jobs
+            rpc("automation.get",expected="wrong_project",job_id="mr")
+            return
         assert len(jobs)==2
         def get():
             return rpc("automation.get",job_id="mr")
