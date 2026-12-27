@@ -420,6 +420,10 @@ async fn access_channel(
     }
 }
 
+fn is_access_channel(op: u8, isolated: bool) -> bool {
+    op == desktop::ADMIN || (!isolated && matches!(op, desktop::REMOTE | desktop::TERMINAL))
+}
+
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
     let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
@@ -496,8 +500,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             let _ = timeout(WAIT, desktop::configure(&mut client, &owner)).await;
             continue;
         }
-        if op == desktop::ADMIN || (!isolated && matches!(op, desktop::REMOTE | desktop::TERMINAL))
-        {
+        if is_access_channel(op, isolated) {
             let _ = access_channel(client, op, &registry, &slots, &source).await;
             continue;
         }
