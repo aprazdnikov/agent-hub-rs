@@ -62,7 +62,7 @@ fn inspect(snapshot: Snapshot) -> State {
     match run {
         RunEntry::Absent => State::Disabled,
         RunEntry::Other => State::NeedsAttention(
-            "Запись автозапуска Windows указывает на другой исполняемый файл или команду. Включите автозапуск, чтобы обновить запись для этой установки.".to_owned(),
+            "Запись автозапуска Windows указывает на другой исполняемый файл или команду. Проверьте её вручную. Отключение сохранит чужую команду. Включение заменит её командой этой установки.".to_owned(),
         ),
         RunEntry::Current => {
             if let Err(error) = executable {
@@ -93,7 +93,8 @@ fn effect(action: Action, snapshot: &Snapshot) -> Result<Effect, String> {
         }
         Action::Disable => match snapshot.run {
             RunEntry::Absent => Ok(Effect::None),
-            RunEntry::Current | RunEntry::Other => Ok(Effect::Delete),
+            RunEntry::Current => Ok(Effect::Delete),
+            RunEntry::Other => Ok(Effect::None),
         },
     }
 }
@@ -169,7 +170,7 @@ mod native {
                         format!("Не удалось добавить Agent Hub в автозапуск Windows: {error}")
                     })?;
                 }
-                Effect::Delete => remove_run_value()?,
+                Effect::Delete => remove_run_value(&self.command)?,
             }
             // Re-read authoritative state, including a concurrent Windows approval change.
             // Never change StartupApproved, even after an explicit Enable request.
@@ -240,9 +241,9 @@ mod native {
         }
     }
 
-    fn remove_run_value() -> Result<(), String> {
+    fn remove_run_value(expected: &[u8]) -> Result<(), String> {
         let key = match RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .open_subkey_with_flags(RUN_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
         {
             Ok(key) => key,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -250,6 +251,16 @@ mod native {
                 return Err(format!("Не удалось открыть раздел автозапуска Windows: {error}"));
             }
         };
+        match key.get_raw_value(VALUE_NAME) {
+            Ok(value) if value.vtype == REG_SZ && value.bytes.as_ref() == expected => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            _ => {
+                return Err(
+                    "Не удалось подтвердить команду автозапуска. Проверьте запись вручную."
+                        .to_owned(),
+                );
+            }
+        }
         match key.delete_value(VALUE_NAME) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -359,7 +370,6 @@ mod tests {
             (Action::Enable, RunEntry::Other, Effect::Write),
             (Action::Enable, RunEntry::Current, Effect::None),
             (Action::Disable, RunEntry::Current, Effect::Delete),
-            (Action::Disable, RunEntry::Other, Effect::Delete),
             (Action::Disable, RunEntry::Absent, Effect::None),
             (Action::Inspect, RunEntry::Other, Effect::None),
         ];
@@ -369,6 +379,19 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_command_survives_disable_until_explicit_enable() -> Result<(), String> {
+        let snapshot =
+            Snapshot { run: RunEntry::Other, approval: Approval::Allowed, executable: Ok(()) };
+        assert_eq!(effect(Action::Disable, &snapshot)?, Effect::None);
+        assert_eq!(effect(Action::Enable, &snapshot)?, Effect::Write);
+        let State::NeedsAttention(message) = inspect(snapshot) else {
+            panic!("expected manual review")
+        };
+        assert!(message.contains("вручную") && message.contains("заменит"));
         Ok(())
     }
 
