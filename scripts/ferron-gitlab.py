@@ -80,7 +80,7 @@ def serve(home, host, port):
             sha="e"*40 if (home/"stale").exists() else head
             v=dict(id=1,base_commit_sha=base,start_commit_sha=base,head_commit_sha=sha)
             diff=dict(old_path="total.py",new_path="total.py",a_mode="100644",b_mode="100644",diff="@@ -1 +1 @@\n-old\n+new\n",new_file=False,renamed_file=False,deleted_file=False)
-            choices={"merge_requests/7":dict(iid=7,state="opened",source_branch="fix",target_branch="main",sha=sha,title="Review",
+            choices={"merge_requests/7":dict(iid=7,state="opened",source_branch="other" if (home/"midsource").exists() and self.posts() else "fix",target_branch="main",sha=sha,title="Review",
                 web_url=f"{host}/{repo}/-/merge_requests/7",diff_refs=dict(base_sha=base,start_sha=base,head_sha=sha)),
                 "merge_requests/7/versions":[v],"merge_requests/7/versions/1":dict(v,state="collected",real_size="1",diffs=[diff]),
                 "merge_requests/7/discussions":self.posts(),

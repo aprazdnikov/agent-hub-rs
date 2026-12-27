@@ -182,7 +182,11 @@ impl MergeRequest {
         })
     }
     pub(super) fn ensure(&self, sub: &Subscription, event: &Event) -> Result<&Refs> {
-        if !self.matches(sub) {
+        if !self.matches(sub)
+            || self.web_url != event.url
+            || event.source_branch.as_ref() != Some(&self.source_branch)
+            || event.target_branch.as_ref() != Some(&self.target_branch)
+        {
             return Err(stale());
         }
         let refs = self.refs()?;

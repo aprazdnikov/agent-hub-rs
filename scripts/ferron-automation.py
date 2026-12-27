@@ -114,6 +114,8 @@ def exercise(root):
             rpc(publish,expected="stale_result",**q)
             assert not posts.exists()
             return
+        if case=="midsource":
+            (home/"midsource").touch()
         if case in ("drop","fail"):
             (home/(case+"-2")).touch()
         receipt=rpc(publish,**q)
@@ -124,6 +126,10 @@ def exercise(root):
             return j if j["status"]!="publishing" else None
         result=owner.until(terminal,"publication")
         print(result,flush=True)
+        if case=="midsource":
+            assert result["stale"] and result["findings"][0]["url"]
+            assert len(posts.read_text().splitlines())==1
+            return
         if case=="drop":
             assert result["findings"][1]["state"]=="uncertain"
             assert receipt==rpc(publish,**q)

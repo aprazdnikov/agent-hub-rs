@@ -143,12 +143,6 @@ impl GitLab {
         }
         let mr = events::MergeRequest::get(&project, events::id(&job.event)?).await?;
         mr.ensure(&sub, &job.event)?;
-        if mr.web_url != job.event.url
-            || Some(&mr.source_branch) != job.event.source_branch.as_ref()
-            || Some(&mr.target_branch) != job.event.target_branch.as_ref()
-        {
-            return Err(stale());
-        }
         if !selected.is_empty() {
             let snapshot = review::Snapshot::get(&project, &mr).await?;
             for &i in selected {
