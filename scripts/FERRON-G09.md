@@ -25,3 +25,12 @@ until all Automatic policies have been switched to Manual and every job and MR
 version has been reconciled against existing discussions and receipts. If any
 outcome is uncertain, keep publication disabled. Never replay a missing receipt
 blindly. Do not edit the live profile.
+
+Two independent optional IPC 1.9 capabilities have the same names as their methods.
+With access.session call Client::request_session(AccessRequest) instead of access.request.
+The request and status replies have the usual shape. The grant belongs exclusively to
+the requesting channel and expires on disconnect. Never bind its binding_id.
+With templates.receipt, subscribe with tasks.read, tasks.write and templates, then
+call g06::TemplateReceipt { project_id, operation_id }. Check the returned g06::Change
+against the original Save or Delete using Method::check after rebinding project_id.
+An outcome_unknown error does not authorize repeating the mutation.
