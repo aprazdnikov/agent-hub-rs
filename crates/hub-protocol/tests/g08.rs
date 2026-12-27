@@ -114,3 +114,41 @@ fn extension_examples() {
     pair::<ReceiptQuery>(&other, &absent, Some(Kind::OutcomeUnknown));
     pair::<ReceiptQuery>(&restricted, &denied, Some(Kind::AccessDenied));
 }
+
+#[test]
+fn configured_limits_and_gitlab_instances() {
+    use hub_protocol::{AgentInfo, TaskOptions, g08};
+    let mut offer: AgentInfo = serde_json::from_value(
+        serde_json::json!({"backend":"codex","state":"available","cli":"/opt/codex","model":"m"}),
+    )
+    .unwrap();
+    let mut o = TaskOptions { model: None, mode: None, effort: None };
+    assert!(offer.supports_options(&o));
+    o.mode = Some("read-only/on-request".into());
+    assert!(!offer.supports_options(&o));
+    o.mode = None;
+    o.effort = Some("high".into());
+    assert!(!offer.supports_options(&o));
+    o.effort = None;
+    for n in [128, 129] {
+        offer.model = Some("x".repeat(n));
+        o.model = offer.model.clone();
+        assert_eq!(offer.supports_options(&o), n == 128);
+    }
+    for host in ["https://git.example/gitlab", "http://[::1]:8080/git", "http://localhost"] {
+        assert!(g08::gitlab_host(host));
+    }
+    for host in [
+        "https://user@host",
+        "http://example.org",
+        "https://host/a/../b",
+        "https://host//b",
+        "https://host/%2f",
+        "https://host/?x",
+    ] {
+        assert!(!g08::gitlab_host(host));
+    }
+    assert!(g08::ci_status("review"));
+    assert!(!g08::ci_status("stale"));
+    assert!(!g08::ci_status("unknown"));
+}
