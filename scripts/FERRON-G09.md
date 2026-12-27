@@ -1,0 +1,14 @@
+# IPC 1.9 over SSH
+
+Start the existing user profile separately with `agent-hub --start-service`. Use a verified host key and an explicit account. Launch `ssh -T -o StrictHostKeyChecking=yes -o ForwardAgent=no user@host agent-hub --stdio-bridge`. Keep stderr separate. Never send local credentials or fall back to a local socket.
+
+Send one JSON object per line, up to 1048576 bytes including LF.
+
+```json
+{"jsonrpc":"2.0","id":"1","method":"system.hello","params":{"client":"ferron-remote","min_version":"1.9","max_version":"1.9"}}
+{"jsonrpc":"2.0","id":"2","method":"access.request","params":{"root":"/srv/project","actions":["tasks.read"],"operation_id":"2c44f022-4b14-429f-81b7-411ce553948b"}}
+```
+
+Use Client::hello_remote(). Require remote and a single remote.profile.<64 hex> identifier. Pin it with the verified SSH host key, endpoint, port, user and physical root before access.bind. A change requires new consent. Use a separate trusted terminal on the server to run agent-hub --remote-access, compare request ID, profile, path and rights, then agent-hub --remote-access approve REQUEST_ID. Use deny or revoke with the same ID. Never log binding_id. Follow access.status with events.subscribe. After EOF reconnect, bind, subscribe and recover the original operation UUID before considering any new action. Restarting the owner requires new access.
+
+Only negotiated rights apply. Handoff, templates, teams, repositories and GitLab automation use the existing IPC schemas. No remote ACP, MCP or desktop.open. Obtain saved files by artifact ID and range.
