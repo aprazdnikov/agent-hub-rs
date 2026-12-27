@@ -1197,7 +1197,7 @@ fn more55_tokens() {
 
 #[test]
 fn automation_pages_are_atomic() {
-    for case in ["legacy", "pages", "repeat", "snapshot", "offset", "duplicate"] {
+    for case in ["legacy", "pages", "repeat", "snapshot", "offset", "duplicate", "oversize"] {
         let mut hello = line(HELLO, 2);
         hello["result"]["version"] = json!("1.9");
         let mut actions = vec!["tasks.read", "automation.read"];
@@ -1211,6 +1211,9 @@ fn automation_pages_are_atomic() {
         hello["result"]["capabilities"] = json!(actions);
         let mut a = line(include_str!("../../../protocol/ferron/g08/examples.jsonl"), 2);
         let mut b = a.clone();
+        if case == "oversize" {
+            a["result"]["jobs"][0]["summary"] = json!("x".repeat(990_000));
+        }
         if case != "legacy" {
             let snap = "a".repeat(64);
             let n = a["result"]["jobs"].as_array().unwrap().len();
@@ -1238,6 +1241,13 @@ fn automation_pages_are_atomic() {
         c.call(access).unwrap();
         c.call(status()).unwrap();
         c.subscribe(project()).unwrap();
+        if case == "oversize" {
+            assert!(matches!(
+                c.call(g08::Page { project_id: project(), offset: 0, snapshot: None }),
+                Err(Error::Protocol(Kind::LimitExceeded))
+            ));
+            continue;
+        }
         let result = c.automation_catalog(&g08::List { project_id: project() });
         assert_eq!(result.is_ok(), matches!(case, "legacy" | "pages"), "{case} {result:?}");
         assert_eq!(

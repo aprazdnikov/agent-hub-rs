@@ -57,3 +57,37 @@ fn reject_ambiguous_destinations_and_actions() {
         assert!(q.check(&serde_json::from_value(r).unwrap()).is_err());
     }
 }
+
+#[test]
+fn extension_examples() {
+    use hub_protocol::{Failure, Kind, Reply, Request, SessionRequest, g06::TemplateReceipt};
+    fn pair<M: Method>(q: &Value, r: &Value, error: Option<Kind>) {
+        let q: Request<M> = serde_json::from_value(q.clone()).unwrap();
+        assert_eq!(q.method, M::NAME);
+        if let Some(kind) = error {
+            let failure: Failure = serde_json::from_value(r.clone()).unwrap();
+            assert_eq!(failure.id, q.id);
+            assert_eq!(failure.error.code, -32000);
+            assert_eq!(failure.error.data.kind, kind);
+        } else {
+            let reply: Reply<M::Output> = serde_json::from_value(r.clone()).unwrap();
+            assert_eq!(reply.id, q.id);
+            q.params.check(&reply.result).unwrap();
+        }
+    }
+    assert_eq!(
+        extension_schemas(),
+        serde_json::from_str::<Value>(include_str!("../../../protocol/ferron/g08/extensions.json"))
+            .unwrap()
+    );
+    let rows: Vec<Value> = include_str!("../../../protocol/ferron/g08/extensions.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [session, pending, query, receipt, unknown, missing, legacy, unsupported]: [Value; 8] =
+        rows.try_into().unwrap();
+    pair::<SessionRequest>(&session, &pending, None);
+    pair::<TemplateReceipt>(&query, &receipt, None);
+    pair::<TemplateReceipt>(&unknown, &missing, Some(Kind::OutcomeUnknown));
+    pair::<SessionRequest>(&legacy, &unsupported, Some(Kind::Unsupported));
+}
