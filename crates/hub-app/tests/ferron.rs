@@ -74,6 +74,11 @@ fn capabilities_while_gui_running() {
         serde_json::from_str(include_str!("../../../protocol/ferron/v1/capabilities.json"))
             .unwrap();
     example["app_version"] = env!("CARGO_PKG_VERSION").into();
+    // Keep the historical v1 fixture pinned and check the exact Linux discovery response.
+    example["ipc_versions"]
+        .as_array_mut()
+        .unwrap()
+        .extend(["1.7", "1.8", "1.9"].map(serde_json::Value::from));
     assert_eq!(info, example);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     assert_eq!(fs::read_dir(lock.parent().unwrap()).unwrap().count(), 1);
