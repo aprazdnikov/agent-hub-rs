@@ -558,13 +558,19 @@ cli="{}"
 
 #[cfg(target_os = "linux")]
 fn process_scenarios(cases: &[&str]) -> std::io::Result<()> {
+    // Cargo may replace the top-level executable when a second feature set links.
+    // Keep the same inode for the service and every Desktop in this scenario.
+    let source = std::path::Path::new(env!("CARGO_BIN_EXE_agent-hub"));
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let pinned = directory.path().join("agent-hub");
+    fs::hard_link(source, &pinned)?;
     let result = Command::new("python3")
         .args([
             "-I",
             "-u",
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-owner-tests.py"),
-            env!("CARGO_BIN_EXE_agent-hub"),
         ])
+        .arg(pinned)
         .args(cases)
         .status()?;
     assert!(result.success(), "{cases:?}: {result}");

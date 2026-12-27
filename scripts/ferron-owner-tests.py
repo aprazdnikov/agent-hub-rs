@@ -414,6 +414,8 @@ def run(root, case):
 
     def open_gui():
         nonlocal gui
+        if not binary.samefile(f"/proc/{pid}/exe"):
+            raise AssertionError("Desktop executable changed while owner was running")
         gui = sp.Popen([binary], env=env, cwd=home)
         def window():
             assert gui.poll() is None
@@ -992,12 +994,14 @@ def run(root, case):
             gui.terminate()
             gui.wait(timeout=4)
         if not gone(pid):
+            failing = sys.exc_info()[0] is not None
             try:
                 hub("--stop-idle-service")
             except sp.SubprocessError:
                 if not gone(pid):
                     os.kill(pid, signal.SIGKILL)
-                raise
+                if not failing:
+                    raise
 
 
 def isolated(case, scenario_runner=run, height=900):
