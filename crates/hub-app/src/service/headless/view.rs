@@ -13,6 +13,7 @@ type Result<T> = std::result::Result<T, Kind>;
 use crate::supervisor::writes::{Rights, eligible, scope_key};
 #[derive(Default, Clone, Copy)]
 pub(super) struct OriginAccess {
+    pub followup: bool,
     pub extensions: crate::supervisor::writes::Extensions,
     pub git: bool,
     pub review: bool,
@@ -335,6 +336,25 @@ impl Source {
                 result.allowed_actions.push("tasks.archive".into());
             }
         }
+        self.restrict_card(t, &mut result);
+        if access.followup && write && !preparing {
+            add_followups(book, t, physical, inherited, messages, &mut result);
+        }
+        self.extend_card(
+            t,
+            access.extensions,
+            (
+                !managed && !t.isolated && t.git.is_none(),
+                managed
+                    && access.git
+                    && t.git.as_ref().is_some_and(|g| !t.isolated || g.checkout_id.is_some()),
+            ),
+            write && !preparing && eligible(book, t, physical).is_ok(),
+            &mut result,
+        );
+        result
+    }
+    fn restrict_card(&self, t: &Task, result: &mut wire::Card) {
         if self.working() {
             let ready = self.prepared
                 && crate::supervisor::writes::Selection::resolve(
@@ -350,17 +370,6 @@ impl Source {
                 _ => false,
             });
         }
-        self.extend_card(
-            t,
-            access.extensions,
-            (
-                !managed && !t.isolated && t.git.is_none(),
-                managed && access.git && t.git.as_ref().is_some_and(|g| g.checkout_id.is_some()),
-            ),
-            write && !preparing && eligible(book, t, physical).is_ok(),
-            &mut result,
-        );
-        result
     }
     fn extend_card(
         &self,
@@ -759,5 +768,30 @@ fn empty_view(scope: &Resolved) -> View {
         active: vec![],
         pending: vec![],
         results: vec![],
+    }
+}
+
+fn add_followups(
+    book: &tasks::TaskBook,
+    t: &Task,
+    physical: &str,
+    inherited: bool,
+    messages: bool,
+    result: &mut wire::Card,
+) {
+    if book.created_here(physical, t.id)
+        && crate::supervisor::writes::followup::available(t, &book.rules(&t.project))
+    {
+        if !t.runs.is_empty()
+            && t.runs.len() < tasks::MAX_ATTEMPTS
+            && eligible(book, t, physical).is_ok()
+        {
+            result.allowed_actions.extend(["tasks.retry".into(), "tasks.resume".into()]);
+        }
+        result.allowed_actions.extend(
+            crate::supervisor::writes::pending_actions(t, inherited, messages)
+                .into_iter()
+                .filter(|a| a.starts_with("messages.") || a == "queue.resume"),
+        );
     }
 }

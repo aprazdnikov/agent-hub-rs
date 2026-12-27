@@ -58,6 +58,8 @@ pub struct Message {
     origin: Option<Origin>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detached_user: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    review_before_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin_backend: Option<crate::domain::BackendKind>,
 }
@@ -218,6 +220,7 @@ impl TaskBook {
                     origin,
                     origin_backend,
                     detached_user: false,
+                    review_before_run: false,
                 });
             }
             Change::Edit { index, text: value } => {
@@ -274,8 +277,40 @@ impl Task {
                 context: false,
                 next: None,
                 isolated: self.isolated,
-                error: message.detached_user.then(|| super::queue::DETACHED.into()),
+                error: if message.review_before_run {
+                    Some("confirmation_required".into())
+                } else {
+                    message.detached_user.then(|| super::queue::DETACHED.into())
+                },
             });
         }
+    }
+}
+
+impl TaskBook {
+    /// New IPC messages stay paused even when a preceding turn finishes.
+    pub fn confirm_pending(&mut self, id: u64, method: &str) -> Result<(), String> {
+        let t = self.get_mut(id)?;
+        match method {
+            "messages.enqueue" => {
+                t.messages.last_mut().ok_or("missing message")?.review_before_run = true;
+                if t.messages.len() == 1
+                    && let Some(q) = &mut t.queue
+                {
+                    q.error = Some("confirmation_required".into());
+                }
+            }
+            "messages.resume" | "queue.resume" => {
+                let q = t
+                    .queue
+                    .as_mut()
+                    .filter(|q| q.origin.is_none() && q.chat == (method == "messages.resume"))
+                    .ok_or("invalid queue")?;
+                q.context = true;
+                q.error = None;
+            }
+            _ => return Err("invalid queue action".into()),
+        }
+        Ok(())
     }
 }

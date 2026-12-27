@@ -50,7 +50,7 @@ pub(super) fn consent(call: &Call, plan: &str) -> Result<()> {
     }
     (call.check)()
 }
-fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> Value {
+pub(super) fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> Value {
     let checks = rules
         .workflow
         .iter()
@@ -71,7 +71,7 @@ fn checkout(
     let prep = task.git.as_ref().ok_or(Kind::Unsupported)?;
     if task.runs.is_empty()
         || Some(&prep.policy) != rules.git.as_ref()
-        || prep.checkout_id.is_none()
+        || task.isolated && prep.checkout_id.is_none()
     {
         return Err(Kind::StaleResult);
     }

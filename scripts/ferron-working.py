@@ -54,6 +54,44 @@ def replace_cli_during_final_stamp(pid, cli):
     raise AssertionError("final stamp barrier missed")
 
 
+def check_managed_chat(home,env,rpc,root,task,mode):
+    import select
+    proc=None
+    def send(method=None,params=None,key=None,result=None):
+        msg=dict(jsonrpc="2.0",id=key or uid())
+        msg.update(dict(method=method,params=params) if method else dict(result=result))
+        proc.stdin.write(json.dumps(msg).encode()+b"\n")
+        proc.stdin.flush()
+        return msg["id"]
+    def read(expected=None):
+        assert select.select([proc.stdout],[],[],15)[0],"read timeout"
+        line=proc.stdout.readline()
+        print("ACP",line[:440])
+        frame=json.loads(line)
+        if expected:assert frame["error"]["data"]["kind"]==expected,frame
+        else:assert not frame.get("error"),frame
+        return frame
+    def open_session(session=None):
+        nonlocal proc
+        proc=sp.Popen([owner.binary,"--acp"],env=env,cwd=home,stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0)
+        send("initialize",dict(protocolVersion=1,clientCapabilities={}))
+        assert read()["result"]["agentCapabilities"]["loadSession"]
+        body=dict(cwd=str(root),mcpServers=[],_meta=dict(hub=dict(binding_id=rpc.binding,task_id=task["task_id"])))
+        send("session/load" if session else "session/new",dict(body,sessionId=session) if session else body)
+        return read()["result"]["sessionId"]
+    def allow(frame):
+        send(key=frame["id"],result=dict(outcome=dict(outcome="selected",optionId="allow_once")))
+    session=open_session()
+    try:
+        turn=send("session/prompt",dict(sessionId=session,prompt=[dict(type="text",text="Next step")],_meta=dict(hub=dict(operation_id=uid()))))
+        plan=read()
+        assert plan["params"]["_meta"]["hub"]["execution"]["workspace"]==mode
+        allow(plan)
+        while read().get("id")!=turn: pass
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
 def run(root,case):
     home=root/"profile"
     home.mkdir(mode=0o700)
@@ -139,7 +177,7 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
 ''')
     cli.chmod(0o700)
-    if case=="workspace/g06":
+    if case=="workspace/g06" or os.getenv("ASSIGN96"):
         shutil.copy2(cli,home/"opencode")
         shutil.copyfile(Path(__file__).with_name("ferron-codex.py"),home/"codex")
         (home/"codex").chmod(0o700)
@@ -180,7 +218,7 @@ for line in sys.stdin:
         if not first:gui=sp.Popen([owner.binary],env=env,cwd=home)
         owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
         time.sleep(.7)
-        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" else "1.9" if os.getenv("CHECK95") else None)
+        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" or os.getenv("ASSIGN96") else "1.9" if os.getenv("CHECK95") else None)
     def stop():
         if gui and gui.poll() is None:
             gui.terminate()
@@ -338,6 +376,33 @@ for line in sys.stdin:
         start_cmd=owner.confirmation_body(query,plan)
         accepted=rpc(method,start_cmd)
         assert accepted["operation_id"]==start_cmd["operation_id"]
+        if os.getenv("QUEUE96"):
+            owner.until(lambda:rpc("approvals.list",scope)["pending"],"held first run")
+            second=rpc("tasks.create",dict(create,title="queued",operation_id=uid()))
+            task=dict(**scope,task_id=second["task"]["task_id"])
+            q=dict(query,**task,expected_revision=second["task"]["revision"],confirm_method="queue.enqueue")
+            enq=rpc("tasks.preview",q)
+            saved=rpc("queue.enqueue",owner.confirmation_body(q,enq))
+            print("QUEUED",saved)
+            stop()
+            rpc,project=start()
+            task.update(project_id=project)
+            card=rpc("tasks.get",task)["task"]
+            print("RECOVERED",card)
+            assert "queue.resume" in card["allowed_actions"]
+            q=dict(**task,expected_revision=card["revision"],rules_revision="1",run=0,confirm_method="queue.resume",instructions=None)
+            view=rpc("tasks.preview",q)
+            body=dict(**q,operation_id=uid(),preview_id=view["preview_id"],snapshot_sha256=view["snapshot_sha256"],prompt_sha256=hashlib.sha256(view["prompt"].encode()).hexdigest())
+            receipt=rpc("queue.resume",body)
+            assert receipt==rpc("queue.resume",body)
+            pending=owner.until(lambda:rpc("approvals.list",dict(project_id=project))["pending"],"queued launch")
+            request=pending[0]
+            assert request["task_id"]==task["task_id"]
+            rpc("approvals.respond",dict(**task,run_token=request["run_token"],request_id=request["request_id"],expected_revision=request["revision"],allow=True,operation_id=uid()))
+            owner.until(lambda:(home/"calls").exists(),"resumed")
+            assert any(t.get("text")==view["prompt"] for t in json.loads((home/"calls").read_text().splitlines()[0])[1])
+            print("PASS queue.resume")
+            return
         if os.getenv("ASK"):
             request=owner.until(lambda:next(iter(rpc("approvals.list",scope)["pending"]),None),"permission")
             gui.terminate()
@@ -355,6 +420,58 @@ for line in sys.stdin:
             return current if len(current.get("attempts",[]))>=run and current["attempts"][-1]["state"]!="running" else None
         owner.until(lambda:completed(1),"attempt")
         a=get(1)
+        if os.getenv("ASSIGN96"):
+            time.sleep(.6)
+            info=rpc("tasks.get",task)
+            assert "tasks.assign" in info["task"]["allowed_actions"],info
+            transfer=dict(**task,expected_revision=info["task"]["revision"],rules_revision="1",backend="codex",action="tasks.assign",summary="Check limit",runs=[1],options=options,sources=[])
+            offer=rpc("handoff.preview",transfer)
+            assert offer["execution"]["workspace"]==mode,offer
+            def deliver():
+                return dict(transfer,preview_id=offer["preview_id"],operation_id=uid())
+            cmd("git","-C",cwd,"switch","-c","wrong")
+            rpc("tasks.assign",deliver(),expected="stale_result")
+            cmd("git","-C",cwd,"switch","review/fix")
+            offer=rpc("handoff.preview",transfer)
+            result=rpc("tasks.assign",deliver())
+            assert "acp" in rpc("tasks.get",task)["task"]["allowed_actions"]
+            check_managed_chat(home,env,rpc,repo,task,mode)
+            owner.until(lambda:completed(2),"assigned attempt")
+            assert (home/"codex-turns").read_text().splitlines()==["turn"]
+            print("PASS assignment",mode)
+            return
+        if os.getenv("FOLLOW96"):
+            def step(intent,run,text=None):
+                card=rpc("tasks.get",task)["task"]
+                print(intent,card)
+                assert intent in card["allowed_actions"]
+                q=dict(**task,expected_revision=card["revision"],rules_revision="1",confirm_method=intent,run=run,instructions=text)
+                rpc("tasks.preview",dict(q,run=run+1),expected="stale_run")
+                view=rpc("tasks.preview",q)
+                assert view["allowed_actions"]==[intent]
+                body=dict(**q,operation_id=uid(),preview_id=view["preview_id"],snapshot_sha256=view["snapshot_sha256"],prompt_sha256=hashlib.sha256(view["prompt"].encode()).hexdigest())
+                got=rpc(intent,body)
+                assert rpc(intent,body)==got
+                assert rpc("operations.get",dict(project_id=task["project_id"],operation_id=body["operation_id"]))==got
+                if intent!="messages.enqueue":
+                    owner.until(lambda:completed(run+1),intent)
+                    time.sleep(.4)
+                    assert any(t.get("text")==view["prompt"] for t in json.loads((home/"calls").read_text().splitlines()[-1])[1])
+                print("PASS",intent)
+            time.sleep(.5)
+            step("tasks.retry",1)
+            step("tasks.resume",2,"next")
+            step("messages.enqueue",3,"first")
+            step("messages.enqueue",3,"second")
+            page=rpc("messages.list",task)
+            assert page["messages"]==["first","second"] and page["paused"],page
+            step("messages.resume",3)
+            assert rpc("messages.list",task)["paused"]
+            step("messages.resume",4)
+            assert not rpc("messages.list",task)["messages"]
+            assert len((home/"calls").read_text().splitlines())==5
+            print("PASS followup")
+            return
         print(a["attempt"],a["allowed_actions"])
         assert a["actual_root"]==str(cwd) and a["run_delta"]=="complete"
         assert (cwd/"price.txt").read_text().strip()=="42"

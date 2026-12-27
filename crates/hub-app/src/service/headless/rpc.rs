@@ -176,6 +176,7 @@ impl Connection {
                 if version == "1.9" {
                     capabilities.push("review.checkout");
                     capabilities.push("context.profile");
+                    capabilities.push("context.followup");
                 }
             }
         }
@@ -527,6 +528,31 @@ impl Connection {
         }
         Ok(false)
     }
+    fn followup_request(&self, method: &str, p: &Value) -> Result<bool, Kind> {
+        if let Some(intent) = p.get("confirm_method").and_then(Value::as_str)
+            && matches!(
+                intent,
+                "tasks.retry"
+                    | "tasks.resume"
+                    | "messages.enqueue"
+                    | "messages.resume"
+                    | "queue.resume"
+            )
+        {
+            if !self.session.extensions.automation
+                || !self.source.working()
+                || (method != "tasks.preview" && method != intent)
+            {
+                return Err(Kind::Unsupported);
+            }
+            if intent.starts_with("messages.") {
+                self.session.check(Right::Messages)()?;
+            }
+            self.session.check(Right::Write)()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
         if self.session.client.is_empty() {
             if method != "system.hello" {
@@ -576,6 +602,9 @@ impl Connection {
             if !self.session.review {
                 return Err(Kind::Unsupported);
             }
+            return self.write(scope, method, p).await;
+        }
+        if self.followup_request(method, &p)? {
             return self.write(scope, method, p).await;
         }
         if self.context_request(method, &p)? {
@@ -681,11 +710,7 @@ impl Connection {
         admission: Option<crate::supervisor::writes::Admitted>,
     ) -> Result<Value, Kind> {
         let prepared = self.write_policy(method, &p)?;
-        let messages = method.starts_with("messages.")
-            || (method == "tasks.preview"
-                && p.get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("messages.")));
+        let messages = message_action(method, &p);
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
         let right = if method.starts_with("repositories.") || method == "tasks.set_repositories" {
@@ -741,7 +766,10 @@ impl Connection {
         };
         let (_, tx) = self.source.writer.as_ref().ok_or(Kind::Unsupported)?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let confirm = p.get("prompt_sha256").map(|_| self.session.confirmation(method.to_owned()));
+        let confirm = p
+            .get("prompt_sha256")
+            .filter(|_| p.get("confirm_method").is_none())
+            .map(|_| self.session.confirmation(method.to_owned()));
         let call = crate::supervisor::writes::Call {
             extensions: self.origin_access(true).extensions,
             admission,
@@ -779,6 +807,7 @@ impl Connection {
     }
     fn origin_access(&self, subscribed: bool) -> super::view::OriginAccess {
         super::view::OriginAccess {
+            followup: subscribed && self.session.extensions.automation && self.source.working(),
             extensions: crate::supervisor::writes::Extensions {
                 office: crate::supervisor::writes::OfficeRights {
                     repositories: subscribed
@@ -973,4 +1002,13 @@ fn agent_list(snapshot: &Snapshot, root: &std::path::Path) -> Vec<Value> {
         }
         AgentState::Unavailable(_)=>json!({"backend":a.kind.name(),"state":"unavailable","authorization":"unknown","reason":"cli_unavailable"}),
     }).collect()
+}
+
+fn message_action(method: &str, p: &Value) -> bool {
+    method.starts_with("messages.")
+        || (method == "tasks.preview"
+            && p.get("confirm_method")
+                .or_else(|| p.get("action"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("messages.")))
 }

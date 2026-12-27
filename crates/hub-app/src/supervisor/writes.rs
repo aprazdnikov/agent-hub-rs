@@ -60,6 +60,7 @@ pub(crate) fn review_method(m: &str) -> bool {
     )
 }
 mod control;
+pub(crate) mod followup;
 mod pending;
 pub(crate) use control::archivable;
 pub(crate) use pending::pending_actions;
@@ -569,6 +570,9 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        if p.get("confirm_method").is_some() {
+            return self.followup(call, &book, key, &physical);
+        }
         if method.starts_with("repositories.") || method == "tasks.set_repositories" {
             return self.repositories(call, &book, key, &physical);
         }
@@ -918,7 +922,11 @@ impl<C: Connector> Supervisor<C> {
         if !self.isolated {
             Selection::resolve(&self.state, &task.backend)?;
         }
-        let step = action(kind, p, task)?;
+        let step = if kind == "resume" && confirmed.is_some() {
+            StepAction::Next(q.instructions.clone())
+        } else {
+            action(kind, p, task)?
+        };
         let prompt = task.preview_related(&step, &rules).map_err(|_| Kind::Unsupported)?;
         let preview = Self::launch_digest(call, task, &rules, kind, &q, &prompt);
         let (jobs, full) = self.live_admission()?;
@@ -950,7 +958,7 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::StaleRules);
         }
         if confirmed.is_some() {
-            if kind != "start"
+            if (kind != "start" && (self.isolated || p.get("confirm_method").is_none()))
                 || fixture::mode().is_some()
                 || (self.isolated && !task.options.is_empty())
                 || task.team.is_some()

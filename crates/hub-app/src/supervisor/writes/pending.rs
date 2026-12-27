@@ -39,7 +39,7 @@ pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<
     {
         if q.origin.is_none() && (!q.claimed() || inherited) {
             actions.push("queue.dequeue".into());
-            if !q.context && paused(t, inherited) && room {
+            if (!q.context || !t.isolated && t.git.is_none()) && paused(t, inherited) && room {
                 actions.push("queue.resume".into());
             }
         }
@@ -247,7 +247,7 @@ impl<C: Connector> Supervisor<C> {
                     json!({"project_id":project,"task_id":task_id,"revision":revision.to_string(),
                 "rules_revision":rules.revision.to_string(),"preview_id":plan,"prompt":prompt,"agent":if self.isolated{"fixture"}else{task.backend.as_str()},
                 "model":if task.options.model.is_empty(){self.isolated.then_some("scripted")}else{Some(task.options.model.as_str())},"policy":if !self.isolated{"configured"}else if task.options.mode.is_empty(){"offline"}else{&task.options.mode},
-                "provider":null,"base":"workspace","allowed_actions":if self.isolated || call.admission_preview {vec![method]}else{vec![]},"wait_reason":wait,
+                "provider":null,"base":"workspace","allowed_actions":if self.isolated || call.admission_preview || method=="messages.edit" {vec![method]}else{vec![]},"wait_reason":wait,
                 "occupied_by":visible_owner,"last_run":task.runs.last().map(|r|r.id)}),
                 ));
             }
@@ -266,7 +266,7 @@ impl<C: Connector> Supervisor<C> {
         }
         self.save_pending(call, task, method, next, &rules, key.ok_or(Kind::Unsupported)?)
     }
-    fn save_pending(
+    pub(super) fn save_pending(
         &mut self,
         call: &Call,
         task: &Task,
@@ -360,7 +360,9 @@ impl<C: Connector> Supervisor<C> {
                             .map_err(|_| Kind::Unsupported)?;
                     }
                 }
-                if call.confirm.is_some() {
+                if call.params.get("confirm_method").is_some() {
+                    b.confirm_pending(id, method).map_err(|_| Kind::Busy)?;
+                } else if call.confirm.is_some() {
                     b.bind_queue_context(id).map_err(|_| Kind::Busy)?;
                 }
                 b.record_operation(key, id, false, None).map_err(|_| Kind::OperationConflict)
