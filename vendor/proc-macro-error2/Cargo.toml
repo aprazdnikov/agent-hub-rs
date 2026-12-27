@@ -56,3 +56,15 @@ default-features = false
 default = ["syn-error"]
 nightly = []
 syn-error = ["dep:syn"]
+[lints.clippy.module_name_repetitions]
+level = "allow"
+priority = 0
+
+[lints.clippy.pedantic]
+level = "warn"
+priority = -1
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(run_ui_tests)"]
