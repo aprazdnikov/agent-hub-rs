@@ -172,3 +172,19 @@ fn resume_points_are_granted_and_bounded_by_accepted_prefix() {
     query.check(&plan).unwrap();
     assert!(plan.resume_preview(1).is_err());
 }
+
+#[test]
+fn rule_supplements_are_bounded_and_bound_by_name_and_text() {
+    use hub_protocol::context::RuleProfile;
+    let mut profile = RuleProfile { name: "Тесты".into(), text: "x".repeat(4096) };
+    let original = profile.binding().unwrap();
+    assert!(profile.prefix().is_ok());
+    profile.text.push('y');
+    assert!(profile.prefix().is_err());
+    profile.text = "example".into();
+    assert_ne!(original, profile.binding().unwrap());
+    for name in ["", " bad", "line\nbreak", "ok "] {
+        profile.name = name.into();
+        assert!(profile.prefix().is_err());
+    }
+}

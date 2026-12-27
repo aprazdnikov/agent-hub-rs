@@ -59,6 +59,39 @@ fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> Value {
         .collect::<Vec<_>>();
     json!({"agent":s.backend.name(),"cli":s.path,"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
 }
+fn checkout(
+    call: &Call,
+    task: &Task,
+    rules: &ProjectRules,
+) -> Result<Option<crate::git::ready::ReadyPin>> {
+    if task.git.is_none() && !task.isolated && rules.git.is_none() {
+        return Ok(None);
+    }
+    call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+    let prep = task.git.as_ref().ok_or(Kind::Unsupported)?;
+    if task.runs.is_empty()
+        || Some(&prep.policy) != rules.git.as_ref()
+        || prep.checkout_id.is_none()
+    {
+        return Err(Kind::StaleResult);
+    }
+    let pin = crate::git::ready::ReadyPin::for_review(task)?;
+    pin.check_team(task)?;
+    Ok(Some(pin))
+}
+
+fn describe_copy(mut execution: Value, task: &Task) -> Value {
+    if let (Some(prep), Some(obj)) = (&task.git, execution.as_object_mut()) {
+        obj.insert("workspace".into(), json!(if task.isolated { "isolated" } else { "shared" }));
+        obj.insert("source_writable".into(), json!(!task.isolated));
+        obj.insert(
+            "checkout".into(),
+            json!({"path":task.execution_dir(),"branch":prep.branch,"base_sha":prep.sha}),
+        );
+    }
+    execution
+}
+
 fn selected_input(q: &wire::g06::Preview, t: &Task) -> Result<String> {
     let mut prompt = hub_core::handoff::Summary::parse(&q.summary)
         .map_err(|_| Kind::Unsupported)?
@@ -106,12 +139,18 @@ impl<C: Connector> Supervisor<C> {
         let opinion = task.transfer.as_ref().and_then(|t| t.opinion_of).is_some();
         let method = call.method.as_str();
         let acp = method.starts_with("acp.");
-        if task.team.is_some()
-            || acp && !opinion && (task.git.is_some() || rules.git.is_some() || task.isolated)
-        {
+        if task.team.is_some() || task.collection.is_some() {
             return Err(Kind::Unsupported);
         }
-        let session = digest(&json!(["acp", physical, id]));
+        if acp && !opinion && (task.git.is_some() || rules.git.is_some() || task.isolated) {
+            call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+            if task.transfer.is_none() || task.git.is_none() {
+                return Err(Kind::Unsupported);
+            }
+        }
+        let profile =
+            crate::service::headless::owner_profile_id().map_err(|_| Kind::Unavailable)?;
+        let session = digest(&json!(["acp", profile, physical, id]));
         if method == "acp.state" {
             let live = self
                 .local
@@ -201,6 +240,8 @@ impl<C: Connector> Supervisor<C> {
         if opinion && (!sandbox_available() || !task.runs.is_empty()) {
             return Err(Kind::Unavailable);
         }
+        let pin = if opinion { None } else { checkout(call, task, &rules)? };
+        let git = call.git.clone();
         let selection = Selection::task(&self.state, task, &rules)?;
         let action = StepAction::Next((!task.runs.is_empty()).then(|| text.to_owned()));
         let prompt = if let Some(t) = &task.transfer {
@@ -224,6 +265,8 @@ impl<C: Connector> Supervisor<C> {
         };
         let plan = digest(&json!([
             session,
+            task.git,
+            scope_key(&task.execution_dir())?,
             task.revision,
             rules,
             selection,
@@ -235,7 +278,7 @@ impl<C: Connector> Supervisor<C> {
             return offer(
                 call,
                 plan,
-                json!({"prompt":prompt,"execution":execution(&selection,&rules,opinion)}),
+                json!({"prompt":prompt,"execution":describe_copy(execution(&selection,&rules,opinion),task)}),
             );
         }
         consent(call, &plan)?;
@@ -248,6 +291,11 @@ impl<C: Connector> Supervisor<C> {
         let backend = selection.backend;
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
             check().map_err(|_| "access_denied")?;
+            if let Some(pin) = &pin {
+                git.as_ref().ok_or("access_denied")?().map_err(|_| "access_denied")?;
+                pin.check_team(&original).map_err(|_| "stale_result")?;
+                check().map_err(|_| "access_denied")?;
+            }
             if scope_key(&original.project).as_ref() != Ok(&expected)
                 || Selection::task(&settings.borrow(), &original, &rules).as_ref() != Ok(&selection)
             {
@@ -302,11 +350,7 @@ impl<C: Connector> Supervisor<C> {
         if task.runs.is_empty()
             || opinion
             || !matches!(q.action.as_str(), "tasks.assign" | "tasks.second_opinion")
-            || (!second
-                && (task.backend == q.backend
-                    || task.git.is_some()
-                    || rules.git.is_some()
-                    || task.isolated))
+            || (!second && task.backend == q.backend)
             || second && !sandbox_available()
             || q.options.mode.is_some()
             || q.options.effort.is_some()
@@ -319,17 +363,24 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::StaleRules);
         }
         let prompt = selected_input(&q, task)?;
-        let plan = digest(&json!([physical, q, prompt, s, rules]));
+        let pin = if second { None } else { checkout(call, task, rules)? };
+        let copy = pin.as_ref().map(|_| scope_key(&task.execution_dir())).transpose()?;
+        let plan = digest(&json!([physical, q, prompt, s, rules, copy, task.git]));
         if method == "handoff.preview" {
+            let description;
             let limitations = if second {
                 vec!["Temporary directory. Source read-only. No project checks."]
+            } else if let Some(prep) = &task.git {
+                description =
+                    format!("{} · {} · {}", task.execution_dir().display(), prep.branch, prep.sha);
+                vec!["Selected runs only. No previous session permissions.", description.as_str()]
             } else {
                 vec!["Selected runs only. No previous session permissions."]
             };
             return offer(
                 call,
                 plan,
-                json!({"project_id":q.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,"prompt":prompt,"execution":execution(&s,rules,second),"limitations":limitations,"allowed_actions":[q.action]}),
+                json!({"project_id":q.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,"prompt":prompt,"execution":if second {execution(&s,rules,true)}else{describe_copy(execution(&s,rules,false),task)},"limitations":limitations,"allowed_actions":[q.action]}),
             );
         }
         if q.action != method {
@@ -337,6 +388,9 @@ impl<C: Connector> Supervisor<C> {
         }
         consent(call, &plan)?;
         let key = key.ok_or(Kind::Unsupported)?;
+        if let Some(pin) = pin {
+            pin.check_team(task)?;
+        }
         let entry = service
             .edit_if_idle(root, Kind::Busy, |b| {
                 (call.check)()?;

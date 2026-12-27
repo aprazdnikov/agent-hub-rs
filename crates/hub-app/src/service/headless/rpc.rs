@@ -175,6 +175,7 @@ impl Connection {
                 capabilities.push("agents.select");
                 if version == "1.9" {
                     capabilities.push("review.checkout");
+                    capabilities.push("context.profile");
                 }
             }
         }
@@ -234,6 +235,11 @@ impl Connection {
             || (self.source.working()
                 && method == "tasks.preview"
                 && (!self.session.review || self.subscription.is_none()))
+        {
+            return Err(Kind::Unsupported);
+        }
+        if p.get("rule_profile").is_some()
+            && (!self.session.extensions.automation || !self.source.working())
         {
             return Err(Kind::Unsupported);
         }
@@ -298,6 +304,7 @@ impl Connection {
     fn context_request(&self, method: &str, p: &Value) -> Result<bool, Kind> {
         let contextual = [
             "confirm_method",
+            "rule_profile",
             "sources",
             "target",
             "context",

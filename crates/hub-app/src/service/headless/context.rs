@@ -247,6 +247,26 @@ fn presentation(selection: Option<&Selected>) -> (Option<&str>, &'static str, Va
         )
     }
 }
+fn rules_prefix(
+    policy: &ProjectRules,
+    extra: Option<&wire::context::RuleProfile>,
+    configured: bool,
+    confirm: bool,
+) -> Result<String> {
+    let mut base = String::new();
+    if policy.enabled || policy.git.is_some() || policy.workflow.is_some() {
+        base.push_str(&policy.describe());
+        base.push_str("\n\n");
+    }
+    if let Some(extra) = extra {
+        if !configured || !confirm {
+            return Err(Kind::Unsupported);
+        }
+        base.push_str(&extra.prefix()?);
+    }
+    Ok(base)
+}
+
 pub(super) fn read(
     source: &Source,
     scope: &Resolved,
@@ -268,6 +288,9 @@ pub(super) fn read(
         scope.project_id.check(&query.project_id)?;
         return Ok((json!(applied), None));
     }
+    let mut p = p;
+    let extra: Option<wire::context::RuleProfile> =
+        p.as_object_mut().and_then(|o| o.remove("rule_profile")).map(parse).transpose()?;
     let (q, task) = preview_task(p, scope, &book, &physical, &policy)?;
     let selection = select(source, &q, task, &policy, intent.is_some())?;
     let configured = selection.is_some();
@@ -278,11 +301,7 @@ pub(super) fn read(
     }
     let pin = if prepared { Some(crate::git::ready::ReadyPin::open(task)?) } else { None };
     let before = if confirm { stamps(root, &q)? } else { vec![] };
-    let mut base = String::new();
-    if policy.enabled || policy.git.is_some() || policy.workflow.is_some() {
-        base.push_str(&policy.describe());
-        base.push_str("\n\n");
-    }
+    let mut base = rules_prefix(&policy, extra.as_ref(), configured, confirm)?;
     let prefix = base.clone();
     base.push_str(&task.prompt);
     let (prompt, sources, total) = build(root, &q, base)?;
@@ -328,6 +347,9 @@ pub(super) fn read(
         },
         uuid::Uuid::new_v4()
     );
+    if let Some(extra) = extra {
+        plan.plan.preview_id.push_str(&extra.binding()?);
+    }
     plan.plan.allowed_actions = Some(vec![method.into()]);
     plan.context.warnings.retain(|w| w != "preview_only");
     let snapshot_sha256 = q.snapshot_hash_for(&plan, method)?;

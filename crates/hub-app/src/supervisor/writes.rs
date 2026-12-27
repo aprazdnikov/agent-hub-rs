@@ -454,6 +454,11 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
                 hash.replace_range(..2, "u:");
             }
             check_receipt_access(call, &old.key.digest, collection)?;
+            if (old.key.digest.starts_with("h:") || old.key.digest.starts_with("c:"))
+                && book.get(old.task).is_ok_and(|t| t.git.is_some())
+            {
+                call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
+            }
             if method != "operations.get" && hash != old.key.digest {
                 return Err(Kind::OperationConflict);
             }

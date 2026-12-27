@@ -323,6 +323,7 @@ impl Source {
             }) {
                 result.allowed_actions.push("tasks.stop".into());
                 if access.extensions.acp
+                    && (!managed || git)
                     && job.active
                     && book
                         .chat_operation(physical, t.id, &job.token.to_string())
@@ -352,7 +353,10 @@ impl Source {
         self.extend_card(
             t,
             access.extensions,
-            managed,
+            (
+                !managed && !t.isolated && t.git.is_none(),
+                managed && access.git && t.git.as_ref().is_some_and(|g| g.checkout_id.is_some()),
+            ),
             write && !preparing && eligible(book, t, physical).is_ok(),
             &mut result,
         );
@@ -362,7 +366,7 @@ impl Source {
         &self,
         t: &Task,
         access: crate::supervisor::writes::Extensions,
-        managed: bool,
+        (plain, prepared): (bool, bool),
         available: bool,
         result: &mut wire::Card,
     ) {
@@ -395,7 +399,7 @@ impl Source {
                     &t.backend,
                 )
                 .is_ok()
-                && ((opinion.is_none() && !managed && !t.isolated && t.git.is_none())
+                && ((opinion.is_none() && (plain || prepared && t.transfer.is_some()))
                     || opinion.is_some()
                         && t.runs.is_empty()
                         && crate::supervisor::writes::sandbox_available())
@@ -403,8 +407,7 @@ impl Source {
                 result.allowed_actions.push("acp".into());
             }
             if access.handoff && !t.runs.is_empty() && opinion.is_none() {
-                if t.runs.len() < tasks::MAX_ATTEMPTS && !managed && !t.isolated && t.git.is_none()
-                {
+                if t.runs.len() < tasks::MAX_ATTEMPTS && (plain || prepared) {
                     result.allowed_actions.push("tasks.assign".into());
                 }
                 if crate::supervisor::writes::sandbox_available() {

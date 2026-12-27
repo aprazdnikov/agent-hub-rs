@@ -1,6 +1,7 @@
 //! Linux profile owner. Owner commands require the same executable and UID.
 mod desktop;
 pub use desktop::bridge::Working;
+pub(crate) use desktop::profile_id as owner_profile_id;
 pub use desktop::{Desktop, remote_cli, set_rules};
 mod access;
 mod context;

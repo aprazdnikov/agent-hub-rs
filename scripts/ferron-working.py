@@ -319,7 +319,13 @@ for line in sys.stdin:
         text="test failed, expected 42"
         query.update(agent="qwen",options=options,confirm_method=method,sources=[dict(kind="file",path="sample.txt",text=text,unsaved=True,sha256=hashlib.sha256(text.encode()).hexdigest())])
         if mode=="workspace" or os.getenv("EMPTY_SOURCES"): query["sources"]=[]
+        if os.getenv("PROFILE96"):
+            for name,body in [(" x","A"),("a"*65,"B"),("test"," "),("test","x"*4097)]:
+                rpc("tasks.preview",dict(query,rule_profile=dict(name=name,text=body)),expected="unsupported")
+            query["rule_profile"]=dict(name="Тесты",text="Only check the example")
         plan=rpc("tasks.preview",query)
+        if os.getenv("PROFILE96"):
+            assert "«Тесты»\nOnly check the example\n\nFix test" in plan["prompt"]
         if mode!="workspace":
             for key in ("repository_id","mode","branch","sha","actual_root"):
                 assert plan["context"]["target"][key]==checkout[key]

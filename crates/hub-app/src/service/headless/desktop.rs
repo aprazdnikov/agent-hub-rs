@@ -448,5 +448,6 @@ pub(super) async fn configure(
 }
 
 mod remote;
+pub(crate) use remote::profile_id;
 pub use remote::remote_cli;
-pub(super) use remote::{REMOTE, TERMINAL, profile_id, terminal};
+pub(super) use remote::{REMOTE, TERMINAL, terminal};
