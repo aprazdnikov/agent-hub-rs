@@ -92,9 +92,8 @@ fn effect(action: Action, snapshot: &Snapshot) -> Result<Effect, String> {
             }
         }
         Action::Disable => match snapshot.run {
-            RunEntry::Absent => Ok(Effect::None),
+            RunEntry::Absent | RunEntry::Other => Ok(Effect::None),
             RunEntry::Current => Ok(Effect::Delete),
-            RunEntry::Other => Ok(Effect::None),
         },
     }
 }
