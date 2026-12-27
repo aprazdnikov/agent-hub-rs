@@ -477,6 +477,12 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             let _ = timeout(WAIT, desktop::configure(&mut client, &owner)).await;
             continue;
         }
+        if !isolated
+            && matches!(op, desktop::REMOTE | desktop::TERMINAL)
+            && desktop::send(&mut client, &desktop::profile_id()?).await.is_err()
+        {
+            continue;
+        }
         if !isolated && op == desktop::REMOTE {
             spawn_public(true, client, &slots, &registry, &source);
             continue;

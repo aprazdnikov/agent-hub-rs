@@ -654,7 +654,7 @@ async fn resubscribe_after_unknown_with_unread_completion() {
     q["operation_id"] = json!(fresh());
     let started = c.ok("tasks.start", q.clone()).await;
     let (reader, server) = UnixStream::pair().unwrap();
-    tokio::spawn(serve(server, rig.registry.clone(), rig.source.clone()));
+    tokio::spawn(serve(server, rig.registry.clone(), rig.source.clone(), false));
     let stream = reader.into_std().unwrap();
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

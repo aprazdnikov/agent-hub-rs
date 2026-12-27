@@ -432,7 +432,7 @@ async fn read_all_bound(rig: &Rig, grant: &Value) -> Vec<String> {
         all.messages
     });
     let (stream, _) = listener.accept().await.unwrap();
-    tokio::spawn(serve(stream, rig.registry.clone(), rig.source.clone()));
+    tokio::spawn(serve(stream, rig.registry.clone(), rig.source.clone(), false));
     let result = reader.await.unwrap();
     std::fs::remove_file(rig.temp.path().join("pages.sock")).unwrap();
     result

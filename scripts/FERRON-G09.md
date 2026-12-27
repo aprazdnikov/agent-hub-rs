@@ -2,7 +2,7 @@
 
 Start the existing user profile separately with `agent-hub --start-service`. Use a verified host key and an explicit account. Launch `ssh -T -o StrictHostKeyChecking=yes -o ForwardAgent=no user@host agent-hub --stdio-bridge`. Keep stderr separate. Never send local credentials or fall back to a local socket.
 
-Send one JSON object per line, up to 1048576 bytes including LF.
+Send one JSON object per line, up to 1048576 bytes excluding LF.
 
 ```json
 {"jsonrpc":"2.0","id":"1","method":"system.hello","params":{"client":"ferron-remote","min_version":"1.9","max_version":"1.9"}}

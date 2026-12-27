@@ -55,7 +55,7 @@ impl Rig {
         let a = UnixStream::connect(&socket).await.unwrap();
         let (b, _) = listener.accept().await.unwrap();
         std::fs::remove_file(socket).unwrap();
-        tokio::spawn(serve(b, self.registry.clone(), self.source.clone()));
+        tokio::spawn(serve(b, self.registry.clone(), self.source.clone(), false));
         let mut client = Client(BufReader::new(a));
         let reply = client
             .call("system.hello", json!({"client":name,"min_version":"1.0","max_version":max}))

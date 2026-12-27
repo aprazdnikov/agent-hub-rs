@@ -12,7 +12,7 @@ use tokio::{
     time::timeout,
 };
 pub(super) const ADMIN: u8 = 3;
-async fn send(stream: &mut UnixStream, v: &impl serde::Serialize) -> Result<()> {
+pub(super) async fn send(stream: &mut UnixStream, v: &impl serde::Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(v)?;
     stream.write_u32(bytes.len().try_into()?).await?;
     stream.write_all(&bytes).await?;

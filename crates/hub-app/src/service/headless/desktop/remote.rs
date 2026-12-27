@@ -65,12 +65,14 @@ pub fn remote_cli(mode: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
     let stream = rt.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (mut stream, _) = connect(&address, if bridge { REMOTE } else { TERMINAL }).await?;
+            let selected: String = receive(&mut stream, 128).await?;
+            ensure!(selected == profile_id()?, "Профиль сервиса не совпадает");
             if !bridge {
                 send(&mut stream, &action).await?;
                 let (valid, rows): (bool, Vec<Row>) =
                     receive(&mut stream, hub_protocol::MAX).await?;
                 ensure!(valid, "Запрос неизвестен, истёк или уже обработан");
-                println!("{}", profile_id()?);
+                println!("{selected}");
                 for row in rows {
                     println!(
                         "{} {} {:?} {:?} {}",
@@ -89,13 +91,22 @@ pub fn remote_cli(mode: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
     if bridge {
         stream.set_nonblocking(false)?;
         let mut input = stream.try_clone()?;
+        let (errors, input_error) = std::sync::mpsc::channel();
         std::thread::Builder::new().spawn(move || {
-            let _ = forward(io::stdin().lock(), &mut input);
-            let _ = input.shutdown(std::net::Shutdown::Write);
+            if let Err(error) = forward(io::stdin().lock(), &mut input) {
+                let _ = errors.send(error);
+            }
+            if let Err(error) = input.shutdown(std::net::Shutdown::Write) {
+                let _ = errors.send(error.into());
+            }
         })?;
         let mut stream = stream;
         let mut out = io::stdout().lock();
-        forward(&mut stream, &mut out)?;
+        let result = forward(&mut stream, &mut out);
+        if let Ok(error) = input_error.try_recv() {
+            return Err(error);
+        }
+        result?;
         out.flush()?;
     }
     Ok(())
@@ -107,12 +118,35 @@ fn forward(reader: impl io::Read, writer: &mut impl Write) -> Result<()> {
     let mut frame = Vec::new();
     loop {
         frame.clear();
-        let size = (&mut reader).take(hub_protocol::MAX as u64).read_until(b'\n', &mut frame)?;
+        let size =
+            (&mut reader).take(hub_protocol::MAX as u64 + 1).read_until(b'\n', &mut frame)?;
         if size == 0 {
             return Ok(());
         }
         ensure!(frame.ends_with(b"\n"), "Неполный или слишком большой кадр");
+        ensure!(
+            serde_json::from_slice::<serde::de::IgnoredAny>(&frame).is_ok()
+                && frame.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
+            "Некорректный кадр IPC"
+        );
         writer.write_all(&frame)?;
         writer.flush()?;
+    }
+}
+
+#[test]
+fn bridge_frame_limit_excludes_lf() {
+    let mut frame = b"{}".to_vec();
+    frame.resize(hub_protocol::MAX, b' ');
+    frame.push(b'\n');
+    let mut output = Vec::new();
+    forward(frame.as_slice(), &mut output).unwrap();
+    assert_eq!(frame, output);
+    frame.insert(2, b' ');
+    for input in [frame.as_slice(), b"{}", b"\n", b"{secret\n"] {
+        output.clear();
+        let err = forward(input, &mut output).unwrap_err();
+        assert!(!err.to_string().contains("secret"));
+        assert!(output.is_empty());
     }
 }
