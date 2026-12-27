@@ -1321,7 +1321,7 @@ fn nil_template_operation_matches_exact_save_or_delete_receipt() {
         project_id: project(),
         operation_id: query.operation_id.clone(),
         template_id: change.template_id.clone(),
-        expected_revision: change.revision.clone(),
+        expected_revision: change.revision,
     };
     change.deleted = true;
     change.revision.0 += 1;
