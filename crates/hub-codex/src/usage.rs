@@ -391,7 +391,7 @@ mod tests {
 #[test]
 fn exact_primary_limit_only() {
     for (used, expected) in [(99.9, false), (100.0, true), (101.0, false)] {
-        let data = serde_json::json!({"rateLimits":{"primary":{"usedPercent":used,"resetsAt":2000000000}}});
+        let data = serde_json::json!({"rateLimits":{"primary":{"usedPercent":used,"resetsAt":2_000_000_000}}});
         assert_eq!(update_from(&data).unwrap().exhausted_until.is_some(), expected);
     }
 }

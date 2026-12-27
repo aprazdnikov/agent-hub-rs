@@ -184,7 +184,19 @@ pub fn parse_permission(params: &Value) -> Result<PermissionAsk, RequestError> {
             .map(PermissionAsk::Questions)
             .ok_or_else(|| malformed("question without valid qwenQuestions"));
     }
-    let ToolUse { tool, summary } = tool_use(call);
+    let tool = call
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(GENERIC_TOOL)
+        .to_owned();
+    let action = call
+        .pointer("/rawInput/command")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| call.get("title").and_then(Value::as_str).filter(|v| !v.trim().is_empty()))
+        .unwrap_or(&tool);
+    let summary = truncate(action, TOOL_SUMMARY_LIMIT);
     Ok(PermissionAsk::Tool(ToolRequest { tool, summary }))
 }
 
@@ -632,7 +644,7 @@ mod tests {
     )]
     #[case::hub_send_file(
         json!({"sessionId": "s-1", "options": options(), "toolCall": {"toolCallId": "c-2", "title": "", "kind": "other", "rawInput": {"path": "a.txt"}}}),
-        Ok(PermissionAsk::Tool(ToolRequest { tool: "other".to_owned(), summary: r#"{"path":"a.txt"}"#.to_owned() }))
+        Ok(PermissionAsk::Tool(ToolRequest { tool: "other".to_owned(), summary: "other".to_owned() }))
     )]
     #[case::question(
         json!({"sessionId": "s-1", "options": [{"optionId": "proceed_once", "name": "Submit", "kind": "allow_once"}, {"optionId": "cancel", "name": "Cancel", "kind": "reject_once"}], "toolCall": {"toolCallId": "c-3", "title": "Ask user 1 question", "kind": "think", "_meta": {"toolName": "ask_user_question", "qwenInteractionKind": "user_question", "qwenQuestions": qwen_questions()}}}),
@@ -643,6 +655,24 @@ mod tests {
         #[case] expected: Result<PermissionAsk, RequestError>,
     ) {
         assert_eq!(parse_permission(&params), expected);
+    }
+
+    #[test]
+    fn permission_displays_only_the_command_or_title() {
+        for (command, expected) in [
+            (json!("observe stage left"), "observe stage left".into()),
+            (Value::Null, "G07-left".into()),
+            (
+                json!("я".repeat(TOOL_SUMMARY_LIMIT + 1)),
+                format!("{}…", "я".repeat(TOOL_SUMMARY_LIMIT - 1)),
+            ),
+        ] {
+            let p = json!({"options":options(),"toolCall":{"kind":"execute","title":"G07-left","rawInput":{"command":command,"extra":"private"}}});
+            assert_eq!(
+                parse_permission(&p),
+                Ok(PermissionAsk::Tool(ToolRequest { tool: "execute".into(), summary: expected }))
+            );
+        }
     }
 
     #[rstest]

@@ -17,8 +17,7 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
-/// A directory with `python3` → the fake Python and the `mode` it answers in. Under the target
-/// directory, so a fixture can be hard-linked into it (same file system as the checkout).
+/// A directory with `python3` → the fake Python and the `mode` it answers in.
 fn fake_dir(mode: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     std::os::unix::fs::symlink(fixture("fake-python"), dir.path().join("python3")).unwrap();
@@ -40,7 +39,17 @@ fn fake(mode: &str) -> Fake {
 fn fake_launcher(mode: &str) -> Fake {
     let dir = fake_dir(mode);
     let cli = dir.path().join("hermes");
-    fs::hard_link(fixture("fake-launcher"), &cli).unwrap();
+    let source = fixture("fake-launcher");
+    if let Err(error) = fs::hard_link(&source, &cli) {
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
+        // Only the child opens the copy for writing, so parallel test processes
+        // cannot inherit a writable descriptor. Publish by linking, never replace.
+        let staged = dir.path().join("launcher-copy");
+        assert!(
+            std::process::Command::new("cp").arg(source).arg(&staged).status().unwrap().success()
+        );
+        fs::hard_link(staged, &cli).unwrap();
+    }
     Fake { dir, cli }
 }
 
