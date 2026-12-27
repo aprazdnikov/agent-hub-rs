@@ -34,7 +34,7 @@ pub(crate) async fn terminal(stream: &mut UnixStream, registry: &Shared) -> Resu
     send(stream, &(valid, rows)).await
 }
 
-pub fn remote_cli(mode: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
+pub fn remote_cli(mode: &str, args: &[std::ffi::OsString]) -> Result<()> {
     let bridge = mode == "--stdio-bridge";
     ensure!(std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none(), "Обычный профиль не выбран");
     let action = if bridge {
@@ -45,7 +45,7 @@ pub fn remote_cli(mode: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
             io::stdin().is_terminal() && io::stdout().is_terminal(),
             "Нужен доверенный терминал"
         );
-        match args.as_slice() {
+        match args {
             [] => Action::Poll,
             [verb, id] => {
                 let id = uuid::Uuid::parse_str(id.to_str().context("request_id")?)?.to_string();

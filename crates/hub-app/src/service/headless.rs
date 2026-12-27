@@ -401,6 +401,25 @@ fn init_stand(repo: &Path, owner: &super::Owner) -> Result<()> {
     Ok(())
 }
 
+async fn access_channel(
+    mut client: UnixStream,
+    op: u8,
+    registry: &access::Shared,
+    slots: &Arc<tokio::sync::Semaphore>,
+    source: &rpc::Source,
+) -> Result<()> {
+    if op == desktop::ADMIN {
+        return timeout(Duration::from_secs(1), desktop::serve(&mut client, registry)).await?;
+    }
+    desktop::send(&mut client, &desktop::profile_id()?).await?;
+    if op == desktop::REMOTE {
+        spawn_public(true, client, slots, registry, source);
+        Ok(())
+    } else {
+        timeout(WAIT, desktop::terminal(&mut client, registry)).await?
+    }
+}
+
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let isolated = env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some();
     let repo = if isolated { crate::local_execution::fixture::root(&home) } else { PathBuf::new() };
@@ -477,22 +496,9 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             let _ = timeout(WAIT, desktop::configure(&mut client, &owner)).await;
             continue;
         }
-        if !isolated
-            && matches!(op, desktop::REMOTE | desktop::TERMINAL)
-            && desktop::send(&mut client, &desktop::profile_id()?).await.is_err()
+        if op == desktop::ADMIN || (!isolated && matches!(op, desktop::REMOTE | desktop::TERMINAL))
         {
-            continue;
-        }
-        if !isolated && op == desktop::REMOTE {
-            spawn_public(true, client, &slots, &registry, &source);
-            continue;
-        }
-        if !isolated && op == desktop::TERMINAL {
-            let _ = timeout(WAIT, desktop::terminal(&mut client, &registry)).await;
-            continue;
-        }
-        if op == desktop::ADMIN {
-            let _ = timeout(Duration::from_secs(1), desktop::serve(&mut client, &registry)).await;
+            let _ = access_channel(client, op, &registry, &slots, &source).await;
             continue;
         }
         if isolated && matches!(op, desktop::TASKS | desktop::SETTINGS) {

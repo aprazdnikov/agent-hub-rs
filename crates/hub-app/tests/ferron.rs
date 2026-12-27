@@ -713,3 +713,21 @@ fn multi_repo_outside_denied() {
     assert!(checked_child(&parent, Path::new("../outside/beta")).is_err());
     assert!(checked_child(&parent, Path::new("alpha")).is_ok());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Git, util-linux script and a private ordinary Linux profile"]
+fn bridge_disconnect_preserves_run() {
+    for mode in [None, Some("before-receipt")] {
+        let status = Command::new("python3")
+            .args([
+                "-IBu",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ferron-remote.py"),
+                env!("CARGO_BIN_EXE_agent-hub"),
+            ])
+            .args(mode)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}

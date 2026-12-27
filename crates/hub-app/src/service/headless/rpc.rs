@@ -84,14 +84,7 @@ impl Connection {
             || cfg!(feature = "context-queue")
                 && (!cfg!(feature = "git-context") || self.source.prepared)
     }
-    fn hello(&mut self, p: Value) -> Result<Value, Kind> {
-        let q: wire::Hello = parse(p)?;
-        if self.remote != (q.client == "ferron-remote") {
-            return Err(Kind::AccessDenied);
-        }
-        if self.remote && (q.min_version != "1.9" || q.max_version != "1.9") {
-            return Err(Kind::IncompatibleVersion);
-        }
+    fn version(&self, q: &wire::Hello) -> Result<&'static str, Kind> {
         let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
@@ -130,6 +123,17 @@ impl Connection {
             legacy.max_version = "1.0".into();
             version = legacy.negotiate()?;
         }
+        Ok(version)
+    }
+    fn hello(&mut self, p: Value) -> Result<Value, Kind> {
+        let q: wire::Hello = parse(p)?;
+        if self.remote != (q.client == "ferron-remote") {
+            return Err(Kind::AccessDenied);
+        }
+        if self.remote && (q.min_version != "1.9" || q.max_version != "1.9") {
+            return Err(Kind::IncompatibleVersion);
+        }
+        let version = self.version(&q)?;
         self.session.extended = version != "1.0";
         self.context =
             matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8" | "1.9");

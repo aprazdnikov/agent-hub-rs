@@ -368,11 +368,10 @@ impl Session {
         let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
         let (git, requested) = self.git_rights(actions)?;
-        let interactions = requested.last().is_some_and(|a| a == "interactions");
-        let actions = match requested.split_last() {
-            Some((_, prefix)) if interactions => prefix,
-            _ => requested,
-        };
+        let (interactions, actions) = requested
+            .split_last()
+            .filter(|(name, _)| name.as_str() == "interactions")
+            .map_or((false, requested), |(_, prefix)| (true, prefix));
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
         let write = messages || actions == ["tasks.read", "tasks.write"];
         let automation = extras.iter().any(|e| e == "automation.read");

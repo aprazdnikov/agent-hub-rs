@@ -41,7 +41,7 @@ fn main() -> ExitCode {
     if let Some(mode @ ("--remote-access" | "--stdio-bridge")) =
         command.as_deref().and_then(|a| a.to_str())
     {
-        return match hub_app::service::remote_cli(mode, args.collect()) {
+        return match hub_app::service::remote_cli(mode, &args.collect::<Vec<_>>()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("agent-hub: {error}");
