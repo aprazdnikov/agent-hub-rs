@@ -181,6 +181,9 @@ pub fn update_details(state: &UpdateState) -> Banner {
             format!("Доступна версия {version}. Обновите приложение через пакет или установщик."),
             Some(BannerAction::Release),
         ),
+        UpdateState::Deferred(version) => {
+            (format!("Обновление {version} отложено. Завершите задачи и отключите ботов."), None)
+        }
         UpdateState::Installing(version) => (format!("Устанавливается версия {version}…"), None),
         UpdateState::Installed(version) => (
             format!("Версия {version} установлена — перезапустите приложение"),
@@ -205,6 +208,7 @@ pub fn update_item(state: &UpdateState) -> (String, bool) {
         UpdateState::Available(version) | UpdateState::ManualAvailable(version) => {
             (format!("Доступно обновление v{version}"), true)
         }
+        UpdateState::Deferred(version) => (format!("Обновление v{version} отложено"), true),
         UpdateState::Installing(version) => (format!("Устанавливается v{version}…"), true),
         UpdateState::Installed(version) => (format!("Перезапустите для v{version}"), true),
     }

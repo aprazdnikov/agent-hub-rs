@@ -314,7 +314,10 @@ fn open_owner(dirs: &AppDirs, home: PathBuf, isolated: bool) -> Result<Profile> 
     )?)
 }
 fn automation_busy(owner: &super::Owner) -> bool {
-    let view = owner.automation.snapshot();
+    automation_active(&owner.automation)
+}
+fn automation_active(engine: &crate::automation::Handle) -> bool {
+    let view = engine.snapshot();
     view.bots.iter().any(|bot| bot.enabled)
         || view
             .jobs

@@ -38,6 +38,7 @@ pub enum UpdateState {
     CheckFailed(String),
     Available(Version),
     ManualAvailable(Version),
+    Deferred(Version),
     Installing(Version),
     /// Replaced on disk; the running process is still the old version until a restart.
     Installed(Version),
@@ -51,6 +52,12 @@ pub enum UpdateCommand {
 }
 
 pub trait Source: Send + Sync + 'static {
+    fn authorize<'a>(
+        &'a self,
+        found: &'a Offer,
+        target: Target,
+        binary: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), UpdateError>>;
     fn latest(&self) -> BoxFuture<'_, Result<String, UpdateError>>;
     fn download(&self, url: String, limit: u64) -> BoxFuture<'_, Result<Vec<u8>, UpdateError>>;
 }
@@ -59,6 +66,7 @@ pub trait Installer: Send + Sync + 'static {
     fn mode(&self) -> crate::install_mode::Mode {
         crate::install_mode::Mode::Portable
     }
+    fn owner(&self) -> Option<&mpsc::Sender<crate::supervisor::Command>>;
     fn install(&self, binary: Vec<u8>) -> Result<(), UpdateError>;
 }
 
@@ -86,6 +94,25 @@ struct Updater<S, I> {
 /// Unsaved settings default to checking, like the form does.
 fn wanted(snapshot: &Snapshot) -> UpdateCheck {
     snapshot.saved.as_ref().map_or(UpdateCheck::Enabled, |draft| draft.updates)
+}
+
+async fn wait_for_idle(
+    deferred: impl Fn(),
+    owner: &mpsc::Sender<crate::supervisor::Command>,
+) -> Result<tokio::sync::oneshot::Sender<()>, UpdateError> {
+    let disconnected = || UpdateError::Replace("Нет подтверждения от сервиса".to_owned());
+    loop {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        owner
+            .send(crate::supervisor::Command::UpdateLease(reply))
+            .await
+            .map_err(|_| disconnected())?;
+        if let Some(guard) = rx.await.map_err(|_| disconnected())? {
+            return Ok(guard);
+        }
+        deferred();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 pub async fn run<S: Source, I: Installer>(
@@ -182,6 +209,7 @@ impl<S: Source, I: Installer> Updater<S, I> {
             | UpdateState::Current
             | UpdateState::CheckFailed(_)
             | UpdateState::ManualAvailable(_)
+            | UpdateState::Deferred(_)
             | UpdateState::Installing(_)
             | UpdateState::Installed(_) => false,
         };
@@ -214,10 +242,24 @@ impl<S: Source, I: Installer> Updater<S, I> {
         .await
         .map_err(|_| late("контрольная сумма"))??;
         verify(&binary, &String::from_utf8_lossy(&checksum))?;
-        let installer = Arc::clone(&self.installer);
-        tokio::task::spawn_blocking(move || installer.install(binary))
+        tokio::time::timeout(CHECK_TIMEOUT, self.source.authorize(found, self.target, &binary))
             .await
-            .map_err(|error| UpdateError::Replace(error.to_string()))?
+            .map_err(|_| late("подпись"))??;
+        let guard = if let Some(owner) = self.installer.owner() {
+            let guard =
+                wait_for_idle(|| self.publish(UpdateState::Deferred(found.version)), owner).await?;
+            self.publish(UpdateState::Installing(found.version));
+            Some(guard)
+        } else {
+            None
+        };
+        let installer = Arc::clone(&self.installer);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            installer.install(binary)
+        })
+        .await
+        .map_err(|error| UpdateError::Replace(error.to_string()))?
     }
 
     fn publish(&self, state: UpdateState) {
@@ -257,6 +299,14 @@ mod tests {
     }
 
     impl Source for Arc<FakeSource> {
+        fn authorize<'a>(
+            &'a self,
+            _: &'a Offer,
+            _: Target,
+            _: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), UpdateError>> {
+            Box::pin(async { Ok(()) })
+        }
         fn latest(&self) -> BoxFuture<'_, Result<String, UpdateError>> {
             self.checks.fetch_add(1, Ordering::SeqCst);
             let answer = self.latest.lock().unwrap().clone().unwrap_or(Err("offline".to_owned()));
@@ -281,6 +331,9 @@ mod tests {
     }
 
     impl Installer for Arc<FakeInstaller> {
+        fn owner(&self) -> Option<&mpsc::Sender<crate::supervisor::Command>> {
+            None
+        }
         fn mode(&self) -> crate::install_mode::Mode {
             if self.manual {
                 crate::install_mode::Mode::Manual
@@ -360,6 +413,21 @@ mod tests {
 
     fn checks(harness: &Harness) -> usize {
         harness.source.checks.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_owner_retries_only_after_idle() {
+        use crate::supervisor::Command;
+        let (owner, mut rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move { wait_for_idle(|| {}, &owner).await });
+        let Some(Command::UpdateLease(reply)) = rx.recv().await else { panic!() };
+        reply.send(None).unwrap();
+        assert!(!task.is_finished());
+        let Some(Command::UpdateLease(reply)) = rx.recv().await else { panic!() };
+        let (guard, done) = tokio::sync::oneshot::channel();
+        reply.send(Some(guard)).unwrap();
+        drop(task.await.unwrap().unwrap());
+        assert!(done.await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

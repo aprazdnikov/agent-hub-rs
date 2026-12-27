@@ -1,5 +1,6 @@
 //! The real update source (GitHub Releases) and installer (`self-replace`).
 
+mod manifest;
 use std::io::Write;
 
 use futures::future::BoxFuture;
@@ -25,6 +26,14 @@ impl GitHub {
 }
 
 impl Source for GitHub {
+    fn authorize<'a>(
+        &'a self,
+        found: &'a crate::updates::Offer,
+        target: crate::updates::Target,
+        binary: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), UpdateError>> {
+        Box::pin(manifest::authenticate(self, found, target, binary))
+    }
     fn latest(&self) -> BoxFuture<'_, Result<String, UpdateError>> {
         Box::pin(async move {
             let check = |error: reqwest::Error| UpdateError::Check(error.to_string());
@@ -67,10 +76,16 @@ impl Source for GitHub {
     }
 }
 
-pub struct SelfReplace;
+pub struct SelfReplace(pub tokio::sync::mpsc::Sender<crate::supervisor::Command>);
 
 impl Installer for SelfReplace {
+    fn owner(&self) -> Option<&tokio::sync::mpsc::Sender<crate::supervisor::Command>> {
+        Some(&self.0)
+    }
     fn mode(&self) -> crate::install_mode::Mode {
+        if manifest::pin().is_none() {
+            return crate::install_mode::Mode::Manual;
+        }
         crate::install_mode::current()
     }
 

@@ -1950,6 +1950,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "rfd",
+ "ring",
  "rstest",
  "same-file",
  "self-replace",

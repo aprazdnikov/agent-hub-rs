@@ -94,6 +94,7 @@ pub enum Command {
     SyncTopics {
         reply: oneshot::Sender<Result<String, String>>,
     },
+    UpdateLease(oneshot::Sender<Option<oneshot::Sender<()>>>),
     QuitIfIdle(oneshot::Sender<bool>),
     Quit(oneshot::Sender<()>),
 }
@@ -678,6 +679,16 @@ impl<C: Connector> Supervisor<C> {
     async fn apply_event(&mut self, event: Event<C::Error>) -> bool {
         match event {
             Event::LocalTick => self.local_tick(),
+            Event::Command(Some(Command::UpdateLease(reply))) => {
+                if self.idle_for_shutdown() {
+                    let (guard, done) = oneshot::channel();
+                    if reply.send(Some(guard)).is_ok() {
+                        let _ = done.await;
+                    }
+                } else {
+                    let _ = reply.send(None);
+                }
+            }
             Event::Command(Some(Command::QuitIfIdle(reply))) => {
                 // Check in the dispatcher so the queue cannot start between check and shutdown.
                 if !self.idle_for_shutdown() {
@@ -967,19 +978,21 @@ impl<C: Connector> Supervisor<C> {
         local.handoff(token, from, boundary, transfer, &settings)
     }
 
+    fn stop_local_attempt(&mut self, token: uuid::Uuid) {
+        if let Err(error) =
+            self.local.as_ref().map_err(Clone::clone).and_then(|local| local.stop(token))
+        {
+            self.notice(Some(error));
+        }
+    }
+
     async fn handle(&mut self, command: Command) {
         match command {
             Command::RefreshTaskIndex => self.refresh_task_index(),
             Command::TeamHandoff { token, from, boundary, transfer, reply } => {
                 let _ = reply.send(self.handoff(token, from, boundary, transfer));
             }
-            Command::LocalStop(token) => {
-                let result =
-                    self.local.as_ref().map_err(Clone::clone).and_then(|local| local.stop(token));
-                if let Err(error) = result {
-                    self.notice(Some(error));
-                }
-            }
+            Command::LocalStop(token) => self.stop_local_attempt(token),
             Command::LocalAnswer { token, id, answer, reply } => {
                 let local = self.local.as_ref().map_err(Clone::clone);
                 let _ = reply.send(local.and_then(|worker| worker.respond(token, id, answer)));
@@ -1064,7 +1077,10 @@ impl<C: Connector> Supervisor<C> {
             // Shutdown commands are handled by apply_event before dispatch.
             #[cfg(target_os = "linux")]
             Command::Ferron(_) => {}
-            Command::Console(..) | Command::QuitIfIdle(_) | Command::Quit(_) => {}
+            Command::UpdateLease(_)
+            | Command::Console(..)
+            | Command::QuitIfIdle(_)
+            | Command::Quit(_) => {}
         }
     }
 
@@ -1879,10 +1895,24 @@ mod tests {
             .await;
         result.await.unwrap().unwrap();
         harness.until("local started", |s| s.local.as_ref().is_some_and(|l| l.active)).await;
+        let (reply, lease) = oneshot::channel();
+        harness.send(Command::UpdateLease(reply)).await;
+        assert!(lease.await.unwrap().is_none());
         let (reply, stopped) = oneshot::channel();
         harness.send(Command::QuitIfIdle(reply)).await;
         assert!(!stopped.await.unwrap());
         assert!(harness.snapshot.borrow().local.as_ref().unwrap().active);
+        let token = harness.snapshot.borrow().local.as_ref().unwrap().token;
+        harness.send(Command::LocalStop(token)).await;
+        harness.until("local ended", |s| s.local.as_ref().is_some_and(|l| !l.active)).await;
+        let (reply, lease) = oneshot::channel();
+        harness.send(Command::UpdateLease(reply)).await;
+        let lease = lease.await.unwrap().expect("idle after stop");
+        let (reply, mut queued) = oneshot::channel();
+        harness.send(Command::UpdateLease(reply)).await;
+        assert!(matches!(queued.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        drop(lease);
+        drop(queued.await.unwrap().unwrap());
         let (done, wait) = oneshot::channel();
         harness.send(Command::Quit(done)).await;
         wait.await.unwrap();

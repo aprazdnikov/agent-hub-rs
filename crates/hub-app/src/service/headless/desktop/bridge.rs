@@ -50,6 +50,7 @@ pub(crate) const WINDOW: u8 = 9;
 const MAX: usize = 32 << 20;
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Input {
+    UpdateLease,
     Feed,
     Automation(Box<crate::automation::Command>),
     Hook(String),
@@ -85,6 +86,23 @@ pub(crate) async fn serve(
         }};
     }
     let command = match receive(&mut stream, MAX).await? {
+        Input::UpdateLease => {
+            use tokio::io::AsyncReadExt;
+            if super::super::automation_active(&feed.engine) {
+                return send(&mut stream, &false).await;
+            }
+            let (reply, rx) = oneshot::channel();
+            commands
+                .send(Command::UpdateLease(reply))
+                .await
+                .map_err(|_| anyhow::anyhow!("owner stopped"))?;
+            let guard = rx.await?;
+            send(&mut stream, &guard.is_some()).await?;
+            if guard.is_some() {
+                let _ = stream.read_u8().await;
+            }
+            return Ok(());
+        }
         Input::Feed => return send(&mut stream, &feed.poll()).await,
         Input::Automation(cmd) => return send(&mut stream, &feed.apply(*cmd).await).await,
         Input::Hook(id) => return send(&mut stream, &feed.hook(id).await).await,
@@ -141,6 +159,19 @@ async fn forward(path: &Address, owner: Owner, command: Command) -> Result<()> {
         }};
     }
     let input = match command {
+        Command::UpdateLease(reply) => {
+            let mut stream = channel(path, owner, WINDOW).await?;
+            send(&mut stream, &Input::UpdateLease).await?;
+            if receive::<bool>(&mut stream, MAX).await? {
+                let (guard, done) = oneshot::channel();
+                if reply.send(Some(guard)).is_ok() {
+                    let _ = done.await;
+                }
+            } else {
+                let _ = reply.send(None);
+            }
+            return Ok(());
+        }
         Command::RefreshTaskIndex => Input::Refresh,
         Command::LocalStop(id) => Input::Stop(id),
         Command::LocalAnswer { token, id, answer, reply } => {

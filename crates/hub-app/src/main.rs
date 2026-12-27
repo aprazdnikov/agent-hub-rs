@@ -71,9 +71,42 @@ fn print_capabilities() {
         })
     );
 }
+fn run_service(mode: &str) -> ExitCode {
+    match hub_app::service::run_isolated(mode) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("agent-hub: {error:#}");
+            if matches!(error.downcast_ref::<InstanceError>(), Some(InstanceError::Running)) {
+                ExitCode::from(75)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn unsupported_ipc(command: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        command.and_then(|v| v.to_str()),
+        Some(
+            "--acp"
+                | "--stdio-bridge"
+                | "--remote-access"
+                | "--project-rules"
+                | "--service"
+                | "--start-service"
+                | "--stop-idle-service"
+        )
+    )
+}
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    #[cfg(not(target_os = "linux"))]
+    if unsupported_ipc(command.as_deref()) {
+        eprintln!("agent-hub: unsupported IPC mode on this platform");
+        return ExitCode::FAILURE;
+    }
     #[cfg(target_os = "linux")]
     if let Some(mode @ ("--remote-access" | "--stdio-bridge")) =
         command.as_deref().and_then(|a| a.to_str())
@@ -104,17 +137,7 @@ fn main() -> ExitCode {
         if args.next().is_some() {
             return ExitCode::FAILURE;
         }
-        return match hub_app::service::run_isolated(mode) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("agent-hub: {error:#}");
-                if matches!(error.downcast_ref::<InstanceError>(), Some(InstanceError::Running)) {
-                    ExitCode::from(75)
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-        };
+        return run_service(mode);
     }
     if command.as_deref().is_some_and(|arg| arg == "--capabilities-json") {
         print_capabilities();
@@ -308,6 +331,7 @@ fn working_window(
 
             spawn_updater(
                 &core,
+                commands.clone(),
                 snapshot.clone(),
                 update_state,
                 update_inbox,
@@ -404,7 +428,14 @@ fn run() -> anyhow::Result<()> {
             let (notifications, notification_clicks) =
                 hub_app::notifications::Notifications::desktop(core.clone(), Arc::clone(&repaint));
             let owner = profile.start(&core, notifications, Arc::clone(&repaint))?;
-            spawn_updater(&core, checks, update_state, update_inbox, Arc::clone(&repaint));
+            spawn_updater(
+                &core,
+                window.clone(),
+                checks,
+                update_state,
+                update_inbox,
+                Arc::clone(&repaint),
+            );
             let tray = Tray::create(repaint)
                 .inspect_err(|error| tracing::warn!(%error, "no tray: closing the window quits"))
                 .ok();
@@ -522,6 +553,7 @@ fn window_options() -> eframe::NativeOptions {
 
 fn spawn_updater(
     core: &tokio::runtime::Handle,
+    owner: mpsc::Sender<hub_app::supervisor::Command>,
     checks: watch::Receiver<Snapshot>,
     state: watch::Sender<UpdateState>,
     inbox: mpsc::Receiver<UpdateCommand>,
@@ -532,7 +564,7 @@ fn spawn_updater(
             core.spawn(updater::run(
                 UpdaterSetup {
                     source,
-                    installer: SelfReplace,
+                    installer: SelfReplace(owner),
                     current,
                     target: Target::current(),
                     checks,
