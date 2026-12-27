@@ -17,17 +17,18 @@ fn current_schemas_and_repository_boundary() {
     assert!(q.check(&r).is_err());
 }
 
-fn verify<M: Method + serde::de::DeserializeOwned>(q: &Value, r: &Value) {
-    let query: M = serde_json::from_value(q["params"].clone()).unwrap();
+fn verify<M: Method + serde::de::DeserializeOwned>(q: &Value, r: &Value) -> serde_json::Result<()> {
+    let query: M = serde_json::from_value(q.get("params").cloned().unwrap_or_default())?;
     if let Some(result) = r.get("result") {
-        query.check(&serde_json::from_value(result.clone()).unwrap()).unwrap();
+        assert_eq!(query.check(&serde_json::from_value(result.clone())?), Ok(()));
     } else {
-        assert_eq!(r["error"]["code"], -32000);
+        assert_eq!(r.pointer("/error/code"), Some(&json!(-32000)));
         assert!(matches!(
-            r["error"]["data"]["kind"].as_str(),
+            r.pointer("/error/data/kind").and_then(Value::as_str),
             Some("operation_conflict" | "stale_revision" | "access_denied")
         ));
     }
+    Ok(())
 }
 #[test]
 fn exchanges_and_explicit_routes() {
@@ -36,21 +37,21 @@ fn exchanges_and_explicit_routes() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(frames.len() % 2, 0);
-    for pair in frames.chunks_exact(2) {
+    for pair in frames.as_chunks::<2>().0 {
         let (q, r) = (&pair[0], &pair[1]);
         assert!(q["id"].is_string());
         assert_eq!(q["id"], r["id"]);
         match q["method"].as_str().unwrap() {
-            "teams.list" => verify::<Teams>(q, r),
-            "teams.plan" => verify::<PlanQuery>(q, r),
-            "teams.preview" => verify::<TeamPreview>(q, r),
-            "teams.start" => verify::<Start>(q, r),
-            "teams.resume" => verify::<Resume>(q, r),
-            "teams.handoff" => verify::<Handoff>(q, r),
-            "desktop.open" => verify::<Open>(q, r),
-            "repositories.list" => verify::<Repositories>(q, r),
-            "repositories.preview" => verify::<RepositoryPreview>(q, r),
-            "tasks.set_repositories" => verify::<SetRepositories>(q, r),
+            "teams.list" => verify::<Teams>(q, r).unwrap(),
+            "teams.plan" => verify::<PlanQuery>(q, r).unwrap(),
+            "teams.preview" => verify::<TeamPreview>(q, r).unwrap(),
+            "teams.start" => verify::<Start>(q, r).unwrap(),
+            "teams.resume" => verify::<Resume>(q, r).unwrap(),
+            "teams.handoff" => verify::<Handoff>(q, r).unwrap(),
+            "desktop.open" => verify::<Open>(q, r).unwrap(),
+            "repositories.list" => verify::<Repositories>(q, r).unwrap(),
+            "repositories.preview" => verify::<RepositoryPreview>(q, r).unwrap(),
+            "tasks.set_repositories" => verify::<SetRepositories>(q, r).unwrap(),
             _ => panic!(),
         }
     }

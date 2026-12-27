@@ -1,23 +1,27 @@
 use hub_protocol::{Method, g06::*};
 use serde_json::{Value, from_value, json};
 
-fn exchange<M: Method>() -> (M, Value) {
+fn exchange<M: Method>() -> Result<(M, Value), Box<dyn std::error::Error>> {
     let frames: Vec<Value> = include_str!("../../../protocol/ferron/g06/examples.jsonl")
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let i = frames.iter().position(|v| v["method"] == M::NAME).unwrap();
-    let q: M = from_value(frames[i]["params"].clone()).unwrap();
-    let reply = frames[i + 1]["result"].clone();
-    q.check(&from_value(reply.clone()).unwrap()).unwrap();
-    (q, reply)
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let (request, response) = frames
+        .iter()
+        .zip(frames.iter().skip(1))
+        .find(|(q, _)| q.get("method").and_then(Value::as_str) == Some(M::NAME))
+        .ok_or("missing exchange")?;
+    let q: M = from_value(request.get("params").ok_or("missing params")?.clone())?;
+    let reply = response.get("result").ok_or("missing result")?.clone();
+    assert_eq!(q.check(&from_value(reply.clone())?), Ok(()));
+    Ok((q, reply))
 }
 #[test]
 fn handoff_exact_effect() {
-    let (q, mut r) = exchange::<Assign>();
+    let (q, mut r) = exchange::<Assign>().unwrap();
     r["task"]["revision"] = json!("55");
     assert!(q.check(&from_value(r).unwrap()).is_err());
-    let (q, r) = exchange::<SecondOpinion>();
+    let (q, r) = exchange::<SecondOpinion>().unwrap();
     for id in ["8", "other"] {
         let mut active = r.clone();
         active["active"] = json!({"role":"agent","run":1,"run_token":"run-2","task_id":id});
@@ -29,7 +33,7 @@ fn handoff_exact_effect() {
 }
 #[test]
 fn catalog_one_state_per_id() {
-    let (q, mut r) = exchange::<List>();
+    let (q, mut r) = exchange::<List>().unwrap();
     let mut item = r["items"][0].clone();
     item["template"] = Value::Null;
     r["items"].as_array_mut().unwrap().push(item);

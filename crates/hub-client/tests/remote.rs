@@ -13,7 +13,7 @@ fn remote_never_falls_back_local() {
     ] {
         let msg = format!(
             "{}\n",
-            json!({"jsonrpc":"2.0","id":"1","result":{"version":version,"app_version":"1","capabilities":caps,"limits":{"frame_bytes":1048576,"prompt_bytes":16384,"title_bytes":256}}})
+            json!({"jsonrpc":"2.0","id":"1","result":{"version":version,"app_version":"1","capabilities":caps,"limits":{"frame_bytes":1_048_576,"prompt_bytes":16384,"title_bytes":256}}})
         );
         let mut output = vec![];
         let mut client = Client::new(msg.as_bytes(), &mut output);

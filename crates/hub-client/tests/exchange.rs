@@ -1194,3 +1194,55 @@ fn more55_tokens() {
         }
     }
 }
+
+#[test]
+fn automation_pages_are_atomic() {
+    for case in ["legacy", "pages", "repeat", "snapshot", "offset", "duplicate"] {
+        let mut hello = line(HELLO, 2);
+        hello["result"]["version"] = json!("1.9");
+        let mut actions = vec!["tasks.read", "automation.read"];
+        let mut approved = grant();
+        approved["result"]["actions"] = json!(actions);
+        let mut access = request();
+        access.actions = actions.iter().map(ToString::to_string).collect();
+        if case != "legacy" {
+            actions.push("automation.pages");
+        }
+        hello["result"]["capabilities"] = json!(actions);
+        let mut a = line(include_str!("../../../protocol/ferron/g08/examples.jsonl"), 2);
+        let mut b = a.clone();
+        if case != "legacy" {
+            let snap = "a".repeat(64);
+            let n = a["result"]["jobs"].as_array().unwrap().len();
+            a["result"]["snapshot"] = json!(snap);
+            a["result"]["offset"] = json!(0);
+            a["result"]["next_offset"] = json!(if case == "repeat" { 0 } else { n });
+            b["result"]["snapshot"] = json!(if case == "snapshot" { "b".repeat(64) } else { snap });
+            b["result"]["offset"] = json!(if case == "offset" { 0 } else { n });
+            if case != "duplicate" {
+                for j in b["result"]["jobs"].as_array_mut().unwrap() {
+                    j["job_id"] = json!(format!("second-{}", j["job_id"].as_str().unwrap()));
+                }
+            }
+        }
+        let mut input = vec![];
+        for (i, mut frame) in
+            [hello, line(ACCESS, 12), approved, line(EVENTS, 2), a, b].into_iter().enumerate()
+        {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut input, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut c = client(&input, &mut output);
+        c.hello_g08().unwrap();
+        c.call(access).unwrap();
+        c.call(status()).unwrap();
+        c.subscribe(project()).unwrap();
+        let result = c.automation_catalog(&g08::List { project_id: project() });
+        assert_eq!(result.is_ok(), matches!(case, "legacy" | "pages"), "{case} {result:?}");
+        assert_eq!(
+            methods(&output).last().unwrap(),
+            if case == "legacy" { "automation.list" } else { "automation.page" }
+        );
+    }
+}
