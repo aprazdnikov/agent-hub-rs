@@ -4,12 +4,9 @@
 
 ## Установка
 
-**macOS · Apple Silicon и Intel** — выполните в Терминале. [Скрипт](https://github.com/aprazdnikov/agent-hub-rs/blob/main/scripts/install-macos.sh) выберет сборку, проверит SHA-256 и установит приложение в `~/Applications`.
+Перед установкой [проверьте подпись манифеста и сумму выбранного файла](docs/guide/ferron.md).
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/main/scripts/install-macos.sh | bash
-open "$HOME/Applications/agent-hub.app"
-```
+**macOS · Apple Silicon и Intel** — [ручная установка](docs/guide/getting-started.md#install-macos) с независимо проверенной суммой архива.
 
 **Windows 10/11 x64** — [скачайте установщик](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe), запустите его и откройте Agent Hub из меню «Пуск».
 

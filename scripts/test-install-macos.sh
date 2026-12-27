@@ -77,6 +77,11 @@ check() { if ! "$@"; then printf 'FAIL: %s\n' "$case_name" >&2; cat "$test_dir/l
 run() { APPS_DIR="$apps" CHECKSUM_MODE=${CHECKSUM_MODE:-} MOVE_MODE=${MOVE_MODE:-} COPY_MODE=${COPY_MODE:-} bash "$root/scripts/install-macos.sh" v0.10.0 > "$test_dir/log" 2>&1; }
 setup() { apps="$test_dir/$1/apps with spaces"; mkdir -p "$apps"; unset CHECKSUM_MODE MOVE_MODE COPY_MODE; }
 rejected() { ! run; }
+setup trust
+case_name='missing independent checksum'; unset AGENT_HUB_APP_SHA256; check rejected
+export AGENT_HUB_APP_SHA256=$(printf '%064d' 1)
+case_name='wrong independent checksum'; check rejected
+AGENT_HUB_APP_SHA256=$(printf 'downloaded zip' | shasum -a 256 | cut -c1-64)
 for code in 0 2 3 127; do
   for phase in FIRST SECOND; do
     setup "busy-$phase-$code"

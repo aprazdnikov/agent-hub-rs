@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# Установка agent-hub на macOS без карантина Gatekeeper: curl не навешивает пометку,
-# в отличие от браузера. Проверка sha256 обязательна, при ошибке сохраняется резервная копия.
-#
-# Использование:
-#   curl -fsSL https://raw.githubusercontent.com/aprazdnikov/agent-hub-rs/main/scripts/install-macos.sh | bash
-#   bash scripts/install-macos.sh [ВЕРСИЯ]                  # или TAG=v0.9.0
-#   APPS_DIR=/Applications sudo -E bash scripts/install-macos.sh   # системная папка
+# Manual installation from a reviewed script. Supply the digest independently,
+# e.g. from a verified signed manifest for the selected version and architecture.
+# AGENT_HUB_APP_SHA256=... bash scripts/install-macos.sh v1.6.0
 set -euo pipefail
 
 fail() { printf 'install-macos: %s\n' "$*" >&2; exit 1; }
@@ -17,6 +13,7 @@ command -v shasum >/dev/null || fail 'нужен shasum (входит в macOS)'
 command -v ditto >/dev/null || fail 'нужен ditto (входит в macOS)'
 command -v ruby >/dev/null || fail 'нужен ruby (входит в macOS)'
 
+[[ ${AGENT_HUB_APP_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || fail 'задайте доверенную сумму AGENT_HUB_APP_SHA256 для выбранного архива'
 repo='aprazdnikov/agent-hub-rs'
 apps_dir=${APPS_DIR:-"$HOME/Applications"}
 tag=${1:-${TAG:-}}
@@ -50,6 +47,7 @@ awk -v name="${name}.app.zip" '
   }
   END { exit !(NR == 1 && valid) }
 ' "${name}.app.zip.sha256" || fail 'неверный файл контрольной суммы'
+[[ $(cut -c1-64 "${name}.app.zip.sha256") == "$AGENT_HUB_APP_SHA256" ]] || fail 'сумма не совпала с доверенной'
 shasum -a 256 -c "${name}.app.zip.sha256" >/dev/null || fail 'контрольная сумма не совпала — загрузку не устанавливаем'
 
 ditto -x -k "${name}.app.zip" unpack
