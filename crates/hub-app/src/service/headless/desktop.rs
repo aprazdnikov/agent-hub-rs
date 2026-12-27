@@ -162,6 +162,11 @@ impl AccessPanel {
                         ui.label(format!("{kind} {}", row.id));
                         ui.label(format!("Выбран каталог {:?}", row.selected));
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
+                        let publish = row.extras.iter().any(|r| r == "automation.publish");
+                        let manage = row.write && row.extras.iter().any(|r| r == "automation.read");
+                        if manage {
+                            ui.strong("Остановка заданий GitLab и подготовка черновиков по сбоям CI");
+                        }
                         for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff"=>"Передача задачи и второе мнение","templates"=>"Чтение и изменение шаблонов",
                         "teams"=>"Команды агентов, запуск, передача и продолжение шагов",
                         "automation.read"=>"Чтение заданий GitLab и результатов CI",
@@ -188,7 +193,13 @@ impl AccessPanel {
                                     let _ = self.actions.try_send(Action::Deny(row.id.clone()));
                                 }
                                 if ui
-                                    .button(if row.git {"Разрешить доступ и подготовку Git"}else if row.interactions { "Разрешить доступ и ответы" } else if row.write {
+                                    .button(if publish && manage {
+                                        "Разрешить публикацию в GitLab и управление заданиями CI"
+                                    } else if publish {
+                                        "Разрешить публикацию в GitLab"
+                                    } else if manage {
+                                        "Разрешить изменение задач и управление заданиями CI"
+                                    } else if row.git {"Разрешить доступ и подготовку Git"}else if row.interactions { "Разрешить доступ и ответы" } else if row.write {
                                         "Разрешить изменение и запуск"
                                     } else {
                                         "Разрешить чтение"
@@ -320,22 +331,30 @@ fn desktop_consent_clicks_target_only_displayed_request() {
         out.textures_delta.clear();
         out
     };
-    for extras in [
-        vec!["teams"],
-        vec!["repositories"],
-        vec!["teams", "repositories"],
-        vec!["future"],
-        vec!["templates"],
+    for (extras, write, approve) in [
+        (vec!["teams"], false, "Разрешить чтение"),
+        (vec!["repositories"], false, "Разрешить чтение"),
+        (vec!["teams", "repositories"], false, "Разрешить чтение"),
+        (vec!["future"], false, "Разрешить чтение"),
+        (vec!["templates"], false, "Разрешить чтение"),
+        (vec!["automation.read"], false, "Разрешить чтение"),
+        (vec!["automation.read"], true, "Разрешить изменение задач и управление заданиями CI"),
+        (vec!["automation.read", "automation.publish"], false, "Разрешить публикацию в GitLab"),
+        (
+            vec!["automation.read", "automation.publish"],
+            true,
+            "Разрешить публикацию в GitLab и управление заданиями CI",
+        ),
+        (vec![], true, "Разрешить изменение и запуск"),
     ] {
-        for label in ["Отказать", "Разрешить чтение", "Отозвать доступ"]
-        {
+        for label in ["Отказать", approve, "Отозвать доступ"] {
             tx.send(Some(vec![Row {
                 id: "req".into(),
                 client: "ferron".into(),
                 executable: "/bin/test".into(),
                 root: "/tmp/A".into(),
                 selected: "/tmp/A/src".into(),
-                write: false,
+                write,
                 messages: false,
                 interactions: false,
                 git: false,
@@ -346,6 +365,8 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             .unwrap();
             let frame = draw(vec![]);
             for (right, caption) in [
+                ("automation.publish", "Публикация выбранных замечаний"),
+                ("automation.read", "Чтение заданий GitLab"),
                 ("teams", "Команды агентов"),
                 ("repositories", "Просмотр и выбор репозиториев"),
                 ("future", "Неизвестное право"),
@@ -353,6 +374,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             ] {
                 assert_eq!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(caption))),extras.contains(&right));
             }
+            assert_eq!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Остановка заданий GitLab"))),write && extras.contains(&"automation.read"));
             for expected in ["/tmp/A/src", r#""/tmp/A""#, "req"] {
                 assert!(frame.shapes.iter().any(
                 |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(expected))
@@ -383,9 +405,11 @@ fn desktop_consent_clicks_target_only_displayed_request() {
                     },
                 ]);
             }
+            let action = rx.try_recv().unwrap();
+            assert_eq!(matches!(action, Action::Approve(_)), label == approve);
             let (("Отказать", Action::Deny(id))
-            | ("Разрешить чтение", Action::Approve(id))
-            | ("Отозвать доступ", Action::Revoke(id))) = (label, rx.try_recv().unwrap())
+            | (_, Action::Approve(id))
+            | ("Отозвать доступ", Action::Revoke(id))) = (label, action)
             else {
                 panic!("wrong action")
             };

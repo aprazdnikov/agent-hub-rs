@@ -71,10 +71,10 @@ def exercise(root):
             assert "automation.read" not in hello["capabilities"]
             return
         actions=["tasks.read"]
-        if case!="readonly":
+        if case not in ("readonly","publish-only"):
             actions.append("tasks.write")
         actions.append("automation.read")
-        if case!="readonly":
+        if case not in ("readonly","write-only"):
             actions.append("automation.publish")
         req=rpc("access.request",root=str(home/"repo"),operation_id=uid(),actions=actions)
         if case=="readonly":
@@ -114,21 +114,32 @@ def exercise(root):
         q=dict(mutation(j),author=j["author"],findings=[dict(index=i,body=f"Edited {i}",position=f["position"]) for i,f in enumerate(j["findings"][:2])])
         publish="automation.publish"
         posts=home/"posts.jsonl"
-        if case in ("readonly","local"):
+        ci=rpc("automation.get",job_id="ci")
+        m=mutation(ci)
+        manage=case not in ("readonly","publish-only")
+        for method in ("automation.stop","automation.create_task"):
+            assert (method in ci["allowed_actions"])==manage
+            if not manage:
+                rpc(method,expected="access_denied",**m)
+        if case in ("readonly","local","write-only"):
             assert publish not in j["allowed_actions"]
             rpc(publish,expected="access_denied",**q)
             assert not posts.exists()
-            return
-        assert publish in j["allowed_actions"]
-        ci=rpc("automation.get",job_id="ci")
-        m=mutation(ci)
-        draft=rpc("automation.create_task",**m)
-        assert draft==rpc("automation.create_task",**m)
-        assert "PRIVATE_TEST_VALUE" not in str(draft) and "script_failure" in str(draft)
-        assert draft["draft"]["source"]==ci["url"]
-        print("CI",draft)
-        stop=rpc("automation.stop",**mutation(ci))
-        assert stop["status"]=="stopped"
+            if case!="write-only":
+                return
+        else:
+            assert publish in j["allowed_actions"]
+        if manage:
+            draft=rpc("automation.create_task",**m)
+            assert draft==rpc("automation.create_task",**m)
+            assert "PRIVATE_TEST_VALUE" not in str(draft) and "script_failure" in str(draft)
+            assert draft["draft"]["source"]==ci["url"]
+            print("CI",draft)
+            stop=rpc("automation.stop",**mutation(ci))
+            assert stop["status"]=="stopped"
+            if case=="write-only":
+                assert not posts.exists()
+                return
         if case=="stale":
             (home/"stale").touch()
             assert get()["stale"]
