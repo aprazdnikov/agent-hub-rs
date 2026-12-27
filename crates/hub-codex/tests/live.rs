@@ -98,6 +98,10 @@ mod tests {
             matches!(report.source, QuotaSource::Fresh | QuotaSource::Unavailable(_)),
             "{report:?}"
         );
+        eprintln!(
+            "quota source {}",
+            if matches!(report.source, QuotaSource::Fresh) { "Fresh" } else { "Unavailable" }
+        );
         eprintln!("windows: {}", report.windows().len());
     }
 
