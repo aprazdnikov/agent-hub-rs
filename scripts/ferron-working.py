@@ -465,6 +465,25 @@ for line in sys.stdin:
             step("messages.enqueue",3,"second")
             page=rpc("messages.list",task)
             assert page["messages"]==["first","second"] and page["paused"],page
+            def update(action,**fields):
+                args=dict(**task,expected_revision=rpc("messages.list",task)["revision"],**fields)
+                if action=="messages.edit":
+                    plan=rpc("tasks.preview",dict(**args,action=action))
+                    assert plan["allowed_actions"]==[action] and fields["instructions"] in plan["prompt"]
+                    args.update(preview_id=plan["preview_id"],rules_revision=plan["rules_revision"])
+                args.update(operation_id=uid())
+                receipt=rpc(action,args)
+                assert rpc(action,args)==receipt
+                return receipt
+            update("messages.edit",index=0,instructions="edited")
+            update("messages.move",index=1,to=0)
+            step("messages.enqueue",3,"remove")
+            update("messages.remove",index=2)
+            stop()
+            rpc,project=start()
+            task.update(project_id=project)
+            page=rpc("messages.list",task)
+            assert page["messages"]==["second","edited"] and page["paused"],page
             step("messages.resume",3)
             assert rpc("messages.list",task)["paused"]
             step("messages.resume",4)
