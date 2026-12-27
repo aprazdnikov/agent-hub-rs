@@ -77,3 +77,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
+
+[patch.crates-io]
+proc-macro-error2 = { path = "vendor/proc-macro-error2" }
