@@ -149,6 +149,18 @@ impl<C: Connector> Supervisor<C> {
         let p = &call.params;
         let method = call.method.as_str();
         match method {
+            "templates.receipt" => {
+                let query: wire::g06::TemplateReceipt = parse(p)?;
+                project.check(&query.project_id)?;
+                let (_, value) = store
+                    .receipts
+                    .get(&query.operation_id.0.to_string())
+                    .ok_or(Kind::OutcomeUnknown)?;
+                let mut receipt: wire::g06::Change = parse(value)?;
+                receipt.project_id = project.clone();
+                wire::Method::check(&query, &receipt)?;
+                return review::bounded(json!(receipt));
+            }
             "templates.list" => {
                 let items = builtins(rules.git.is_some())
                     .chain(store.items.into_values())

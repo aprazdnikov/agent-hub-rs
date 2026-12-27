@@ -127,7 +127,11 @@ with ExitStack() as stack:
     print("repositories",call(p,"repositories.list",**task).keys())
     tpl=dict(template_id="local",title="Review",backend="qwen",options=opts,instruction="Review",git_mode="workspace",verification=False,reviewer=None)
     save=dict(**scope,template=tpl,operation_id=uid(),expected_revision="0",rules_revision="0")
-    assert call(p,"templates.save",**save)==call(p,"templates.save",**save)
+    change=call(p,"templates.save",**save)
+    assert change==call(p,"templates.save",**save)
+    assert change==call(p,"templates.receipt",**scope,operation_id=save["operation_id"])
+    assert rpc(p,"templates.receipt",**scope,operation_id=uid())["error"]["data"]["kind"]=="outcome_unknown"
+    assert call(p,"automation.page",**scope,offset=0,snapshot=None)["jobs"]==[]
     q=dict(**task,expected_revision=j['revision'],rules_revision='0')
     plan=call(p,'tasks.preview',**q,action='start',agent='qwen',options=opts,confirm_method='tasks.start',target=dict(repository_id=repo,mode='shared',base='workspace'),sources=[])
     ctx=plan['context']
@@ -177,4 +181,5 @@ with ExitStack() as stack:
     revoked=conn(a)
     assert profile(revoked)==key
     assert 'error' in rpc(revoked,'access.bind',operation_id=uid(),**bind)
+    assert "error" in rpc(revoked,"templates.receipt",**scope,operation_id=save["operation_id"])
     print('PASS')

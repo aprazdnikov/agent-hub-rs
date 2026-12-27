@@ -151,11 +151,12 @@ impl GitLab {
                 }
             }
         }
-        #[derive(serde::Deserialize)]
-        struct Author {
-            id: u64,
-        }
         let user: Author = self.api.one(self.api.url(&["user"])).await?;
         Ok(user.id.to_string())
     }
+}
+
+#[derive(serde::Deserialize)]
+struct Author {
+    id: u64,
 }

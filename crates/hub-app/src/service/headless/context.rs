@@ -332,8 +332,10 @@ pub(super) fn read(
     plan.context.warnings.retain(|w| w != "preview_only");
     let snapshot_sha256 = q.snapshot_hash_for(&plan, method)?;
     let mut answer = json!(plan);
-    answer["context"]["confirmation"] =
-        json!({"method":method,"ttl_ms":300_000,"snapshot_sha256":snapshot_sha256});
+    answer.get_mut("context").and_then(Value::as_object_mut).ok_or(Kind::Unavailable)?.insert(
+        "confirmation".into(),
+        json!({"method":method,"ttl_ms":300_000,"snapshot_sha256":snapshot_sha256}),
+    );
     let ticket = Ticket {
         selection,
         method,

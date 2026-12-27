@@ -1246,3 +1246,86 @@ fn automation_pages_are_atomic() {
         );
     }
 }
+
+#[test]
+fn optional_channel_and_template_lookup_require_negotiation() {
+    for supported in [false, true] {
+        let mut hello = line(HELLO, 2);
+        hello["result"]["version"] = json!("1.9");
+        let mut actions = vec!["tasks.read", "tasks.write", "templates"];
+        let mut approval = grant();
+        approval["result"]["actions"] = json!(actions);
+        let mut access = request();
+        access.actions = actions.iter().map(ToString::to_string).collect();
+        if supported {
+            actions.extend(["templates.receipt", "access.session"]);
+        }
+        hello["result"]["capabilities"] = json!(actions);
+        let mut data = vec![];
+        let q = g06::TemplateReceipt {
+            project_id: project(),
+            operation_id: serde_json::from_value(json!("00000000-0000-0000-0000-000000000000"))
+                .unwrap(),
+        };
+        let result = json!({"jsonrpc":"2.0","id":"5","result":{"project_id":"p1","operation_id":q.operation_id,"revision":"1","template_id":"demo","deleted":false}});
+        for (i, mut frame) in
+            [hello, line(ACCESS, 12), approval, line(EVENTS, 2), result].into_iter().enumerate()
+        {
+            frame["id"] = json!((i + 1).to_string());
+            write(&mut data, &frame).unwrap();
+        }
+        let mut output = vec![];
+        let mut c = client(&data, &mut output);
+        c.hello_g08().unwrap();
+        if !supported {
+            assert!(c.request_session(access).is_err());
+            assert!(c.call(q).is_err());
+            assert_eq!(methods(&output), ["system.hello"]);
+            continue;
+        }
+        c.request_session(access).unwrap();
+        c.call(status()).unwrap();
+        assert!(c.call(q.clone()).is_err());
+        c.subscribe(project()).unwrap();
+        assert_eq!(c.call(q).unwrap().template_id, "demo");
+        assert_eq!(
+            methods(&output),
+            [
+                "system.hello",
+                "access.session",
+                "access.status",
+                "events.subscribe",
+                "templates.receipt"
+            ]
+        );
+    }
+}
+
+#[test]
+fn nil_template_operation_matches_exact_save_or_delete_receipt() {
+    let frames = include_str!("../../../protocol/ferron/g06/examples.jsonl");
+    let mut save: g06::Save = serde_json::from_value(line(frames, 11)["params"].take()).unwrap();
+    let mut change: g06::Change =
+        serde_json::from_value(line(frames, 12)["result"].take()).unwrap();
+    let query = g06::TemplateReceipt {
+        project_id: project(),
+        operation_id: serde_json::from_value(json!("00000000-0000-0000-0000-000000000000"))
+            .unwrap(),
+    };
+    assert!(query.check(&change).is_err());
+    save.operation_id = query.operation_id.clone();
+    change.operation_id = query.operation_id.clone();
+    save.check(&change).unwrap();
+    query.check(&change).unwrap();
+    let delete = g06::Delete {
+        project_id: project(),
+        operation_id: query.operation_id.clone(),
+        template_id: change.template_id.clone(),
+        expected_revision: change.revision.clone(),
+    };
+    change.deleted = true;
+    change.revision.0 += 1;
+    delete.check(&change).unwrap();
+    query.check(&change).unwrap();
+    assert!(save.check(&change).is_err());
+}

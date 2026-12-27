@@ -34,3 +34,30 @@ With templates.receipt, subscribe with tasks.read, tasks.write and templates, th
 call g06::TemplateReceipt { project_id, operation_id }. Check the returned g06::Change
 against the original Save or Delete using Method::check after rebinding project_id.
 An outcome_unknown error does not authorize repeating the mutation.
+
+### IPC 1.9 wire examples
+
+Negotiate access.session first. Request an absolute root, fresh operation UUID
+and explicit actions including tasks.read. Poll access.status on that same
+connection with request_id. Only granted actions apply. A denied or expired
+request gives no access. Losing the connection requires new consent.
+Persistent access.request and access.bind remain separate.
+
+```jsonl
+{"jsonrpc":"2.0","id":"8","method":"access.session","params":{"root":"/a/demo","operation_id":"00000000-0000-4000-8000-000000000008","actions":["tasks.read","tasks.write","templates"]}}
+{"jsonrpc":"2.0","id":"8","result":{"request_id":"granted","state":"pending","deadline":"2026-12-18T12:00:00Z","actions":[]}}
+```
+
+With templates and templates.receipt, after access and events.subscribe for
+the same physical project and profile, query the original UUID. All UUIDs,
+including nil in existing books, compare exactly. Never reuse one for a
+different mutation. Revision is a decimal string. deleted=true identifies
+a delete. No capability means unsupported. Missing rights or revocation
+deny access. An unknown UUID in this scope gives outcome_unknown.
+
+```jsonl
+{"jsonrpc":"2.0","id":"9","method":"templates.receipt","params":{"project_id":"p1","operation_id":"3dd760f6-e535-48c5-bd5c-4895ae03e1bd"}}
+{"jsonrpc":"2.0","id":"9","result":{"project_id":"p1","template_id":"local-review","operation_id":"3dd760f6-e535-48c5-bd5c-4895ae03e1bd","revision":"1","deleted":false}}
+{"jsonrpc":"2.0","id":"10","method":"templates.receipt","params":{"project_id":"p1","operation_id":"00000000-0000-4000-8000-000000000010"}}
+{"jsonrpc":"2.0","id":"10","error":{"code":-32000,"message":"Request rejected","data":{"kind":"outcome_unknown"}}}
+```

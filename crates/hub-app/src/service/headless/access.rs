@@ -47,6 +47,7 @@ pub(super) enum Action {
 }
 
 struct Grant {
+    session_only: bool,
     tickets: std::collections::VecDeque<(Uuid, super::context::Ticket)>,
     row: Row,
     channel: Uuid,
@@ -172,7 +173,7 @@ impl Registry {
     fn detach(&mut self, channel: Uuid) {
         for g in &mut self.grants {
             g.tickets.retain(|(owner, _)| *owner != channel);
-            if g.channel == channel && !g.delivered {
+            if g.channel == channel && (!g.delivered || g.session_only) {
                 g.state = State::Revoked;
             }
         }
@@ -216,9 +217,9 @@ pub(super) struct Extensions {
     pub negotiated: bool,
     pub office: bool,
     pub automation: bool,
-    pub adapter: bool,
 }
 pub(super) struct Session {
+    pub adapter_pid: Option<i32>,
     pub registry: Shared,
     pub client: String,
     pub executable: String,
@@ -363,15 +364,17 @@ impl Session {
         extras.reverse();
         Ok((extras, prefix))
     }
-    fn request(&mut self, q: wire::AccessRequest, source: &Source) -> Result<Value> {
+    fn request(
+        &mut self,
+        q: wire::AccessRequest,
+        source: &Source,
+        session_only: bool,
+    ) -> Result<Value> {
         let resolved = source.resolve(&q.root)?;
         let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
         let (git, requested) = self.git_rights(actions)?;
-        let (interactions, actions) = requested
-            .split_last()
-            .filter(|(name, _)| name.as_str() == "interactions")
-            .map_or((false, requested), |(_, prefix)| (true, prefix));
+        let (interactions, actions) = interaction_right(requested);
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
         let write = messages || actions == ["tasks.read", "tasks.write"];
         let automation = extras.iter().any(|e| e == "automation.read");
@@ -387,7 +390,7 @@ impl Session {
             &q.operation_id,
             Effect::Request(self.channel, &q.root),
         )? {
-            if previous.row.actions() != q.actions {
+            if previous.session_only != session_only || previous.row.actions() != q.actions {
                 return Err(Kind::OperationConflict);
             }
             if previous.state == State::Granted && self.id.as_ref() != Some(&previous.row.id) {
@@ -426,6 +429,7 @@ impl Session {
         }
         let ttl = Duration::from_secs(120);
         let g = Grant {
+            session_only,
             tickets: std::collections::VecDeque::new(),
             checkout: source.checkout(&resolved)?,
             row: Row {
@@ -484,8 +488,9 @@ impl Session {
                     && (!g.row.review || self.review)
                     && (!g.row.git || self.git)
                     && (!(g.row.write || g.row.interactions) || self.extended)
+                    && !g.session_only
                     && g.binding == q.binding_id
-                    && (if self.extensions.adapter {
+                    && (if self.adapter_pid.is_some() {
                         g.row.interactions && g.row.extras.iter().any(|a| a == "acp")
                     } else {
                         g.row.client == self.client && g.row.executable == self.executable
@@ -557,7 +562,8 @@ impl Session {
     }
     pub fn access(&mut self, name: &str, p: Value, source: &Source) -> Result<Value> {
         match name {
-            "access.request" => self.request(parse(p)?, source),
+            "access.request" => self.request(parse(p)?, source, false),
+            "access.session" if self.extensions.automation => self.request(parse(p)?, source, true),
             "access.bind" => {
                 let result = parse(p).and_then(|q| self.bind(q));
                 if result.is_err() {
@@ -642,4 +648,11 @@ impl Registry {
     pub(super) fn ticket_count(&self, id: &str) -> usize {
         self.all().filter(|g| g.row.id == id).map(|g| g.tickets.len()).sum()
     }
+}
+
+fn interaction_right(requested: &[String]) -> (bool, &[String]) {
+    requested
+        .split_last()
+        .filter(|(name, _)| name.as_str() == "interactions")
+        .map_or((false, requested), |(_, prefix)| (true, prefix))
 }

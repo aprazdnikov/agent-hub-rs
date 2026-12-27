@@ -14,7 +14,7 @@ type Result<T> = std::result::Result<T, Kind>;
 pub struct Request(Box<dyn FnOnce(&mut Engine) + Send + Sync>);
 impl Request {
     pub(super) fn apply(self, engine: &mut Engine) {
-        (self.0)(engine)
+        (self.0)(engine);
     }
 }
 pub(crate) struct Access {
@@ -232,7 +232,7 @@ async fn inspect(
             }
             Err(e) if e.kind == protocol::ErrorKind::Stale => {
                 view.stale = true;
-                view.reason = Some("stale_result".into())
+                view.reason = Some("stale_result".into());
             }
             Err(_) => view.reason = Some("unavailable".into()),
         }
@@ -271,6 +271,63 @@ fn edit(job: &Job, q: &api::Publish) -> Result<Vec<crate::automation::DraftFindi
     }
     Ok(items)
 }
+
+fn catalog(
+    id: &ProjectId,
+    page: Option<api::Page>,
+    jobs: impl Iterator<Item = api::Job>,
+) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut visible = vec![];
+    let mut more = false;
+    let mut start = 0;
+    if let Some(q) = &page {
+        id.check(&q.project_id)?;
+        start = q.offset as usize;
+        if (start == 0) != q.snapshot.is_none() {
+            return Err(Kind::StaleResult);
+        }
+    }
+    for (index, job) in jobs.enumerate() {
+        let bytes = serde_json::to_vec(&job).map_err(|_| Kind::Unavailable)?;
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+        if index < start || more {
+            continue;
+        }
+        let proposed = size + bytes.len() + 1;
+        if page.is_some() && (visible.len() == api::PAGE_COUNT || proposed > api::PAGE_BYTES - 512)
+        {
+            if visible.is_empty() {
+                return Err(Kind::LimitExceeded);
+            }
+            more = true;
+            continue;
+        }
+        if proposed > hub_protocol::MAX {
+            return Err(Kind::LimitExceeded);
+        }
+        size = proposed;
+        visible.push(job);
+    }
+    let Some(q) = page else {
+        return Ok(json!({"project_id":id,"jobs":visible}));
+    };
+    let mut snapshot = String::with_capacity(64);
+    for byte in hash.finalize() {
+        use std::fmt::Write;
+        write!(&mut snapshot, "{byte:02x}").map_err(|_| Kind::Unavailable)?;
+    }
+    if q.snapshot.is_some_and(|s| s != snapshot) || (start != 0 && visible.is_empty()) {
+        return Err(Kind::StaleResult);
+    }
+    let next_offset = more.then_some(start + visible.len());
+    Ok(
+        json!({"project_id":id,"jobs":visible,"snapshot":snapshot,"offset":start,"next_offset":next_offset}),
+    )
+}
 impl Handle {
     async fn serialized<T: Send + Sync + 'static>(
         &self,
@@ -297,18 +354,15 @@ impl Handle {
         }
         let id = &scope.project_id;
         (rights.check)()?;
-        if method == api::List::NAME {
-            let jobs = book
-                .jobs
-                .iter()
-                .filter(|j| source_job(&book, j))
-                .filter_map(|j| {
-                    let b = Binding::pin(&home, root, j).ok()?;
-                    project(id, &b, j).ok()
-                })
-                .collect::<Vec<_>>();
+        if matches!(method, api::List::NAME | api::Page::NAME) {
+            let page = if method == api::Page::NAME { Some(parse(p)?) } else { None };
+            let jobs = book.jobs.iter().filter(|j| source_job(&book, j)).filter_map(|j| {
+                let b = Binding::pin(&home, root, j).ok()?;
+                project(id, &b, j).ok()
+            });
+            let result = catalog(id, page, jobs)?;
             (rights.check)()?;
-            return Ok(json!({"project_id":id,"jobs":jobs}));
+            return Ok(result);
         }
         let query: api::Get = parse(p.clone())?;
         let job = book
@@ -340,7 +394,7 @@ impl Handle {
                 && job.in_flight.is_some()
                 && method == api::Publish::NAME
             {
-                p["project_id"] = json!(id);
+                p.as_object_mut().ok_or(Kind::Unsupported)?.insert("project_id".into(), json!(id));
                 self.reconcile(&book, job, &rights, &binding, parse(p)?).await?;
             }
             return Ok(json!(old));
@@ -353,7 +407,7 @@ impl Handle {
         }
         let publish = if method == api::Publish::NAME {
             let mut params = p;
-            params["project_id"] = json!(id);
+            params.as_object_mut().ok_or(Kind::Unsupported)?.insert("project_id".into(), json!(id));
             let q: api::Publish = parse(params)?;
             if !writable(&book, job) {
                 return Err(Kind::AccessDenied);
@@ -577,5 +631,49 @@ impl Handle {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    #[test]
+    fn large_catalog_is_complete_or_explicitly_rejected() {
+        let v: Value = serde_json::from_str(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../protocol/ferron/g08/examples.jsonl"
+            ))
+            .lines()
+            .nth(1)
+            .unwrap(),
+        )
+        .unwrap();
+        let mut job: api::Job = serde_json::from_value(v["result"]["jobs"][0].clone()).unwrap();
+        let id = job.project_id.clone();
+        job.summary = "x".repeat(12_000);
+        let jobs = || (0..92).map(|i| api::Job { job_id: i.to_string(), ..job.clone() });
+        assert!(serde_json::to_vec(&jobs().collect::<Vec<_>>()).unwrap().len() > hub_protocol::MAX);
+        assert!(matches!(catalog(&id, None, jobs()), Err(Kind::LimitExceeded)));
+        let mut query = api::Page { project_id: id.clone(), offset: 0, snapshot: None };
+        let first = catalog(&id, Some(query.clone()), jobs()).unwrap();
+        assert_eq!(first, catalog(&id, Some(query.clone()), jobs()).unwrap());
+        assert!(serde_json::to_vec(&first).unwrap().len() <= api::PAGE_BYTES);
+        let reply: api::PageReply = parse(first).unwrap();
+        query.snapshot = Some(reply.snapshot);
+        query.offset = reply.next_offset.unwrap();
+        assert!(matches!(
+            catalog(&id, Some(query.clone()), jobs().skip(1)),
+            Err(Kind::StaleResult)
+        ));
+        let last: api::PageReply = parse(catalog(&id, Some(query), jobs()).unwrap()).unwrap();
+        assert_eq!(reply.jobs.len() + last.jobs.len(), 92);
+        assert!(last.next_offset.is_none());
+        job.summary = "x".repeat(api::PAGE_BYTES);
+        let first = api::Page { project_id: id.clone(), offset: 0, snapshot: None };
+        assert!(matches!(
+            catalog(&id, Some(first), std::iter::once(job)),
+            Err(Kind::LimitExceeded)
+        ));
     }
 }

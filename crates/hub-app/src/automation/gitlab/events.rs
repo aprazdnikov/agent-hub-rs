@@ -539,19 +539,7 @@ pub(super) async fn failure_summary(
         event.url
     );
     for job in jobs {
-        let reason = match job.failure_reason.as_deref() {
-            Some(
-                r @ ("script_failure"
-                | "runner_system_failure"
-                | "stuck_or_timeout_failure"
-                | "job_execution_timeout"
-                | "missing_dependency_failure"
-                | "api_failure"
-                | "scheduler_failure"
-                | "data_integrity_failure"),
-            ) => r,
-            _ => "failed",
-        };
+        let reason = report_reason(job.failure_reason.as_deref());
         let _ = writeln!(text, "Job #{}: {reason}", job.id);
     }
     if more {
@@ -559,4 +547,28 @@ pub(super) async fn failure_summary(
     }
     verify(api.one(endpoint).await?)?;
     Ok(text)
+}
+
+fn report_reason(raw: Option<&str>) -> &str {
+    raw.filter(|v| {
+        matches!(
+            *v,
+            "script_failure"
+                | "runner_system_failure"
+                | "stuck_or_timeout_failure"
+                | "job_execution_timeout"
+                | "missing_dependency_failure"
+                | "api_failure"
+                | "scheduler_failure"
+                | "data_integrity_failure"
+        )
+    })
+    .unwrap_or("failed")
+}
+
+#[test]
+fn report_reason_never_copies_arbitrary_server_text() {
+    assert_eq!(report_reason(Some("script_failure")), "script_failure");
+    assert_eq!(report_reason(Some("script_failure\nprivate")), "failed");
+    assert_eq!(report_reason(None), "failed");
 }

@@ -64,6 +64,8 @@ impl Rig {
             reply["result"]["version"],
             if self.source.writer.is_none() || max == "1.0" {
                 "1.0"
+            } else if max == "1.9" && self.source.working() && self.source.automation.is_some() {
+                "1.9"
             } else if max == "1.1" {
                 "1.1"
             } else if max == "1.2" {
@@ -657,3 +659,37 @@ async fn fixture_inventory_and_no_public_admin() {
 }
 
 mod working;
+
+#[tokio::test]
+async fn session_grants_never_bind_or_occupy_disconnected_slots() {
+    let mut rig = Rig::new();
+    let (writer, _commands) = tokio::sync::mpsc::channel(1);
+    rig.source.writer = Some((PathBuf::new(), writer));
+    let (handle, _engine) = crate::automation::test_handle(crate::automation::View::default());
+    rig.source.automation = Some(handle);
+    let mut other = rig.connect_version("ferron", "1.9").await;
+    for _ in 0..66 {
+        let mut c = rig.connect_version("ferron", "1.9").await;
+        rig.registry.lock().unwrap().manage(&Action::Poll);
+        let params = json!({"root":rig.root,"actions":["tasks.read","automation.read"],"operation_id":fresh()});
+        let reply = c.call("access.session", params.clone()).await;
+        let id = reply["result"]["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            c.call("access.request", params).await["error"]["data"]["kind"],
+            "operation_conflict"
+        );
+        rig.registry.lock().unwrap().manage(&Action::Approve(id.clone()));
+        let granted = c.call("access.status", json!({"request_id":id})).await;
+        assert_eq!(granted["result"]["state"], "granted");
+        let denied=other.call("access.bind",json!({"root":rig.root,"binding_id":granted["result"]["binding_id"],"operation_id":fresh()})).await;
+        assert_eq!(denied["error"]["data"]["kind"], "access_denied");
+        drop(c);
+        timeout(Duration::from_secs(2), async {
+            while !rig.registry.lock().unwrap().manage(&Action::Poll).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

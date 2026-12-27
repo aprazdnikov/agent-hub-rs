@@ -145,14 +145,22 @@ impl Connection {
         self.session.extensions.office = matches!(version, "1.8" | "1.9");
         self.session.extensions.automation = version == "1.9";
         if self.session.extensions.automation {
-            capabilities.extend(["automation.read", "automation.publish"]);
+            capabilities.extend([
+                "automation.read",
+                "automation.publish",
+                "automation.pages",
+                "templates.receipt",
+                "access.session",
+            ]);
         }
         if self.session.extensions.office {
             capabilities.extend(["teams", "repositories"]);
         }
         self.session.extensions.negotiated = matches!(version, "1.7" | "1.8" | "1.9");
-        self.session.extensions.adapter &=
-            self.session.extensions.negotiated && q.client == "agent-hub-acp";
+        self.session.adapter_pid = self
+            .session
+            .adapter_pid
+            .filter(|_| self.session.extensions.negotiated && q.client == "agent-hub-acp");
         if self.session.extensions.negotiated {
             capabilities.extend(["templates", "handoff"]);
             if !self.remote {
@@ -268,7 +276,10 @@ impl Connection {
                 return Err(Kind::Busy);
             }
             for key in ["wait_reason", "occupied_by"] {
-                answer[key] = admission[key].clone();
+                answer
+                    .as_object_mut()
+                    .ok_or(Kind::Unavailable)?
+                    .insert(key.into(), admission.get(key).cloned().unwrap_or_default());
             }
             self.session.remember(ticket)?;
         }
@@ -366,7 +377,7 @@ impl Connection {
         Ok(detail)
     }
     fn check_adapter(&self, method: &str) -> Result<(), Kind> {
-        if self.session.extensions.adapter
+        if self.session.adapter_pid.is_some()
             && !matches!(
                 method,
                 "access.bind"
@@ -469,10 +480,13 @@ impl Connection {
             if !self.session.extensions.negotiated {
                 return Err(Kind::Unsupported);
             }
-            if method.starts_with("acp.") && !self.session.extensions.adapter {
+            if method.starts_with("acp.") && self.session.adapter_pid.is_none() {
                 return Err(Kind::AccessDenied);
             }
             return Ok(true);
+        }
+        if method == "templates.receipt" {
+            return self.session.extensions.automation.then_some(true).ok_or(Kind::Unsupported);
         }
         if matches!(
             method,
@@ -812,8 +826,8 @@ pub(super) async fn serve(
             negotiated: false,
             office: false,
             automation: false,
-            adapter: !remote && super::peer(&stream).is_ok(),
         },
+        adapter_pid: if remote { None } else { super::peer(&stream).ok() },
         client: String::new(),
         executable,
         channel: Uuid::new_v4(),

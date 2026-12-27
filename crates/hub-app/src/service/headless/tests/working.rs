@@ -11,7 +11,7 @@ async fn save(engine: &Handle, bot: Bot) {
     engine
         .send(Command::SaveBot {
             bot: Box::new(bot),
-            secrets: Default::default(),
+            secrets: std::collections::BTreeMap::new(),
             reply: Some(reply),
         })
         .unwrap();
@@ -82,35 +82,7 @@ async fn skip_inbox(engine: &Handle) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_automation_reopens_and_blocks_stop() {
     let Some(mode) = std::env::var_os(CHILD) else {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        let program = home.join("test-desktop");
-        assert!(
-            Process::new("/bin/cp")
-                .arg(format!("/proc/{}/exe", std::process::id()))
-                .arg(&program)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let status = Process::new(program)
-            .args([
-                "--exact",
-                "service::headless::tests::working::ordinary_automation_reopens_and_blocks_stop",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", home)
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
-            .env(CHILD, "window")
-            .current_dir(home)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        run_disposable_window();
         return;
     };
     let (dirs, home) = profile_paths().unwrap();
@@ -155,7 +127,7 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
         enabled: true,
         signature: String::new(),
         agent: hub_core::domain::BackendKind::Qwen,
-        options: Default::default(),
+        options: hub_core::options::OptionsDraft::default(),
         instruction: String::new(),
         telegram: None,
         schedule_minutes: None,
@@ -185,7 +157,7 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(request(&socket, PING).await.unwrap(), pid);
     assert!(request(&socket, STOP_IDLE).await.is_err());
-    let _window = lock();
+    let reopened_lock = lock();
     skip_inbox(&reopened.automation).await;
     bot.enabled = false;
     save(&reopened.automation, bot).await;
@@ -197,7 +169,52 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
     assert_eq!(request(&socket, PING).await.unwrap(), pid);
     reopened.shutdown.stop().await.unwrap();
     assert!(child.wait().unwrap().success());
-    drop(_window);
+    drop(reopened_lock);
+    let (path, bytes) = oversized_history(&home);
+    assert!(
+        Process::new(program)
+            .args(std::env::args_os().skip(1))
+            .env(CHILD, "updated")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+fn run_disposable_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let program = home.join("test-desktop");
+    assert!(
+        Process::new("/bin/cp")
+            .arg(format!("/proc/{}/exe", std::process::id()))
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = Process::new(program)
+        .args([
+            "--exact",
+            "service::headless::tests::working::ordinary_automation_reopens_and_blocks_stop",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+        .env(CHILD, "window")
+        .current_dir(home)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn oversized_history(home: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
     let path = home.join("data/agent-hub/automation-v1.json");
     let mut book: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -210,13 +227,5 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
     let bytes = serde_json::to_vec(&book).unwrap();
     assert!(bytes.len() > 32 << 20);
     std::fs::write(&path, &bytes).unwrap();
-    assert!(
-        Process::new(program)
-            .args(std::env::args_os().skip(1))
-            .env(CHILD, "updated")
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(std::fs::read(path).unwrap() == bytes);
+    (path, bytes)
 }
