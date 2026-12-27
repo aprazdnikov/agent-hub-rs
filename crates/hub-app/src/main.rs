@@ -34,6 +34,43 @@ const UPDATE_COMMANDS: usize = 4;
 #[cfg(not(target_os = "linux"))]
 const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 
+#[cfg(target_os = "linux")]
+fn project_rules(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let result = (|| -> anyhow::Result<()> {
+        let (dirs, _) = hub_app::service::profile_paths()?;
+        let root = args.next().context("project")?;
+        let rules = args
+            .next()
+            .context("rules JSON")?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("UTF-8"))?;
+        anyhow::ensure!(args.next().is_none(), "extra arguments");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(hub_app::service::set_rules(dirs.endpoint(), root.into(), rules))
+    })();
+    if let Err(e) = result {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_capabilities() {
+    let mut features = vec!["memory_mcp", "memory_read_only", "desktop_open"];
+    if cfg!(unix) {
+        features.push("memory_project_identity");
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "app_version":env!("CARGO_PKG_VERSION"),
+            "ipc_versions":if cfg!(target_os="linux"){vec!["1.0","1.1","1.2","1.3","1.4","1.5","1.6","1.7","1.8","1.9"]}else{vec![]},
+            "features":features
+        })
+    );
+}
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
@@ -59,25 +96,7 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "linux")]
     if command.as_deref().is_some_and(|a| a == "--project-rules") {
-        let result = (|| -> anyhow::Result<()> {
-            let (dirs, _) = hub_app::service::profile_paths()?;
-            let root = args.next().context("project")?;
-            let rules = args
-                .next()
-                .context("rules JSON")?
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("UTF-8"))?;
-            anyhow::ensure!(args.next().is_none(), "extra arguments");
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(hub_app::service::set_rules(dirs.endpoint(), root.into(), rules))
-        })();
-        if let Err(e) = result {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
+        return project_rules(args);
     }
     if let Some(mode @ ("--service" | "--start-service" | "--stop-idle-service")) =
         command.as_deref().and_then(std::ffi::OsStr::to_str)
@@ -98,18 +117,7 @@ fn main() -> ExitCode {
         };
     }
     if command.as_deref().is_some_and(|arg| arg == "--capabilities-json") {
-        let mut features = vec!["memory_mcp", "memory_read_only", "desktop_open"];
-        if cfg!(unix) {
-            features.push("memory_project_identity");
-        }
-        println!(
-            "{}",
-            serde_json::json!({
-                "app_version":env!("CARGO_PKG_VERSION"),
-                "ipc_versions":if cfg!(target_os="linux"){vec!["1.0","1.1","1.2","1.3","1.4","1.5","1.6"]}else{vec![]},
-                "features":features
-            })
-        );
+        print_capabilities();
         return ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
@@ -189,10 +197,17 @@ fn alert(text: &str) {
 #[cfg(target_os = "linux")]
 fn profile_window() -> anyhow::Result<()> {
     let (dirs, home) = hub_app::service::profile_paths()?;
+    if Launch::from_args(std::env::args_os().skip(1)) == Launch::Login {
+        match InstanceLock::acquire(&dirs.lock()) {
+            Err(InstanceError::Running) => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(probe) => drop(probe),
+        }
+    }
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let pid = runtime.block_on(hub_app::service::start(&dirs, &home))?;
-    let _window = match InstanceLock::acquire(&dirs.window_lock()) {
+    let window_lock = match InstanceLock::acquire(&dirs.window_lock()) {
         Ok(window) => window,
         Err(InstanceError::Running) => {
             return Ok(hub_app::instance::request_desktop(&dirs.window_lock())?);
@@ -204,7 +219,7 @@ fn profile_window() -> anyhow::Result<()> {
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
         let connection = runtime.block_on(desktop.working(pid))?;
         let restart = working_window(&core, dirs, home, pid, desktop, connection)?;
-        drop(_window);
+        drop(window_lock);
         if let Some(program) = restart {
             std::process::Command::new(program).spawn()?;
         }

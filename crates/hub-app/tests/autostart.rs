@@ -36,3 +36,16 @@ fn login_duplicate_exits_without_a_window_or_connecting_the_bot() {
     assert!(!temp.path().join("config").exists());
     assert!(!data.join("agent-hub/logs").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_discovery_includes_all_negotiated_versions() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_agent-hub"))
+        .arg("--capabilities-json")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let hello: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let versions: Vec<_> = (0..=9).map(|minor| format!("1.{minor}")).collect();
+    assert_eq!(hello["ipc_versions"], serde_json::json!(versions));
+}
