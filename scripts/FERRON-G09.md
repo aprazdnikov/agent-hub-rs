@@ -15,16 +15,35 @@ Only negotiated rights apply. Handoff, templates, teams, repositories and GitLab
 
 For a Linux smoke test in two temporary profiles, run `python3 -IBu scripts/ferron-remote.py ./agent-hub before-receipt` and repeat without the last argument. This exercises the real bridge locally with a synthetic executor, Git and util-linux script. It does not exercise SSH host authentication. Second opinion requires working local sandbox isolation even when handoff is granted. Creating the linked task does not start it. The bridge does not carry ACP.
 
-An oversized or unterminated frame ends the bridge with a diagnostic on stderr. Do not retry a mutation based on exit status alone. To roll back, finish running work, stop the idle owner, restore the previous executable and reconnect locally. No task book migration is required.
+An oversized or unterminated frame ends the bridge with a diagnostic on stderr. Do not retry a mutation based on exit status alone.
 
-**Rollback safety for every restored copy.** Block network access before the first
-start of any restored profile, including G09 to G08. Keep both services stopped.
-Follow [the G08 rollback procedure](FERRON-G08.md) on a separate offline copy.
-Run ferron-rollback.py and inspect the new book. Keep external publication blocked
-until all Automatic policies have been switched to Manual and every job and MR
-version has been reconciled against existing discussions and receipts. If any
-outcome is uncertain, keep publication disabled. Never replay a missing receipt
-blindly. Do not edit the live profile.
+**Before upgrading a profile**, finish active work, close all clients and stop
+the owner. Back up the entire data and configuration directories together,
+including queues and operation receipts. Record the matching executable.
+Keep this snapshot separate from the upgraded profile.
+
+G09.6 reads earlier queues. An absent `review_before_run` retains legacy
+message semantics. Upgrading does not grant consent or resume a paused queue.
+New messages added through `context.followup` require explicit review even
+after reordering, restarting or completing the preceding turn. Check the
+current head and allowed actions, obtain a fresh preview and confirm only
+that head. Recover lost receipts with `operations.get` before taking action.
+
+**Never run an earlier owner on upgraded books.** Earlier Message readers
+reject `review_before_run`. Do not strip the flag or edit the queue to force
+compatibility. Stop the upgraded owner and preserve its profile separately.
+Restore the matching pre-upgrade data, configuration and executable into a
+separate copy. Changes since the snapshot, including queued messages and
+receipts, may be missing there. Compare both histories manually.
+
+**For every restored copy**, including G09 to G08, block network access
+before the first start. With both owners stopped, follow the
+[G08 rollback procedure](FERRON-G08.md), run ferron-rollback.py and inspect
+the resulting book. Keep networking blocked until all Automatic policies
+are Manual and each publication has been manually reconciled against the
+job, MR version, discussion and receipt using independent records. If any
+outcome is uncertain, keep the copy offline and publication disabled.
+Never replay a missing receipt blindly. Do not edit the live profile.
 
 Two independent optional IPC 1.9 capabilities have the same names as their methods.
 With access.session call Client::request_session(AccessRequest) instead of access.request.
