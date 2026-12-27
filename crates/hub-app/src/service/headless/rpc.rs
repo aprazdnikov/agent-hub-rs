@@ -149,6 +149,7 @@ impl Connection {
                 "automation.read",
                 "automation.publish",
                 "automation.pages",
+                "automation.receipt",
                 "templates.receipt",
                 "access.session",
             ]);
@@ -208,6 +209,10 @@ impl Connection {
             }
             capabilities.push("remote".into());
             capabilities.push(super::desktop::profile_id().map_err(|_| Kind::Unavailable)?);
+        }
+        if !self.remote && version == "1.9" {
+            let profile = super::desktop::profile_id().map_err(|_| Kind::Unavailable)?;
+            capabilities.push(profile.replacen("remote.profile.", "local.profile.", 1));
         }
         self.session.client = q.client;
         Ok(
@@ -424,8 +429,18 @@ impl Connection {
         read()?;
         let write = self.session.check(Right::Write);
         let publish = self.session.check(Right::Extra("automation.publish"));
-        let need_publish = method == "automation.publish";
-        let need_write = matches!(method, "automation.create_task" | "automation.stop");
+        let action = if method == "automation.receipt" {
+            match p.get("action").and_then(Value::as_str) {
+                Some(
+                    name @ ("automation.publish" | "automation.create_task" | "automation.stop"),
+                ) => name,
+                _ => return Err(Kind::Unsupported),
+            }
+        } else {
+            method
+        };
+        let need_publish = action == "automation.publish";
+        let need_write = matches!(action, "automation.create_task" | "automation.stop");
         let rights = crate::automation::ipc::Access {
             write: write().is_ok(),
             publish: publish().is_ok(),

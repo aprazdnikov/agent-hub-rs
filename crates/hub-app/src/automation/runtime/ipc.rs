@@ -364,6 +364,33 @@ impl Handle {
             (rights.check)()?;
             return Ok(result);
         }
+        if method == api::ReceiptQuery::NAME {
+            let query: api::ReceiptQuery = parse(p)?;
+            id.check(&query.project_id)?;
+            let job = book
+                .jobs
+                .iter()
+                .find(|j| j.id == query.job_id && source_job(&book, j))
+                .ok_or(Kind::OutcomeUnknown)?;
+            let binding = Binding::pin(&home, root, job).map_err(|_| Kind::OutcomeUnknown)?;
+            let entry = book
+                .automation_operations
+                .iter()
+                .find(|op| {
+                    op.scope == binding.scope
+                        && op.receipt.operation_id == query.operation_id
+                        && op.receipt.job_id == job.id
+                        && op.receipt.action == query.action
+                        && op.receipt.version == job.event.version
+                })
+                .ok_or(Kind::OutcomeUnknown)?;
+            let mut receipt = entry.receipt.clone();
+            receipt.project_id = id.clone();
+            query.check(&receipt)?;
+            binding.check()?;
+            (rights.check)()?;
+            return Ok(json!(receipt));
+        }
         let query: api::Get = parse(p.clone())?;
         let job = book
             .jobs

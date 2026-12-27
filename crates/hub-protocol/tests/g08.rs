@@ -84,10 +84,33 @@ fn extension_examples() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let [session, pending, query, receipt, unknown, missing, legacy, unsupported]: [Value; 8] =
-        rows.try_into().unwrap();
+    let [
+        session,
+        pending,
+        query,
+        receipt,
+        unknown,
+        missing,
+        legacy,
+        unsupported,
+        publish,
+        accepted,
+        create,
+        draft,
+        stop,
+        stopped,
+        other,
+        absent,
+        restricted,
+        denied,
+    ]: [Value; 18] = rows.try_into().unwrap();
     pair::<SessionRequest>(&session, &pending, None);
     pair::<TemplateReceipt>(&query, &receipt, None);
     pair::<TemplateReceipt>(&unknown, &missing, Some(Kind::OutcomeUnknown));
     pair::<SessionRequest>(&legacy, &unsupported, Some(Kind::Unsupported));
+    pair::<ReceiptQuery>(&publish, &accepted, None);
+    pair::<ReceiptQuery>(&create, &draft, None);
+    pair::<ReceiptQuery>(&stop, &stopped, None);
+    pair::<ReceiptQuery>(&other, &absent, Some(Kind::OutcomeUnknown));
+    pair::<ReceiptQuery>(&restricted, &denied, Some(Kind::AccessDenied));
 }
