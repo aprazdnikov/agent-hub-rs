@@ -2,7 +2,7 @@
 //! job and permission again before committing an effect and its receipt.
 use super::{Book, Command, Engine, Handle, Job, Source, Status};
 use crate::automation::{Operation, Permit, Publication, gitlab, local_review, protocol};
-use crate::supervisor::writes::scope_key;
+use crate::supervisor::writes::{claims::Claim, scope_key};
 use hub_protocol::{Counter, Kind, Method, OperationId, ProjectId, Resolved, g08 as api};
 use serde_json::{Value, json};
 use std::{
@@ -403,6 +403,9 @@ impl Handle {
             }
             return Ok(json!(old));
         }
+        // Conflicts precede freshness checks. Release before HTTP and claim
+        // again inside the serialized commit to cover intervening writes.
+        drop(rights.claim_unused(&binding.scope, &cmd.operation_id)?);
         if cmd.expected_revision.0 != job.revision {
             return Err(Kind::StaleRevision);
         }
@@ -465,6 +468,20 @@ fn stored_receipt(
     (rights.check)()?;
     Ok(json!(receipt))
 }
+impl Access {
+    fn claim_unused(&self, scope: &str, id: &OperationId) -> Result<Claim> {
+        (self.check)()?;
+        let project = physical(scope)?;
+        let uuid = id.0.to_string();
+        let claim = Claim::acquire(project, &uuid)?;
+        claim.check_templates()?;
+        if self.tasks.operation(project, &uuid).map_err(|_| Kind::Unavailable)?.is_some() {
+            return Err(Kind::OperationConflict);
+        }
+        Ok(claim)
+    }
+}
+
 fn physical(scope: &str) -> Result<&str> {
     scope.split_once(':').map(|(root, _)| root).ok_or(Kind::Unavailable)
 }
@@ -575,13 +592,7 @@ impl Admission {
         )? {
             return Ok(json!(old));
         }
-        let project = physical(&b.scope)?;
-        let uuid = self.receipt.operation_id.0.to_string();
-        let claim = crate::supervisor::writes::claims::Claim::acquire(project, &uuid)?;
-        claim.check_templates()?;
-        if rights.tasks.operation(project, &uuid).map_err(|_| Kind::Unavailable)?.is_some() {
-            return Err(Kind::OperationConflict);
-        }
+        let _claim = rights.claim_unused(&b.scope, &self.receipt.operation_id)?;
         if e.book.automation_operations.len() >= 4096 {
             return Err(Kind::LimitExceeded);
         }

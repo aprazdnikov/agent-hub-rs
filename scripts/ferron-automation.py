@@ -34,6 +34,10 @@ def exercise(root):
              XDG_CACHE_HOME=str(home/"cache"),XDG_RUNTIME_DIR=str(home),DISPLAY=os.environ["DISPLAY"],
              PATH="/usr/bin:/bin",GIT_CONFIG_NOSYSTEM="1",GIT_ALLOW_PROTOCOL="file",
              LIBGL_ALWAYS_SOFTWARE="1",LANG="C.UTF-8",DBUS_SESSION_BUS_ADDRESS="disabled:")
+    if case=="uuid":
+        (home/"bin").mkdir(exist_ok=True)
+        (home/"bin/pi").symlink_to("/bin/false")
+        env["PATH"]=str(home/"bin")+":"+env["PATH"]
     gui=None
     def connect():
         nonlocal gui
@@ -76,6 +80,8 @@ def exercise(root):
         actions.append("automation.read")
         if case not in ("readonly","write-only"):
             actions.append("automation.publish")
+        if case=="uuid":
+            actions.insert(2,"templates")
         req=rpc("access.request",root=str(home/"repo"),operation_id=uid(),actions=actions)
         if case=="readonly":
             # The read-only grant button is narrower than the write grant.
@@ -116,6 +122,27 @@ def exercise(root):
         posts=home/"posts.jsonl"
         ci=rpc("automation.get",job_id="ci")
         m=mutation(ci)
+        if case=="uuid":
+            def task(key):
+                return dict(operation_id=key,title="UUID",prompt="Draft",agent="pi",
+                            options=dict(model=None,mode=None,effort=None),rules_revision="0")
+            def template(key):
+                return dict(operation_id=key,expected_revision="0",rules_revision="0",
+                            template=dict(template_id="test",title="Test",instruction="Draft",
+                                          backend="pi",options=task(key)["options"],git_mode="workspace",
+                                          verification=False,reviewer=None))
+            for method,params in (("tasks.create",task),("templates.save",template)):
+                key=uid()
+                rpc(method,**params(key))
+                for action,body in (("automation.create_task",m),("automation.stop",m),(publish,q)):
+                    rpc(action,expected="operation_conflict",
+                        **dict(body,operation_id=key,expected_revision="999"))
+            rpc("automation.create_task",expected="stale_revision",**dict(m,expected_revision="999"))
+            rpc("automation.create_task",**m)
+            rpc("tasks.create",expected="operation_conflict",**dict(task(m["operation_id"]),rules_revision="999"))
+            rpc("templates.save",expected="operation_conflict",**template(m["operation_id"]))
+            assert not posts.exists()
+            return
         manage=case not in ("readonly","publish-only")
         for method in ("automation.stop","automation.create_task"):
             assert (method in ci["allowed_actions"])==manage
