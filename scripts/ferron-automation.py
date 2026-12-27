@@ -148,10 +148,13 @@ def exercise(root):
             return
         if case=="midsource":
             (home/"midsource").touch()
+        if case=="drop-first":
+            (home/"drop-1").touch()
         if case in ("drop","fail"):
             (home/(case+"-2")).touch()
         receipt=rpc(publish,**q)
-        assert receipt==rpc(publish,**q)
+        if case not in ("drop","drop-first"):
+            assert receipt==rpc(publish,**q)
         rpc(publish,expected="operation_conflict",**dict(q,findings=q["findings"][:1]))
         def terminal():
             j=get()
@@ -162,10 +165,19 @@ def exercise(root):
             assert result["stale"] and result["findings"][0]["url"]
             assert len(posts.read_text().splitlines())==1
             return
-        if case=="drop":
-            assert result["findings"][1]["state"]=="uncertain"
-            assert receipt==rpc(publish,**q)
-            result=get()
+        if case in ("drop","drop-first"):
+            first=case=="drop-first"
+            assert result["findings"][0 if first else 1]["state"]=="uncertain"
+            for _ in range(2):
+                assert receipt==rpc(publish,**q)
+                result=get()
+                assert result["status"]==("review" if first else "done") and not result["reason"]
+                assert (publish in result["allowed_actions"])==first
+                assert len(posts.read_text().splitlines())==(1 if first else 2)
+            if first:
+                rpc(publish,**dict(mutation(result),author=result["author"],findings=q["findings"][1:]))
+                result=owner.until(terminal,"explicit remainder")
+            assert result["status"]=="done" and publish not in result["allowed_actions"]
         if case=="fail":
             assert result["findings"][1]["state"]=="failed"
             (home/"fail-2").unlink()

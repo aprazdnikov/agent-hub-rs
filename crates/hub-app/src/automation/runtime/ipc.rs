@@ -340,7 +340,8 @@ impl Handle {
                 && job.in_flight.is_some()
                 && method == api::Publish::NAME
             {
-                self.reconcile(&book, job, &rights, &binding, &p).await?;
+                p["project_id"] = json!(id);
+                self.reconcile(&book, job, &rights, &binding, parse(p)?).await?;
             }
             return Ok(json!(old));
         }
@@ -517,10 +518,10 @@ impl Handle {
         j: &Job,
         rights: &Access,
         b: &Binding,
-        p: &Value,
+        request: api::Publish,
     ) -> Result<()> {
         let index = j.in_flight.ok_or(Kind::OutcomeUnknown)?;
-        let author = p.get("author").and_then(Value::as_str).ok_or(Kind::Unsupported)?;
+        let author = request.author.as_str();
         let Some(previous) = book
             .automation_operations
             .iter()
@@ -529,7 +530,9 @@ impl Handle {
         else {
             return Ok(());
         };
-        if previous.scope != b.scope
+        if previous.receipt.operation_id != request.operation_id
+            || !request.findings.iter().any(|f| f.index == index)
+            || previous.scope != b.scope
             || previous.author.as_deref() != Some(author)
             || !writable(book, j)
         {
@@ -551,8 +554,25 @@ impl Handle {
         self.serialized(move |e| {
             check()?;
             if e.book.jobs.iter().any(|j| j == &original) {
-                e.change(|next| next.job(&original.id)?.receipt(index, receipt))
-                    .map_err(|_| Kind::OutcomeUnknown)?;
+                e.change(|next| {
+                    let job = next.job(&original.id)?;
+                    job.receipt(index, receipt)?;
+                    if job.status == Status::Failed {
+                        job.publish_approved = false;
+                        job.error = None;
+                        job.status = if request
+                            .findings
+                            .iter()
+                            .all(|f| job.findings.get(f.index).is_some_and(|item| item.sent))
+                        {
+                            Status::Done
+                        } else {
+                            Status::Review
+                        };
+                    }
+                    Ok(())
+                })
+                .map_err(|_| Kind::OutcomeUnknown)?;
             }
             Ok(())
         })
