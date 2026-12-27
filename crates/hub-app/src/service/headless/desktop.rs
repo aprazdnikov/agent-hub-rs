@@ -446,3 +446,7 @@ pub(super) async fn configure(
         .and_then(|r| r);
     send(stream, &result).await
 }
+
+mod remote;
+pub use remote::remote_cli;
+pub(super) use remote::{REMOTE, TERMINAL, profile_id, terminal};

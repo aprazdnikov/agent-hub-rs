@@ -1,7 +1,7 @@
 //! Linux profile owner. Owner commands require the same executable and UID.
 mod desktop;
 pub use desktop::bridge::Working;
-pub use desktop::{Desktop, set_rules};
+pub use desktop::{Desktop, remote_cli, set_rules};
 mod access;
 mod context;
 #[cfg(feature = "g03")]
@@ -261,6 +261,8 @@ async fn read_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> 
         desktop::bridge::UPLOAD
         | desktop::bridge::WINDOW
         | desktop::RULES
+        | desktop::REMOTE
+        | desktop::TERMINAL
         | desktop::ADMIN
         | desktop::TASKS
         | desktop::SETTINGS => Some(op),
@@ -373,6 +375,7 @@ async fn stop_if_idle(
     Ok(rx.await?)
 }
 fn spawn_public(
+    remote: bool,
     stream: UnixStream,
     slots: &Arc<tokio::sync::Semaphore>,
     registry: &access::Shared,
@@ -383,7 +386,7 @@ fn spawn_public(
         let source = source.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = rpc::serve(stream, registry, source).await;
+            let _ = rpc::serve(stream, registry, source, remote).await;
         });
     }
 }
@@ -442,7 +445,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             }
             accepted = public.listener.accept() => {
                 let (stream, _) = accepted?;
-                spawn_public(stream,&slots,&registry,&source);
+                spawn_public(false,stream,&slots,&registry,&source);
                 continue;
             },
             accepted=endpoint.listener.accept()=>accepted?,
@@ -472,6 +475,14 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         }
         if !isolated && op == desktop::RULES {
             let _ = timeout(WAIT, desktop::configure(&mut client, &owner)).await;
+            continue;
+        }
+        if !isolated && op == desktop::REMOTE {
+            spawn_public(true, client, &slots, &registry, &source);
+            continue;
+        }
+        if !isolated && op == desktop::TERMINAL {
+            let _ = timeout(WAIT, desktop::terminal(&mut client, &registry)).await;
             continue;
         }
         if op == desktop::ADMIN {

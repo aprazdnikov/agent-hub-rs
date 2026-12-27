@@ -38,6 +38,18 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     #[cfg(target_os = "linux")]
+    if let Some(mode @ ("--remote-access" | "--stdio-bridge")) =
+        command.as_deref().and_then(|a| a.to_str())
+    {
+        return match hub_app::service::remote_cli(mode, args.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("agent-hub: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
     if command.as_deref().is_some_and(|a| a == "--acp") {
         return if args.next().is_none() && acp_server::run().is_ok() {
             ExitCode::SUCCESS

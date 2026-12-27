@@ -180,9 +180,15 @@ impl Registry {
     }
     pub fn manage(&mut self, action: &Action) -> Vec<Row> {
         self.desktop = Some(Instant::now());
+        self.manage_channel(action, false)
+    }
+    pub(super) fn manage_channel(&mut self, action: &Action, remote: bool) -> Vec<Row> {
         let mut rows = vec![];
         for g in &mut self.grants {
             g.refresh();
+            if (g.row.client == "ferron-remote") != remote {
+                continue;
+            }
             match action {
                 Action::Approve(id) if *id == g.row.id && g.state == State::Pending => {
                     g.state = State::Granted;
@@ -240,7 +246,7 @@ pub(super) enum Right {
     Extra(&'static str),
 }
 impl Row {
-    fn actions(&self) -> Vec<&str> {
+    pub(super) fn actions(&self) -> Vec<&str> {
         let mut a = vec!["tasks.read"];
         if self.write {
             a.push("tasks.write");
@@ -343,7 +349,8 @@ impl Session {
             if let Some((last, rest)) = prefix.split_last()
                 && last == name
             {
-                if !self.extensions.negotiated
+                if (self.client == "ferron-remote" && name == "acp")
+                    || !self.extensions.negotiated
                     || name.starts_with("automation.") && !self.extensions.automation
                     || matches!(name, "teams" | "repositories") && !self.extensions.office
                 {
@@ -410,7 +417,9 @@ impl Session {
         if self.id.is_some() {
             return Err(Kind::Busy);
         }
-        if r.desktop.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        if self.client != "ferron-remote"
+            && r.desktop.is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+        {
             return Ok(json!({"request_id":fresh(),"state":"desktop_required","actions":[]}));
         }
         if r.grants.len() >= 64 {

@@ -68,6 +68,7 @@ impl Subscription {
 }
 mod git;
 struct Connection {
+    remote: bool,
     ticket: Option<git::Ticket>,
     reason: Option<&'static str>,
     review_ticket: crate::supervisor::writes::review::Tickets,
@@ -85,6 +86,12 @@ impl Connection {
     }
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
+        if self.remote != (q.client == "ferron-remote") {
+            return Err(Kind::AccessDenied);
+        }
+        if self.remote && (q.min_version != "1.9" || q.max_version != "1.9") {
+            return Err(Kind::IncompatibleVersion);
+        }
         let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
@@ -143,7 +150,10 @@ impl Connection {
         self.session.extensions.adapter &=
             self.session.extensions.negotiated && q.client == "agent-hub-acp";
         if self.session.extensions.negotiated {
-            capabilities.extend(["templates", "handoff", "acp"]);
+            capabilities.extend(["templates", "handoff"]);
+            if !self.remote {
+                capabilities.push("acp");
+            }
         }
         self.session.review = self.session.extensions.negotiated || version == "1.6";
         if self.session.review {
@@ -178,6 +188,14 @@ impl Connection {
             || q.client.chars().any(char::is_control)
         {
             return Err(Kind::AccessDenied);
+        }
+        let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
+        if self.remote {
+            if version != "1.9" {
+                return Err(Kind::IncompatibleVersion);
+            }
+            capabilities.push("remote".into());
+            capabilities.push(super::desktop::profile_id().map_err(|_| Kind::Unavailable)?);
         }
         self.session.client = q.client;
         Ok(
@@ -473,6 +491,13 @@ impl Connection {
         if method == "system.health" {
             return Ok(json!({"ok":true}));
         }
+        if self.remote
+            && (method == "desktop.open"
+                || method.starts_with("acp.")
+                || method.starts_with("mcp."))
+        {
+            return Err(Kind::Unsupported);
+        }
         self.check_adapter(method)?;
         if method.starts_with("access.") {
             return self.access_call(method, p);
@@ -759,7 +784,12 @@ async fn send(out: &mut tokio::net::unix::OwnedWriteHalf, v: &Value) -> Result<(
     timeout(Duration::from_secs(1), out.write_all(&bytes)).await??;
     Ok(())
 }
-pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) -> Result<()> {
+pub(super) async fn serve(
+    stream: UnixStream,
+    registry: Shared,
+    source: Source,
+    remote: bool,
+) -> Result<()> {
     let cred = stream.peer_cred()?;
     ensure!(cred.uid() == super::uid()?, "peer");
     let executable = std::fs::read_link(format!(
@@ -778,7 +808,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
             negotiated: false,
             office: false,
             automation: false,
-            adapter: super::peer(&stream).is_ok(),
+            adapter: !remote && super::peer(&stream).is_ok(),
         },
         client: String::new(),
         executable,
@@ -786,6 +816,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         id: None,
     };
     let mut c = Connection {
+        remote,
         ticket: None,
         reason: None,
         review_ticket: Arc::default(),
@@ -821,7 +852,14 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
                 ensure!(q.id.len() <= wire::MAX_ID_BYTES && q.params.is_object(), "request");
                 c.reason = None;
                 match c.call(&q.method, q.params).await {
-                    Ok(result) => {
+                    Ok(mut result) => {
+                        if remote
+                            && q.method == "teams.list"
+                            && let Some(a) =
+                                result.get_mut("allowed_actions").and_then(Value::as_array_mut)
+                        {
+                            a.retain(|v| v != "desktop.open");
+                        }
                         if !q.method.starts_with("system.")
                             && !q.method.starts_with("access.")
                             && c.session.authorized().is_err()
