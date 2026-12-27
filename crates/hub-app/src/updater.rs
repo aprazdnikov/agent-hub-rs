@@ -99,7 +99,7 @@ fn wanted(snapshot: &Snapshot) -> UpdateCheck {
 async fn wait_for_idle(
     deferred: impl Fn(),
     owner: &mpsc::Sender<crate::supervisor::Command>,
-) -> Result<tokio::sync::oneshot::Sender<()>, UpdateError> {
+) -> Result<Box<dyn Send>, UpdateError> {
     let disconnected = || UpdateError::Replace("Нет подтверждения от сервиса".to_owned());
     loop {
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -421,11 +421,11 @@ mod tests {
         let (owner, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(async move { wait_for_idle(|| {}, &owner).await });
         let Some(Command::UpdateLease(reply)) = rx.recv().await else { panic!() };
-        reply.send(None).unwrap();
+        assert!(reply.send(None).is_ok());
         assert!(!task.is_finished());
         let Some(Command::UpdateLease(reply)) = rx.recv().await else { panic!() };
-        let (guard, done) = tokio::sync::oneshot::channel();
-        reply.send(Some(guard)).unwrap();
+        let (guard, done) = tokio::sync::oneshot::channel::<()>();
+        assert!(reply.send(Some(Box::new(guard))).is_ok());
         drop(task.await.unwrap().unwrap());
         assert!(done.await.is_err());
     }

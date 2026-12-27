@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, exe: .exe }
-          - { target: aarch64-apple-darwin, os: macos-26-intel, archive: tar.gz, exe: "" }
+          - { target: aarch64-apple-darwin, os: macos-26, archive: tar.gz, exe: "" }
           - { target: x86_64-apple-darwin, os: macos-26-intel, archive: tar.gz, exe: "" }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz, exe: "" }
     runs-on: ${{ matrix.os }}
@@ -44,7 +44,6 @@ jobs:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p hub-app
       - name: Test redirected standard streams and IPC availability
-        if: runner.arch == 'X64' && startsWith(matrix.target, 'x86_64')
         run: python3 scripts/test-release-modes.py "target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}" "${GITHUB_REF_NAME#v}"
       - name: Install NSIS
         if: runner.os == 'Windows'

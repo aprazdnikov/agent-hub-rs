@@ -83,7 +83,7 @@ impl Installer for SelfReplace {
         Some(&self.0)
     }
     fn mode(&self) -> crate::install_mode::Mode {
-        if manifest::pin().is_none() {
+        if !cfg!(target_os = "linux") || manifest::pin().is_none() {
             return crate::install_mode::Mode::Manual;
         }
         crate::install_mode::current()

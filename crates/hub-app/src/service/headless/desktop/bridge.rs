@@ -87,10 +87,9 @@ pub(crate) async fn serve(
     }
     let command = match receive(&mut stream, MAX).await? {
         Input::UpdateLease => {
-            use tokio::io::AsyncReadExt;
-            if super::super::automation_active(&feed.engine) {
+            let Some(engine) = super::super::pause_automation(&feed.engine).await else {
                 return send(&mut stream, &false).await;
-            }
+            };
             let (reply, rx) = oneshot::channel();
             commands
                 .send(Command::UpdateLease(reply))
@@ -98,8 +97,8 @@ pub(crate) async fn serve(
                 .map_err(|_| anyhow::anyhow!("owner stopped"))?;
             let guard = rx.await?;
             send(&mut stream, &guard.is_some()).await?;
-            if guard.is_some() {
-                let _ = stream.read_u8().await;
+            if let Some(guard) = guard {
+                hold_until_disconnect(stream, guard, engine);
             }
             return Ok(());
         }
@@ -163,10 +162,8 @@ async fn forward(path: &Address, owner: Owner, command: Command) -> Result<()> {
             let mut stream = channel(path, owner, WINDOW).await?;
             send(&mut stream, &Input::UpdateLease).await?;
             if receive::<bool>(&mut stream, MAX).await? {
-                let (guard, done) = oneshot::channel();
-                if reply.send(Some(guard)).is_ok() {
-                    let _ = done.await;
-                }
+                // The blocking installer owns the socket, even if its async caller is cancelled.
+                let _ = reply.send(Some(Box::new(stream)));
             } else {
                 let _ = reply.send(None);
             }
@@ -305,4 +302,32 @@ async fn import(path: &Address, owner: Owner, batch: &Batch) -> Result<Imported>
     Ok(Imported::new(files, move |files, accepted| {
         let _ = tx.send((files, accepted));
     }))
+}
+
+fn hold_until_disconnect(
+    mut stream: UnixStream,
+    guard: Box<dyn Send>,
+    engine: oneshot::Sender<()>,
+) {
+    // The handshake timeout must not bound the lifetime of a slow fsync.
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let _ = stream.read_u8().await;
+        drop((guard, engine));
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_install_holds_both_dispatchers_until_disconnect() {
+    let (installer, owner) = UnixStream::pair().unwrap();
+    let (a, mut a_rx) = oneshot::channel::<()>();
+    let (b, mut b_rx) = oneshot::channel();
+    hold_until_disconnect(owner, Box::new(a), b);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    for rx in [&mut a_rx, &mut b_rx] {
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+    drop(installer);
+    assert!(a_rx.await.is_err());
+    assert!(b_rx.await.is_err());
 }

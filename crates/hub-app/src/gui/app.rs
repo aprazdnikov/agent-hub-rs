@@ -536,9 +536,12 @@ impl HubApp {
         theme::dialog(ui, "update_restart", &mut open, "Перезапуск приложения").show(
             ui.ctx(),
             |ui| {
-                ui.label(format!("Перезапуск прервёт активные сессии ({sessions}). Продолжить?"));
+                ui.label(format!(
+                    "Активных сессий: {sessions}. Дождитесь завершения работы перед перезапуском."
+                ));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(Button::new("Перезапустить").primary()).clicked() {
+                    if sessions == 0 && ui.add(Button::new("Перезапустить").primary()).clicked()
+                    {
                         self.restart = Confirm::Hidden;
                         self.leave(ui.ctx(), Exit::Restarting);
                     }

@@ -185,6 +185,9 @@ pub enum Command {
     #[cfg(target_os = "linux")]
     #[serde(skip)]
     Ipc(Box<ipc::Request>),
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    PauseForUpdate(tokio::sync::oneshot::Sender<Option<tokio::sync::oneshot::Sender<()>>>),
     SaveBot {
         bot: Box<Bot>,
         secrets: SecretEdits,

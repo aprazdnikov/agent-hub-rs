@@ -7,15 +7,26 @@ const SOURCE: &str = "https://github.com/aprazdnikov/agent-hub-rs";
 const MANIFEST: &str = "agent-hub-manifest.json";
 
 pub(super) fn pin() -> Option<[u8; 32]> {
-    let hex = option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY")?;
-    if hex.len() != 64 || !hex.is_ascii() {
+    parse_pin(option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY")?)
+}
+
+fn parse_pin(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
         return None;
     }
     let mut key = [0; 32];
     for (out, pair) in key.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
-    Some(key)
+    (key != [0; 32]).then_some(key)
+}
+
+#[test]
+fn strict_pin() {
+    for bad in ["00", "AA", "+1", " a", "zz", "0"] {
+        assert!(parse_pin(&bad.repeat(32)).is_none());
+    }
+    assert_eq!(parse_pin(&"af".repeat(32)), Some([175; 32]));
 }
 
 #[derive(Deserialize)]

@@ -15,7 +15,10 @@ def run(*args, frames=(), success=True):
     data = b"".join(json.dumps(dict(jsonrpc="2.0", **item)).encode() + b"\n" for item in frames)
     p = subprocess.run([binary, *args], input=data, capture_output=True, timeout=15,
                        cwd=root, env=env)
-    if (p.returncode == 0) != success:
+    if success and p.returncode != 0:
+        raise RuntimeError(f"unexpected exit {p.returncode} for {args[0]}")
+    if not success and (p.returncode != 1 or p.stdout or
+                        p.stderr.strip() != b"agent-hub: unsupported IPC mode on this platform"):
         raise RuntimeError(f"unexpected exit {p.returncode} for {args[0]}")
     return p.stdout.decode("utf-8").strip()
 

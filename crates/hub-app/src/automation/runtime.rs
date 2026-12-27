@@ -230,6 +230,8 @@ impl Engine {
         match command {
             #[cfg(target_os = "linux")]
             Command::Ipc(request) => request.apply(self),
+            #[cfg(target_os = "linux")]
+            Command::PauseForUpdate(_) => unreachable!("handled before dispatch"),
             Command::Remote { scope, owner, decision, reply } => {
                 let _ = reply.send(self.remote_decision(scope, owner, decision));
             }
@@ -584,6 +586,21 @@ impl Engine {
             let result = tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
+                    // Serialize with RunBot, timer wakes and both phases of IPC publication.
+                    #[cfg(target_os = "linux")]
+                    if let Command::PauseForUpdate(reply) = command {
+                        if self.load_error.is_some() || !self.workers.is_empty()
+                            || self.book.bots.iter().any(|b| b.enabled)
+                            || self.book.jobs.iter().any(|j| matches!(j.status, Status::Running | Status::Queued | Status::Publishing)) {
+                            let _ = reply.send(None);
+                        } else {
+                            let (hold, released) = tokio::sync::oneshot::channel();
+                            if reply.send(Some(hold)).is_ok() && released.await.is_ok() {
+                                break; // confirmed idle shutdown, never dispatch queued work
+                            }
+                        }
+                        continue;
+                    }
                     if self.load_error.is_some() { continue; }
                     self.notice = None;
                     self.command(command).await

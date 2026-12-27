@@ -111,6 +111,11 @@ def run(root,case):
              XDG_CACHE_HOME=str(home/"cache"),XDG_RUNTIME_DIR=str(home),DISPLAY=os.environ["DISPLAY"],
              PATH=str(home)+":/usr/bin:/bin",GIT_CONFIG_NOSYSTEM="1",GIT_ALLOW_PROTOCOL="file",
              LIBGL_ALWAYS_SOFTWARE="1",LANG="C.UTF-8",DBUS_SESSION_BUS_ADDRESS="disabled:")
+    if upgrade:
+        settings=home/"config/agent-hub/settings.toml"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('[telegram]\nusers=[]\n[workspace]\nroot="'+str(home)+'"\n')
+        initial_settings=settings.read_bytes()
     if os.getenv("BROKEN_SETTINGS"):
         cfg=home/"config/agent-hub"
         cfg.mkdir(parents=True)
@@ -549,7 +554,25 @@ for line in sys.stdin:
             if upgrade:
                 assert len((home/"calls").read_text().splitlines())==1
                 assert len(rpc("tasks.get",task)["attempts"])==1
+                assert settings.read_bytes()==initial_settings
                 print("PASS upgrade previous book, receipt and one effect")
+                gui.terminate()
+                gui.wait(timeout=5)
+                cmd(owner.binary,"--stop-idle-service")
+                owner.until(lambda:owner.gone(pid),"updated idle exit")
+                # This disposable profile has no bot bindings or credentials.
+                for name in ("data","config"):
+                    (home/name).rename(root/("updated-"+name))
+                    shutil.copytree(backup/name,home/name)
+                shutil.copy2(upgrade,owner.binary.with_suffix(".prior"))
+                owner.binary.with_suffix(".prior").replace(owner.binary)
+                rpc,project=start()
+                task.update(project_id=project)
+                assert settings.read_bytes()==initial_settings
+                assert lookup(start_cmd)["operation_id"]==start_cmd["operation_id"]
+                assert get(1)["snapshot_id"]==a["snapshot_id"]
+                assert len((home/"calls").read_text().splitlines())==1
+                print("PASS rollback stopped profile and settings")
             print("PASS",case,"restart")
             return
         print("after restart",recovered["allowed_actions"])

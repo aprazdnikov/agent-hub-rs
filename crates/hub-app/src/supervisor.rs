@@ -94,7 +94,7 @@ pub enum Command {
     SyncTopics {
         reply: oneshot::Sender<Result<String, String>>,
     },
-    UpdateLease(oneshot::Sender<Option<oneshot::Sender<()>>>),
+    UpdateLease(oneshot::Sender<Option<Box<dyn Send>>>),
     QuitIfIdle(oneshot::Sender<bool>),
     Quit(oneshot::Sender<()>),
 }
@@ -681,8 +681,8 @@ impl<C: Connector> Supervisor<C> {
             Event::LocalTick => self.local_tick(),
             Event::Command(Some(Command::UpdateLease(reply))) => {
                 if self.idle_for_shutdown() {
-                    let (guard, done) = oneshot::channel();
-                    if reply.send(Some(guard)).is_ok() {
+                    let (guard, done) = oneshot::channel::<()>();
+                    if reply.send(Some(Box::new(guard))).is_ok() {
                         let _ = done.await;
                     }
                 } else {

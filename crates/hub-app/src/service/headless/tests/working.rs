@@ -133,8 +133,7 @@ async fn ordinary_automation_reopens_and_blocks_stop() {
         schedule_minutes: None,
         bindings: vec![binding.clone()],
     };
-    save(&window.automation, bot.clone()).await;
-    wait(&window.automation, true).await;
+    check_update_gate(&window, bot.clone()).await;
     assert!(!window.logs.lines().is_empty());
     assert!(window.shutdown.stop().await.is_err());
     window.automation.send(Command::PollBinding(binding.id)).unwrap();
@@ -228,4 +227,20 @@ fn oversized_history(home: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
     assert!(bytes.len() > 32 << 20);
     std::fs::write(&path, &bytes).unwrap();
     (path, bytes)
+}
+
+async fn check_update_gate(window: &crate::service::Working, bot: Bot) {
+    let lease = || async {
+        let (reply, result) = oneshot::channel();
+        window.commands.send(crate::supervisor::Command::UpdateLease(reply)).await.unwrap();
+        result.await.unwrap()
+    };
+    let guard = lease().await.expect("idle before enabling automation");
+    let mut enable = Box::pin(save(&window.automation, bot));
+    assert!(timeout(Duration::from_millis(250), &mut enable).await.is_err());
+    assert!(window.automation.snapshot().bots.is_empty());
+    drop(guard);
+    enable.await;
+    wait(&window.automation, true).await;
+    assert!(lease().await.is_none());
 }

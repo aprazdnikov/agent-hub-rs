@@ -56,7 +56,7 @@ def main():
     parser.add_argument("--sign", type=Path)
     parser.add_argument("--fixture", action="store_true")
     args = parser.parse_args()
-    if not re.fullmatch("[0-9a-f]{64}", args.public_hex):
+    if not re.fullmatch("[0-9a-f]{64}", args.public_hex) or args.public_hex == "0" * 64:
         raise SystemExit("invalid pinned public key")
     path = args.directory / NAME
     signature = args.directory / (NAME + ".sig")

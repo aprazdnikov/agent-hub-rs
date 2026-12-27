@@ -10,7 +10,7 @@ mod g03;
 mod rpc;
 pub(crate) mod view;
 use super::{AppDirs, Command, Notifications, Profile};
-use crate::{automation::Status, instance::InstanceLock, logging};
+use crate::{instance::InstanceLock, logging};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs, io,
@@ -313,16 +313,12 @@ fn open_owner(dirs: &AppDirs, home: PathBuf, isolated: bool) -> Result<Profile> 
         env::current_exe()?,
     )?)
 }
-fn automation_busy(owner: &super::Owner) -> bool {
-    automation_active(&owner.automation)
-}
-fn automation_active(engine: &crate::automation::Handle) -> bool {
-    let view = engine.snapshot();
-    view.bots.iter().any(|bot| bot.enabled)
-        || view
-            .jobs
-            .iter()
-            .any(|job| matches!(job.status, Status::Queued | Status::Running | Status::Publishing))
+async fn pause_automation(
+    engine: &crate::automation::Handle,
+) -> Option<tokio::sync::oneshot::Sender<()>> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    engine.send(crate::automation::Command::PauseForUpdate(reply)).ok()?;
+    timeout(WAIT, result).await.ok()?.ok()?
 }
 fn spawn_window(
     client: UnixStream,
@@ -365,18 +361,26 @@ fn notification_channel(
     }
 }
 async fn stop_if_idle(
+    isolated: bool,
     owner: &super::Owner,
     commands: &tokio::sync::mpsc::Sender<Command>,
 ) -> Result<bool> {
-    if automation_busy(owner) {
-        return Ok(false);
-    }
+    let hold = if isolated {
+        None
+    } else {
+        let Some(hold) = pause_automation(&owner.automation).await else { return Ok(false) };
+        Some(hold)
+    };
     let (reply, rx) = tokio::sync::oneshot::channel();
     commands
         .send(Command::QuitIfIdle(reply))
         .await
         .map_err(|_| anyhow::anyhow!("Нет диспетчера"))?;
-    Ok(rx.await?)
+    let stopped = rx.await?;
+    if stopped && let Some(hold) = hold {
+        let _ = hold.send(());
+    }
+    Ok(stopped)
 }
 fn spawn_public(
     remote: bool,
@@ -463,7 +467,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             _ = updates.tick(), if !isolated => {
                 if replaced(&program)
                     && let Ok(_window) = InstanceLock::acquire(&dirs.window_lock())
-                    && stop_if_idle(&owner,&commands).await?
+                    && stop_if_idle(isolated,&owner,&commands).await?
                 {
                     owner.supervisor.await?;
                     return Ok(());
@@ -520,7 +524,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         if op != STOP_IDLE {
             continue;
         }
-        if stop_if_idle(&owner, &commands).await? {
+        if stop_if_idle(isolated, &owner, &commands).await? {
             owner.supervisor.await?;
             let _ = client.write_u8(STOP_IDLE).await;
             return Ok(());
