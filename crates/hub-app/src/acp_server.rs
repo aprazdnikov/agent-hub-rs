@@ -96,7 +96,7 @@ struct Chat {
     sent: String,
 }
 impl Chat {
-    fn open(p: &V, load: bool) -> Result<Self> {
+    fn open(p: &V, load: bool) -> Result<(Self, V)> {
         ensure!(
             (*p.field("/mcpServers")) == json!([]) && p.field("/cwd").is_string(),
             "unsupported"
@@ -110,8 +110,9 @@ impl Chat {
         let project = grant.field("/project_id").clone();
         owner.rpc("events.subscribe", &json!({"project_id":project}))?;
         let task = hub.field("/task_id").clone();
+        let history = load && !hub.field("/run").is_null();
         let state = owner.state(
-            &json!({"project_id":project,"task_id":task,"observed_token":(*hub.field("/run_token"))}),
+            &json!({"project_id":project,"task_id":task,"history_run":history.then(||hub.field("/run")),"observed_token":(*hub.field("/run_token"))}),
         )?;
         ensure!(!load || (*state.field("/sessionId")) == (*p.field("/sessionId")), "wrong_project");
         ensure!(load || state.field("/run_token").is_null(), "busy");
@@ -126,18 +127,22 @@ impl Chat {
             }
         }
         let meta = json!({"operation_id":(*state.field("/operation_id")),"project_id":project,"task_id":task,"run":(*state.field("/run")),"run_token":(*state.field("/run_token"))});
-        Ok(Self {
-            owner,
-            project,
-            task,
-            session: state.field("/sessionId").clone(),
-            meta,
-            turn: None,
-            plan: None,
-            pending: None,
-            status: V::Null,
-            sent: String::new(),
-        })
+        ensure!(!history || state.field("/history").is_string(), "unsupported");
+        Ok((
+            Self {
+                owner,
+                project,
+                task,
+                session: state.field("/sessionId").clone(),
+                meta,
+                turn: None,
+                plan: None,
+                pending: None,
+                status: V::Null,
+                sent: String::new(),
+            },
+            state,
+        ))
     }
     fn update(&self, update: &V) -> Result<()> {
         emit(
@@ -336,7 +341,7 @@ pub fn run() -> Result<()> {
                     initialized = true;
                     answer(
                         id,
-                        &json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                        &json!({"protocolVersion":1,"_meta":{"hub":{"history":true}},"agentCapabilities":{"loadSession":true}}),
                     )?;
                 } else if initialized
                     && chat.is_none()
@@ -346,8 +351,17 @@ pub fn run() -> Result<()> {
                         msg.field("/params"),
                         (*msg.field("/method")) == "session/load",
                     ) {
-                        Ok(c) => {
+                        Ok((c, state)) => {
                             answer(id, &json!({"sessionId":c.session,"_meta":{"hub":c.meta}}))?;
+                            if let Some(step) = state.field("/history").as_str() {
+                                c.update(&json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":step}}))?;
+                                if c.meta.field("/run_token").is_null()
+                                    && let Some(text) =
+                                        state.field("/result").as_str().filter(|v| !v.is_empty())
+                                {
+                                    c.update(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}))?;
+                                }
+                            }
                             chat = Some(c);
                         }
                         Err(e) => error(id, &e.to_string())?,

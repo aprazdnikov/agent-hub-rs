@@ -174,9 +174,10 @@ impl Connection {
             if self.source.working() {
                 capabilities.push("agents.select");
                 if version == "1.9" {
-                    capabilities.push("review.checkout");
-                    capabilities.push("context.profile");
-                    capabilities.push("context.followup");
+                    capabilities.extend(["review.checkout", "context.profile", "context.followup"]);
+                    if !self.remote {
+                        capabilities.push("acp.history");
+                    }
                 }
             }
         }

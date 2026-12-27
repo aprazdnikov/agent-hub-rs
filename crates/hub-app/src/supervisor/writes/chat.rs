@@ -113,6 +113,31 @@ fn selected_input(q: &wire::g06::Preview, t: &Task) -> Result<String> {
     }
     Ok(prompt)
 }
+fn history_step<'a>(
+    book: &TaskBook,
+    physical: &str,
+    task: &'a Task,
+    run: Option<u32>,
+    requested: &Value,
+) -> Result<Option<&'a str>> {
+    if requested.is_null() {
+        return Ok(None);
+    }
+    let r = task.runs.last().ok_or(Kind::StaleRun)?;
+    if *requested != r.id
+        || run != Some(r.id)
+        || !book.has_chat_run(physical, task.id, r.id)
+        || r.backend.as_ref() != Some(&task.backend)
+        || task.next_backend.is_some()
+        || task.transfer.as_ref().is_some_and(|t| {
+            t.opinion_of.is_none() && t.prior_runs.is_none_or(|n| n >= task.runs.len())
+        })
+    {
+        return Err(Kind::StaleRun);
+    }
+    Ok(Some(&r.step))
+}
+
 impl<C: Connector> Supervisor<C> {
     pub(super) fn chat(
         &mut self,
@@ -173,13 +198,14 @@ impl<C: Connector> Supervisor<C> {
             if live.is_none() && task.active() {
                 return Err(Kind::Busy);
             }
+            let history = history_step(book, physical, task, run, &p["history_run"])?;
             let stream = live.as_ref().and_then(|j| self.local.as_ref().ok()?.transcript(j.token));
             let result = stream
                 .filter(|s| !s.is_empty())
                 .or_else(|| last.filter(|r| Some(r.id) == run).map(|r| r.result.clone()));
             let cancelled = last.is_some_and(|r| r.state == hub_core::tasks::RunState::Interrupted);
             return review::bounded(
-                json!({"operation_id":operation,"sessionId":session,"task_id":id.to_string(),"run":run,"run_token":live.as_ref().map(|j|j.token.to_string()),"status":live.map(|j|j.status),"result":result,"cancelled":cancelled,"revision":wire::Counter(task.revision),"agent":task.backend}),
+                json!({"history":history,"operation_id":operation,"sessionId":session,"task_id":id.to_string(),"run":run,"run_token":live.as_ref().map(|j|j.token.to_string()),"status":live.map(|j|j.status),"result":result,"cancelled":cancelled,"revision":wire::Counter(task.revision),"agent":task.backend}),
             );
         }
         if method == "acp.preview" {

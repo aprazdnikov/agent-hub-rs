@@ -40,14 +40,27 @@ def run(owner,home,env,rpc,task,create,start,stop):
         if expected:assert frame["error"]["data"]["kind"]==expected,frame
         else:assert not frame.get("error"),frame
         return frame
-    def open_session(session=None):
+    def open_session(session=None,run=None,expected=None,binding=None):
         nonlocal proc
         proc=sp.Popen([owner.binary,"--acp"],env=env,cwd=home,stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0)
         send("initialize",dict(protocolVersion=1,clientCapabilities={}))
-        assert read()["result"]["agentCapabilities"]["loadSession"]
-        body=dict(cwd=str(root),mcpServers=[],_meta=dict(hub=dict(binding_id=rpc.binding,task_id=task["task_id"])))
+        init=read()["result"]
+        assert init["agentCapabilities"]["loadSession"] and init["_meta"]["hub"]["history"]
+        body=dict(cwd=str(root),mcpServers=[],_meta=dict(hub=dict(binding_id=binding or rpc.binding,task_id=task["task_id"])))
+        if run is not None:body["_meta"]["hub"]["run"]=run
         send("session/load" if session else "session/new",dict(body,sessionId=session) if session else body)
+        if expected:
+            read(expected)
+            close()
+            return
         return read()["result"]["sessionId"]
+    def chunk(sid,kind,text,live=False):
+        frame=read()
+        params=frame["params"]
+        meta=params["_meta"]["hub"]
+        assert frame["method"]=="session/update" and params["sessionId"]==sid
+        assert meta["task_id"]==task["task_id"] and meta["run"]==1 and bool(meta["run_token"])==live
+        assert params["update"]==dict(sessionUpdate=kind+"_message_chunk",content=dict(type="text",text=text)),frame
     def allow(frame):
         send(key=frame["id"],result=dict(outcome=dict(outcome="selected",optionId="allow_once")))
     def close():
@@ -113,6 +126,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     assert closed and streamed=="START-done",streamed
     close()
     assert len((home/"calls").read_text().splitlines())==1
+    previous=rpc.binding
     print("PASS acp_round_trip")
     stop()
     rpc,project=start()
@@ -123,6 +137,15 @@ def run(owner,home,env,rpc,task,create,start,stop):
         rpc(mutation,dict(body,**scope))
         rpc("tasks.create",dict(create,**scope,operation_id=body["operation_id"]),expected="operation_conflict")
     assert open_session(session)==session
+    close()
+    open_session(session,2,"stale_run")
+    open_session("0"*64,1,"wrong_project")
+    open_session(session,1,"access_denied",previous)
+    assert open_session(session,1)==session
+    chunk(session,"user","Fix test")
+    chunk(session,"agent","START-done")
+    assert len((home/"calls").read_text().splitlines())==1
+    print("PASS completed load")
     repeat=send("session/prompt",cmd)
     while True:
         frame=read()
@@ -171,6 +194,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     assert assigned==rpc("tasks.assign",command)
     assert assigned["task"]["task_id"]==task["task_id"]
     assert int(assigned["task"]["revision"])==int(query["expected_revision"])+1
+    open_session(session,1,"stale_run")
     assert open_session(session)==session
     turn=send("session/prompt",dict(sessionId=session,prompt=[dict(type="text",text="Next step")],_meta=dict(hub=dict(operation_id=uid()))))
     plan=read()
@@ -235,7 +259,8 @@ def run(owner,home,env,rpc,task,create,start,stop):
         if loaded:
             close()
             resume()
-            assert open_session(sid)==sid
+            assert open_session(sid,1)==sid
+            chunk(sid,"user","Hold",True)
             old=pending["params"]["_meta"]["hub"]
             pending=waiting()
             assert pending["params"]["_meta"]["hub"]==old
@@ -284,3 +309,10 @@ def run(owner,home,env,rpc,task,create,start,stop):
     old=next(x for x in rpc("templates.list",dict(project_id=a))["items"] if x["template_id"]=="local")
     assert old["revision"]=="2" and old["template"] is None
     print("PASS profile A-B-A")
+    rpc("access.revoke",dict(project_id=a,operation_id=uid(),binding_id=rpc.binding))
+    open_session(sid,1,"access_denied")
+    stop()
+    env["XDG_CONFIG_HOME"]+="-separate"
+    rpc,_project=start()
+    open_session(sid,1,"wrong_project")
+    print("PASS revoked and changed configuration")
