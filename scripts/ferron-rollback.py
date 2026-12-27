@@ -29,7 +29,8 @@ book = json.loads(source.read_bytes(), object_pairs_hook=unique_object)
 if book["version"] != 3 or book.get("rules"):
     sys.exit("Unsupported book. Keep external traffic blocked.")
 for job in book["jobs"]:
-    if job.get("publish_approved", False) is not False or job.get("in_flight") is not None or job["status"] == "Publishing":
+    if job.get("publish_approved") is not False or job.get("in_flight") is not None or job.get("status") not in (
+            "Pending", "Queued", "Running", "Review", "Done", "Skipped", "Cancelled", "Stale", "Failed"):
         sys.exit("Pending approval or delivery. Reconcile offline before restoring.")
     manual(job["rule"])
 changed = sum(manual(binding) for bot in book["bots"] for binding in bot["bindings"])

@@ -30,9 +30,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 rule["publication"] = bad
             source.write_text(json.dumps(book))
             run(False)
-    for field, value in (("publish_approved", True), ("in_flight", 0), ("status", "Publishing")):
+    for field, value in (("publish_approved", True), ("in_flight", 0), ("status", "Unknown"), ("status", "Publishing")):
         book = json.loads(original)
         book["jobs"][0][field] = value
+        source.write_text(json.dumps(book))
+        run(False)
+    for field in ("publish_approved", "status"):
+        book = json.loads(original)
+        del book["jobs"][0][field]
         source.write_text(json.dumps(book))
         run(False)
     source.write_bytes(original)
