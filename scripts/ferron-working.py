@@ -180,7 +180,7 @@ for line in sys.stdin:
         if not first:gui=sp.Popen([owner.binary],env=env,cwd=home)
         owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
         time.sleep(.7)
-        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" else None)
+        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" else "1.9" if os.getenv("CHECK95") else None)
     def stop():
         if gui and gui.poll() is None:
             gui.terminate()
@@ -213,6 +213,11 @@ for line in sys.stdin:
         rpc("tasks.create",dict(create,agent="codex"),expected="operation_conflict")
         task=dict(**scope,task_id=receipt["task"]["task_id"])
         detail=rpc("tasks.get",task)
+        if os.getenv("CHECK95") and mode=="workspace":
+            for extra in [dict(mode="read-only/on-request"),dict(effort="medium"),dict(model="x"*129),dict(model="b+name")]:
+                rpc("tasks.edit",dict(**task,expected_revision=receipt["task"]["revision"],options=dict(options,**extra),operation_id=uid()),expected="unsupported")
+                assert rpc("tasks.get",task)==detail
+            print("PASS invalid options")
         if case=="workspace/g06":
             spec6=importlib.util.spec_from_file_location("chat", Path(__file__).with_name("ferron-chat.py"))
             chat=importlib.util.module_from_spec(spec6)
@@ -348,6 +353,14 @@ for line in sys.stdin:
         assert a["actual_root"]==str(cwd) and a["run_delta"]=="complete"
         assert (cwd/"price.txt").read_text().strip()=="42"
         assert len(a["files"])==2 and a["sha"]==status["prepared_sha"]
+        if os.getenv("CHECK95") and mode!="workspace":
+            checkout=a["checkout"]
+            assert checkout==dict(project_root=str(repo),worktree=str(cwd),branch=a["branch"],base_sha=a["sha"],head_sha=a["sha"]),checkout
+            cmd("git","-C",cwd,"switch","-c","substitute")
+            assert not get(1).get("checkout")
+            cmd("git","-C",cwd,"switch",a["branch"])
+            assert get(1)["checkout"]==checkout
+            print("PASS checkout",mode)
         first=json.loads((home/"calls").read_text().splitlines()[0])
         assert first[0]==str(cwd) and any(t.get("text")==plan["prompt"] for t in first[1]),first
         identity=a["root_identity"]

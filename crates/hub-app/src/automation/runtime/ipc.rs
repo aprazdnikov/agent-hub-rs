@@ -226,7 +226,7 @@ async fn inspect(
                     }
                 } else {
                     report = Some(info);
-                    if rights.write {
+                    if rights.write && api::ci_status(&view.status) {
                         view.allowed_actions.push(api::CreateTask::NAME.into());
                     }
                 }

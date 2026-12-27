@@ -733,7 +733,7 @@ impl<C: Connector> Supervisor<C> {
                 return Err(Kind::StaleRules);
             }
             let selection = Selection::project(&self.state, &q.agent, &root)?;
-            if q.options.model.is_some() && q.options.model != selection.model {
+            if !wire::context::supports_options(&q.agent, selection.model.as_deref(), &q.options) {
                 return Err(Kind::StaleRules);
             }
             let key = key.ok_or(Kind::Unsupported)?;
@@ -744,6 +744,9 @@ impl<C: Connector> Supervisor<C> {
                         return Err(Kind::WrongProject);
                     }
                     if &b.rules(&root) != rules {
+                        return Err(Kind::StaleRules);
+                    }
+                    if selection != Selection::project(&self.state, &q.agent, &root)? {
                         return Err(Kind::StaleRules);
                     }
                     let id = b
@@ -831,7 +834,20 @@ impl<C: Connector> Supervisor<C> {
                 } else {
                     let q: wire::Edit = parse(p)?;
                     let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
-                    current(b, &root, physical, id, q.expected_revision.0)?;
+                    let task = current(b, &root, physical, id, q.expected_revision.0)?;
+                    if !self.isolated
+                        && let Some(options) = q.options
+                    {
+                        (call.check)()?;
+                        let offer = Selection::project(&self.state, &task.backend, &root)?;
+                        if !wire::context::supports_options(
+                            &task.backend,
+                            offer.model.as_deref(),
+                            &options,
+                        ) {
+                            return Err(Kind::Unsupported);
+                        }
+                    }
                 }
                 let task = apply_draft(b, &root, request).map_err(|_| Kind::Unsupported)?;
                 b.record_operation(key, task.id, create, None).map_err(|_| Kind::OperationConflict)

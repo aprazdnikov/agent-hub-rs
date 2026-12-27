@@ -25,6 +25,12 @@ pub(super) fn base_url(value: &str) -> Result<Url> {
     }
     let path = url.path().trim_end_matches('/').to_owned();
     url.set_path(&path);
+    if value.contains(['@', '\\', '%'])
+        || value.split('/').any(|p| matches!(p, "." | ".."))
+        || !hub_protocol::g08::gitlab_host(url.as_str().trim_end_matches('/'))
+    {
+        return Err(invalid("Некорректный адрес сервера GitLab."));
+    }
     Ok(url)
 }
 

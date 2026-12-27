@@ -173,6 +173,9 @@ impl Connection {
             capabilities.push("review");
             if self.source.working() {
                 capabilities.push("agents.select");
+                if version == "1.9" {
+                    capabilities.push("review.checkout");
+                }
             }
         }
         let execution = !self.source.working() || self.session.review;
@@ -619,7 +622,14 @@ impl Connection {
         method: &str,
         p: Value,
     ) -> Result<Value, Kind> {
-        self.write_inner(scope, method, p, None).await
+        let mut result = self.write_inner(scope, method, p, None).await?;
+        if method == "results.get"
+            && (!self.session.extensions.automation || !self.source.working())
+            && let Some(fields) = result.as_object_mut()
+        {
+            fields.remove("checkout");
+        }
+        Ok(result)
     }
     fn write_policy(&self, method: &str, p: &Value) -> Result<bool, Kind> {
         if !self.session.extended {

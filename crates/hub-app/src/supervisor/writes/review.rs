@@ -263,6 +263,34 @@ impl<'a> Saved<'a> {
         }
         Ok(pin)
     }
+    fn checkout(&self, call: &Call) -> Option<api::Checkout> {
+        let git = self.task.git.as_ref()?;
+        let root = self.task.execution_dir();
+        let stamp = field(&self.data, "stamp");
+        let permission = call.git.as_ref()?;
+        permission().ok()?;
+        if self.task.runs.last()?.id != self.run.id
+            || self.task.active()
+            || (self.task.isolated && git.checkout_id.is_none())
+            || self.rules.git.as_ref() != Some(&git.policy)
+            || field(stamp, "root") != root.to_str()?
+            || field(stamp, "branch") != git.branch.as_str()
+            || field(stamp, "sha") != git.sha.as_str()
+            || field(stamp, "root_identity") != &root_id(&root)?
+        {
+            return None;
+        }
+        let pin = crate::git::ready::ReadyPin::for_review(self.task).ok()?;
+        pin.check_team(self.task).ok()?;
+        permission().ok()?;
+        Some(api::Checkout {
+            project_root: self.task.project.to_str()?.into(),
+            worktree: root.to_str()?.into(),
+            branch: git.branch.clone(),
+            base_sha: git.sha.clone(),
+            head_sha: git.sha.clone(),
+        })
+    }
     fn summary(&self, call: &Call, free: bool) -> Result<Value> {
         let task = self.task;
         let run = self.run;
@@ -285,7 +313,7 @@ impl<'a> Saved<'a> {
         let delta = patch(&self.data, run, Scope::RunDelta);
         Ok(
             json!({"attempt":attempt,"history":self.history,"revision":wire::Counter(task.revision),"rules_revision":wire::Counter(self.rules.revision),
-    "summary":run.result,"base":if stamp.is_null(){"legacy"}else{"attempt_start"},"mode":if stamp.is_null(){"unknown"}else if task.isolated{"isolated"}else{"shared"},
+    "checkout":self.checkout(call),"summary":run.result,"base":if stamp.is_null(){"legacy"}else{"attempt_start"},"mode":if stamp.is_null(){"unknown"}else if task.isolated{"isolated"}else{"shared"},
     "repository_id":(!stamp.is_null()).then_some(&call.scope.repository_id),"actual_root":field(stamp,"root"),"root_identity":field(stamp,"root_identity"),"branch":field(stamp,"branch"),"sha":field(stamp,"sha"),
     "started_at":run.started_at.map(|v|v.to_string()),"finished_at":run.finished_at.map(|v|v.to_string()),
     "run_delta":field(&delta,"state"),"all_changes":patch(&self.data,run,Scope::AllChanges).get("state"),"files":field(&delta,"files"),"attachments":attachments,"allowed_actions":actions}),
