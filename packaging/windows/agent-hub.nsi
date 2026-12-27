@@ -9,6 +9,11 @@ ShowUninstDetails show
 
 !include "MUI2.nsh"
 !ifdef TEST_UNINSTALL_KEY
+  !define RUN_KEY "${TEST_UNINSTALL_KEY}-Run"
+!else
+  !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!endif
+!ifdef TEST_UNINSTALL_KEY
   !define UNINSTALL_KEY "${TEST_UNINSTALL_KEY}"
 !else
   !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\agent-hub"
@@ -392,6 +397,14 @@ no_upgrade_flag:
   Delete "$INSTDIR\agent-hub.exe"
   IfFileExists "$INSTDIR\agent-hub.exe" locked
 remove:
+  ClearErrors
+  ReadRegStr $1 HKCU "${RUN_KEY}" "Agent Hub"
+  IfErrors keep_run
+  StrCmpS $1 '"$INSTDIR\agent-hub.exe" --autostart' 0 keep_run
+  ClearErrors
+  DeleteRegValue HKCU "${RUN_KEY}" "Agent Hub"
+  IfErrors cleanup_failed
+keep_run:
   ; Keep the marker until the executable is gone, and keep the uninstaller
   ; and registration until all other owned files have been removed.
   Delete "$INSTDIR\LICENSE"

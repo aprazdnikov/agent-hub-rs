@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+case "$1" in install|upgrade|remove|deconfigure) ;; *) exit 0 ;; esac
+program="${DPKG_ROOT:-}/usr/bin/agent-hub"
+if [ -L "$program" ]; then
+    echo "agent-hub: unexpected executable symlink, inspect installation" >&2
+    exit 1
+fi
+[ -e "$program" ] || exit 0
+# Linux returns ETXTBSY for an executing inode. Never write, truncate or run it.
+if [ ! -f "$program" ] || ! ( : 3<>"$program" ); then
+    echo "agent-hub: update deferred. Finish work, close Desktop, run agent-hub --stop-idle-service as the profile owner and retry. Check file permissions if still blocked." >&2
+    exit 1
+fi

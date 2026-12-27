@@ -41,7 +41,25 @@ grep -Fxq 'Exec=/usr/bin/agent-hub' "$base/share/applications/agent-hub.desktop"
 grep -Fxq 'Icon=agent-hub' "$base/share/applications/agent-hub.desktop"
 cmp "$root/README.md" "$base/share/doc/agent-hub/README.md"
 cmp "$root/LICENSE" "$base/share/doc/agent-hub/copyright"
-[[ ! -e "$work/control/preinst" && ! -e "$work/control/postinst" && ! -e "$work/control/prerm" && ! -e "$work/control/postrm" ]]
+[[ ! -e "$work/control/postinst" && ! -e "$work/control/postrm" ]]
+mkdir -p "$work/probe/usr/bin"
+program="$work/probe/usr/bin/agent-hub"
+cp /bin/sleep "$program"
+"$program" 30 &
+child=$!
+for i in {1..100}; do [[ /proc/$child/exe -ef "$program" ]] && break; sleep .01; done
+[[ /proc/$child/exe -ef "$program" ]]
+for hook in preinst prerm; do
+    cmp "$root/packaging/linux/check-idle" "$work/control/$hook"
+    if DPKG_ROOT="$work/probe" "$work/control/$hook" upgrade; then fail 'allowed active executable'; fi
+    kill -0 "$child"
+done
+kill "$child"
+wait "$child" || :
+DPKG_ROOT="$work/probe" "$work/control/preinst" upgrade
+DPKG_ROOT="$work/probe" "$work/control/prerm" remove
+cmp /bin/sleep "$program"
+
 # No package path may touch user data or install outside the declared prefix.
 [[ $(find "$work/data" -type f | wc -l) == 6 ]]
 [[ $(dpkg-deb --contents "$package" | awk '{print $2}' | sort -u) == root/root ]]

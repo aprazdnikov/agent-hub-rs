@@ -76,6 +76,7 @@ Description: desktop task manager for AI coding agents
  Connect a Telegram forum to continue a task from your phone.
 CONTROL
 chmod 644 "$stage/DEBIAN/control"
+for hook in preinst prerm; do install -m755 "$root/packaging/linux/check-idle" "$stage/DEBIAN/$hook"; done
 find "$stage" -type d -exec chmod 755 {} +
 dpkg-deb --root-owner-group --build "$stage" "$work/result.deb"
 # A hard link atomically refuses an output created after the initial check.

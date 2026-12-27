@@ -8,6 +8,7 @@ permissions:
   contents: read
 
 env:
+  AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
   CARGO_TERM_COLOR: always
   SCCACHE_GHA_ENABLED: "true"
 
@@ -42,6 +43,9 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p hub-app
+      - name: Test redirected standard streams and IPC availability
+        if: runner.arch == 'X64' && startsWith(matrix.target, 'x86_64')
+        run: python3 scripts/test-release-modes.py "target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}" "${GITHUB_REF_NAME#v}"
       - name: Install NSIS
         if: runner.os == 'Windows'
         shell: pwsh
@@ -103,7 +107,8 @@ jobs:
           fi
           cd dist
           for file in *; do
-            if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi > "${file}.sha256"
+            if command -v sha256sum >/dev/null; then line=$(sha256sum "$file"); else line=$(shasum -a 256 "$file"); fi
+            printf '%s  %s\n' "${line%% *}" "$file" > "${file}.sha256"
           done
           ls -l
       - uses: actions/upload-artifact@v4
@@ -122,6 +127,20 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - run: python3 scripts/test-release-manifest.py
+      - name: Sign exact artifact inventory and verify against the pinned key
+        env:
+          SIGNING_KEY: ${{ secrets.AGENT_HUB_RELEASE_PRIVATE_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          python3 scripts/release-manifest.py dist "${GITHUB_REF_NAME#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY" --sign "$key"
+      - name: Recheck signed inventory
+        run: python3 scripts/release-manifest.py dist "${GITHUB_REF_NAME#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY"
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

@@ -93,6 +93,16 @@ def check_managed_chat(home,env,rpc,root,task,mode):
         proc.wait(timeout=5)
 
 def run(root,case):
+    upgrade=os.getenv("H10_UPGRADE_FROM")
+    current=owner.binary
+    if upgrade:
+        assert case=="workspace/tasks.start" and os.getenv("ASK")
+        owner.binary=root/"sysroot/usr/bin/agent-hub"
+        owner.binary.parent.mkdir(parents=True)
+        shutil.copy2(upgrade,owner.binary)
+        def preinstall():
+            hook=Path(__file__).resolve().parents[1]/"packaging/linux/check-idle"
+            return sp.run(["/bin/sh",hook,"upgrade"],env=dict(env,DPKG_ROOT=str(root/"sysroot")),capture_output=True,timeout=5)
     home=root/"profile"
     home.mkdir(mode=0o700)
     repo=home/"A/магазин"
@@ -405,6 +415,11 @@ for line in sys.stdin:
             return
         if os.getenv("ASK"):
             request=owner.until(lambda:next(iter(rpc("approvals.list",scope)["pending"]),None),"permission")
+            if upgrade:
+                verdict=preinstall()
+                assert verdict.returncode and b"update deferred" in verdict.stderr
+                assert sp.run([owner.binary,"--stop-idle-service"],cwd=repo,env=env,capture_output=True,timeout=15).returncode
+                print("PASS active update deferred")
             gui.terminate()
             gui.wait(timeout=5)
             assert pid==int(cmd(owner.binary,"--start-service"))
@@ -507,7 +522,20 @@ for line in sys.stdin:
         assert first[0]==str(cwd) and any(t.get("text")==plan["prompt"] for t in first[1]),first
         identity=a["root_identity"]
         assert int(identity["device"])==cwd.stat().st_dev and int(identity["inode"])==cwd.stat().st_ino and int(identity["birth_ns"])>0
-        stop()
+        if upgrade:
+            gui.terminate()
+            gui.wait(timeout=5)
+            cmd(owner.binary,"--stop-idle-service")
+            owner.until(lambda:owner.gone(pid),"idle exit")
+            assert preinstall().returncode==0
+            backup=root/"backup"
+            for name in ("data","config"):
+                if (home/name).is_dir():
+                    shutil.copytree(home/name,backup/name)
+            shutil.copy2(current,owner.binary.with_suffix(".next"))
+            owner.binary.with_suffix(".next").replace(owner.binary)
+        else:
+            stop()
         rpc,project=start()
         task.update(project_id=project)
         def lookup(op):
@@ -518,6 +546,10 @@ for line in sys.stdin:
         assert recovered["snapshot_id"]==a["snapshot_id"]
         assert recovered["root_identity"]==identity
         if mode=="workspace":
+            if upgrade:
+                assert len((home/"calls").read_text().splitlines())==1
+                assert len(rpc("tasks.get",task)["attempts"])==1
+                print("PASS upgrade previous book, receipt and one effect")
             print("PASS",case,"restart")
             return
         print("after restart",recovered["allowed_actions"])
@@ -570,6 +602,7 @@ for line in sys.stdin:
             book=home/"data/agent-hub/topics.tasks.json"
             if book.exists():print(book.read_text()[-2500:])
         stop()
+        owner.binary=current
 
 for case in sys.argv[2:] or ["isolated/tasks.start"]:
     owner.isolated(case,run)

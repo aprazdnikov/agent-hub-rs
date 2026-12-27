@@ -56,9 +56,14 @@ ditto -x -k "${name}.app.zip" unpack
 [[ -x unpack/agent-hub.app/Contents/MacOS/agent-hub ]] || fail 'в архиве нет исполняемого файла бандла'
 [[ -f unpack/agent-hub.app/Contents/Info.plist ]] || fail 'в архиве нет Info.plist'
 
-if pgrep -f 'agent-hub\.app/Contents/MacOS/agent-hub' >/dev/null 2>&1; then
-  fail 'agent-hub запущен — выйдите из него (значок в трее → Выход) и повторите'
-fi
+require_idle() {
+  if pgrep -f 'agent-hub\.app/Contents/MacOS/agent-hub' >/dev/null 2>&1; then
+    fail 'agent-hub запущен — выйдите из него и повторите'
+  else
+    [[ $? == 1 ]] || fail 'не удалось проверить запущенные процессы, установка отложена'
+  fi
+}
+require_idle
 
 mkdir -p "$apps_dir"
 app="$apps_dir/agent-hub.app"
@@ -95,6 +100,7 @@ rm "$stage/checked"
 # Резервная папка служит блокировкой и никогда не заменяет существующий путь.
 mkdir -m 700 "$backup" 2>/dev/null || fail "резервная копия уже существует или недоступна: ${backup}"
 backup_owned=1
+require_idle
 if [[ -e $app || -L $app ]]; then
   rename_exclusive "$app" "$backup/agent-hub.app" || fail 'не удалось сохранить старую версию'
   [[ -e "$backup/agent-hub.app" || -L "$backup/agent-hub.app" ]] || fail 'не удалось сохранить старую версию'

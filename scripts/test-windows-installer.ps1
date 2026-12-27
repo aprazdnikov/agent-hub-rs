@@ -16,6 +16,7 @@ $shortcuts = Join-Path $root 'shortcuts'
 $installer = Join-Path $root 'agent-hub-installer.exe'
 $key = "Software\agent-hub-nsis-smoke-$id"
 $regPath = "HKCU:\$key"
+$runPath = "$regPath-Run"
 $lockPath = Join-Path $root 'installer.lock'
 $heldLock = $null
 function Wait-Bounded([System.Diagnostics.Process]$Process) {
@@ -161,7 +162,10 @@ try {
     Require (Test-Path -LiteralPath $regPath) 'Recovery removed the retry registration'
     Require (Test-Path -LiteralPath $uninstaller) 'Recovery did not restore the retry executable'
     Require (-not ((Get-Item -LiteralPath $regPath).Property -contains 'UninstallPending')) 'Recovery left the registry flag'
+    New-Item $runPath | Out-Null
+    Set-ItemProperty $runPath -Name 'Agent Hub' -Value 'other'
     Run-NormalUninstall $uninstaller
+    Require ((Get-ItemPropertyValue $runPath 'Agent Hub') -ceq 'other') 'Foreign autostart removed'
     Require (([IO.File]::ReadAllText($data)) -ceq 'keep me') 'Recovery changed user data'
     Require (([IO.File]::ReadAllText($foreignPending)) -ceq 'pending') 'Uninstall changed the user pending file'
 
@@ -169,7 +173,9 @@ try {
     # recovery state disappears with the key and user files remain untouched.
     Require ((Run-Installer $installer $install) -eq 0) 'Fresh installation after interrupted cleanup failed'
     Require (([IO.File]::ReadAllText($foreignPending)) -ceq 'pending') 'Reinstallation changed the user pending file'
+    Set-ItemProperty $runPath -Name 'Agent Hub' -Value ('"' + $exe + '" --autostart')
     Run-NormalUninstall $uninstaller
+    Require (-not ((Get-Item $runPath).Property -contains 'Agent Hub')) 'Owned autostart remains'
     Require (-not (Test-Path -LiteralPath $exe)) 'Executable remains after uninstall'
     Require (-not (Test-Path -LiteralPath $marker)) 'Marker remains after uninstall'
     Require (-not (Test-Path -LiteralPath $regPath)) 'Registry key remains after uninstall'
@@ -179,6 +185,7 @@ try {
     Require (([IO.File]::ReadAllText($foreignCommitted)) -ceq 'committed') 'Uninstall changed the user commit file'
     Write-Output 'Windows installer smoke test passed'
 } finally {
+    if (Test-Path $runPath) { Remove-Item $runPath -Force }
     if ($null -ne $heldLock) { $heldLock.Dispose() }
     if (Test-Path -LiteralPath $regPath) { Remove-Item -LiteralPath $regPath -Recurse -Force }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

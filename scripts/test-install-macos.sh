@@ -47,7 +47,9 @@ touch "$4/agent-hub.app/Contents/Info.plist"
 STUB
 cat > "$test_dir/bin/pgrep" <<'STUB'
 #!/bin/bash
-exit 1
+if [[ -f checked-pgrep ]]; then exit "${SECOND_PGREP:-1}"; fi
+touch checked-pgrep
+exit "${FIRST_PGREP:-1}"
 STUB
 cat > "$test_dir/bin/ruby" <<'STUB'
 #!/bin/bash
@@ -75,6 +77,17 @@ check() { if ! "$@"; then printf 'FAIL: %s\n' "$case_name" >&2; cat "$test_dir/l
 run() { APPS_DIR="$apps" CHECKSUM_MODE=${CHECKSUM_MODE:-} MOVE_MODE=${MOVE_MODE:-} COPY_MODE=${COPY_MODE:-} bash "$root/scripts/install-macos.sh" v0.10.0 > "$test_dir/log" 2>&1; }
 setup() { apps="$test_dir/$1/apps with spaces"; mkdir -p "$apps"; unset CHECKSUM_MODE MOVE_MODE COPY_MODE; }
 rejected() { ! run; }
+for code in 0 2 3 127; do
+  for phase in FIRST SECOND; do
+    setup "busy-$phase-$code"
+    mkdir "$apps/agent-hub.app"
+    printf original > "$apps/agent-hub.app/marker"
+    export "${phase}_PGREP=$code"
+    case_name="process check $phase $code"; check rejected
+    [[ $(cat "$apps/agent-hub.app/marker") == original ]]
+    unset "${phase}_PGREP"
+  done
+done
 setup backup
 mkdir -p "$apps/agent-hub.app" "$apps/agent-hub.app.old"
 printf original > "$apps/agent-hub.app/marker"
