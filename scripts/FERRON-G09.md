@@ -16,3 +16,12 @@ Only negotiated rights apply. Handoff, templates, teams, repositories and GitLab
 For a Linux smoke test in two temporary profiles, run `python3 -IBu scripts/ferron-remote.py ./agent-hub before-receipt` and repeat without the last argument. This exercises the real bridge locally with a synthetic executor, Git and util-linux script. It does not exercise SSH host authentication. Second opinion requires working local sandbox isolation even when handoff is granted. Creating the linked task does not start it. The bridge does not carry ACP.
 
 An oversized or unterminated frame ends the bridge with a diagnostic on stderr. Do not retry a mutation based on exit status alone. To roll back, finish running work, stop the idle owner, restore the previous executable and reconnect locally. No task book migration is required.
+
+**Rollback safety for every restored copy.** Block network access before the first
+start of any restored profile, including G09 to G08. Keep both services stopped.
+Follow [the G08 rollback procedure](FERRON-G08.md) on a separate offline copy.
+Run ferron-rollback.py and inspect the new book. Keep external publication blocked
+until all Automatic policies have been switched to Manual and every job and MR
+version has been reconciled against existing discussions and receipts. If any
+outcome is uncertain, keep publication disabled. Never replay a missing receipt
+blindly. Do not edit the live profile.
