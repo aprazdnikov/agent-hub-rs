@@ -336,7 +336,7 @@ impl Handle {
             json!([method, p, binding.host, binding.repo, binding.scope]).to_string().as_bytes(),
         );
         if let Some(old) = lookup(&book, &cmd.operation_id, &digest, id)? {
-            if job.status == Status::Failed
+            if matches!(job.status, Status::Failed | Status::Stale)
                 && job.in_flight.is_some()
                 && method == api::Publish::NAME
             {
@@ -557,8 +557,8 @@ impl Handle {
                 e.change(|next| {
                     let job = next.job(&original.id)?;
                     job.receipt(index, receipt)?;
+                    job.publish_approved = false;
                     if job.status == Status::Failed {
-                        job.publish_approved = false;
                         job.error = None;
                         job.status = if request
                             .findings
