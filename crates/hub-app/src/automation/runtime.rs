@@ -82,6 +82,8 @@ pub(super) fn prepare_on_port(
         load_error,
         due: BTreeMap::new(),
         poll_errors: BTreeMap::new(),
+        #[cfg(target_os = "linux")]
+        ipc_activity: Arc::new(()),
         workers: JoinSet::new(),
         polling: false,
         publishing: false,
@@ -133,6 +135,10 @@ struct Engine {
     load_error: Option<String>,
     due: BTreeMap<(String, String), Instant>,
     poll_errors: BTreeMap<(String, String), String>,
+    // Only the serialized dispatcher can issue a reference. A pending
+    // GitLab read between two commands must keep the owner alive too.
+    #[cfg(target_os = "linux")]
+    ipc_activity: Arc<()>,
     workers: JoinSet<Outcome>,
     polling: bool,
     publishing: bool,
@@ -231,7 +237,7 @@ impl Engine {
             #[cfg(target_os = "linux")]
             Command::Ipc(request) => request.apply(self),
             #[cfg(target_os = "linux")]
-            Command::PauseForUpdate(_) => unreachable!("handled before dispatch"),
+            Command::PauseForUpdate { .. } => unreachable!("handled before dispatch"),
             Command::Remote { scope, owner, decision, reply } => {
                 let _ = reply.send(self.remote_decision(scope, owner, decision));
             }
@@ -588,8 +594,9 @@ impl Engine {
                     let Some(command) = command else { break };
                     // Serialize with RunBot, timer wakes and both phases of IPC publication.
                     #[cfg(target_os = "linux")]
-                    if let Command::PauseForUpdate(reply) = command {
-                        if self.load_error.is_some() || !self.workers.is_empty()
+                    if let Command::PauseForUpdate{explicit_stop,reply} = command {
+                        if (self.load_error.is_some() && !explicit_stop) || !self.workers.is_empty()
+                            || Arc::strong_count(&self.ipc_activity) != 1
                             || self.book.bots.iter().any(|b| b.enabled)
                             || self.book.jobs.iter().any(|j| matches!(j.status, Status::Running | Status::Queued | Status::Publishing)) {
                             let _ = reply.send(None);

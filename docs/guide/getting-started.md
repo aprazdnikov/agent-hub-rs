@@ -25,55 +25,40 @@
 
 ## Установка
 
+Перед установкой на любой ОС выберите конкретную версию и [проверьте источник, подпись манифеста и SHA-256 точного файла](ferron.md). Сверьте архитектуру, вид пакета, размер и ревизию. При ошибке остановитесь. Суммы из того же каталога без проверки подписи недостаточно. Примеры ниже используют уже проверенные файлы версии 1.6.0 в отдельном каталоге.
+
 <a id="install-macos"></a>
 
 ### macOS, Apple Silicon и Intel
 
-Для всех систем сначала [проверьте источник, подпись и файл](ferron.md). Для macOS возьмите SHA-256 архива `.app.zip` нужной версии и архитектуры из проверенного манифеста. В проверенной локальной копии репозитория выполните
+Для Apple Silicon используйте проверенный `agent-hub-aarch64-apple-darwin.app.zip`, для Intel — `agent-hub-x86_64-apple-darwin.app.zip`. Закройте приложение, распакуйте архив в пустую папку и перенесите весь бандл в `~/Applications`, сохранив предыдущую версию отдельно. У сборки нет подписи Developer ID и нотарификации.
+
+Другой вариант — [скрипт](../../scripts/install-macos.sh) из доверенной копии репозитория. Он повторно скачивает архив выбранной версии и сверяет сумму с `verified_digest`, которую вы заранее взяли из проверенного манифеста для своей архитектуры. Он сам не проверяет подпись.
 
 ```bash
-AGENT_HUB_APP_SHA256="$verified_digest" bash scripts/install-macos.sh v1.6.0
-open "$HOME/Applications/agent-hub.app"
+AGENT_HUB_APP_SHA256="$verified_digest" bash scripts/install-macos.sh v1.6.0 &&
+  open "$HOME/Applications/agent-hub.app"
 ```
-
-[Скрипт](../../scripts/install-macos.sh) самостоятельно проверяет только совпадение сумм с заданной вами. Подпись манифеста проверяется отдельно. У сборки нет подписи Developer ID и нотарификации. Каталог установки задаёт `APPS_DIR`.
 
 <a id="install-windows"></a>
 
 ### Windows 10 и 11, x64
 
-1. Скачайте [установщик](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe) и [контрольную сумму](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe.sha256). В папке загрузки выполните в PowerShell.
-
-   ```powershell
-   $file = 'agent-hub-x86_64-pc-windows-msvc-setup.exe'
-   (Get-FileHash $file -Algorithm SHA256).Hash -eq ((Get-Content "$file.sha256" -Raw) -split '\s+')[0]
-   ```
-
-2. Если получили `True`, запустите установщик. Он ставит приложение в `%LOCALAPPDATA%\Programs\agent-hub` без прав администратора.
-3. Откройте **Agent Hub** из меню «Пуск».
-
-Для переносной копии скачайте из [релизов](https://github.com/aprazdnikov/agent-hub-rs/releases/latest) архив `agent-hub-x86_64-pc-windows-msvc.zip`, сверьте его сумму, распакуйте в папку пользователя и запустите `agent-hub.exe`.
+Запустите проверенный `agent-hub-x86_64-pc-windows-msvc-setup.exe` из каталога версии 1.6.0 от своего пользователя. Установка в `%LOCALAPPDATA%\Programs\agent-hub` не требует прав администратора. Откройте **Agent Hub** из меню «Пуск». Для переносной копии распакуйте проверенный архив `agent-hub-x86_64-pc-windows-msvc.zip` в отдельную папку и запустите `agent-hub.exe`.
 
 <a id="install-linux"></a>
 
 ### Linux x64
 
-Для Ubuntu и Debian скачайте [пакет .deb](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.deb) и [контрольную сумму](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.deb.sha256). В терминале из папки загрузки выполните проверку и установку.
+Для Ubuntu и Debian из папки с проверенным пакетом 1.6.0 выполните
 
 ```bash
-sha256sum -c agent-hub-x86_64-unknown-linux-gnu.deb.sha256 &&
-  sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb
+sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb
 ```
 
-Откройте **Agent Hub** из меню приложений или выполните `agent-hub`. В GNOME для значка в [трее](settings.md#окно-и-трей) может понадобиться расширение AppIndicator.
+Если prerm отказал при удалении, проверьте `dpkg-query -W -f='${Status}\n' agent-hub`. При `purge ok installed` файлы ещё установлены, запрос удаления сохраняется. Завершите работу и остановите владельца перед повтором. Если решили сохранить пакет, верните выбор через `printf 'agent-hub install\n' | sudo dpkg --set-selections` и проверьте `install ok installed` до следующей операции менеджера пакетов.
 
-Для переносной копии на GNU/Linux x64 скачайте [архив](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.tar.gz) и [контрольную сумму](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.tar.gz.sha256). После проверки распакуйте в отдельную папку.
-
-```bash
-sha256sum -c agent-hub-x86_64-unknown-linux-gnu.tar.gz.sha256 &&
-  mkdir -p "$HOME/.local/opt/agent-hub" &&
-  tar -xzf agent-hub-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/opt/agent-hub"
-```
+Откройте **Agent Hub** из меню приложений или выполните `agent-hub`. Для переносной копии распакуйте проверенный архив `agent-hub-x86_64-unknown-linux-gnu.tar.gz` в отдельную папку.
 
 <a id="console"></a>
 
@@ -113,13 +98,13 @@ sha256sum -c agent-hub-x86_64-unknown-linux-gnu.tar.gz.sha256 &&
 По умолчанию хаб проверяет новые версии при старте и раз в сутки. Способ установки
 обновления зависит от запущенной копии. Завершите текущую работу и выйдите через
 **Выход** в меню трея перед ручной заменой файлов. Простое закрытие окна может оставить
-приложение запущенным.
+приложение запущенным. Перед каждой ручной заменой [проверьте подпись манифеста и выбранный пакет](ferron.md).
 
 | Установленная копия | Как обновить |
 |---|---|
-| Windows, установщик | Нажмите **Открыть релизы**, скачайте новый `-setup.exe`, сверьте сумму и запустите установщик для того же пользователя |
-| macOS, `.app` | Повторно запустите скрипт установки либо скачайте новый `.app.zip`, сверьте сумму и замените весь `agent-hub.app` |
-| Debian/Ubuntu, `.deb` | Скачайте новый пакет в отдельную папку, проверьте сумму и снова выполните `sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb` из этой папки |
+| Windows, установщик | Нажмите **Открыть релизы**, скачайте новый `-setup.exe`, сверьте подпись и сумму и запустите установщик для того же пользователя |
+| macOS, `.app` | Повторно запустите скрипт установки либо скачайте новый `.app.zip`, сверьте подпись и сумму и замените весь `agent-hub.app` |
+| Debian/Ubuntu, `.deb` | Скачайте новый пакет в отдельную папку, проверьте подпись и сумму и снова выполните `sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb` из этой папки |
 | Переносная копия Linux с закреплённым ключом издателя в доступной для записи папке | Нажмите **Установить** в баннере новой версии, дождитесь проверки SHA-256 и замены бинарника, затем нажмите **Перезапустить** |
 
 Настройки, привязки тем, задачи и файлы результатов хранятся отдельно от приложения.

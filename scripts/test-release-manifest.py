@@ -35,6 +35,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert bool(result.returncode) == reject, result.stderr
         print("PASS", "sign" if sign else "verify", result.stderr.decode().strip() or "accepted")
 
+    for bad in ("00" * 32, "AA" * 32, "+1" * 32):
+        cmd[-1] = bad
+        check(True, True)
+        assert not manifest.exists() and not sig.exists()
+    cmd[-1] = public.hex()
     for item in (manifest, sig, dist / "extra.tar.gz"):
         item.touch()
         check(True, True)

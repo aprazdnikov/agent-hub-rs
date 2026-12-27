@@ -87,7 +87,7 @@ pub(crate) async fn serve(
     }
     let command = match receive(&mut stream, MAX).await? {
         Input::UpdateLease => {
-            let Some(engine) = super::super::pause_automation(&feed.engine).await else {
+            let Some(engine) = super::super::pause_automation(false, &feed.engine).await else {
                 return send(&mut stream, &false).await;
             };
             let (reply, rx) = oneshot::channel();

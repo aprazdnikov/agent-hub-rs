@@ -348,7 +348,9 @@ impl Handle {
         mut p: Value,
         rights: Access,
     ) -> Result<Value> {
-        let (home, book) = self.serialized(|e| Ok((e.home.clone(), e.book.clone()))).await?;
+        let (home, book, _activity) = self
+            .serialized(|e| Ok((e.home.clone(), e.book.clone(), e.ipc_activity.clone())))
+            .await?;
         let root = Path::new(&scope.canonical_root);
         if scope.actual_root != scope.canonical_root {
             return Err(Kind::WrongProject);
@@ -789,4 +791,50 @@ fn same_uuid_in_separate_projects_survives_reload() {
         ));
     }
     assert!(lookup(&book, "alpha:git", id, "alpha", project).unwrap().is_some());
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use std::sync::Arc;
+    async fn pause(engine: &Handle, explicit_stop: bool) -> Option<oneshot::Sender<()>> {
+        let (reply, rx) = oneshot::channel();
+        engine.send(Command::PauseForUpdate { explicit_stop, reply }).unwrap();
+        rx.await.unwrap()
+    }
+    #[tokio::test]
+    async fn explicit_idle_stop_preserves_invalid_book_and_waits_for_ipc() {
+        for broken in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let book = dir.path().join("automation-v1.json");
+            if broken {
+                std::fs::write(&book, b"{").unwrap();
+            }
+            let (_tx, settings) =
+                tokio::sync::watch::channel(crate::supervisor::Snapshot::default());
+            let (handle, engine) = super::super::prepare_on_port(
+                book.clone(),
+                dir.path().to_owned(),
+                settings,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                Arc::new(|| {}),
+                0,
+            );
+            let task = tokio::spawn(engine);
+            if broken {
+                assert!(pause(&handle, false).await.is_none());
+            } else {
+                let read = handle.serialized(|e| Ok(e.ipc_activity.clone())).await.unwrap();
+                assert!(pause(&handle, false).await.is_none());
+                assert!(pause(&handle, true).await.is_none());
+                drop(read);
+                drop(pause(&handle, false).await.unwrap());
+            }
+            pause(&handle, true).await.unwrap().send(()).unwrap();
+            task.await.unwrap();
+            if broken {
+                assert_eq!(std::fs::read(book).unwrap(), b"{");
+            }
+        }
+    }
 }

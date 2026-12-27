@@ -314,10 +314,11 @@ fn open_owner(dirs: &AppDirs, home: PathBuf, isolated: bool) -> Result<Profile> 
     )?)
 }
 async fn pause_automation(
+    explicit_stop: bool,
     engine: &crate::automation::Handle,
 ) -> Option<tokio::sync::oneshot::Sender<()>> {
     let (reply, result) = tokio::sync::oneshot::channel();
-    engine.send(crate::automation::Command::PauseForUpdate(reply)).ok()?;
+    engine.send(crate::automation::Command::PauseForUpdate { explicit_stop, reply }).ok()?;
     timeout(WAIT, result).await.ok()?.ok()?
 }
 fn spawn_window(
@@ -361,6 +362,7 @@ fn notification_channel(
     }
 }
 async fn stop_if_idle(
+    explicit_stop: bool,
     isolated: bool,
     owner: &super::Owner,
     commands: &tokio::sync::mpsc::Sender<Command>,
@@ -368,7 +370,9 @@ async fn stop_if_idle(
     let hold = if isolated {
         None
     } else {
-        let Some(hold) = pause_automation(&owner.automation).await else { return Ok(false) };
+        let Some(hold) = pause_automation(explicit_stop, &owner.automation).await else {
+            return Ok(false);
+        };
         Some(hold)
     };
     let (reply, rx) = tokio::sync::oneshot::channel();
@@ -467,7 +471,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             _ = updates.tick(), if !isolated => {
                 if replaced(&program)
                     && let Ok(_window) = InstanceLock::acquire(&dirs.window_lock())
-                    && stop_if_idle(isolated,&owner,&commands).await?
+                    && stop_if_idle(false,isolated,&owner,&commands).await?
                 {
                     owner.supervisor.await?;
                     return Ok(());
@@ -524,7 +528,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         if op != STOP_IDLE {
             continue;
         }
-        if stop_if_idle(isolated, &owner, &commands).await? {
+        if stop_if_idle(true, isolated, &owner, &commands).await? {
             owner.supervisor.await?;
             let _ = client.write_u8(STOP_IDLE).await;
             return Ok(());

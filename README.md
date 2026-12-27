@@ -8,9 +8,9 @@
 
 **macOS · Apple Silicon и Intel** — [ручная установка](docs/guide/getting-started.md#install-macos) с независимо проверенной суммой архива.
 
-**Windows 10/11 x64** — [скачайте установщик](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-pc-windows-msvc-setup.exe), запустите его и откройте Agent Hub из меню «Пуск».
+**Windows 10/11 x64** — [установка проверенного пакета](docs/guide/getting-started.md#install-windows) для текущего пользователя.
 
-**Ubuntu и Debian x64** — [скачайте пакет](https://github.com/aprazdnikov/agent-hub-rs/releases/latest/download/agent-hub-x86_64-unknown-linux-gnu.deb) и выполните в папке загрузки `sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb`.
+**Ubuntu и Debian x64** — [установка проверенного deb](docs/guide/getting-started.md#install-linux).
 
 ## Первая задача
 

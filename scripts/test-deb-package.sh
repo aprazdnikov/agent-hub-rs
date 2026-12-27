@@ -45,7 +45,8 @@ cmp "$root/LICENSE" "$base/share/doc/agent-hub/copyright"
 mkdir -p "$work/probe/usr/bin"
 program="$work/probe/usr/bin/agent-hub"
 cp /bin/sleep "$program"
-"$program" 30 &
+ln "$program" "$work/probe/sleep"
+"$work/probe/sleep" 30 &
 child=$!
 for i in {1..100}; do [[ /proc/$child/exe -ef "$program" ]] && break; sleep .01; done
 [[ /proc/$child/exe -ef "$program" ]]

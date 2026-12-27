@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess as sp
 import sys
+import tempfile
 import time
 import uuid
 
@@ -115,6 +116,7 @@ def run(root,case):
         settings=home/"config/agent-hub/settings.toml"
         settings.parent.mkdir(parents=True)
         settings.write_text('[telegram]\nusers=[]\n[workspace]\nroot="'+str(home)+'"\n')
+        env["DBUS_SESSION_BUS_ADDRESS"]=os.environ["DBUS_SESSION_BUS_ADDRESS"]
         initial_settings=settings.read_bytes()
     if os.getenv("BROKEN_SETTINGS"):
         cfg=home/"config/agent-hub"
@@ -627,5 +629,25 @@ for line in sys.stdin:
         stop()
         owner.binary=current
 
+# Settings cause a keyring lookup. Never inherit the developer's session bus.
+if os.getenv("H10_UPGRADE_FROM") and sys.argv[-1] != "--private-upgrade-bus":
+    with tempfile.TemporaryDirectory() as tmp:
+        conf=Path(tmp)/"bus.conf"
+        services=Path(tmp)/"services"
+        services.mkdir()
+        (services/"org.freedesktop.secrets.service").write_text(
+            "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/usr/bin/gnome-keyring-daemon --start --foreground --components=secrets\n")
+        from xml.sax.saxutils import escape
+        conf.write_text(f"""<busconfig><servicedir>{escape(str(services))}</servicedir><type>session</type><listen>unix:tmpdir=/tmp</listen>
+          <policy context="default"><allow user="*"/><allow own="*"/>
+          <allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>""")
+        private=dict(HOME=tmp,XDG_CONFIG_HOME=tmp,XDG_DATA_HOME=tmp,XDG_RUNTIME_DIR=tmp,
+                     PATH="/usr/bin:/bin",LANG="C.UTF-8",ASK="1",CHECK95="1",
+                     H10_UPGRADE_FROM=os.environ["H10_UPGRADE_FROM"])
+        private.update({k:os.environ[k] for k in ("PATH","LD_LIBRARY_PATH") if k in os.environ})
+        sys.exit(sp.call(["dbus-run-session","--config-file="+str(conf),"--",
+                          sys.executable,"-IBu",*sys.argv,"--private-upgrade-bus"],env=private))
+if os.getenv("H10_UPGRADE_FROM"):
+    sys.argv.pop()
 for case in sys.argv[2:] or ["isolated/tasks.start"]:
     owner.isolated(case,run)
