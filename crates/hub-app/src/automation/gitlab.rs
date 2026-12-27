@@ -74,6 +74,13 @@ impl GitLab {
         Ok(description)
     }
     pub async fn call(&self, request: &Request) -> Result<Reply> {
+        self.checked_call(request, None).await
+    }
+    pub(super) async fn checked_call(
+        &self,
+        request: &Request,
+        permit: Option<&super::Permit>,
+    ) -> Result<Reply> {
         request.validate(&description())?;
         let reply = match request {
             Request::Describe => Reply::Description(description()),
@@ -115,10 +122,46 @@ impl GitLab {
                     key,
                     reconcile_only: *reconcile_only,
                 };
-                Reply::Published(review.send(&self.api, &project).await?)
+                Reply::Published(review.checked_send(&self.api, &project, permit).await?)
             }
         };
         request.validate_reply(&reply)?;
         Ok(reply)
+    }
+}
+
+impl GitLab {
+    pub(super) async fn automation_detail(
+        &self,
+        job: &super::Job,
+        selected: &[usize],
+    ) -> Result<String> {
+        let project = self.api.project(&job.repository)?;
+        let sub = job.rule.subscription(&job.repository);
+        if job.rule.kind == CI {
+            return events::failure_summary(&project, &sub, &job.event).await;
+        }
+        let mr = events::MergeRequest::get(&project, events::id(&job.event)?).await?;
+        mr.ensure(&sub, &job.event)?;
+        if mr.web_url != job.event.url
+            || Some(&mr.source_branch) != job.event.source_branch.as_ref()
+            || Some(&mr.target_branch) != job.event.target_branch.as_ref()
+        {
+            return Err(stale());
+        }
+        if !selected.is_empty() {
+            let snapshot = review::Snapshot::get(&project, &mr).await?;
+            for &i in selected {
+                if let Some(pos) = job.positions.get(i).and_then(Option::as_ref) {
+                    snapshot.position(pos)?;
+                }
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct Author {
+            id: u64,
+        }
+        let user: Author = self.api.one(self.api.url(&["user"])).await?;
+        Ok(user.id.to_string())
     }
 }

@@ -1,4 +1,6 @@
 //! Durable, opt-in rules for external events. Only the provider can publish a review.
+#[cfg(target_os = "linux")]
+pub(crate) use runtime::ipc;
 mod bots;
 mod brief;
 pub mod external;
@@ -180,6 +182,9 @@ pub struct View {
 
 #[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
 pub enum Command {
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    Ipc(Box<ipc::Request>),
     SaveBot {
         bot: Box<Bot>,
         secrets: SecretEdits,
@@ -261,3 +266,29 @@ pub(crate) fn test_handle(view: View) -> (Handle, mpsc::Receiver<Command>) {
 mod tests;
 #[cfg(all(test, unix))]
 pub(crate) use tests::end_to_end::ReviewLoad;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Operation {
+    scope: String,
+    digest: String,
+    receipt: hub_protocol::g08::Receipt,
+    author: Option<String>,
+}
+#[derive(Clone)]
+struct Permit {
+    author: String,
+    url: String,
+    check: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+impl Permit {
+    fn authorize(&self, user: u64, url: &str) -> Result<(), protocol::PluginError> {
+        if self.author == user.to_string() && self.url == url && (self.check)() {
+            Ok(())
+        } else {
+            Err(protocol::PluginError::new(
+                protocol::ErrorKind::Invalid,
+                "Publication approval expired",
+            ))
+        }
+    }
+}

@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub(super) struct Source {
+    pub automation: Option<crate::automation::Handle>,
     pub prepared: bool,
     pub writer: Option<(std::path::PathBuf, tokio::sync::mpsc::Sender<crate::supervisor::Command>)>,
     pub tasks: Arc<TaskService>,
@@ -35,7 +36,15 @@ impl Source {
         assert!(tasks.observe_commits(move || {
             tx.send_replace(());
         }));
-        Self { prepared: false, writer: None, tasks, snapshot, commits, namespace: Uuid::new_v4() }
+        Self {
+            automation: None,
+            prepared: false,
+            writer: None,
+            tasks,
+            snapshot,
+            commits,
+            namespace: Uuid::new_v4(),
+        }
     }
 }
 pub(super) fn parse<T: DeserializeOwned>(p: Value) -> Result<T, Kind> {
@@ -79,13 +88,16 @@ impl Connection {
         let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
-            && ((self.source.working() && (q.supports_minor(8) || q.supports_minor(7)))
+            && ((self.source.working()
+                && (q.supports_minor(9) || q.supports_minor(8) || q.supports_minor(7)))
                 || ((self.source.working() || cfg!(feature = "review")) && q.supports_minor(6))
                 || q.supports_git()
                 || ((self.source.working() || cfg!(feature = "git-context"))
                     && q.supports_minor(5)))
         {
-            if self.source.working() && q.supports_minor(8) {
+            if self.source.working() && self.source.automation.is_some() && q.supports_minor(9) {
+                "1.9"
+            } else if self.source.working() && q.supports_minor(8) {
                 "1.8"
             } else if self.source.working() && q.supports_minor(7) {
                 "1.7"
@@ -112,17 +124,22 @@ impl Connection {
             version = legacy.negotiate()?;
         }
         self.session.extended = version != "1.0";
-        self.context = matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8");
+        self.context =
+            matches!(version, "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8" | "1.9");
         let mut capabilities = if self.session.extended {
             vec!["tasks.read", "tasks.write", "messages", "interactions"]
         } else {
             vec!["tasks.read"]
         };
-        self.session.extensions.office = version == "1.8";
+        self.session.extensions.office = matches!(version, "1.8" | "1.9");
+        self.session.extensions.automation = version == "1.9";
+        if self.session.extensions.automation {
+            capabilities.extend(["automation.read", "automation.publish"]);
+        }
         if self.session.extensions.office {
             capabilities.extend(["teams", "repositories"]);
         }
-        self.session.extensions.negotiated = matches!(version, "1.7" | "1.8");
+        self.session.extensions.negotiated = matches!(version, "1.7" | "1.8" | "1.9");
         self.session.extensions.adapter &=
             self.session.extensions.negotiated && q.client == "agent-hub-acp";
         if self.session.extensions.negotiated {
@@ -136,8 +153,9 @@ impl Connection {
             }
         }
         let execution = !self.source.working() || self.session.review;
-        self.source.prepared = execution && matches!(version, "1.5" | "1.6" | "1.7" | "1.8");
-        self.session.git = matches!(version, "1.4" | "1.5" | "1.6" | "1.7" | "1.8");
+        self.source.prepared =
+            execution && matches!(version, "1.5" | "1.6" | "1.7" | "1.8" | "1.9");
+        self.session.git = matches!(version, "1.4" | "1.5" | "1.6" | "1.7" | "1.8" | "1.9");
         if self.source.prepared {
             capabilities.push("git.context");
         }
@@ -145,7 +163,7 @@ impl Connection {
             capabilities.push("git.prepare");
         }
         self.confirm =
-            execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8");
+            execution && matches!(version, "1.3" | "1.4" | "1.5" | "1.6" | "1.7" | "1.8" | "1.9");
         if self.confirm {
             capabilities.extend(["context.confirm", "context.snapshot"]);
             if self.enqueue_enabled() {
@@ -357,6 +375,47 @@ impl Connection {
         }
         result
     }
+    async fn automation(
+        &self,
+        method: &str,
+        scope: wire::Resolved,
+        p: Value,
+    ) -> Result<Value, Kind> {
+        if !self.session.extensions.automation {
+            return Err(Kind::Unsupported);
+        }
+        if self.subscription.is_none() {
+            return Err(Kind::Unavailable);
+        }
+        let read = self.session.check(Right::Extra("automation.read"));
+        read()?;
+        let write = self.session.check(Right::Write);
+        let publish = self.session.check(Right::Extra("automation.publish"));
+        let need_publish = method == "automation.publish";
+        let need_write = matches!(method, "automation.create_task" | "automation.stop");
+        let rights = crate::automation::ipc::Access {
+            write: write().is_ok(),
+            publish: publish().is_ok(),
+            check: Arc::new(move || {
+                read()?;
+                if need_publish {
+                    publish()?;
+                }
+                if need_write {
+                    write()?;
+                }
+                Ok(())
+            }),
+        };
+        (rights.check)()?;
+        let handle = self.source.automation.as_ref().ok_or(Kind::Unavailable)?;
+        let result = handle.ipc(method, &scope, p, rights).await?;
+        self.session.authorized()?.project_id.check(&scope.project_id)?;
+        if serde_json::to_vec(&result).map_err(|_| Kind::Unavailable)?.len() > wire::MAX - 1024 {
+            return Err(Kind::LimitExceeded);
+        }
+        Ok(result)
+    }
     fn extension_write(&self, method: &str) -> Result<bool, Kind> {
         if matches!(
             method,
@@ -433,6 +492,9 @@ impl Connection {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
+        if method.starts_with("automation.") {
+            return self.automation(method, scope, p).await;
+        }
         if self.extension_write(method)? {
             return self.write(scope, method, p).await;
         }
@@ -715,6 +777,7 @@ pub(super) async fn serve(stream: UnixStream, registry: Shared, source: Source) 
         extensions: super::access::Extensions {
             negotiated: false,
             office: false,
+            automation: false,
             adapter: super::peer(&stream).is_ok(),
         },
         client: String::new(),

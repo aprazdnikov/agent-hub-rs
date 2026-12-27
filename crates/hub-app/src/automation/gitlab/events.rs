@@ -506,3 +506,53 @@ pub(super) async fn read_context(api: &Api, sub: &Subscription) -> Result<Materi
     }
     Ok(Material { available: true, version: crate::updates::sha256_hex(text.as_bytes()), text })
 }
+
+/// Only expose stable pipeline metadata. Job logs and free-form variables stay in GitLab.
+pub(super) async fn failure_summary(
+    api: &Api,
+    sub: &Subscription,
+    event: &Event,
+) -> Result<String> {
+    let number = id(event)?;
+    let endpoint = api.url(&["pipelines", &number.to_string()]);
+    let verify = |item: Pipeline| -> Result<()> {
+        if item.id != number
+            || !item.matches(sub)
+            || item.event(api)?.version != event.version
+            || item.web_url != event.url
+        {
+            return Err(stale());
+        }
+        Ok(())
+    };
+    verify(api.one(endpoint.clone()).await?)?;
+    let mut url = api.url(&["pipelines", &number.to_string(), "jobs"]);
+    url.query_pairs_mut().append_pair("scope[]", "failed");
+    let (jobs, more) = api.page::<Job>(url, 1, 16).await?;
+    let mut text = format!(
+        "Investigate failed GitLab pipeline #{number} at {}.\n{}\n",
+        event.version.split(':').next().unwrap_or_default(),
+        event.url
+    );
+    for job in jobs {
+        let reason = match job.failure_reason.as_deref() {
+            Some(
+                r @ ("script_failure"
+                | "runner_system_failure"
+                | "stuck_or_timeout_failure"
+                | "job_execution_timeout"
+                | "missing_dependency_failure"
+                | "api_failure"
+                | "scheduler_failure"
+                | "data_integrity_failure"),
+            ) => r,
+            _ => "failed",
+        };
+        let _ = writeln!(text, "Job #{}: {reason}", job.id);
+    }
+    if more {
+        text.push_str("Additional failed jobs omitted.\n");
+    }
+    verify(api.one(endpoint).await?)?;
+    Ok(text)
+}

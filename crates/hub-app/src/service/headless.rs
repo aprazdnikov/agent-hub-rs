@@ -424,6 +424,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     }
     let feed = desktop::bridge::Feed::new(owner.automation.clone(), logs, clicks);
     let mut source = rpc::Source::new(owner.tasks.clone(), watched);
+    source.automation = Some(owner.automation.clone());
     source.writer = Some((repo, commands.clone()));
     let mut identity = source.namespace.as_bytes().to_vec();
     identity.extend(selected);

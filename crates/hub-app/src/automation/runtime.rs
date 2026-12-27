@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod ipc;
 mod management;
 use super::{
     Command, Handle, Job, Rule, Status,
@@ -83,6 +85,7 @@ pub(super) fn prepare_on_port(
         workers: JoinSet::new(),
         polling: false,
         publishing: false,
+        permits: BTreeMap::new(),
         verified: None,
         reviews: BTreeMap::new(),
         notice: None,
@@ -133,6 +136,7 @@ struct Engine {
     workers: JoinSet<Outcome>,
     polling: bool,
     publishing: bool,
+    permits: BTreeMap<String, super::Permit>,
     verified: Option<(String, usize)>,
     reviews: BTreeMap<String, ActiveReview>,
     notice: Option<String>,
@@ -164,6 +168,14 @@ impl Engine {
         if self.book.rules != next.rules || self.book.plugins != next.plugins {
             self.update_streams(&next);
         }
+        self.permits.retain(|id, _| {
+            next.jobs.iter().any(|job| {
+                job.id == *id
+                    && job.status == Status::Publishing
+                    && !job.local_only
+                    && next.enabled(&job.rule)
+            })
+        });
         self.book = next;
         for (id, review) in &self.reviews {
             if !self.book.jobs.iter().any(|job| {
@@ -216,6 +228,8 @@ impl Engine {
 
     async fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
+            #[cfg(target_os = "linux")]
+            Command::Ipc(request) => request.apply(self),
             Command::Remote { scope, owner, decision, reply } => {
                 let _ = reply.send(self.remote_decision(scope, owner, decision));
             }
@@ -419,8 +433,9 @@ impl Engine {
             b.job(&job.id)?.in_flight = Some(index);
             Ok(())
         })?;
+        let permit = self.permits.get(&job.id).cloned();
         self.workers.spawn(async move {
-            let result = publish(&source, &job, index, reconcile_only).await;
+            let result = publish(&source, &job, index, reconcile_only, permit.as_ref()).await;
             Outcome::Published { id: job.id, index, result }
         });
         self.publishing = true;
@@ -637,6 +652,7 @@ async fn publish(
     job: &Job,
     index: usize,
     reconcile_only: bool,
+    permit: Option<&super::Permit>,
 ) -> Result<Receipt, PluginError> {
     // When recovering an ambiguous write, the provider must find its old receipt
     // even if the MR has advanced since that write.
@@ -653,7 +669,12 @@ async fn publish(
         signature: job.signature(),
         reconcile_only,
     };
-    match source.call(&request).await {
+    let response = if let Some(p) = permit {
+        source.gitlab().await?.checked_call(&request, Some(p)).await
+    } else {
+        source.call(&request).await
+    };
+    match response {
         Ok(Reply::Published(receipt)) => Ok(receipt),
         Ok(_) => Err(PluginError::new(ErrorKind::Uncertain, "Нет подтверждения публикации")),
         // A reconciliation that cannot complete never authorizes a fresh write.

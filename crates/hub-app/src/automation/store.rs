@@ -45,6 +45,8 @@ pub(super) struct Book {
     pub deadlines: std::collections::BTreeMap<String, i64>,
     pub jobs: Vec<Job>,
     pub streams: Vec<Stream>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_operations: Vec<super::Operation>,
 }
 
 fn legacy_instance() -> String {
@@ -69,6 +71,7 @@ impl Default for Book {
             deadlines: std::collections::BTreeMap::new(),
             jobs: vec![],
             streams: vec![],
+            automation_operations: vec![],
         }
     }
 }
@@ -363,6 +366,15 @@ impl Book {
             {
                 job.status = Status::Cancelled;
                 job.summary.clear();
+            }
+            if job.status == Status::Publishing
+                && book
+                    .automation_operations
+                    .iter()
+                    .any(|o| o.receipt.job_id == job.id && o.author.is_some())
+            {
+                job.fail("Публикация прервана. Сверьте результат в GitLab.".into());
+                job.revision = job.revision.checked_add(1).ok_or("Исчерпаны ревизии карточки")?;
             }
             if job.status == Status::Running {
                 job.fail("Ревью прервано перезапуском. Его можно повторить.".into());

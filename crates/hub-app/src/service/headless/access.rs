@@ -209,6 +209,7 @@ impl Registry {
 pub(super) struct Extensions {
     pub negotiated: bool,
     pub office: bool,
+    pub automation: bool,
     pub adapter: bool,
 }
 pub(super) struct Session {
@@ -330,11 +331,20 @@ impl Session {
     fn extension_rights<'a>(&self, actions: &'a [String]) -> Result<(Vec<String>, &'a [String])> {
         let mut prefix = actions;
         let mut extras = Vec::new();
-        for name in ["repositories", "teams", "templates", "handoff", "acp"] {
+        for name in [
+            "automation.publish",
+            "automation.read",
+            "repositories",
+            "teams",
+            "templates",
+            "handoff",
+            "acp",
+        ] {
             if let Some((last, rest)) = prefix.split_last()
                 && last == name
             {
                 if !self.extensions.negotiated
+                    || name.starts_with("automation.") && !self.extensions.automation
                     || matches!(name, "teams" | "repositories") && !self.extensions.office
                 {
                     return Err(Kind::Unsupported);
@@ -358,7 +368,10 @@ impl Session {
         };
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
         let write = messages || actions == ["tasks.read", "tasks.write"];
-        if (git || review || !extras.is_empty()) && !write {
+        let automation = extras.iter().any(|e| e == "automation.read");
+        if extras.iter().any(|e| e == "automation.publish") && !automation
+            || (git || review || extras.iter().any(|e| !e.starts_with("automation."))) && !write
+        {
             return Err(Kind::AccessDenied);
         }
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
@@ -386,7 +399,7 @@ impl Session {
         if !write && actions != ["tasks.read"] {
             return Err(Kind::Unsupported);
         }
-        if write || interactions {
+        if write || interactions || automation {
             if !self.extended {
                 return Err(Kind::Unsupported);
             }
@@ -452,6 +465,8 @@ impl Session {
             .iter()
             .find(|g| {
                 (g.row.extras.is_empty() || self.extensions.negotiated)
+                    && (self.extensions.automation
+                        || !g.row.extras.iter().any(|e| e.starts_with("automation.")))
                     && (self.extensions.office
                         || !g
                             .row
@@ -496,6 +511,8 @@ impl Session {
             .all()
             .find(|g| {
                 (g.row.extras.is_empty() || self.extensions.negotiated)
+                    && (self.extensions.automation
+                        || !g.row.extras.iter().any(|e| e.starts_with("automation.")))
                     && (self.extensions.office
                         || !g
                             .row
@@ -572,7 +589,10 @@ impl Session {
             if r.grants.iter().any(|g| {
                 Some(&g.row.id) == id.as_ref()
                     && match right {
-                        Right::Extra(name) => g.row.write && g.row.extras.iter().any(|a| a == name),
+                        Right::Extra(name) => {
+                            (g.row.write || name.starts_with("automation."))
+                                && g.row.extras.iter().any(|a| a == name)
+                        }
                         Right::Write => g.row.write,
                         Right::Messages => g.row.messages,
                         Right::Interactions => g.row.interactions,

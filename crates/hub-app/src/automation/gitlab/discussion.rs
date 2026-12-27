@@ -57,12 +57,20 @@ impl Publication<'_> {
         let digest = crate::updates::sha256_hex(parts.join("\0").as_bytes());
         format!("<!-- agent-hub:{digest} -->")
     }
-    pub(super) async fn send(&self, instance: &Api, project: &Api) -> Result<Receipt> {
+    pub(super) async fn checked_send(
+        &self,
+        instance: &Api,
+        project: &Api,
+        permit: Option<&super::super::Permit>,
+    ) -> Result<Receipt> {
         let iid = id(self.event)?;
         let mr = MergeRequest::get(project, iid).await?;
         let link = project.web_url(&mr.web_url)?;
         let url = project.url(&["merge_requests", &iid.to_string(), "discussions"]);
         let user: User = instance.one(instance.url(&["user"])).await?;
+        if let Some(p) = permit {
+            p.authorize(user.id, &link)?;
+        }
         let marker = self.marker();
         if let Some(note) = existing(project, &url, user.id, &marker).await? {
             return receipt(&link, note);
@@ -89,6 +97,9 @@ impl Publication<'_> {
             }
         }
         MergeRequest::get(project, iid).await?.ensure(self.subscription, self.event)?;
+        if let Some(p) = permit {
+            p.authorize(user.id, &link)?;
+        }
         let thread: Thread = project.post(url, &payload).await?;
         let note = thread
             .notes

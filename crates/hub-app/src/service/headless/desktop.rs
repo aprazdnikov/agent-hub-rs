@@ -164,7 +164,9 @@ impl AccessPanel {
                         ui.label(format!("Клиент {:?} · {:?}", row.client, row.executable));
                         for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff"=>"Передача задачи и второе мнение","templates"=>"Чтение и изменение шаблонов",
                         "teams"=>"Команды агентов, запуск, передача и продолжение шагов",
-                        "repositories"=>"Просмотр и выбор репозиториев для задачи",
+                        "automation.read"=>"Чтение заданий GitLab и результатов CI",
+ "automation.publish"=>"Публикация выбранных замечаний в GitLab",
+ "repositories"=>"Просмотр и выбор репозиториев для задачи",
                         _=>"Неизвестное право"});}
                         if row.review {ui.strong("Ревью: чтение снимков и файлов, запуск доработки и принятие задачи");}
                         if row.git {ui.strong("Подготовка Git: fetch, изменение веток, индекса и файлов, создание worktree");}
