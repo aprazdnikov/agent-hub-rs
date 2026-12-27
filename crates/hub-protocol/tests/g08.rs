@@ -1,0 +1,34 @@
+use hub_protocol::{Method, g08::*};
+use serde_json::Value;
+#[test]
+fn automation_examples() {
+    assert_eq!(
+        schemas(),
+        serde_json::from_str::<Value>(include_str!("../../../protocol/ferron/g08/schemas.json"))
+            .unwrap()
+    );
+    let rows: Vec<Value> = include_str!("../../../protocol/ferron/g08/examples.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for pair in rows.chunks_exact(2) {
+        let [q, r] = pair else { unreachable!() };
+        let params = q.get("params").unwrap();
+        let result = r.get("result").unwrap();
+        fn verify<T: Method>(q: &Value, r: &Value) {
+            let query: T = serde_json::from_value(q.clone()).unwrap();
+            query.check(&serde_json::from_value(r.clone()).unwrap()).unwrap();
+            let mut wrong = r.clone();
+            wrong.as_object_mut().unwrap().insert("project_id".into(), Value::from("other"));
+            assert!(query.check(&serde_json::from_value(wrong).unwrap()).is_err());
+        }
+        match q.get("method").and_then(Value::as_str).unwrap() {
+            List::NAME => verify::<List>(params, result),
+            Get::NAME => verify::<Get>(params, result),
+            Publish::NAME => verify::<Publish>(params, result),
+            CreateTask::NAME => verify::<CreateTask>(params, result),
+            Stop::NAME => verify::<Stop>(params, result),
+            _ => unreachable!(),
+        }
+    }
+}
