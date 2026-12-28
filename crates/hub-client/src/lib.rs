@@ -493,7 +493,9 @@ impl<R: BufRead, W: Write> Client<R, W> {
             if context
                 && msg.pointer("/result/context/target/mode").is_some_and(|v| v == "isolated")
                 && (!self.welcome.as_ref().is_some_and(|h| {
-                    h.capabilities.iter().any(|c| c == "execution.isolated.source_readonly")
+                    h.capabilities.iter().any(|c| c == "context.isolated.source_readonly")
+                        && h.capabilities.iter().any(|c| c == "context.effective")
+                        && !h.capabilities.iter().any(|c| c == "remote")
                 }) || msg
                     .pointer("/result/context/access/source_protection")
                     .is_none_or(|v| v != "os_readonly")

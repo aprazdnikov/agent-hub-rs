@@ -405,7 +405,10 @@ impl<'a> Saved<'a> {
         let mut actions = vec![];
         if cfg!(target_os = "linux") && self.current() && free {
             actions.push("tasks.accept");
-            if call.git.as_ref().is_some_and(|c| c().is_ok()) && self.live().is_ok() {
+            if !task.isolated
+                && call.git.as_ref().is_some_and(|c| c().is_ok())
+                && self.live().is_ok()
+            {
                 actions.push("review.preview");
             }
         }

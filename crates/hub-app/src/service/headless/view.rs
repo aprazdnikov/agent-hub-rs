@@ -413,9 +413,7 @@ impl Source {
             access.extensions,
             (
                 !managed && !t.isolated && t.git.is_none(),
-                managed
-                    && access.git
-                    && t.git.as_ref().is_some_and(|g| !t.isolated || g.checkout_id.is_some()),
+                managed && access.git && !t.isolated && t.git.is_some(),
             ),
             write && !preparing && eligible(book, t, physical).is_ok(),
             &mut result,
@@ -528,7 +526,7 @@ impl Source {
         if access.office.repositories {
             result.allowed_actions.push("repositories.list".into());
         }
-        if access.office.teams {
+        if access.office.teams && !t.isolated {
             result.allowed_actions.push("teams.plan".into());
         }
         let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);

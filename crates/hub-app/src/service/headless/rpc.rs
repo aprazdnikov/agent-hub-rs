@@ -241,7 +241,7 @@ impl Connection {
             capabilities.push("context.effective");
             if !self.remote && self.source.prepared && crate::local_execution::isolated_available()
             {
-                capabilities.push("execution.isolated.source_readonly");
+                capabilities.push("context.isolated.source_readonly");
             }
         }
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();

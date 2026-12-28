@@ -182,6 +182,8 @@ impl Office<'_> {
             actions.push("tasks.stop");
         }
         if git
+            && !task.isolated
+            && !task.agent_worktrees
             && settings.team_alpha
             && !task.archived
             && task.queue.is_none()
@@ -488,12 +490,15 @@ impl Office<'_> {
         let Self { call, task, rules, physical, steps, transfer, .. } = self;
         let project = &call.scope.project_id;
         let points = &choices.points;
+        if task.isolated || task.agent_worktrees {
+            return Err(Kind::Unavailable);
+        }
         let q: api::TeamPreview = parse(&call.params)?;
         let (selected, d) = self.selection(&q, choices, &mut teams)?;
         let change = self.transfer_preview(&q, selected, points, local)?;
         let mut limits=vec![
             rules.describe(),
-            "Access: configured CLI, provider approval, network permitted. Provider unknown. Project memory disabled. Writes in isolated worktree.".into(),
+            "Access: configured CLI, provider approval, network permitted. Provider unknown. Project memory disabled. Shared checkout is writable.".into(),
         ];
         if q.step.is_some_and(|i| points.first() != Some(&i)) {
             limits.push("Работа с выбранного шага будет повторена на текущих файлах. Отката файлов не будет.".into());
