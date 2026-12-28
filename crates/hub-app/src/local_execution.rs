@@ -370,6 +370,12 @@ impl Runtime {
         activity.git_only = matches!(action, Action::Prepare(_));
         let team = activity.team.clone();
         check_target(task, project, queued)?;
+        if task.isolated
+            && !activity.git_only
+            && (!isolated_available() || team.is_some() || task.agent_worktrees)
+        {
+            return Err("Для этого режима недоступна защита исходной копии на уровне ОС.".into());
+        }
         let session = task_session(task, project)?;
         let workspace = hub_telegram::execution::Workspace::from(task);
         workspace.check_capacity(occupied)?;
@@ -756,6 +762,23 @@ impl Worker {
         #[cfg(not(target_os = "linux"))]
         let workspace = hub_local::Chain::open(session.cwd.as_path(), true)
             .map_err(|_| "Не подтверждён рабочий каталог.")?;
+        #[cfg(target_os = "linux")]
+        let sandbox = if task.isolated {
+            let error =
+                "Изолированный запуск требует bwrap, seccomp и защищённую отдельную рабочую копию.";
+            let pin = hub_agent::cli::isolated::Checkout::open(session.cwd.as_path())
+                .map_err(|_| error)?;
+            if pin.directory != task.execution_dir()
+                || pin.directory == task.project
+                || !pin.directory.starts_with(&task.project)
+            {
+                return Err(error.into());
+            }
+            pin.probe().await.map_err(|_| error)?;
+            Some(pin)
+        } else {
+            None
+        };
         let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if self.cancel.is_cancelled() {
                 return Err("Запуск остановлен до начала работы агента.".into());
@@ -829,6 +852,17 @@ impl Worker {
                 .scope(
                     (dir.path().to_owned(), task.project.clone()),
                     self.execute_attempt(&session, prompt, isolated, attempt, None),
+                )
+                .await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pin) = sandbox {
+            let mut settings = settings;
+            Arc::make_mut(&mut settings).memory.enabled = false;
+            return hub_agent::cli::isolated::CHECKOUT
+                .scope(
+                    pin,
+                    self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()),
                 )
                 .await;
         }
@@ -1182,6 +1216,17 @@ impl Worker {
         // A stop may arrive while begin() is saving. Never first-poll a cancelled launch.
         let future = async {
             if !self.cancel.is_cancelled() {
+                #[cfg(target_os = "linux")]
+                let bound = hub_agent::cli::isolated::CHECKOUT
+                    .try_with(|pin| {
+                        let mut bound = session.clone();
+                        bound.cwd =
+                            AbsolutePath::new(pin.directory.clone()).expect("canonical checkout");
+                        bound
+                    })
+                    .ok();
+                #[cfg(target_os = "linux")]
+                let session = bound.as_ref().unwrap_or(session);
                 self.executor.run(session, prompt, conversation, settings).await;
             }
         };
@@ -1424,4 +1469,20 @@ fn check_opinion(task: &Task) -> Result<bool, String> {
         return Err("Для второго мнения требуется изолированное окружение.".into());
     }
     Ok(opinion)
+}
+
+pub(crate) fn isolated_available() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(|| {
+            let Ok(tmp) = tempfile::tempdir() else { return false };
+            let Ok(pin) = hub_agent::cli::isolated::Checkout::open(tmp.path()) else {
+                return false;
+            };
+            pin.supported()
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    false
 }

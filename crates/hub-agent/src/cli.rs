@@ -1,5 +1,7 @@
 //! Locating an agent CLI and asking it for its version.
 
+#[cfg(target_os = "linux")]
+pub mod isolated;
 mod owned;
 pub use owned::{Child, spawn_owned};
 
@@ -179,6 +181,10 @@ exec "$@""#,
                 })
                 .unwrap_or_default(),
         );
+    if isolated::CHECKOUT.try_with(|sandbox| sandbox.wrap(&mut command)).is_ok() {
+        command.arg(executable);
+        return Ok(command);
+    }
     if let Ok((temp, project)) = OPINION.try_with(Clone::clone) {
         command
             .args([

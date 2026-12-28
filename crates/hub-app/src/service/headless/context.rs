@@ -330,7 +330,12 @@ pub(super) fn read(
     let verification = verification_policy(&policy);
     let hash = text_hash(&prompt);
     let preview_id = format!("context:{}", uuid::Uuid::new_v4());
-    let (model, profile, options, access) = presentation(selection.as_ref(), !task.isolated);
+    let (model, profile, options, mut access) = presentation(selection.as_ref(), !task.isolated);
+    if task.isolated && configured {
+        access["source_protection"] = json!("os_readonly");
+        access["network"] = json!(false);
+        access["effective"]["network"] = json!(false);
+    }
     let answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
         "preview_id":preview_id,"prompt":prompt,"agent":q.agent,"model":model,"provider":null,"policy":profile,"base":q.target.base,
         "allowed_actions":[],"wait_reason":null,"occupied_by":null,"last_run":null,
@@ -531,6 +536,9 @@ impl Ticket {
 }
 
 pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) -> Result<()> {
+    if task.isolated && (!crate::local_execution::isolated_available() || task.agent_worktrees) {
+        return Err(Kind::Unavailable);
+    }
     let valid = match &policy.git {
         None => !policy.isolate_new_tasks && task.git.is_none() && !task.isolated,
         Some(base) => {

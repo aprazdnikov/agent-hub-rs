@@ -656,6 +656,9 @@ impl<C: Connector> Supervisor<C> {
         let git = call.git.as_ref().ok_or(Kind::AccessDenied)?.clone();
         git()?;
         let task = saved.task;
+        if task.isolated {
+            return Err(Kind::Unavailable);
+        }
         let q: api::Preview = parse(&call.params)?;
         let instructions = instructions(&saved.data, &q.comments)?;
         let pin = saved.live()?;

@@ -124,7 +124,10 @@ fn checkout(
     task: &Task,
     rules: &ProjectRules,
 ) -> Result<Option<crate::git::ready::ReadyPin>> {
-    if task.git.is_none() && !task.isolated && rules.git.is_none() {
+    if task.isolated {
+        return Err(Kind::Unavailable);
+    }
+    if task.git.is_none() && rules.git.is_none() {
         return Ok(None);
     }
     call.git.as_ref().ok_or(Kind::AccessDenied)?()?;

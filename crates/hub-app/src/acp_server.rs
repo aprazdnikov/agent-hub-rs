@@ -341,7 +341,7 @@ pub fn run() -> Result<()> {
                     initialized = true;
                     answer(
                         id,
-                        &json!({"protocolVersion":1,"_meta":{"hub":{"history":true}},"agentCapabilities":{"loadSession":true}}),
+                        &json!({"protocolVersion":1,"_meta":{"hub":{"history":true,"effective":true}},"agentCapabilities":{"loadSession":true}}),
                     )?;
                 } else if initialized
                     && chat.is_none()

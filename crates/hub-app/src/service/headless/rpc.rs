@@ -150,7 +150,6 @@ impl Connection {
                         "review.checkout",
                         "review",
                         "execution.shared",
-                        "execution.isolated",
                     ]);
                 }
                 if crate::supervisor::writes::sandbox_available() {
@@ -240,6 +239,10 @@ impl Connection {
         self.platform_capabilities(version, &mut capabilities);
         if version == "1.9" && self.source.working() && capabilities.contains(&"context.confirm") {
             capabilities.push("context.effective");
+            if !self.remote && self.source.prepared && crate::local_execution::isolated_available()
+            {
+                capabilities.push("execution.isolated.source_readonly");
+            }
         }
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
@@ -266,6 +269,13 @@ impl Connection {
         scope: wire::Resolved,
         p: Value,
     ) -> Result<Value, Kind> {
+        if p.pointer("/target/mode").is_some_and(|m| m == "isolated")
+            && (self.remote
+                || !self.session.extensions.automation
+                || !crate::local_execution::isolated_available())
+        {
+            return Err(Kind::Unavailable);
+        }
         if !self.context
             || (self.source.working()
                 && method == "tasks.preview"

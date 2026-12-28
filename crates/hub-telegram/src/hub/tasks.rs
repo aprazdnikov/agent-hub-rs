@@ -849,6 +849,12 @@ impl<A: Agents> Hub<A> {
     ) -> Result<Vec<Task>, String> {
         let project = session.cwd.as_path();
         let task = book.get(id)?;
+        if task.isolated {
+            return Err(
+                "Изолированный запуск требует локального владельца с защитой исходной копии."
+                    .into(),
+            );
+        }
         if task.project != project || task.backend != session.backend.name() {
             return Err("Выберите тему с тем же каталогом и агентом, что указаны в задаче".into());
         }
