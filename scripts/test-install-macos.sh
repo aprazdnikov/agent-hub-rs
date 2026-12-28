@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 test_dir=$(mktemp -d)
+test_dir=$(cd "$test_dir" && pwd -P)
 trap 'rm -rf "$test_dir"' EXIT
 mkdir -p "$test_dir/bin"
 cat > "$test_dir/bin/uname" <<'STUB'
@@ -69,6 +70,11 @@ if [[ ${MOVE_MODE:-} == unsupported && $source == */check ]]; then exit 1; fi
 if [[ ${MOVE_MODE:-} == unsafe && $source == */check ]]; then /bin/mv -f "$4" "$5"; exit; fi
 case $source in
   *unpack/agent-hub.app|*/.agent-hub-install.*/agent-hub.app)
+    if [[ ${MOVE_MODE:-} == movedlate ]]; then
+      /bin/mv "$APPS_DIR" "$APPS_DIR.saved"
+      mkdir "$APPS_DIR"
+      echo visitor > "$APPS_DIR/visitor"
+    fi
     if [[ ${MOVE_MODE:-} == fail ]]; then exit 1; fi
     if [[ ${MOVE_MODE:-} == collision ]]; then mkdir -p "$APPS_DIR/agent-hub.app"; printf concurrent > "$APPS_DIR/agent-hub.app/owner"; fi
     if [[ ${MOVE_MODE:-} == symlink_collision ]]; then ln -s missing "$APPS_DIR/agent-hub.app"; fi ;;
@@ -187,6 +193,12 @@ for kind in foreign file link nested hard; do
   case_name="reject $kind"; check rejected
   [[ -e $old && ! -e $old.old ]]
 done
+setup movedlate
+previous
+MOVE_MODE=movedlate
+case_name='reject replacement during final rename'; check rejected
+! grep -q 'open "' "$test_dir/log" || exit 1
+[[ $(cat "$apps/visitor") == visitor && $(cat "$apps.saved"/agent-hub-rollback.*/agent-hub.app/marker) == original ]]
 setup clean
 case_name='first install'; check run
 setup success

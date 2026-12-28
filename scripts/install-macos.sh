@@ -156,6 +156,13 @@ if [[ -d "$backup/agent-hub.app" ]]; then
   # Keep the entire old tree, including any user files, outside the lock path.
   saved=$(mktemp -d "./agent-hub-rollback.XXXXXXXX") || fail 'старая версия в agent-hub.app.old'
   rename_exclusive "$backup/agent-hub.app" "$saved/agent-hub.app" || fail 'старая версия в agent-hub.app.old'
+fi
+check_parent
+[[ . -ef $apps_dir ]] || fail 'каталог приложений перемещён при установке, проверьте резервную копию вручную'
+check_bundle "$app"
+check_parent
+[[ . -ef $apps_dir ]] || fail 'каталог приложений заменён при проверке'
+if [[ -n ${saved:-} ]]; then
   note "резервная копия: $apps_dir/$saved/agent-hub.app"
 fi
 
