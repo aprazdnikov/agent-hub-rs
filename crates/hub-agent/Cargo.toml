@@ -21,7 +21,11 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 which.workspace = true
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+hub-local = { path = "../hub-local" }
+
 [dev-dependencies]
+hub-local = { path = "../hub-local" }
 rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }

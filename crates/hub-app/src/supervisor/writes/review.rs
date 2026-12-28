@@ -91,13 +91,22 @@ fn material(home: &Path, project: &str, id: uuid::Uuid) -> Result<Value> {
     if !path.try_exists().map_err(|_| Kind::Unavailable)? {
         return Ok(Value::Null);
     }
-    if path.canonicalize().ok().as_ref() != Some(&path) || !path.is_file() {
+    if !super::review_files::physical(&path) {
         return Err(Kind::Unavailable);
     }
+    let limit = 5 * 1024 * 1024;
+    let size = path.metadata().map_err(|_| Kind::Unavailable)?.len();
+    if size > limit {
+        return Err(Kind::LimitExceeded);
+    }
     let mut data = Vec::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(5 * 1024 * 1024 + 1).read_to_end(&mut data))
+    super::review_files::open(&path, size)?
+        .take(limit + 1)
+        .read_to_end(&mut data)
         .map_err(|_| Kind::Unavailable)?;
+    if data.len() as u64 != size {
+        return Err(Kind::StaleResult);
+    }
     serde_json::from_slice(&data).map_err(|_| Kind::Unavailable)
 }
 
@@ -111,26 +120,72 @@ fn root_id(cwd: &Path) -> Option<Value> {
         json!({"device":device.to_string(),"inode":inode.to_string(),"birth_ns":birth.to_string()}),
     )
 }
+#[cfg(windows)]
+const PYTHON: &str = r"C:\Program Files\Python313\python.exe";
+#[cfg(unix)]
+const PYTHON: &str = "/usr/bin/python3";
+
+struct Reader {
+    command: std::process::Command,
+    #[cfg(any(windows, target_os = "macos"))]
+    pins: [hub_local::Chain; 3],
+}
+
+impl Reader {
+    fn new(cwd: &Path) -> Result<Self> {
+        if !cwd.is_absolute() {
+            return Err(Kind::WrongProject);
+        }
+        let mut command = hub_agent::cli::owned_command(Path::new(PYTHON))
+            .map_err(|_| Kind::Unavailable)?
+            .into_std();
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .args(["-I", "-B", "-S", "-c"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        #[cfg(unix)]
+        command.env("PATH", "/usr/bin:/bin");
+        #[cfg(windows)]
+        command.env("SystemRoot", r"C:\Windows").env("PATH", r"C:\Windows\System32");
+        #[cfg(any(windows, target_os = "macos"))]
+        let pins = [
+            hub_local::Chain::open(cwd, true).map_err(|_| Kind::WrongProject)?,
+            hub_local::Chain::open(Path::new(PYTHON), false).map_err(|_| Kind::Unavailable)?,
+            hub_local::Chain::open(Path::new(crate::git::GIT_PROGRAM), false)
+                .map_err(|_| Kind::Unavailable)?,
+        ];
+        #[cfg(target_os = "macos")]
+        pins[0].set_cwd(&mut command).map_err(|_| Kind::WrongProject)?;
+        Ok(Self {
+            command,
+            #[cfg(any(windows, target_os = "macos"))]
+            pins,
+        })
+    }
+}
+
 fn verify_stamp(cwd: &Path, expected: &Value) -> Result<()> {
     if &stamp(cwd)? == expected { Ok(()) } else { Err(Kind::StaleResult) }
 }
 fn stamp(cwd: &Path) -> Result<Value> {
-    let script = CAPTURE;
-    #[cfg(feature = "review")]
-    let script =
-        if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() { CLI } else { script };
-    let out = std::process::Command::new("/usr/bin/python3")
-        .args(["-I", "-B", "-c", script, "stamp"])
-        .current_dir(cwd)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .map_err(|_| Kind::Unavailable)?;
-    if !out.status.success() {
-        return Err(Kind::StaleResult);
-    }
-    let mut stamp: Value = serde_json::from_slice(&out.stdout).map_err(|_| Kind::StaleResult)?;
+    let bytes = std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?
+                .block_on(capture(cwd, "stamp", &[]))
+        })
+        .join()
+        .ok()
+        .flatten()
+    })
+    .ok_or(Kind::StaleResult)?;
+    let mut stamp: Value = serde_json::from_slice(&bytes).map_err(|_| Kind::StaleResult)?;
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
         stamp
             .as_object_mut()
@@ -240,6 +295,13 @@ impl<'a> Saved<'a> {
         Ok(Self { task, run, outputs, data, address, history, rules: book.rules(&task.project) })
     }
     fn current(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        if self.task.git.is_some()
+            && (self.data.pointer("/run_delta/state").and_then(Value::as_str) != Some("complete")
+                || stamp(&self.task.execution_dir()).as_ref() != Ok(field(&self.data, "stamp")))
+        {
+            return false;
+        }
         self.task.runs.last().is_some_and(|r| r.id == self.run.id)
             && self.run.state == RunState::Completed
             && self.task.status == TaskStatus::NeedsReview
@@ -273,7 +335,8 @@ impl<'a> Saved<'a> {
             || self.task.active()
             || (self.task.isolated && git.checkout_id.is_none())
             || self.rules.git.as_ref() != Some(&git.policy)
-            || field(stamp, "root") != root.to_str()?
+            || dunce::simplified(Path::new(field(stamp, "root").as_str()?))
+                != dunce::simplified(&root)
             || field(stamp, "branch") != git.branch.as_str()
             || field(stamp, "sha") != git.sha.as_str()
             || field(stamp, "root_identity") != &root_id(&root)?
@@ -538,6 +601,14 @@ impl<C: Connector> Supervisor<C> {
         let original = task.clone();
         let settings = call.snapshot.clone();
         let policy = saved.rules.clone();
+        #[cfg(not(target_os = "linux"))]
+        let target = Arc::new(
+            hub_agent::native_pin::Target::open(
+                &selection.as_ref().ok_or(Kind::Unavailable)?.path,
+                &task.execution_dir(),
+            )
+            .map_err(|_| Kind::Unavailable)?,
+        );
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |cwd| {
             check()
                 .and_then(|()| git())
@@ -545,6 +616,8 @@ impl<C: Connector> Supervisor<C> {
                 .and_then(|()| verify_stamp(cwd, &expected))
                 .map_err(|_| "Изменились права или рабочая копия".to_owned())?;
             check().map_err(|_| "Изменились права".to_owned())?;
+            #[cfg(not(target_os = "linux"))]
+            target.arm(cwd).map_err(|_| "stale_result")?;
             // Settings and CLI identity may change while Python captures the tree.
             if let Some(ref expected) = selection
                 && super::Selection::task(&settings.borrow(), &original, &policy).as_ref()
@@ -587,27 +660,62 @@ impl<C: Connector> Supervisor<C> {
 }
 
 pub(crate) struct Capture {
-    identity: Option<Value>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pins: [hub_local::Chain; 3],
+    identity: Value,
     before: Vec<u8>,
     path: PathBuf,
 }
 async fn capture(cwd: &Path, mode: &str, data: &[u8]) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    const LIMIT: u64 = 5 * 1024 * 1024;
+    let script = CAPTURE;
+    #[cfg(feature = "review")]
+    let script = if mode == "stamp" && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
+        CLI
+    } else {
+        script
+    };
     let run = async {
-        let mut child = tokio::process::Command::new("/usr/bin/python3")
-            .args(["-I", "-B", "-c", CAPTURE, mode])
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let reader = Reader::new(cwd).ok()?;
+        let mut command = tokio::process::Command::from(reader.command);
+        command
+            .args([script, mode])
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        child.stdin.take()?.write_all(data).await.ok()?;
-        let out = child.wait_with_output().await.ok()?;
-        (out.status.success() && out.stdout.len() <= 5 * 1024 * 1024).then_some(out.stdout)
+            .stderr(std::process::Stdio::null());
+        #[cfg(not(windows))]
+        let mut child = hub_agent::cli::spawn_owned(command).ok()?;
+        #[cfg(not(windows))]
+        let (mut stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+        #[cfg(windows)]
+        let (job, mut child) = hub_local::process_job::Job::spawn_clean(command.into_std()).ok()?;
+        #[cfg(windows)]
+        let (mut stdin, stdout) = {
+            drop(child.stderr.take());
+            (
+                tokio::process::ChildStdin::from_std(child.stdin.take()?).ok()?,
+                tokio::process::ChildStdout::from_std(child.stdout.take()?).ok()?,
+            )
+        };
+        stdin.write_all(data).await.ok()?;
+        drop(stdin);
+        let mut output = Vec::new();
+        let size = stdout.take(LIMIT + 1).read_to_end(&mut output).await.ok()?;
+        if size as u64 > LIMIT || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            job.cancel().ok()?;
+            job.drain().await.ok()?;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        for pin in &reader.pins {
+            pin.check().ok()?;
+        }
+        Some(output)
     };
     tokio::time::timeout(Duration::from_secs(12), run).await.ok().flatten()
 }
@@ -617,14 +725,27 @@ impl Capture {
             return None;
         }
         let key = crate::local_execution::IPC_PROMPT.try_with(|v| v.as_ref()?.1.clone()).ok()??;
+        if key.digest.starts_with("y:") {
+            return None;
+        }
         let id = uuid::Uuid::parse_str(&key.id).ok()?;
         let path = store(&crate::gui::home_or_root(), &key.project, id);
-        Some(Self { identity: root_id(cwd), path, before: capture(cwd, "before", &[]).await? })
+        Some(Self {
+            #[cfg(any(windows, target_os = "macos"))]
+            pins: Reader::new(cwd).ok()?.pins,
+            identity: root_id(cwd)?,
+            path,
+            before: capture(cwd, "before", &[]).await?,
+        })
     }
     pub(crate) async fn finish(self, cwd: &Path) -> Option<()> {
         let bytes = capture(cwd, "after", &self.before).await?;
         let mut data: Value = serde_json::from_slice(&bytes).ok()?;
-        if self.identity != root_id(cwd) {
+        #[cfg(any(windows, target_os = "macos"))]
+        for pin in &self.pins {
+            pin.check().ok()?;
+        }
+        if self.identity != root_id(cwd)? {
             return None;
         }
         data.get_mut("stamp")?
@@ -633,20 +754,63 @@ impl Capture {
         let bytes = serde_json::to_vec(&data).ok()?;
         let dir = self.path.parent()?;
         fs::create_dir_all(dir).ok()?;
-        if dir.canonicalize().ok()?.as_path() != dir {
+        if !super::review_files::physical(dir) {
             return None;
         }
         let mut temp = tempfile::NamedTempFile::new_in(dir).ok()?;
         temp.write_all(&bytes).ok()?;
         temp.as_file().sync_all().ok()?;
-        temp.persist_noclobber(self.path.clone()).ok()?;
-        fs::File::open(dir).ok()?.sync_all().ok()
+        let file = temp.persist_noclobber(&self.path).ok()?;
+        super::review_files::sync_saved(dir, &file).ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn capture_binds_checkout_and_rejects_redirects() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .current_dir(&repo)
+                    .env_clear()
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("HOME", home.path())
+                    .args(["-c", "user.name=isolated", "-c", "user.email=test@local"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let file = sub.join("plain.txt");
+        fs::write(&file, b"old").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "sub"]);
+        git(&["commit", "-qm", "init"]);
+        let before = capture(&repo, "before", &[]).await.unwrap();
+        fs::write(&file, b"new").unwrap();
+        let output = capture(&repo, "after", &before).await.unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value.pointer("/run_delta/files/0/status").unwrap(), "modified");
+        git(&["switch", "-qc", "other"]);
+        assert!(capture(&repo, "after", &before).await.is_none());
+        git(&["switch", "-q", "main"]);
+        let other = home.path().join("elsewhere");
+        fs::rename(&sub, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &sub).unwrap();
+        assert!(capture(&repo, "stamp", &[]).await.is_none());
+        fs::remove_file(&sub).unwrap();
+        fs::rename(&other, &sub).unwrap();
+        fs::hard_link(&file, home.path().join("external")).unwrap();
+        assert!(capture(&repo, "stamp", &[]).await.is_none());
+    }
     #[test]
     fn saved_status_uses_metadata_not_patch_content() {
         assert_eq!(saved_state(None), "legacy");

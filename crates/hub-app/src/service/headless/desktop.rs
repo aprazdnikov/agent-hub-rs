@@ -172,7 +172,7 @@ impl AccessPanel {
                         if manage {
                             ui.strong("Остановка заданий GitLab и подготовка черновиков по сбоям CI");
                         }
-                        for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff"=>"Передача задачи и второе мнение","templates"=>"Чтение и изменение шаблонов",
+                        for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff" if !cfg!(target_os="linux")=>"Создание и отдельный запуск второго мнения без сети и доступа к проекту","handoff"=>"Передача задачи и второе мнение","templates"=>"Чтение и изменение шаблонов",
                         "teams"=>"Команды агентов, запуск, передача и продолжение шагов",
                         "automation.read"=>"Чтение заданий GitLab и результатов CI",
  "automation.publish"=>"Публикация выбранных замечаний в GitLab",
@@ -184,7 +184,7 @@ impl AccessPanel {
                             ui.strong("Доступ к решениям по запросам инструментов и ответам на вопросы агентов");
                         }
                         ui.label(if row.session_only {"До отключения клиента или отзыва"}else{"До отзыва или остановки сервиса"});
-                        ui.label(if !cfg!(target_os="linux") && row.write {format!("Чтение, создание, изменение, архивирование и остановка задач проекта {:?}",row.root)} else if row.messages {format!("Чтение, изменение, запуск и следующие сообщения задач проекта {:?}",row.root)} else if row.write {
+                        ui.label(if !cfg!(target_os="linux") && row.write {format!("Чтение, создание, изменение, запуск по подтверждённому плану, архивирование и остановка задач проекта {:?}",row.root)} else if row.messages {format!("Чтение, изменение, запуск и следующие сообщения задач проекта {:?}",row.root)} else if row.write {
                             format!("Чтение, изменение и запуск задач проекта {:?}", row.root)
                         } else {
                             format!("Чтение задач проекта {:?}", row.root)
@@ -477,9 +477,9 @@ pub(crate) fn profile_id() -> Result<String> {
 
 fn card_consent(interactions: bool) -> &'static str {
     if interactions {
-        "Разрешить изменение, остановку задач и ответы"
+        "Разрешить изменение, запуск, остановку задач и ответы"
     } else {
-        "Разрешить изменение и остановку задач"
+        "Разрешить изменение, запуск и остановку задач"
     }
 }
 
@@ -487,7 +487,7 @@ fn card_consent(interactions: bool) -> &'static str {
 fn card_consent_describes_only_granted_actions() {
     for answers in [false, true] {
         let label = card_consent(answers);
-        assert!(!label.contains("запуск"));
+        assert!(label.contains("запуск"));
         assert!(label.contains("изменение") && label.contains("останов"));
         assert_eq!(label.contains("ответы"), answers);
     }

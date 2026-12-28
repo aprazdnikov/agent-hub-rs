@@ -1895,6 +1895,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "hub-core",
+ "hub-local",
  "hyper",
  "hyper-util",
  "rstest",

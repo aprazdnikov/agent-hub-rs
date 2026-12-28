@@ -1,0 +1,8 @@
+(version 1)
+; Workspace is writable and may use the network. A foreground CLI must
+; remain the single process in its role and cannot signal its guardian.
+(allow default)
+(deny process-fork)
+(deny process-exec (require-not (literal (param "CLI"))))
+(deny signal)
+(deny mach-lookup)

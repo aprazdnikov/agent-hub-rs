@@ -51,13 +51,18 @@ fn main() -> std::io::Result<()> {
         let welcome = client.hello_g08().map_err(|_| fail())?;
         if hub_protocol::g08::local_profile(&welcome)
             != Some(local::expected_profile(&data)?.as_str())
-            || !["tasks.read", "tasks.write", "agents.select", "context"]
-                .iter()
-                .all(|right| welcome.capabilities.iter().any(|c| c == right))
-            || welcome
-                .capabilities
-                .iter()
-                .any(|c| matches!(c.as_str(), "git.prepare" | "context.confirm" | "remote" | "acp"))
+            || ![
+                "tasks.read",
+                "tasks.write",
+                "agents.select",
+                "context",
+                "context.confirm",
+                "context.snapshot",
+                "execution.workspace",
+            ]
+            .iter()
+            .all(|right| welcome.capabilities.iter().any(|c| c == right))
+            || welcome.capabilities.iter().any(|c| matches!(c.as_str(), "remote" | "acp"))
         {
             return Err(fail());
         }

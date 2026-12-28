@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+#[cfg(target_os = "linux")]
 pub(crate) fn sandbox_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -29,6 +30,41 @@ pub(crate) fn sandbox_available() -> bool {
             .output()
             .is_ok_and(|r| r.status.success())
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn opinion_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn opinion_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+}
+
+#[cfg(windows)]
+pub(crate) fn opinion_dir() -> std::io::Result<tempfile::TempDir> {
+    let path = hub_local::data_dir()?;
+    hub_local::check_private_directory(&path)?;
+    let dir = tempfile::Builder::new().prefix("opinion-").rand_bytes(24).tempdir_in(path)?;
+    hub_local::check_private_directory(dir.path())?;
+    Ok(dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sandbox_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| probe_sandbox().is_ok())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_sandbox() -> std::io::Result<()> {
+    let scratch = opinion_dir()?;
+    let source = opinion_dir()?;
+    hub_agent::cli::opinion::probe(scratch.path(), source.path())
 }
 
 pub(super) fn offer(call: &Call, plan: String, mut result: Value) -> Result<Answer> {
@@ -57,7 +93,7 @@ pub(super) fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> V
         .filter(|_| !opinion)
         .map(hub_core::tasks::workflow::WorkflowChoice::command)
         .collect::<Vec<_>>();
-    json!({"agent":s.backend.name(),"cli":s.path,"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
+    json!({"agent":s.backend.name(),"cli":s.path,"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":!opinion || cfg!(target_os="linux"),"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
 }
 fn checkout(
     call: &Call,
@@ -136,6 +172,63 @@ fn history_step<'a>(
         return Err(Kind::StaleRun);
     }
     Ok(Some(&r.step))
+}
+
+struct TurnLaunch {
+    action: StepAction,
+    prompt: String,
+    selection: Selection,
+    pin: Option<crate::git::ready::ReadyPin>,
+    rules: ProjectRules,
+}
+
+fn opinion_request(
+    call: &Call,
+    book: &TaskBook,
+    physical: &str,
+    task: &Task,
+    rules: &ProjectRules,
+) -> Result<wire::g06::OpinionPreview> {
+    if !call.extensions.handoff || !call.rights.write {
+        return Err(Kind::AccessDenied);
+    }
+    let q: wire::g06::OpinionPreview = match call.method.as_str() {
+        "opinion.preview" => parse(&call.params)?,
+        "opinion.start" => parse::<wire::g06::OpinionStart>(&call.params)?.preview,
+        _ => return Err(Kind::Unsupported),
+    };
+    q.project_id.check(&call.scope.project_id)?;
+    let transfer = task.transfer.as_ref().ok_or(Kind::Unsupported)?;
+    let origin = transfer.opinion_of.ok_or(Kind::Unsupported)?;
+    if origin == task.id
+        || q.opinion_of != origin.to_string()
+        || !book.created_here(physical, origin)
+        || !book.get(origin).is_ok_and(|t| t.project == task.project)
+    {
+        return Err(Kind::WrongProject);
+    }
+    if q.expected_revision.0 != task.revision {
+        return Err(Kind::StaleRevision);
+    }
+    if q.rules_revision.0 != rules.revision {
+        return Err(Kind::StaleRules);
+    }
+    if task.backend != "claude"
+        || task.status != hub_core::tasks::TaskStatus::Planned
+        || task.git.is_some()
+        || task.isolated
+        || !task.runs.is_empty()
+        || task.next_backend.is_some()
+        || task.backend != transfer.agent
+        || transfer.input.trim().is_empty()
+        || task.prompt != transfer.input
+    {
+        return Err(Kind::Unsupported);
+    }
+    if cfg!(target_os = "linux") || !sandbox_available() {
+        return Err(Kind::Unavailable);
+    }
+    Ok(q)
 }
 
 impl<C: Connector> Supervisor<C> {
@@ -233,12 +326,63 @@ impl<C: Connector> Supervisor<C> {
         ) {
             return Err(Kind::Unsupported);
         }
-        if acp {
+        if method.starts_with("opinion.") {
+            let q = opinion_request(call, book, physical, task, &rules)?;
+            self.opinion_turn(call, key, task, physical, rules, q)
+        } else if acp {
             self.turn(call, key, task, physical, rules, &session)
         } else {
             self.handoff_request(call, key, task, physical, &rules)
         }
     }
+    fn opinion_turn(
+        &mut self,
+        call: &Call,
+        key: Option<Key>,
+        task: &Task,
+        physical: &str,
+        rules: ProjectRules,
+        q: wire::g06::OpinionPreview,
+    ) -> Result<Answer> {
+        let selection = Selection::task(&self.state, task, &rules)?;
+        #[cfg(not(target_os = "linux"))]
+        hub_agent::cli::opinion::validate_cli(&selection.path).map_err(|_| Kind::Unavailable)?;
+        let prompt = task.prompt.clone();
+        let execution = execution(&selection, &rules, true);
+        let limitations = [
+            "Temporary directory only. Project hidden. Network and subprocesses denied. No project checks.",
+        ];
+        let plan = digest(&json!([
+            "opinion.start",
+            physical,
+            q,
+            rules,
+            selection,
+            prompt,
+            execution,
+            limitations
+        ]));
+        (call.check)()?;
+        if call.method == "opinion.preview" {
+            return offer(
+                call,
+                plan,
+                json!({"project_id":q.project_id,"task_id":q.task_id,"opinion_of":q.opinion_of,
+                "backend":task.backend,"revision":q.expected_revision,"rules_revision":q.rules_revision,
+                "prompt":prompt,"prompt_sha256":wire::context::text_hash(&prompt),"execution":execution,
+                "limitations":limitations,"allowed_actions":["opinion.start"]}),
+            );
+        }
+        consent(call, &plan)?;
+        self.launch_turn(
+            call,
+            key,
+            task,
+            physical,
+            TurnLaunch { action: StepAction::Next(None), prompt, selection, pin: None, rules },
+        )
+    }
+
     fn turn(
         &mut self,
         call: &Call,
@@ -250,10 +394,7 @@ impl<C: Connector> Supervisor<C> {
     ) -> Result<Answer> {
         let p = &call.params;
         let method = call.method.as_str();
-        let id = task.id;
         let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
-        let root = &task.project;
-        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
 
         let text = p["text"].as_str().ok_or(Kind::Unsupported)?;
         if p["sessionId"] != session
@@ -267,8 +408,12 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::Unavailable);
         }
         let pin = if opinion { None } else { checkout(call, task, &rules)? };
-        let git = call.git.clone();
         let selection = Selection::task(&self.state, task, &rules)?;
+        #[cfg(not(target_os = "linux"))]
+        if opinion {
+            hub_agent::cli::opinion::validate_cli(&selection.path)
+                .map_err(|_| Kind::Unavailable)?;
+        }
         let action = StepAction::Next((!task.runs.is_empty()).then(|| text.to_owned()));
         let prompt = if let Some(t) = &task.transfer {
             if t.agent != task.backend {
@@ -308,6 +453,27 @@ impl<C: Connector> Supervisor<C> {
             );
         }
         consent(call, &plan)?;
+        self.launch_turn(
+            call,
+            key,
+            task,
+            physical,
+            TurnLaunch { action, prompt, selection, pin, rules },
+        )
+    }
+    fn launch_turn(
+        &mut self,
+        call: &Call,
+        key: Option<Key>,
+        task: &Task,
+        physical: &str,
+        launch: TurnLaunch,
+    ) -> Result<Answer> {
+        let TurnLaunch { action, prompt, selection, pin, rules } = launch;
+        let id = task.id;
+        let root = &task.project;
+        let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
+        let git = call.git.clone();
         let key = key.ok_or(Kind::Unsupported)?;
         let original = task.clone();
         let settings = call.snapshot.clone();
@@ -315,8 +481,15 @@ impl<C: Connector> Supervisor<C> {
         let expected = physical.to_owned();
         let revision = rules.revision;
         let backend = selection.backend;
+        #[cfg(not(target_os = "linux"))]
+        let target = Arc::new(
+            hub_agent::native_pin::Target::open(&selection.path, &task.execution_dir())
+                .map_err(|_| Kind::Unavailable)?,
+        );
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
             check().map_err(|_| "access_denied")?;
+            #[cfg(not(target_os = "linux"))]
+            target.arm(&original.execution_dir()).map_err(|_| "stale_result")?;
             if let Some(pin) = &pin {
                 git.as_ref().ok_or("access_denied")?().map_err(|_| "access_denied")?;
                 pin.check_team(&original).map_err(|_| "stale_result")?;
@@ -373,7 +546,8 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::StaleRules);
         }
         let second = q.action == "tasks.second_opinion";
-        if task.runs.is_empty()
+        if !cfg!(target_os = "linux") && (!second || q.backend != "claude")
+            || task.runs.is_empty()
             || opinion
             || !matches!(q.action.as_str(), "tasks.assign" | "tasks.second_opinion")
             || (!second && task.backend == q.backend)
@@ -384,6 +558,10 @@ impl<C: Connector> Supervisor<C> {
             return Err(Kind::Unsupported);
         }
         let s = Selection::project(&self.state, &q.backend, root)?;
+        #[cfg(not(target_os = "linux"))]
+        if second {
+            hub_agent::cli::opinion::validate_cli(&s.path).map_err(|_| Kind::Unavailable)?;
+        }
         if q.backend != s.backend.name() || q.options.model.is_some() && q.options.model != s.model
         {
             return Err(Kind::StaleRules);
@@ -394,7 +572,11 @@ impl<C: Connector> Supervisor<C> {
         let plan = digest(&json!([physical, q, prompt, s, rules, copy, task.git]));
         if method == "handoff.preview" {
             let description;
-            let limitations = if second {
+            let limitations = if second && !cfg!(target_os = "linux") {
+                vec![
+                    "Temporary directory only. Project hidden. Network and subprocesses denied. No project checks.",
+                ]
+            } else if second {
                 vec!["Temporary directory. Source read-only. No project checks."]
             } else if let Some(prep) = &task.git {
                 description =

@@ -52,7 +52,8 @@ async fn collect(
     error: &str,
 ) -> Result<Summary, String> {
     let mut stream = Stream::default();
-    let result = crate::actions::observe_stdout(git_command(cwd, args), cancel.clone(), |chunk| {
+    let (cmd, _pin) = git_command(cwd, args)?;
+    let result = crate::actions::observe_stdout(cmd, cancel.clone(), |chunk| {
         stream.push(chunk);
     })
     .await;

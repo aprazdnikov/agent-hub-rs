@@ -1,5 +1,8 @@
 //! Locating an agent CLI and asking it for its version.
 
+mod owned;
+pub use owned::{Child, spawn_owned};
+
 use std::fmt;
 pub type Transcript = std::sync::Arc<std::sync::Mutex<String>>;
 tokio::task_local! {pub static CHAT_OUTPUT:Option<Transcript>;}
@@ -116,12 +119,19 @@ pub async fn with_foreground<F: Future>(future: F) -> std::io::Result<F::Output>
     Ok(result)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos"))]
+pub use owned::{drain_foreground, with_foreground};
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub async fn with_foreground<F: Future>(future: F) -> std::io::Result<F::Output> {
     Ok(future.await)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+pub mod opinion;
+#[cfg(windows)]
+#[path = "cli/opinion_windows.rs"]
+pub mod opinion;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 tokio::task_local! {pub static OPINION: (PathBuf,PathBuf);}
 /// Keep the CLI as a direct child and arm SIGKILL before starting the monitor.
 #[cfg(target_os = "linux")]
@@ -203,6 +213,14 @@ exec "$@""#,
 
 #[cfg(not(target_os = "linux"))]
 pub fn owned_command(cli: &Path) -> std::io::Result<Command> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok((temp, project)) = OPINION.try_with(Clone::clone) {
+        return opinion::command(cli, &temp, &project).map(Command::from);
+    }
+    #[cfg(target_os = "macos")]
+    if crate::native_pin::active() {
+        return crate::native_pin::workspace(cli).map(Command::from);
+    }
     Ok(Command::new(cli))
 }
 

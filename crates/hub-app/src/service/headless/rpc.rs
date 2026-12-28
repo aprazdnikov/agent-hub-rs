@@ -209,6 +209,28 @@ impl Connection {
             return Err(Kind::AccessDenied);
         }
         filter_platform(&mut capabilities);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let native = version == "1.9" && !self.remote && self.source.working();
+            self.confirm &= native;
+            self.source.prepared &= native;
+            self.session.git &= native;
+            if native {
+                capabilities.extend([
+                    "context.confirm",
+                    "context.snapshot",
+                    "execution.workspace",
+                    "git.prepare",
+                    "git.context",
+                    "review.checkout",
+                    "execution.shared",
+                    "execution.isolated",
+                ]);
+                if crate::supervisor::writes::sandbox_available() {
+                    capabilities.extend(["handoff", "execution.second_opinion"]);
+                }
+            }
+        }
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
             if version != "1.9" {
@@ -373,6 +395,19 @@ impl Connection {
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        for agent in &mut agents {
+            if agent["state"] == "available"
+                && (agent["backend"] != "claude"
+                    || !agent["cli"].as_str().is_some_and(|s| {
+                        hub_local::Chain::open(std::path::Path::new(s), false).is_ok()
+                            && hub_agent::cli::opinion::validate_cli(std::path::Path::new(s))
+                                .is_ok()
+                    }))
+            {
+                agent["reason"] = json!("card_only");
+            }
+        }
         agents
     }
     fn task_card(&self, scope: &wire::Resolved, p: Value) -> Result<Value, Kind> {
@@ -393,6 +428,9 @@ impl Connection {
         }
         if access.git {
             self.session.check(Right::Git)()?;
+        }
+        if detail.get("opinion_result").is_some() {
+            self.session.check(Right::Extra("handoff"))()?;
         }
         Ok(detail)
     }
@@ -507,6 +545,8 @@ impl Connection {
                 | "handoff.preview"
                 | "tasks.assign"
                 | "tasks.second_opinion"
+                | "opinion.preview"
+                | "opinion.start"
         ) {
             if !self.session.extensions.negotiated {
                 return Err(Kind::Unsupported);
@@ -573,6 +613,33 @@ impl Connection {
             && (method == "desktop.open"
                 || method.starts_with("acp.")
                 || method.starts_with("mcp."))
+        {
+            return Err(Kind::Unsupported);
+        }
+        if method.starts_with("opinion.") && (cfg!(target_os = "linux") || self.remote) {
+            return Err(Kind::Unsupported);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if matches!(
+            method,
+            "tasks.preview"
+                | "tasks.start"
+                | "git.preview"
+                | "git.prepare"
+                | "git.status"
+                | "opinion.preview"
+                | "opinion.start"
+                | "handoff.preview"
+                | "tasks.second_opinion"
+        ) && (!self.confirm
+            || self.subscription.is_none()
+            || method == "tasks.preview"
+                && p.get("confirm_method").and_then(Value::as_str) != Some("tasks.start")
+            || method == "tasks.start" && p.get("snapshot_sha256").is_none()
+            || matches!(
+                method,
+                "handoff.preview" | "tasks.second_opinion" | "opinion.preview" | "opinion.start"
+            ) && !crate::supervisor::writes::sandbox_available())
         {
             return Err(Kind::Unsupported);
         }
@@ -728,7 +795,14 @@ impl Connection {
             Right::Extra("teams")
         } else if method.starts_with("acp.") {
             Right::Extra("acp")
-        } else if matches!(method, "handoff.preview" | "tasks.assign" | "tasks.second_opinion") {
+        } else if matches!(
+            method,
+            "handoff.preview"
+                | "tasks.assign"
+                | "tasks.second_opinion"
+                | "opinion.preview"
+                | "opinion.start"
+        ) {
             Right::Extra("handoff")
         } else if method.starts_with("templates.") {
             Right::Extra("templates")
@@ -1048,6 +1122,15 @@ fn platform_method(method: &str) -> bool {
                     | "tasks.list"
                     | "tasks.get"
                     | "tasks.create"
+                    | "tasks.preview"
+                    | "tasks.start"
+                    | "git.preview"
+                    | "git.prepare"
+                    | "git.status"
+                    | "opinion.preview"
+                    | "opinion.start"
+                    | "handoff.preview"
+                    | "tasks.second_opinion"
                     | "tasks.edit"
                     | "tasks.archive"
                     | "tasks.stop"

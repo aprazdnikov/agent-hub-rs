@@ -19,9 +19,16 @@ impl GitRunner for LocalGitRunner {
         Box::pin(run(request, cancel))
     }
 }
+#[cfg(windows)]
+pub(crate) const GIT_PROGRAM: &str = r"C:\Program Files\Git\cmd\git.exe";
+#[cfg(target_os = "macos")]
+pub(crate) const GIT_PROGRAM: &str = "/usr/bin/git";
+#[cfg(not(any(windows, target_os = "macos")))]
+const GIT_PROGRAM: &str = "git";
+
 /// Run Git against the selected project, including when it is a linked worktree.
 pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = std::process::Command::new(GIT_PROGRAM);
     command.current_dir(cwd);
     #[cfg(windows)]
     {
@@ -42,8 +49,35 @@ pub(crate) fn repository_command(cwd: &Path) -> std::process::Command {
     command
 }
 
-fn git_command(cwd: &Path, args: &[&str]) -> Command {
-    let mut command = Command::from(repository_command(cwd));
+// Keep native program and directory handles alive through the child process.
+// Linux has an existing descriptor alias and may use a fixture Git.
+struct CommandPin {
+    #[cfg(any(windows, target_os = "macos"))]
+    _pins: [hub_local::Chain; 2],
+}
+fn git_command(cwd: &Path, args: &[&str]) -> Result<(Command, CommandPin), String> {
+    if !cwd.is_absolute() {
+        return Err("Для Git нужен абсолютный путь".into());
+    }
+    let command = repository_command(cwd);
+    #[cfg(any(windows, target_os = "macos"))]
+    let pins = {
+        let root = hub_local::Chain::open(cwd, true).map_err(|_| "Небезопасный каталог Git")?;
+        let git = hub_local::Chain::open(Path::new(GIT_PROGRAM), false)
+            .map_err(|_| "Небезопасная программа Git")?;
+        [root, git]
+    };
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = command;
+        pins[0].set_cwd(&mut command).map_err(|_| "Каталог Git изменился")?;
+        command
+    };
+    let guard = CommandPin {
+        #[cfg(any(windows, target_os = "macos"))]
+        _pins: pins,
+    };
+    let mut command = Command::from(command);
     #[cfg(any(any(target_os = "linux", target_os = "macos", windows), feature = "git-ipc"))]
     command
         .env("GIT_ALLOW_PROTOCOL", "file")
@@ -62,7 +96,7 @@ fn git_command(cwd: &Path, args: &[&str]) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "Never")
         .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    command
+    Ok((command, guard))
 }
 
 async fn command(
@@ -70,7 +104,7 @@ async fn command(
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<(bool, String), String> {
-    let command = git_command(cwd, args);
+    let (command, _pin) = git_command(cwd, args)?;
     let result = run_program(command, cancel.clone()).await;
     match result.status {
         ProcessStatus::Completed(code) => {
@@ -112,7 +146,7 @@ async fn marker_directory(
     cancel: &CancellationToken,
 ) -> Result<std::path::PathBuf, String> {
     const LIMIT: usize = 65536;
-    let cmd = git_command(cwd, &["rev-parse", "--absolute-git-dir"]);
+    let (cmd, _pin) = git_command(cwd, &["rev-parse", "--absolute-git-dir"])?;
     let mut raw = Vec::new();
     let result = crate::actions::observe_stdout(cmd, cancel.clone(), |chunk| {
         raw.extend(chunk.iter().take(LIMIT - raw.len()));
@@ -197,7 +231,7 @@ async fn root(cwd: &Path, cancel: &CancellationToken) -> Result<(), String> {
         "Выбранный каталог не является рабочим репозиторием Git. Откройте папку самого репозитория.",
     )
     .await?;
-    if std::fs::canonicalize(root).ok() != std::fs::canonicalize(cwd).ok() {
+    if !same_file::is_same_file(root, cwd).unwrap_or(false) {
         return Err("Выберите корень рабочего репозитория, а не вложенный каталог.".into());
     }
     Ok(())
@@ -320,11 +354,8 @@ async fn local_base(
     cancel: &CancellationToken,
 ) -> Result<Option<String>, String> {
     let reference = format!("refs/heads/{branch}");
-    let result = run_program(
-        git_command(cwd, &["rev-parse", "--verify", "--quiet", &reference]),
-        cancel.clone(),
-    )
-    .await;
+    let (cmd, _pin) = git_command(cwd, &["rev-parse", "--verify", "--quiet", &reference])?;
+    let result = run_program(cmd, cancel.clone()).await;
     let sha = result.stdout.trim();
     match result.status {
         ProcessStatus::Completed(Some(0)) if valid_sha(sha) => Ok(Some(sha.into())),
@@ -417,9 +448,6 @@ async fn execute(
             isolated::resolve(cwd, id, &git.branch, base.as_deref(), Some(git), cancel).await?;
         if let Some(sha) = base {
             return Ok(sha);
-        }
-        if request.continuation {
-            return Ok(git.sha.clone());
         }
         let head = root_head(&dir, cancel).await?;
         return verify_start(&dir, request, &head, cancel).await;

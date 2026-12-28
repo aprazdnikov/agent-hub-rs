@@ -17,6 +17,30 @@ pub(super) struct OriginAccess {
     pub git: bool,
     pub review: bool,
 }
+fn opinion_result(
+    book: &tasks::TaskBook,
+    physical: &str,
+    t: &Task,
+    authorized: bool,
+) -> Option<String> {
+    if cfg!(target_os = "linux") || !authorized {
+        return None;
+    }
+    let origin = t.transfer.as_ref()?.opinion_of?;
+    let run = t.runs.last()?;
+    if run.state != tasks::RunState::Completed
+        || run.id != 1
+        || run.result.trim().is_empty()
+        || !book.created_here(physical, origin)
+        || book.get(origin).ok()?.project != t.project
+    {
+        return None;
+    }
+    let op = book.context_origin(physical, t.id, run.id, false)?;
+    let entry = book.operation(physical, &op.to_string())?;
+    entry.key.digest.starts_with(&format!("y:{origin}:")).then(|| run.result.clone())
+}
+
 impl Source {
     fn visible(&self, book: &tasks::TaskBook, t: &Task) -> bool {
         match book.project_key(t.id) {
@@ -195,6 +219,12 @@ impl Source {
                 let option =
                     |value: &String| (!managed || !value.is_empty()).then(|| value.clone());
                 let reply = serde_json::json!(wire::GetTaskReply {
+                    opinion_result: opinion_result(
+                        book,
+                        &physical,
+                        task,
+                        selected && access.extensions.handoff
+                    ),
                     prepared: None,
                     backend: selected.then(|| task.backend.clone()),
                     git_mode: selected.then(|| if task
@@ -356,12 +386,80 @@ impl Source {
             write && !preparing && eligible(book, t, physical).is_ok(),
             &mut result,
         );
-        crate::supervisor::operations::filter_actions(
-            &mut result.allowed_actions,
-            cfg!(target_os = "linux"),
+        #[cfg(not(target_os = "linux"))]
+        self.native_actions(
+            book,
+            t,
+            physical,
+            access.extensions.handoff && write && !preparing,
+            &mut result,
         );
         result
     }
+    #[cfg(not(target_os = "linux"))]
+    fn native_actions(
+        &self,
+        book: &tasks::TaskBook,
+        t: &Task,
+        physical: &str,
+        handoff: bool,
+        card: &mut wire::Card,
+    ) {
+        use crate::supervisor::writes::{Selection, sandbox_available};
+        let rules = book.rules(&t.project);
+        let selection = (self.prepared
+            && self.working()
+            && t.backend == "claude"
+            && t.team.is_none()
+            && t.collection.is_none())
+        .then(|| Selection::task(&self.snapshot.borrow(), t, &rules).ok())
+        .flatten();
+        let ready = |cwd: &Path| {
+            selection
+                .as_ref()
+                .is_some_and(|s| hub_agent::native_pin::Target::open(&s.path, cwd).is_ok())
+        };
+        card.allowed_actions.retain(|a| match a.as_str() {
+            "tasks.edit" | "tasks.archive" | "tasks.stop" => true,
+            "tasks.preview" => {
+                ready(&t.execution_dir()) && super::context::check_launch(t, &rules).is_ok()
+            }
+            "git.preview" => {
+                ready(&t.project) && crate::supervisor::writes::supports_prepared(&rules)
+            }
+            "tasks.second_opinion" => {
+                handoff
+                    && self.working()
+                    && Selection::project(&self.snapshot.borrow(), "claude", &t.project)
+                        .is_ok_and(|s| hub_agent::cli::opinion::validate_cli(&s.path).is_ok())
+            }
+            _ => false,
+        });
+        if handoff
+            && ready(&t.project)
+            && let Some(transfer) = &t.transfer
+            && let Some(origin) = transfer.opinion_of
+            && origin != t.id
+            && book.created_here(physical, origin)
+            && book.get(origin).is_ok_and(|p| p.project == t.project)
+            && t.runs.is_empty()
+            && t.git.is_none()
+            && !t.isolated
+            && t.next_backend.is_none()
+            && t.status == tasks::TaskStatus::Planned
+            && t.backend == transfer.agent
+            && t.prompt == transfer.input
+            && !t.prompt.trim().is_empty()
+            && eligible(book, t, physical).is_ok()
+            && sandbox_available()
+            && selection
+                .as_ref()
+                .is_some_and(|s| hub_agent::cli::opinion::validate_cli(&s.path).is_ok())
+        {
+            card.allowed_actions.push("opinion.preview".into());
+        }
+    }
+
     fn restrict_card(&self, t: &Task, result: &mut wire::Card) {
         if self.working() {
             let ready = self.prepared

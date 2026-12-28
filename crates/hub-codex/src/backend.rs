@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use hub_agent::cli::Child;
 use hub_agent::cli::hide_window;
 use hub_agent::conversation::Conversation;
 use hub_agent::memory::MemoryMcp;
@@ -15,7 +16,6 @@ use hub_core::domain::{AgentEvent, Prompt, SessionId, TopicSession};
 use hub_core::settings::CodexSettings;
 use serde_json::json;
 use tokio::io::AsyncRead;
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -309,7 +309,7 @@ impl AppServer {
             })
             .kill_on_drop(true);
         hide_window(&mut command);
-        let mut child = command.spawn()?;
+        let mut child = hub_agent::cli::spawn_owned(command)?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(io::Error::other("app-server started without standard streams"));
         };
@@ -320,7 +320,15 @@ impl AppServer {
                 };
                 tokio::spawn(log_stderr(piped));
             }
-            Stderr::Discard => {}
+            Stderr::Discard => {
+                // A native Windows Job always receives three explicit pipes.
+                // Drain discarded bytes without ever sending them to the log.
+                if let Some(mut pipe) = child.stderr.take() {
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+                    });
+                }
+            }
         }
         let wire =
             Wire { peer: "codex app-server", envelope: Envelope::Bare, timeout: REQUEST_TIMEOUT };

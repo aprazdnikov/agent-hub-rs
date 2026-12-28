@@ -706,9 +706,12 @@ fn interaction_right(requested: &[String]) -> (bool, &[String]) {
 
 fn check_platform(actions: &[String]) -> Result<()> {
     if !cfg!(target_os = "linux")
-        && actions
-            .iter()
-            .any(|a| !matches!(a.as_str(), "tasks.read" | "tasks.write" | "interactions"))
+        && actions.iter().any(|a| {
+            !matches!(
+                a.as_str(),
+                "tasks.read" | "tasks.write" | "interactions" | "git.prepare" | "handoff"
+            )
+        })
     {
         return Err(Kind::Unsupported);
     }

@@ -175,13 +175,13 @@ fn origin(layout: &Layout, state: &State, repo: &Path) -> Result<PathBuf, String
 pub fn bases(workspace: &Path) -> Result<BTreeMap<PathBuf, String>, String> {
     // A pinned IPC working directory is /proc/<owner>/fd/<n>. Resolve
     // only this process's handle for the manifest, keep Git on the handle.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(target_os = "linux")]
     let bound = workspace
         .starts_with(format!("/proc/{}/fd", std::process::id()))
         .then(|| workspace.canonicalize())
         .transpose()
         .map_err(|e| e.to_string())?;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(target_os = "linux")]
     let workspace = bound.as_deref().unwrap_or(workspace);
     let layout = Layout::from_workspace(workspace, false)?;
     let state = layout.state()?;

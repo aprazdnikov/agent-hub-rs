@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub(super) struct Entry {
     pub path: PathBuf,
     pub branch: Option<Vec<u8>>,
+    head: Option<Vec<u8>>,
+    detached: bool,
     bare: bool,
 }
 
@@ -46,13 +48,24 @@ impl Registry {
                         PathBuf::new()
                     }
                 };
-                self.current = Some(Entry { path, branch: None, bare: false });
+                self.current =
+                    Some(Entry { path, branch: None, head: None, detached: false, bare: false });
             } else if let Some(entry) = self.current.as_mut() {
                 if field == b"bare" {
-                    self.invalid |= entry.bare || entry.branch.is_some();
+                    self.invalid |= entry.bare
+                        || entry.branch.is_some()
+                        || entry.head.is_some()
+                        || entry.detached;
                     entry.bare = true;
+                } else if let Some(head) = field.strip_prefix(b"HEAD ") {
+                    self.invalid |= entry.bare
+                        || !std::str::from_utf8(head).is_ok_and(super::valid_sha)
+                        || entry.head.replace(head.to_vec()).is_some();
+                } else if field == b"detached" {
+                    self.invalid |= entry.bare || entry.detached || entry.branch.is_some();
+                    entry.detached = true;
                 } else if let Some(branch) = field.strip_prefix(b"branch ") {
-                    self.invalid |= entry.bare;
+                    self.invalid |= entry.bare || entry.detached;
                     self.invalid |=
                         branch.is_empty() || entry.branch.replace(branch.to_vec()).is_some();
                 }
@@ -78,7 +91,7 @@ impl Registry {
 
 pub(super) async fn list(cwd: &Path, cancel: &CancellationToken) -> Result<Vec<Entry>, String> {
     let mut registry = Registry::default();
-    let command = git_command(cwd, &["worktree", "list", "--porcelain", "-z"]);
+    let (command, _pin) = git_command(cwd, &["worktree", "list", "--porcelain", "-z"])?;
     let result =
         crate::actions::observe_stdout(command, cancel.clone(), |chunk| registry.feed(chunk)).await;
     match result.status {
@@ -92,11 +105,13 @@ pub(super) async fn list(cwd: &Path, cancel: &CancellationToken) -> Result<Vec<E
 // Unix filenames. The registry alone only tells us where Git expects it.
 fn pointer(file: &Path, prefix: &[u8]) -> Result<PathBuf, String> {
     let error = "Не удалось проверить регистрацию worktree.";
-    let meta = std::fs::symlink_metadata(file).map_err(|_| error)?;
-    if !meta.is_file() || meta.len() > 65536 {
+    use std::io::Read;
+    let pin = hub_local::Chain::source(file).map_err(|_| error)?;
+    let mut bytes = Vec::new();
+    pin.file().take(65537).read_to_end(&mut bytes).map_err(|_| error)?;
+    if bytes.len() > 65536 || pin.check().is_err() {
         return Err(error.into());
     }
-    let bytes = std::fs::read(file).map_err(|_| error)?;
     let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes).strip_prefix(prefix).ok_or(error)?;
     #[cfg(unix)]
     let path = {
@@ -110,7 +125,12 @@ fn pointer(file: &Path, prefix: &[u8]) -> Result<PathBuf, String> {
 
 pub(super) fn verify_link(common: &Path, location: &Path, admin: &Path) -> Result<(), String> {
     let direct = location.join(".git");
-    if admin.parent() != Some(common.join("worktrees").as_path())
+    let named_admin = admin;
+    let admin = std::fs::canonicalize(admin).map_err(|e| e.to_string())?;
+    let direct = std::fs::canonicalize(direct).map_err(|e| e.to_string())?;
+    if dunce::simplified(&admin) != dunce::simplified(named_admin)
+        || dunce::simplified(&direct) != dunce::simplified(&location.join(".git"))
+        || admin.parent() != Some(common.join("worktrees").as_path())
         || pointer(&direct, b"gitdir: ")? != admin
         || pointer(&admin.join("gitdir"), b"")? != direct
         || pointer(&admin.join("commondir"), b"")? != common
@@ -177,6 +197,28 @@ pub(super) async fn checked(
     Ok(result)
 }
 
+fn confirms(entries: &[(Entry, PathBuf)], dir: &Path, branch: &str, head: &str) -> bool {
+    let mut matching = entries.iter().filter(|(entry, _)| entry.path == dir);
+    matching.next().is_some_and(|(entry, _)| {
+        entry.branch.as_deref() == Some(branch.as_bytes())
+            && entry.head.as_deref() == Some(head.as_bytes())
+    }) && matching.next().is_none()
+}
+
+pub(super) async fn verify_checkout(
+    dir: &Path,
+    branch: &str,
+    head: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let entries = checked(dir, cancel).await?;
+    let root = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    if !confirms(&entries, &root, branch, head) {
+        return Err("Не совпадают регистрация, ветка или HEAD рабочей копии.".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +237,25 @@ mod tests {
         let mut r = Registry::default();
         r.feed(b"worktree /a\0\0worktree /b\0");
         assert!(r.finish().is_err());
+    }
+    #[test]
+    fn registration_requires_one_matching_branch_and_commit() {
+        let path = Path::new("/tree");
+        let commit = "a".repeat(40);
+        let branch = "refs/heads/topic";
+        let record = format!("worktree /tree\0HEAD {commit}\0branch {branch}\0");
+        let parse = |suffix: &str| {
+            let mut r = Registry::default();
+            r.feed(format!("{record}{suffix}\0").as_bytes());
+            r.finish().map(|list| list.into_iter().map(|e| (e, PathBuf::new())).collect::<Vec<_>>())
+        };
+        let entries = parse("").unwrap();
+        assert!(confirms(&entries, path, branch, &commit));
+        assert!(!confirms(&entries, path, "refs/heads/other", &commit));
+        assert!(!confirms(&entries, path, branch, &"b".repeat(40)));
+        assert!(!confirms(&parse(&format!("\0{record}")).unwrap(), path, branch, &commit));
+        assert!(parse("detached\0").is_err());
+        assert!(parse(&format!("HEAD {commit}\0")).is_err());
     }
     #[tokio::test]
     async fn registry_errors_and_cancellation() {

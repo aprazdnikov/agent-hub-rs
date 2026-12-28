@@ -97,6 +97,13 @@ fn main() -> ExitCode {
     let _lifetime = hub_app::service::ProcessLifetime;
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    #[cfg(windows)]
+    if command.as_deref().is_some_and(|v| v == hub_local::opinion::WORKER) {
+        return match hub_local::opinion::worker(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     #[cfg(not(target_os = "linux"))]
     if unsupported_ipc(command.as_deref()) {
         eprintln!("agent-hub: unsupported IPC mode on this platform");

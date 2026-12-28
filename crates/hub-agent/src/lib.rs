@@ -10,3 +10,6 @@ pub mod rpc;
 #[cfg(test)]
 mod testing;
 pub mod tools;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub mod native_pin;

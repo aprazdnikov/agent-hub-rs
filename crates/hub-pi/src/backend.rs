@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use hub_agent::cli::Child;
 use hub_agent::cli::hide_window;
 use hub_agent::conversation::Conversation;
 use hub_agent::mcp_http::McpHttpServer;
@@ -20,7 +21,6 @@ use hub_core::render::truncate;
 use hub_core::settings::PiSettings;
 use serde_json::Value;
 use tokio::io::AsyncRead;
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -150,7 +150,7 @@ impl PiProcess {
             command.env(protocol::ENV_MEMORY, memory);
         }
         hide_window(&mut command);
-        let mut child = command.spawn().map_err(|source| {
+        let mut child = hub_agent::cli::spawn_owned(command).map_err(|source| {
             LinkError::Refused(format!("не удалось запустить {}: {source}", cli.display()))
         })?;
         let (Some(stdin), Some(stdout), Some(stderr)) =

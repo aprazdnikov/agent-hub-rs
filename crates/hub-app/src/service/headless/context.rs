@@ -9,11 +9,11 @@ use hub_protocol::{
 #[cfg(target_os = "linux")]
 use nix::libc;
 use serde_json::{Value, json};
-use std::{fs::File, path::Path};
+use std::{fs::File, io::Read, path::Path};
 #[cfg(target_os = "linux")]
 use std::{
     fs::OpenOptions,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
 };
 
@@ -34,7 +34,7 @@ fn rules(scope: &Resolved, r: &ProjectRules) -> Rules {
 // Resolve each component relative to an open directory, never by reopening the grant path.
 // O_PATH first avoids opening a FIFO or device while checking the file type.
 #[cfg(target_os = "linux")]
-fn open_source(root: &File, path: &str) -> Result<Option<File>> {
+fn open_source(_base: &Path, root: &File, path: &str) -> Result<Option<File>> {
     let mut file = root.try_clone().map_err(|_| Kind::Unavailable)?;
     for part in path.split('/') {
         let path = format!("/proc/self/fd/{}/{part}", file.as_raw_fd());
@@ -67,12 +67,11 @@ fn location(s: &wire::context::Source) -> Option<&str> {
     };
     Some(path)
 }
-#[cfg(target_os = "linux")]
-fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
+fn disk(base: &Path, root: &File, s: &wire::context::Source) -> Result<&'static str> {
     let Some(path) = location(s) else {
         return Ok("not_applicable");
     };
-    let Some(file) = open_source(root, path)? else {
+    let Some(file) = open_source(base, root, path)? else {
         return Ok("missing");
     };
     let meta = file.metadata().map_err(|_| Kind::WrongProject)?;
@@ -82,9 +81,11 @@ fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
         return Ok("unknown");
     }
     let mut content = String::new();
-    if File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        .and_then(|f| f.take(wire::MAX as u64 + 1).read_to_string(&mut content))
-        .is_err()
+    #[cfg(target_os = "linux")]
+    let input = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    #[cfg(not(target_os = "linux"))]
+    let input = Ok::<_, std::io::Error>(file);
+    if input.and_then(|f| f.take(wire::MAX as u64 + 1).read_to_string(&mut content)).is_err()
         || content.len() > wire::MAX
     {
         return Ok("unknown");
@@ -96,7 +97,6 @@ fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
 }
 
 // A line range has no columns. Only a whole-line selection is unambiguous.
-#[cfg(target_os = "linux")]
 fn compare_lines(content: &str, text: &str, start: u32, end: u32) -> &'static str {
     let mut lines = content.split_inclusive('\n').skip((start - 1) as usize);
     let mut range = String::new();
@@ -113,6 +113,7 @@ fn compare_lines(content: &str, text: &str, start: u32, end: u32) -> &'static st
 }
 
 fn build(
+    base: &Path,
     root: &File,
     q: &ContextPreview,
     mut prompt: String,
@@ -128,7 +129,7 @@ fn build(
             index,
             kind: s.kind().into(),
             sha256: s.sha256.clone(),
-            disk: disk(root, s)?.into(),
+            disk: disk(base, root, s)?.into(),
         });
     }
     Ok((prompt, sources, total))
@@ -312,11 +313,22 @@ pub(super) fn read(
         check_launch(task, &policy)?;
     }
     let pin = if prepared { Some(crate::git::ready::ReadyPin::open(task)?) } else { None };
-    let before = if confirm { stamps(root, &q)? } else { vec![] };
+    #[cfg(not(target_os = "linux"))]
+    let target = {
+        let (expected, watch) = selection.as_ref().ok_or(Kind::Unsupported)?;
+        let target = hub_agent::native_pin::Target::open(&expected.path, &task.execution_dir())
+            .map_err(|_| Kind::WrongProject)?;
+        if crate::supervisor::writes::Selection::task(&watch.borrow(), task, &policy)? != *expected
+        {
+            return Err(Kind::StaleRules);
+        }
+        std::sync::Arc::new(target)
+    };
+    let before = if confirm { stamps(path, root, &q)? } else { vec![] };
     let mut base = rules_prefix(&policy, extra.as_ref(), configured, confirm)?;
     let prefix = base.clone();
     base.push_str(&task.prompt);
-    let (prompt, sources, total) = build(root, &q, base)?;
+    let (prompt, sources, total) = build(path, root, &q, base)?;
     let mut warnings = vec!["git_unknown", "preview_only"];
     if q.sources.iter().any(|s| s.unsaved) {
         warnings.insert(0, "unsaved_context");
@@ -345,7 +357,7 @@ pub(super) fn read(
     let Some(method) = intent else {
         return Ok((answer, None));
     };
-    if stamps(root, &q)? != before {
+    if stamps(path, root, &q)? != before {
         return Err(Kind::StaleResult);
     }
     let mut plan: wire::context::ContextPlan = parse(answer)?;
@@ -371,6 +383,9 @@ pub(super) fn read(
         json!({"method":method,"ttl_ms":300_000,"snapshot_sha256":snapshot_sha256}),
     );
     let ticket = Ticket {
+        base: path.to_owned(),
+        #[cfg(not(target_os = "linux"))]
+        target,
         selection,
         method,
         pin,
@@ -389,15 +404,18 @@ pub(super) fn read(
     Ok((answer, Some(ticket)))
 }
 
+#[cfg(not(target_os = "linux"))]
+type Stamp = (u64, u64, [u8; 32]);
+#[cfg(target_os = "linux")]
 type Stamp = (u64, u64, i64, i64, u64);
 #[cfg(target_os = "linux")]
-fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
+fn stamps(base: &Path, root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
     use std::os::unix::fs::MetadataExt;
     q.sources
         .iter()
         .filter_map(location)
         .map(|path| {
-            open_source(root, path)?
+            open_source(base, root, path)?
                 .map(|file| {
                     let m = file.metadata().map_err(|_| Kind::WrongProject)?;
                     Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
@@ -409,6 +427,9 @@ fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
 
 // Owned by one connection. No task, event or receipt stores the source bytes.
 pub(super) struct Ticket {
+    base: std::path::PathBuf,
+    #[cfg(not(target_os = "linux"))]
+    target: std::sync::Arc<hub_agent::native_pin::Target>,
     selection: Option<Selected>,
     pub method: &'static str,
     pin: Option<crate::git::ready::ReadyPin>,
@@ -450,7 +471,7 @@ impl Ticket {
             || command.expected_revision.0 != q.expected_revision.0
             || command.rules_revision.0 != q.rules_revision.0
             || prompt_hash != text_hash(&self.prompt)
-            || stamps(&self.root, q)? != self.before
+            || stamps(&self.base, &self.root, q)? != self.before
         {
             return Err(Kind::StaleResult);
         }
@@ -472,6 +493,13 @@ impl Ticket {
                     return Err(Kind::StaleRules);
                 }
                 check_launch(task, policy)?;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.target.check().map_err(|_| Kind::WrongProject)?;
+                    if let Some(dir) = cwd {
+                        self.target.arm(dir).map_err(|_| Kind::WrongProject)?;
+                    }
+                }
                 if let Some(pin) = &self.pin {
                     pin.check(task, cwd)?;
                 }
@@ -497,9 +525,14 @@ impl Ticket {
                     || task.agent_worktrees
                     || task.repository.is_some()
                     || scope_key(&task.project)? != self.physical
-                    || stamps(&self.root, &self.query)? != self.before
-                    || build(&self.root, &self.query, format!("{}{}", self.prefix, task.prompt))?.0
-                        != self.prompt
+                    || stamps(&self.base, &self.root, &self.query)? != self.before
+                    || build(
+                        &self.base,
+                        &self.root,
+                        &self.query,
+                        format!("{}{}", self.prefix, task.prompt),
+                    )?
+                    .0 != self.prompt
                 {
                     return Err(Kind::StaleResult);
                 }
@@ -520,6 +553,7 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
         }
     };
     if !valid
+        || (!cfg!(target_os = "linux") && (task.backend != "claude" || task.transfer.is_some()))
         || (std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
             && (task.backend != "qwen" || !task.options.is_empty()))
         || task.team.is_some()
@@ -531,14 +565,49 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
-fn disk(_: &File, s: &wire::context::Source) -> Result<&'static str> {
-    if location(s).is_some() { Err(Kind::Unsupported) } else { Ok("not_applicable") }
+fn open_source(base: &Path, root: &File, path: &str) -> Result<Option<File>> {
+    if path.contains(['\\', ':'])
+        || path.split('/').any(|p| {
+            matches!(p, "" | "." | "..")
+                || p.eq_ignore_ascii_case(".git")
+                || p.ends_with(['.', ' '])
+        })
+    {
+        return Err(Kind::WrongProject);
+    }
+    checked_root(base, root)?;
+    let held = match hub_local::Chain::source(&base.join(path)) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            checked_root(base, root)?;
+            return Ok(None);
+        }
+        Err(_) => return Err(Kind::WrongProject),
+    };
+    checked_root(base, root)?;
+    held.check().map_err(|_| Kind::WrongProject)?;
+    held.file().try_clone().map(Some).map_err(|_| Kind::Unavailable)
 }
 #[cfg(not(target_os = "linux"))]
-fn stamps(_: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
-    if q.sources.iter().any(|s| location(s).is_some()) {
-        Err(Kind::Unsupported)
-    } else {
-        Ok(vec![])
-    }
+fn stamps(base: &Path, root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
+    q.sources
+        .iter()
+        .filter_map(location)
+        .map(|p| {
+            open_source(base, root, p)?
+                .map(|f| {
+                    let (d, i) = hub_local::file_identity(&f).map_err(|_| Kind::WrongProject)?;
+                    let mut buf = Vec::new();
+                    f.take(wire::MAX as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|_| Kind::WrongProject)?;
+                    if buf.len() > wire::MAX {
+                        return Err(Kind::Unsupported);
+                    }
+                    use sha2::{Digest, Sha256};
+                    Ok((d, i, Sha256::digest(buf).into()))
+                })
+                .transpose()
+        })
+        .collect()
 }

@@ -66,11 +66,23 @@ impl Connection {
             return Err(Kind::Unavailable);
         }
         let grant = self.session.id.clone().ok_or(Kind::AccessDenied)?;
-        let root = Path::new(&scope.actual_root);
-        if scope.canonical_root != scope.actual_root || !self.source.writes_to(root) {
+        let root = dunce::simplified(Path::new(&scope.actual_root));
+        let canonical = dunce::simplified(Path::new(&scope.canonical_root));
+        if canonical != root || !self.source.writes_to(root) {
             return Err(Kind::WrongProject);
         }
         let physical = operations::scope_key(root)?;
+        #[cfg(windows)]
+        let _held = {
+            let held = hub_local::Chain::open(root, true).map_err(|_| Kind::WrongProject)?;
+            if hub_local::file_identity(held.file()).map_err(|_| Kind::WrongProject)?
+                != hub_local::identity(Path::new(&scope.canonical_root))
+                    .map_err(|_| Kind::WrongProject)?
+            {
+                return Err(Kind::WrongProject);
+            }
+            held
+        };
         let service = self.source.tasks.clone();
         let book = service.read().map_err(|_| Kind::Unavailable)?;
         let cancel = CancellationToken::new();

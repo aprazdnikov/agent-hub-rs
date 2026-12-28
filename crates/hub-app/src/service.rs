@@ -55,7 +55,7 @@ impl Profile {
         memory_program: PathBuf,
     ) -> Result<Self, crate::instance::InstanceError> {
         let lock = Arc::new(InstanceLock::acquire(&dirs.lock())?);
-        #[cfg(all(target_os = "linux", not(test)))]
+        #[cfg(all(any(windows, target_os = "macos", target_os = "linux"), not(test)))]
         {
             let mut path = dirs.lock();
             path.pop();

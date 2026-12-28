@@ -1,4 +1,5 @@
 """Read-only, bounded review capture. The owner supplies the before image via stdin."""
+from contextlib import ExitStack
 import difflib
 import hashlib
 import json
@@ -14,7 +15,8 @@ def digest(b):
 
 
 def git(*args):
-    return subprocess.check_output(["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+    program = r"C:\Program Files\Git\cmd\git.exe" if os.name == "nt" else "/usr/bin/git"
+    return subprocess.check_output([program, "--no-optional-locks", "-c", "core.fsmonitor=false",
                                     *args], timeout=4)
 
 
@@ -70,21 +72,99 @@ def compare(old, new, left_modes, right_modes):
     return dict(state="complete" if files else "empty", files=files, text=text.decode(), lines=lines)
 
 
+def path_components(name):
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("outside checkout")
+    if os.name == "nt" and any("\\" in p or ":" in p or p.endswith((" ", "."))
+                               or Path(p).is_reserved() for p in parts):
+        raise ValueError("invalid Windows path")
+    return parts
+
+
+def windows_file(parts, stack):
+    import _winapi
+    import msvcrt
+    # Open each component itself, without following reparse points. Keep all
+    # handles until the last identity check. No FILE_SHARE_DELETE or WRITE.
+    path = Path.cwd()
+    for i, part in enumerate(parts):
+        path /= part
+        leaf = i == len(parts)-1
+        handle = _winapi.CreateFile(str(path), 0x80000000 if leaf else 0x80,
+                                    1, 0, 3, 0x02200000, 0)
+        if leaf:
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            except Exception:
+                _winapi.CloseHandle(handle)
+                raise
+            stack.callback(os.close, fd)
+        else:
+            stack.callback(_winapi.CloseHandle, handle)
+        info = os.lstat(path)
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("reparse point")
+        if not leaf and not stat.S_ISDIR(info.st_mode):
+            raise ValueError("not a directory")
+    return fd
+
+
+def posix_file(parts, stack):
+    parent = None
+    for i, part in enumerate(parts):
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        if i != len(parts)-1:
+            flags |= os.O_DIRECTORY
+        parent = os.open(part, flags, dir_fd=parent)
+        stack.callback(os.close, parent)
+    return parent
+
+
 def read_file(name):
-    fd=os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    with os.fdopen(fd,"rb") as stream:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or os.readlink(f"/proc/self/fd/{fd}") != str(Path.cwd()/name):
-            raise ValueError("outside checkout")
-        data=stream.read(262145)
-        if len(data)>262144:
-            raise ValueError("file limit")
-        return data
+    parts = path_components(name)
+    with ExitStack() as stack:
+        fd = (windows_file if os.name == "nt" else posix_file)(parts, stack)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 262144:
+            raise ValueError("unsupported file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(262145)
+        after = os.fstat(fd)
+        if len(data) != info.st_size or not os.path.samestat(info, after) or (
+                after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ) != (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+            raise ValueError("changed file")
+        # A concurrent rename must not publish bytes under the wrong name.
+        verified = (windows_file if os.name == "nt" else posix_file)(parts, stack)
+        if not os.path.samestat(info, os.fstat(verified)):
+            raise ValueError("changed path")
+        return data, "100755" if info.st_mode & 0o100 else "100644"
+
+
+def revision():
+    root = os.getcwd()
+    info = os.stat(".")
+    return dict(root=root, inode=info.st_ino, device=info.st_dev,
+                sha=git("rev-parse","--verify","HEAD^{commit}").decode().strip(),
+                branch=git("branch","--show-current").decode().strip(),
+                index=digest(git("ls-files","-s","-z")))
 
 
 def capture():
-    head=git("rev-parse","HEAD").decode().strip()
+    first = scan()
+    if scan() != first:
+        raise ValueError("unstable working tree")
+    return first
+
+
+def scan():
+    start = revision()
+    head = start["sha"]
     names=git("diff","--no-ext-diff","--no-textconv","--no-renames","--relative","--name-only","-z",head,"--",".").split(b"\0")
     names+=git("ls-files","-z","--others","--exclude-standard").split(b"\0")
+    deleted = git("diff","--no-ext-diff","--no-textconv","--no-renames","--relative",
+                  "--diff-filter=D","--name-only","-z",head,"--",".").split(b"\0")
     paths=sorted({n.decode() for n in names if n})
     if len(paths)>128:
         raise ValueError("path limit")
@@ -93,18 +173,20 @@ def capture():
     total=0
     for name in paths:
         try:
-            data=read_file(name)
+            data,mode=read_file(name)
         except FileNotFoundError:
+            if name.encode() not in deleted:
+                raise
             changes[name]=None
             continue
         total+=len(data)
         if total>524288:
             raise ValueError("output limit")
         changes[name]=data.hex()
-        modes[name]="100755" if os.lstat(name).st_mode & 0o100 else "100644"
-    return dict(root=os.getcwd(), inode=os.stat(".").st_ino, device=os.stat(".").st_dev,
-                sha=head, branch=git("branch","--show-current").decode().strip(),
-                index=digest(git("ls-files","-s","-z")), changes=changes,modes=modes)
+        modes[name]=mode
+    if revision() != start:
+        raise ValueError("checkout changed during capture")
+    return dict(start, changes=changes, modes=modes)
 
 
 def stamp(state):
@@ -149,6 +231,8 @@ def finish(before,after):
                 data = pool[path]
                 key = digest(kind.encode()+b"\0"+path.encode()+b"\0"+data)
                 blobs[key] = dict(path=path, kind=kind, size=len(data), sha256=digest(data), hex=data.hex())
+    if scan() != after:
+        raise ValueError("checkout changed during comparison")
     return dict(stamp=stamp(after),run_delta=delta,all_changes=compare(base,new,modes,modes|after["modes"]),blobs=blobs)
 
 

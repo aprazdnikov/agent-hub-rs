@@ -48,8 +48,13 @@ pub(crate) fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option
     let mut reply = json!({"project_id":project,"operation_id":entry.key.id,
         "task":{"task_id":id,"revision":effect.revision.to_string(),"title":effect.title,
                 "status":effect.status,"archived":entry.key.digest.starts_with("a:"),"allowed_actions":allowed},"active":active});
-    if let Some(id) =
-        entry.key.digest.strip_prefix("o:").and_then(|s| s.split_once(':')).map(|(s, _)| s)
+    if let Some(id) = entry
+        .key
+        .digest
+        .strip_prefix("o:")
+        .or_else(|| entry.key.digest.strip_prefix("y:"))
+        .and_then(|s| s.split_once(':'))
+        .map(|(s, _)| s)
     {
         reply
             .get_mut("task")
@@ -91,13 +96,15 @@ pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
         "tasks.set_repositories" => hash.replace_range(..2, "l:"),
         "teams.start" | "teams.resume" | "teams.handoff" => hash.replace_range(..2, "t:"),
         "tasks.assign" => hash.replace_range(..2, "h:"),
-        "tasks.second_opinion" => {
-            let id = p["task_id"]
+        "tasks.second_opinion" | "opinion.start" => {
+            let (domain, field) =
+                if method == "opinion.start" { ("y", "opinion_of") } else { ("o", "task_id") };
+            let id = p[field]
                 .as_str()
                 .ok_or(Kind::Unsupported)?
                 .parse::<u64>()
                 .map_err(|_| Kind::Unsupported)?;
-            let tag = format!("o:{id}:");
+            let tag = format!("{domain}:{id}:");
             hash.replace_range(..tag.len(), &tag);
         }
         "acp.start" => hash.replace_range(..2, "c:"),
@@ -254,4 +261,44 @@ fn card_and_receipt_filter_preserves_order_on_replay() {
         filter_actions(&mut actions, false);
         assert_eq!(actions, ["tasks.edit", "tasks.archive"]);
     }
+}
+
+#[test]
+fn opinion_receipt_keeps_parent_and_run_after_reload() {
+    use hub_core::tasks::{TaskBook, operations::Key};
+    use hub_protocol::Method;
+    let mut book = TaskBook::default();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let source = book.create(root.clone(), "claude", "Source", "Input").unwrap();
+    let task = book.create(root, "claude", "Opinion", "Selected").unwrap();
+    let preview = wire::g06::OpinionPreview {
+        project_id: wire::ProjectId("p".into()),
+        task_id: task.to_string(),
+        opinion_of: source.to_string(),
+        expected_revision: wire::Counter(1),
+        rules_revision: wire::Counter(0),
+    };
+    let start = wire::g06::OpinionStart {
+        preview,
+        preview_id: format!("opinion.preview:{}", uuid::Uuid::new_v4()),
+        operation_id: wire::OperationId(uuid::Uuid::new_v4()),
+    };
+    let params = json!(start);
+    let digest = operation_digest("opinion.start", &params).unwrap();
+    assert!(digest.starts_with(&format!("y:{source}:")));
+    assert_ne!(digest, operation_digest("tasks.second_opinion", &params).unwrap());
+    let key = Key { project: "a".repeat(64), id: start.operation_id.0.to_string(), digest };
+    let token = uuid::Uuid::new_v4().to_string();
+    let entry = book.record_operation(key.clone(), task, false, Some(token.clone())).unwrap();
+    assert!(receipt(&start.preview.project_id, &entry).unwrap().is_none());
+    book.edit_prompt(task, 1, "Confirmed").unwrap();
+    book.link_operation(&token, task, 1).unwrap();
+    let book: TaskBook = serde_json::from_value(json!(book)).unwrap();
+    let saved = book.operation(&key.project, &key.id).unwrap();
+    let value = receipt(&start.preview.project_id, saved).unwrap().unwrap();
+    let mut reply: wire::Receipt = serde_json::from_value(value).unwrap();
+    assert!(start.check(&reply).is_ok());
+    reply.task.opinion_of = None;
+    assert!(start.check(&reply).is_err());
 }

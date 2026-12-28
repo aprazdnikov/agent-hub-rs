@@ -112,8 +112,15 @@ pub(super) async fn inspect(
     let Ok((file, proof)) = evidence(project, &dir, id, branch, sha, checkout, cancel).await else {
         return Ok(Target::Foreign);
     };
-    if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() == proof.stamp.len() as u64)
-        && fs::read(file).is_ok_and(|data| data == proof.stamp.as_bytes())
+    let Ok(pin) = hub_local::Chain::source(&file) else {
+        return Ok(Target::Foreign);
+    };
+    let mut bytes = vec![0; proof.stamp.len()];
+    let mut input = pin.file();
+    if input.metadata().is_ok_and(|m| m.len() == proof.stamp.len() as u64)
+        && std::io::Read::read_exact(&mut input, &mut bytes).is_ok()
+        && bytes == proof.stamp.as_bytes()
+        && pin.check().is_ok()
     {
         Ok(Target::Owned(proof))
     } else {
@@ -147,6 +154,67 @@ pub(super) async fn record(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let (path, proof) = evidence(project, dir, id, branch, sha, checkout, cancel).await?;
-    let mut file = fs::File::create_new(path).map_err(|e| e.to_string())?;
-    file.write_all(proof.stamp.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())
+    let admin = hub_local::Chain::open(path.parent().ok_or(UNOWNED)?, true).map_err(|_| UNOWNED)?;
+    let (current, actual) = evidence(project, dir, id, branch, sha, checkout, cancel).await?;
+    if current != path || actual != proof {
+        return Err(UNOWNED.into());
+    }
+    write_marker(&admin, "agent-hub-creation", proof.stamp.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub(super) fn write_marker(
+    parent: &hub_local::Chain,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if !matches!(name, "agent-hub-creation" | ".gitignore") {
+        return Err(std::io::Error::other(UNOWNED));
+    }
+    parent.check()?;
+    #[cfg(unix)]
+    let mut file = {
+        use nix::{
+            fcntl::{OFlag, openat},
+            sys::stat::Mode,
+        };
+        fs::File::from(openat(
+            parent.file(),
+            name,
+            OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )?)
+    };
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(parent.path().join(name))?
+    };
+    parent.check()?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    parent.check()
+}
+
+#[test]
+fn exchanged_admin_cannot_receive_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("admin");
+    fs::create_dir(&path).unwrap();
+    let admin = hub_local::Chain::open(&path, true).unwrap();
+    admin.check().unwrap();
+    let moved = root.join("moved");
+    #[cfg(windows)]
+    assert!(fs::rename(&path, &moved).is_err());
+    #[cfg(unix)]
+    {
+        fs::rename(&path, &moved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(write_marker(&admin, "agent-hub-creation", b"stamp").is_err());
+        assert!(!path.join("agent-hub-creation").exists());
+    }
 }

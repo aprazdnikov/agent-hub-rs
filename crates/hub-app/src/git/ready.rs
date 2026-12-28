@@ -1,11 +1,13 @@
 //! A ticket holds the original directories, not just their path names.
-use super::{CancellationToken, Request, identity, run};
+use super::{CancellationToken, Request, identity, registry, run};
 use hub_core::tasks::Task;
 use hub_protocol::Kind;
 use std::path::Path;
 
 pub(crate) struct ReadyPin {
     continuation: bool,
+    head: String,
+    source_ref: Option<(String, String)>,
     source: identity::Identity,
     target: identity::Identity,
     preparation: hub_core::tasks::git::Preparation,
@@ -27,6 +29,16 @@ fn inspect<T: Send>(future: impl Future<Output = Result<T, String>> + Send) -> R
         .map_err(|_| Kind::Unavailable)?
     })
 }
+async fn revision(dir: &Path, cancel: &CancellationToken) -> Result<(String, String), String> {
+    let branch = super::root_head(dir, cancel).await?;
+    let head =
+        super::required(dir, &["rev-parse", "--verify", "HEAD^{commit}"], cancel, "HEAD").await?;
+    if !super::valid_sha(&head) {
+        return Err("Не удалось проверить HEAD".into());
+    }
+    Ok((branch, head))
+}
+
 impl ReadyPin {
     pub(crate) fn open(task: &Task) -> Result<Self, Kind> {
         Self::inspect_task(task, false)
@@ -41,6 +53,12 @@ impl ReadyPin {
             let cancel = CancellationToken::new();
             let pin = Self {
                 continuation,
+                head: revision(&task.execution_dir(), &cancel).await?.1,
+                source_ref: if task.isolated {
+                    Some(revision(&task.project, &cancel).await?)
+                } else {
+                    None
+                },
                 source: identity::Identity::open(&task.project, &cancel).await?,
                 target: identity::Identity::open(&task.execution_dir(), &cancel).await?,
                 preparation,
@@ -72,7 +90,7 @@ impl ReadyPin {
         let cancel = CancellationToken::new();
         let dir = task.execution_dir();
         if task.git.as_ref() != Some(&self.preparation)
-            || dir.canonicalize().ok().as_ref() != Some(&dir)
+            || dunce::canonicalize(&dir).ok().as_deref() != Some(dunce::simplified(&dir))
             || cwd.is_some_and(|path| !same_file::is_same_file(path, &dir).unwrap_or(false))
         {
             return Err("Рабочая копия изменилась".into());
@@ -80,7 +98,7 @@ impl ReadyPin {
         self.source.verify(&task.project, &cancel).await?;
         self.target.verify(&dir, &cancel).await?;
         if task.isolated {
-            let file = std::fs::File::open(&dir).map_err(|e| e.to_string())?;
+            let file = hub_local::open_path(&dir).map_err(|e| e.to_string())?;
             super::check_pinned(task, &file, &cancel).await?;
         }
         run(
@@ -94,6 +112,15 @@ impl ReadyPin {
             cancel.clone(),
         )
         .await?;
+        let (branch, head) = revision(&dir, &cancel).await?;
+        if head != self.head
+            || branch != format!("refs/heads/{}", self.preparation.branch)
+            || (self.source_ref.is_some()
+                && self.source_ref.as_ref() != Some(&revision(&task.project, &cancel).await?))
+        {
+            return Err("Изменились ветка или HEAD".into());
+        }
+        registry::verify_checkout(&dir, &branch, &head, &cancel).await?;
         self.source.verify(&task.project, &cancel).await?;
         self.target.verify(&dir, &cancel).await
     }

@@ -46,23 +46,47 @@ pub(crate) fn seal(root: &Path, key: &str, input: &mut fs::File, size: u64) -> i
     let (sum, _) = scan(input, size, 0..0)?;
     let dir = root.join(HASHES);
     fs::create_dir_all(&dir)?;
-    if dir.canonicalize()? != dir {
+    if !physical(&dir) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     temp.write_all(&sum)?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(dir.join(key))?;
-    fs::File::open(dir)?.sync_all()
+    let saved = temp.persist_noclobber(dir.join(key))?;
+    sync_saved(&dir, &saved)
 }
 
-fn open(path: &Path, size: u64) -> Result<fs::File> {
-    if path.canonicalize().as_deref().ok() != Some(path) || !path.is_file() {
+// On Windows FlushFileBuffers requires a writable file, not a directory.
+pub(super) fn sync_saved(dir: &Path, file: &fs::File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(windows)]
+    hub_local::check_local_drive(dir)?;
+    Ok(())
+}
+
+pub(super) fn physical(path: &Path) -> bool {
+    #[cfg(windows)]
+    if hub_local::check_local_drive(path).is_err() {
+        return false;
+    }
+    dunce::canonicalize(path).ok().as_deref() == Some(dunce::simplified(path))
+}
+
+pub(super) fn open(path: &Path, size: u64) -> Result<fs::File> {
+    if !physical(path) || !path.is_file() {
         return Err(Kind::Unavailable);
     }
-    let file = fs::File::open(path).map_err(|_| Kind::Unavailable)?;
+    let pin = hub_local::Chain::source(path).map_err(|_| Kind::Unavailable)?;
+    let file = pin.file().try_clone().map_err(|_| Kind::Unavailable)?;
     let meta = file.metadata().map_err(|_| Kind::Unavailable)?;
-    if !meta.is_file()
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(Kind::Unavailable);
+    }
+    if !physical(path)
+        || !meta.is_file()
         || meta.len() != size
         || !hub_local::file_identity(&file)
             .is_ok_and(|id| hub_local::identity(path).ok() == Some(id))
@@ -141,4 +165,27 @@ pub(crate) fn check_delivery(file: &ResultFile) {
     let root = crate::dirs::AppDirs::locate().unwrap().task_files();
     fs::write(root.join(&file.key).join(&file.name), b"broken").unwrap();
     assert!(matches!(read(&snapshot, &[Output::load(file)], &q), Err(Kind::Unavailable)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_file_cannot_be_a_link_or_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(home.path()).unwrap();
+        let path = root.join("output");
+        fs::write(&path, "text").unwrap();
+        assert!(open(&path, 4).is_ok());
+        assert!(open(&path, 2).is_err());
+        assert!(open(&root, 4).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("alias");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(open(&link, 4).is_err());
+            fs::hard_link(&path, root.join("other")).unwrap();
+            assert!(open(&path, 4).is_err());
+        }
+    }
 }

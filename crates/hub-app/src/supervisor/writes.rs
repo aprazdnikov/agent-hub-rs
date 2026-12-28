@@ -3,7 +3,7 @@ mod chat;
 mod office;
 mod repositories;
 mod selection;
-pub(crate) use chat::sandbox_available;
+pub(crate) use chat::{opinion_dir, sandbox_available};
 pub(crate) mod claims;
 mod templates;
 use super::Control;
@@ -370,7 +370,8 @@ fn check_receipt_access(call: &Call, tag: &str, collection: bool) -> Result<()> 
         }
         call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
     }
-    if (tag.starts_with("h:") || tag.starts_with("o:")) && !call.extensions.handoff
+    if (tag.starts_with("h:") || tag.starts_with("o:") || tag.starts_with("y:"))
+        && !call.extensions.handoff
         || tag.starts_with("c:") && !call.extensions.acp
     {
         return Err(Kind::AccessDenied);
@@ -405,6 +406,7 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
             | "review.preview"
             | "acp.preview"
             | "acp.state"
+            | "opinion.preview"
             | "handoff.preview"
             | "desktop.open"
             | "repositories.list"
@@ -570,6 +572,9 @@ impl<C: Connector> Supervisor<C> {
             Operation::New(key) => key,
             Operation::Replay(answer) => return Ok(answer),
         };
+        if matches!(method, "opinion.preview" | "opinion.start") {
+            return self.chat(call, &book, key, &physical);
+        }
         if p.get("confirm_method").is_some() {
             return self.followup(call, &book, key, &physical);
         }

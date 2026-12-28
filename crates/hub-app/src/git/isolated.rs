@@ -3,7 +3,7 @@ use super::{clean, command, required, root};
 use hub_core::tasks::Task;
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -24,7 +24,7 @@ pub(super) async fn branch_exists(
     cancel: &CancellationToken,
 ) -> Result<bool, String> {
     let target = format!("refs/heads/{branch}");
-    let cmd = super::git_command(project, &["show-ref", "--quiet", "--verify", &target]);
+    let (cmd, _pin) = super::git_command(project, &["show-ref", "--quiet", "--verify", &target])?;
     match crate::actions::run_program(cmd, cancel.clone()).await.status {
         super::ProcessStatus::Completed(Some(0)) => Ok(true),
         super::ProcessStatus::Completed(Some(1)) => Ok(false),
@@ -110,9 +110,13 @@ pub(super) async fn resolve(
             "Ветка {branch} уже существует. Для отдельного worktree требуется свободное имя ветки."
         )));
     }
-    prepare_home(project, home, base.is_some(), cancel).await?;
-    let created = add_checkout(project, &dir, branch, base.as_deref(), resume, cancel).await?;
+    let parent = prepare_home(project, home, base.is_some(), cancel).await?;
+    parent.check()?;
+    let (created, checkout_pin) =
+        add_checkout(project, &dir, branch, base.as_deref(), resume, cancel, &parent).await?;
     let verified = async {
+        parent.check()?;
+        checkout_pin.check().map_err(|e| e.to_string())?;
         verify_home(home, project)?;
         let expected = fs::canonicalize(home).map_err(|e| e.to_string())?.join(id.to_string());
         if fs::canonicalize(&dir).map_err(|e| e.to_string())? != expected {
@@ -156,7 +160,8 @@ pub(super) async fn resolve(
             }
             clean(&dir, cancel).await?;
         }
-        Ok::<(), String>(())
+        checkout_pin.check().map_err(|e| e.to_string())?;
+        parent.check()
     }
     .await;
     if let Err(error) = verified {
@@ -171,12 +176,34 @@ pub(super) async fn resolve(
     Ok(dir)
 }
 
+pub(super) struct Home {
+    directory: hub_local::Chain,
+    ignore: hub_local::Chain,
+}
+impl Home {
+    fn check(&self) -> Result<(), String> {
+        self.directory
+            .check()
+            .and_then(|()| self.ignore.check())
+            .map_err(|_| "Каталог worktree изменился".into())
+    }
+}
+fn mkdir(parent: &hub_local::Chain, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    parent.check()?;
+    #[cfg(unix)]
+    nix::sys::stat::mkdirat(parent.file(), name, nix::sys::stat::Mode::S_IRWXU)?;
+    #[cfg(windows)]
+    fs::create_dir(parent.path().join(name))?;
+    parent.check()
+}
+
 pub(super) async fn prepare_home(
     project: &Path,
     home: &Path,
     create: bool,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<Home, String> {
+    let source = hub_local::Chain::open(project, true).map_err(|e| e.to_string())?;
     if !required(
         project,
         &["ls-files", "--", ".agent-hub-worktrees"],
@@ -191,32 +218,38 @@ pub(super) async fn prepare_home(
         );
     }
     if create
-        && let Err(error) = fs::create_dir(home)
+        && let Err(error) = mkdir(&source, ".agent-hub-worktrees".as_ref())
         && error.kind() != ErrorKind::AlreadyExists
     {
         return Err(error.to_string());
     }
     verify_home(home, project)?;
+    let directory = hub_local::Chain::open(home, true).map_err(|e| e.to_string())?;
+    source.check().map_err(|e| e.to_string())?;
     let ignore = home.join(".gitignore");
     if create && !ignore.try_exists().map_err(|e| e.to_string())? {
         // Never install a blanket ignore rule over a user's existing files.
         if fs::read_dir(home).map_err(|e| e.to_string())?.next().is_some() {
             return Err("Непустой каталог .agent-hub-worktrees без служебного .gitignore. Файлы оставлены без изменений.".into());
         }
-        match fs::File::create_new(&ignore) {
-            Ok(mut file) => file.write_all(b"*\n").map_err(|e| e.to_string())?,
+        match super::ownership::write_marker(&directory, ".gitignore", b"*\n") {
+            Ok(()) => (),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error.to_string()),
         }
     }
-    let metadata = fs::symlink_metadata(&ignore).map_err(|e| e.to_string())?;
-    if !metadata.is_file()
-        || metadata.len() != 2
-        || fs::read(&ignore).map_err(|e| e.to_string())? != b"*\n"
+    let ignore = hub_local::Chain::source(&ignore).map_err(|e| e.to_string())?;
+    let mut bytes = [0; 2];
+    let mut input = ignore.file();
+    if input.metadata().map_err(|e| e.to_string())?.len() != 2
+        || input.read_exact(&mut bytes).is_err()
+        || &bytes != b"*\n"
     {
         return Err("Проверьте файл .agent-hub-worktrees/.gitignore".into());
     }
-    Ok(())
+    let pin = Home { directory, ignore };
+    pin.check()?;
+    Ok(pin)
 }
 
 fn verify_home(home: &Path, project: &Path) -> Result<(), String> {
@@ -268,8 +301,12 @@ async fn add_checkout(
     base: Option<&str>,
     resume: bool,
     cancel: &CancellationToken,
-) -> Result<bool, String> {
+    home: &Home,
+) -> Result<(bool, hub_local::Chain), String> {
+    #[cfg(target_os = "linux")]
     let mut created = false;
+    #[cfg(not(target_os = "linux"))]
+    let created = false;
     if let Some(sha) = base {
         match fs::symlink_metadata(dir) {
             Ok(_) if resume => (),
@@ -280,15 +317,67 @@ async fn add_checkout(
             }
             Err(_) if resume => return Err("Копия Hub исчезла. Требуется новый просмотр.".into()),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                let path = dir.to_str().ok_or("Путь worktree не представлен UTF-8")?;
+                home.check()?;
+                #[cfg(any(target_os = "macos", windows))]
+                let checkout = {
+                    mkdir(&home.directory, dir.file_name().ok_or("Недопустимый путь worktree")?)
+                        .map_err(|e| e.to_string())?;
+                    hub_local::Chain::open(dir, true).map_err(|e| e.to_string())?
+                };
+                #[cfg(any(target_os = "macos", windows))]
+                let (cwd, path) = (dir, ".");
+                #[cfg(target_os = "linux")]
+                let (cwd, path) =
+                    (project, dir.to_str().ok_or("Путь worktree не представлен UTF-8")?);
                 let add = ["worktree", "add", "-b", branch, "--", path, sha];
-                if !matches!(command(project, &add, cancel).await, Ok((true, _))) {
+                home.check()?;
+                if !matches!(command(cwd, &add, cancel).await, Ok((true, _))) {
                     return Err(failed_add(project, dir, branch, cancel).await);
                 }
-                created = true;
+                home.check()?;
+                #[cfg(any(target_os = "macos", windows))]
+                {
+                    checkout.check().map_err(|e| e.to_string())?;
+                    return Ok((true, checkout));
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    created = true;
+                }
             }
             Err(error) => return Err(error.to_string()),
         }
     }
-    Ok(created)
+    Ok((created, hub_local::Chain::open(dir, true).map_err(|e| e.to_string())?))
+}
+
+#[test]
+fn worktree_home_refuses_replaced_ignore_and_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join(".agent-hub-worktrees");
+    fs::create_dir(&home).unwrap();
+    let marker = home.join(".gitignore");
+    fs::write(&marker, b"*\n").unwrap();
+    let parent = Home {
+        directory: hub_local::Chain::open(&home, true).unwrap(),
+        ignore: hub_local::Chain::source(&marker).unwrap(),
+    };
+    parent.check().unwrap();
+    let moved = root.join("moved");
+    #[cfg(windows)]
+    {
+        assert!(fs::rename(&marker, home.join("old")).is_err());
+        assert!(fs::rename(&home, &moved).is_err());
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(&marker, home.join("old")).unwrap();
+        fs::write(&marker, b"*\n").unwrap();
+        assert!(parent.check().is_err());
+        fs::rename(&home, &moved).unwrap();
+        fs::create_dir(&home).unwrap();
+        assert!(mkdir(&parent.directory, "1".as_ref()).is_err());
+        assert!(!home.join("1").exists());
+    }
 }

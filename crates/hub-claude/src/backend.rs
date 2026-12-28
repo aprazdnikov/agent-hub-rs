@@ -61,7 +61,7 @@ impl ClaudeBackend {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             hide_window(&mut command);
-            command.spawn()
+            hub_agent::cli::spawn_owned(command)
         });
         let mut child = match spawn {
             Ok(child) => child,
@@ -77,13 +77,27 @@ impl ClaudeBackend {
             return inbox;
         };
         tokio::spawn(log_stderr(stderr));
+        let events = conversation.events.clone();
         let inbox = converse(stdout, stdin, prompt, inbox, conversation).await;
-        if tokio::time::timeout(EXIT_TIMEOUT, child.wait()).await.is_err()
-            && let Err(error) = child.kill().await
-        {
-            tracing::warn!(%error, "agent cli could not be killed");
-        }
+        let result = match tokio::time::timeout(EXIT_TIMEOUT, child.wait()).await {
+            Ok(waited) => waited.map(drop),
+            Err(_) => tokio::time::timeout(EXIT_TIMEOUT, child.kill())
+                .await
+                .map_err(std::io::Error::from)
+                .flatten(),
+        };
+        confirm_exit(&events, result).await;
         inbox
+    }
+}
+
+async fn confirm_exit(events: &mpsc::Sender<AgentEvent>, result: std::io::Result<()>) {
+    if result.is_err() {
+        let _ = events
+            .send(AgentEvent::Failed(
+                "Не удалось подтвердить штатное завершение процесса Claude.".into(),
+            ))
+            .await;
     }
 }
 
@@ -148,6 +162,16 @@ mod tests {
 
     fn prompt(text: &str) -> Prompt {
         Prompt::new(text.to_owned(), Vec::new()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lost_guard_is_reported_even_after_the_conversation_ends() {
+        let (sender, mut events) = mpsc::channel(1);
+        confirm_exit(&sender, Ok(())).await;
+        assert!(events.try_recv().is_err());
+        confirm_exit(&sender, Err(std::io::Error::other("private path"))).await;
+        assert!(matches!(events.try_recv(), Ok(AgentEvent::Failed(reason))
+            if reason.contains("Claude") && !reason.contains("private path")));
     }
 
     #[tokio::test]

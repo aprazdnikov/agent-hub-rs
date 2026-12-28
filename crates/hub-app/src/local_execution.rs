@@ -650,13 +650,16 @@ impl Worker {
         }
         self.prepare_session(task, session, policy).await
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn temporary_session(
         session: TopicSession,
         opinion: bool,
     ) -> Result<(TopicSession, Option<tempfile::TempDir>), String> {
-        let opinion_dir =
-            if opinion { Some(tempfile::tempdir().map_err(|e| e.to_string())?) } else { None };
+        let opinion_dir = if opinion {
+            Some(crate::supervisor::writes::opinion_dir().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         let session = if let Some(dir) = &opinion_dir {
             let mut session = session;
             session.cwd = AbsolutePath::new(dir.path().to_owned()).ok_or("temporary directory")?;
@@ -680,6 +683,9 @@ impl Worker {
             Action::Prepare(_) => return self.prepare_git(task).await,
         };
         let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
+        if opinion && !crate::supervisor::writes::sandbox_available() {
+            return Err("Для второго мнения требуется изолированное окружение.".into());
+        }
         let session = self.prepare_turn(task, session, opinion).await?;
         #[cfg(target_os = "linux")]
         let (session, workspace) = {
@@ -688,7 +694,7 @@ impl Worker {
                 pin::Workspace::bind(&self.service, task, &mut session, &self.cancel).await?;
             (session, workspace)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         let (session, opinion_dir) = Self::temporary_session(session, opinion)?;
         #[cfg(test)]
         if task.project.join(".fixture-hold-preflight").exists() {
@@ -761,7 +767,7 @@ impl Worker {
                 worktree_prompt(task, session.cwd.as_path(), prompt)?
             };
         Self::verify_input(session.cwd.as_path())?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(dir) = &opinion_dir {
             let mut isolated = settings;
             Arc::make_mut(&mut isolated).memory.enabled = false;
@@ -1026,11 +1032,14 @@ impl Worker {
         channel: Arc<Channel>,
     ) -> Result<RunState, String> {
         attempt.check_workspace()?;
-        let result = hub_agent::cli::with_foreground(
-            self.drive_channel(session, prompt, settings, attempt, output, channel),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let drive = self.drive_channel(session, prompt, settings, attempt, output, channel);
+        #[cfg(any(windows, target_os = "macos"))]
+        let drive = hub_agent::native_pin::guarded(
+            IPC_GATE.try_with(Clone::clone).unwrap_or_default(),
+            drive,
+        );
+        let result =
+            hub_agent::cli::with_foreground(drive).await.map_err(|error| error.to_string())?;
         attempt.check_workspace()?;
         result
     }

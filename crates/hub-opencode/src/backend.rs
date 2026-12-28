@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use hub_agent::cli::Child;
 use hub_agent::cli::hide_window;
 use hub_agent::conversation::Conversation;
 use hub_agent::mcp_http::McpHttpServer;
@@ -20,7 +21,6 @@ use hub_core::render::truncate;
 use hub_core::settings::OpencodeSettings;
 use serde_json::{Value, json};
 use tokio::io::AsyncRead;
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -325,7 +325,7 @@ impl OpencodeProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         hide_window(&mut command);
-        let mut child = command.spawn()?;
+        let mut child = hub_agent::cli::spawn_owned(command)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
