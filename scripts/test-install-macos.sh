@@ -43,7 +43,16 @@ fi
 mkdir -p "$4/agent-hub.app/Contents/MacOS"
 printf new > "$4/agent-hub.app/Contents/MacOS/agent-hub"
 chmod +x "$4/agent-hub.app/Contents/MacOS/agent-hub"
-touch "$4/agent-hub.app/Contents/Info.plist"
+echo hub > "$4/agent-hub.app/Contents/Info.plist"
+STUB
+cat > "$test_dir/bin/plutil" <<'STUB'
+#!/bin/bash
+[[ $(cat "$4") == hub ]] || exit 1
+case $2 in
+ CFBundleIdentifier) echo io.github.aprazdnikov.agent-hub ;;
+ CFBundleExecutable) echo agent-hub ;;
+ CFBundlePackageType) echo APPL ;;
+esac
 STUB
 cat > "$test_dir/bin/pgrep" <<'STUB'
 #!/bin/bash
@@ -77,6 +86,14 @@ check() { if ! "$@"; then printf 'FAIL: %s\n' "$case_name" >&2; cat "$test_dir/l
 run() { APPS_DIR="$apps" CHECKSUM_MODE=${CHECKSUM_MODE:-} MOVE_MODE=${MOVE_MODE:-} COPY_MODE=${COPY_MODE:-} bash "$root/scripts/install-macos.sh" v0.10.0 > "$test_dir/log" 2>&1; }
 setup() { apps="$test_dir/$1/apps with spaces"; mkdir -p "$apps"; unset CHECKSUM_MODE MOVE_MODE COPY_MODE; }
 rejected() { ! run; }
+previous() {
+  local old="$apps/agent-hub.app"
+  mkdir -p "$old/Contents/MacOS"
+  echo hub > "$old/Contents/Info.plist"
+  printf original > "$old/Contents/MacOS/agent-hub"
+  chmod +x "$old/Contents/MacOS/agent-hub"
+  printf original > "$old/marker"
+}
 setup trust
 case_name='missing independent checksum'; unset AGENT_HUB_APP_SHA256; check rejected
 export AGENT_HUB_APP_SHA256=$(printf '%064d' 1)
@@ -85,8 +102,7 @@ AGENT_HUB_APP_SHA256=$(printf 'downloaded zip' | shasum -a 256 | cut -c1-64)
 for code in 0 2 3 127; do
   for phase in FIRST SECOND; do
     setup "busy-$phase-$code"
-    mkdir "$apps/agent-hub.app"
-    printf original > "$apps/agent-hub.app/marker"
+    previous
     export "${phase}_PGREP=$code"
     case_name="process check $phase $code"; check rejected
     [[ $(cat "$apps/agent-hub.app/marker") == original ]]
@@ -114,22 +130,22 @@ setup mismatch
 CHECKSUM_MODE=mismatch
 case_name='incorrect checksum is rejected'; check rejected
 setup copy_failure
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 COPY_MODE=fail
 case_name='partial staged copy is rejected'; check rejected
 case_name='partial staged copy leaves app intact'; check bash -c '[[ $(cat "$1/agent-hub.app/marker") == original && ! -e "$1/agent-hub.app.old" ]]' _ "$apps"
 setup unsupported
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 MOVE_MODE=unsupported
 case_name='unsupported exclusive rename is rejected'; check rejected
 case_name='unsupported exclusive rename leaves app intact'; check bash -c '[[ $(cat "$1/agent-hub.app/marker") == original && ! -e "$1/agent-hub.app.old" ]]' _ "$apps"
 setup unsafe
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 MOVE_MODE=unsafe
 case_name='rename that overwrites is rejected'; check rejected
 case_name='unsafe rename leaves app intact'; check bash -c '[[ $(cat "$1/agent-hub.app/marker") == original && ! -e "$1/agent-hub.app.old" ]]' _ "$apps"
 setup rollback
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 MOVE_MODE=fail
 case_name='failed install is rejected'; check rejected
 case_name='failed install restores original'; check bash -c '[[ $(cat "$1/agent-hub.app/marker") == original ]]' _ "$apps"
@@ -142,17 +158,40 @@ ln -s missing "$apps/agent-hub.app"
 MOVE_MODE=fail
 case_name='failed install restores dangling symlink'; check bash -c '! APPS_DIR="$1" MOVE_MODE=fail bash "$2/scripts/install-macos.sh" v0.10.0 >/dev/null 2>&1 && [[ -L "$1/agent-hub.app" && $(readlink "$1/agent-hub.app") == missing ]]' _ "$apps" "$root"
 setup collision
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 MOVE_MODE=collision
 case_name='concurrent destination is rejected'; check rejected
 case_name='concurrent destination and backup survive'; check bash -c '[[ $(cat "$1/agent-hub.app/owner") == concurrent && $(cat "$1/agent-hub.app.old/agent-hub.app/marker") == original ]]' _ "$apps"
 setup symlink_collision
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 MOVE_MODE=symlink_collision
 case_name='concurrent dangling symlink is rejected'; check rejected
 case_name='concurrent dangling symlink and backup survive'; check bash -c '[[ -L "$1/agent-hub.app" && $(readlink "$1/agent-hub.app") == missing && $(cat "$1/agent-hub.app.old/agent-hub.app/marker") == original ]]' _ "$apps"
+setup relative
+apps=relative
+case_name='relative path'; check rejected
+setup parent_link
+ln -s "$apps" "$test_dir/redirect"
+apps="$test_dir/redirect"
+case_name='redirected parent'; check rejected
+for kind in foreign file link nested hard; do
+  setup "$kind"
+  old="$apps/agent-hub.app"
+  case $kind in
+    file) printf original > "$old" ;;
+    link) mkdir "$apps/elsewhere"; ln -s elsewhere "$old" ;;
+    foreign) previous; echo other > "$old/Contents/Info.plist" ;;
+    nested) previous; ln -s / "$old/redirect" ;;
+    hard) previous; ln "$old/Contents/MacOS/agent-hub" "$apps/alias" ;;
+  esac
+  case_name="reject $kind"; check rejected
+  [[ -e $old && ! -e $old.old ]]
+done
+setup clean
+case_name='first install'; check run
 setup success
-mkdir -p "$apps/agent-hub.app"; printf original > "$apps/agent-hub.app/marker"
+previous
 case_name='normal upgrade succeeds'; check run
 case_name='normal upgrade installs new app and cleans backup'; check bash -c '[[ $(cat "$1/agent-hub.app/Contents/MacOS/agent-hub") == new && ! -e "$1/agent-hub.app.old" ]]' _ "$apps"
+case_name='upgrade preserves old contents'; check bash -c '[[ $(cat "$1"/agent-hub-rollback.*/agent-hub.app/marker) == original ]]' _ "$apps"
 [[ $failures == 0 ]] || { printf '%s failure(s)\n' "$failures" >&2; exit 1; }

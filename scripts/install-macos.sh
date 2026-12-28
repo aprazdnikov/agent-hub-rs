@@ -17,6 +17,30 @@ command -v ruby >/dev/null || fail 'нужен ruby (входит в macOS)'
 repo='aprazdnikov/agent-hub-rs'
 apps_dir=${APPS_DIR:-"$HOME/Applications"}
 tag=${1:-${TAG:-}}
+[[ $apps_dir == /* && $apps_dir != / && $apps_dir != */ && $apps_dir != *//* &&
+   $apps_dir/ != */./* && $apps_dir/ != */../* && $apps_dir != *$'\n'* ]] || fail 'нужен абсолютный физический каталог приложений'
+check_parent() {
+  local dir=$apps_dir
+  while [[ $dir != / ]]; do
+    [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || fail 'подмена каталога приложений'
+    dir=${dir%/*}
+    [[ -n $dir ]] || dir=/
+  done
+}
+check_parent
+check_bundle() {
+  local root=$1 info=$1/Contents/Info.plist cli=$1/Contents/MacOS/agent-hub foreign
+  for dir in "$root" "$root/Contents" "$root/Contents/MacOS"; do
+    [[ -d $dir && ! -L $dir && -O $dir ]] || fail 'чужой каталог бандла или ссылка'
+  done
+  [[ -f $cli && ! -L $cli && -x $cli && -O $cli && -f $info && ! -L $info && -O $info ]] || fail 'некорректный бандл'
+  foreign=$(find "$root" \( -type l -o ! \( -type f -o -type d \) -o \( -type f -links +1 \) -o ! -user "$(id -u)" \) -print) || fail 'проверка бандла не удалась'
+  [[ -z $foreign ]] || fail 'небезопасное содержимое бандла'
+  [[ $(plutil -extract CFBundleIdentifier raw "$info") == io.github.aprazdnikov.agent-hub &&
+     $(plutil -extract CFBundleExecutable raw "$info") == agent-hub &&
+     $(plutil -extract CFBundlePackageType raw "$info") == APPL ]] || fail 'это не Agent Hub'
+}
+
 
 case $(uname -m) in
   arm64) target=aarch64-apple-darwin ;;
@@ -63,17 +87,24 @@ require_idle() {
 }
 require_idle
 
+check_bundle "$work/unpack/agent-hub.app"
+check_parent
 mkdir -p "$apps_dir"
-app="$apps_dir/agent-hub.app"
+check_parent
+[[ -O $apps_dir ]] || fail 'чужой каталог приложений'
+cd -P "$apps_dir"
+[[ $PWD == "$apps_dir" ]] || fail 'каталог приложений перенаправлен'
+
+app=./agent-hub.app
 backup="${app}.old"
-stage=$(mktemp -d "$apps_dir/.agent-hub-install.XXXXXXXX") || fail 'не удалось подготовить папку установки'
+stage=$(mktemp -d "./.agent-hub-install.XXXXXXXX") || fail 'не удалось подготовить папку установки'
 cleanup() {
   rm -rf "$stage"
   [[ -z ${backup_owned:-} ]] || rmdir "$backup" 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
-ditto "unpack/agent-hub.app" "$stage/agent-hub.app" || fail 'не удалось подготовить бандл'
+ditto "$work/unpack/agent-hub.app" "$stage/agent-hub.app" || fail 'не удалось подготовить бандл'
 
 # macOS mv -n checks with access() before rename(), so it can replace a dangling
 # symlink or a destination created concurrently. Ruby's Fiddle calls the system
@@ -98,8 +129,14 @@ rm "$stage/checked"
 # Резервная папка служит блокировкой и никогда не заменяет существующий путь.
 mkdir -m 700 "$backup" 2>/dev/null || fail "резервная копия уже существует или недоступна: ${backup}"
 backup_owned=1
-require_idle
+check_bundle "$stage/agent-hub.app"
+if [[ -e $app || -L $app ]]; then check_bundle "$app"; fi
+# Use the same probe state for both process checks.
+(cd "$work"; require_idle)
+check_parent
+[[ . -ef $apps_dir ]] || fail 'каталог приложений заменён'
 if [[ -e $app || -L $app ]]; then
+  check_bundle "$app"
   rename_exclusive "$app" "$backup/agent-hub.app" || fail 'не удалось сохранить старую версию'
   [[ -e "$backup/agent-hub.app" || -L "$backup/agent-hub.app" ]] || fail 'не удалось сохранить старую версию'
 fi
@@ -115,8 +152,13 @@ if ! rename_exclusive "$stage/agent-hub.app" "$app"; then
   fi
   fail 'не удалось установить бандл'
 fi
-if [[ -e "$backup/agent-hub.app" || -L "$backup/agent-hub.app" ]]; then rm -rf "$backup/agent-hub.app"; fi
+if [[ -d "$backup/agent-hub.app" ]]; then
+  # Keep the entire old tree, including any user files, outside the lock path.
+  saved=$(mktemp -d "./agent-hub-rollback.XXXXXXXX") || fail 'старая версия в agent-hub.app.old'
+  rename_exclusive "$backup/agent-hub.app" "$saved/agent-hub.app" || fail 'старая версия в agent-hub.app.old'
+  note "резервная копия: $apps_dir/$saved/agent-hub.app"
+fi
 
 note 'готово'
-printf 'Установлено: %s (%s) в %s\n' "$tag" "$target" "$app"
-printf 'Запуск:      open "%s"\n' "$app"
+printf 'Установлено: %s (%s) в %s\n' "$tag" "$target" "$apps_dir/agent-hub.app"
+printf 'Запуск:      open "%s"\n' "$apps_dir/agent-hub.app"
