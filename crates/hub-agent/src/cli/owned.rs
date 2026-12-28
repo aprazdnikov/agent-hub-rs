@@ -226,9 +226,10 @@ mod group {
             };
             let guard = match guardian {
                 Some(result) => result,
-                None => match tokio::time::timeout(DRAIN / 2, self.guard.wait()).await {
-                    Ok(exit) => exit,
-                    Err(_) => {
+                None => {
+                    if let Ok(exit) = tokio::time::timeout(DRAIN / 2, self.guard.wait()).await {
+                        exit
+                    } else {
                         // The CLI has been reaped. Keep the profile barrier while
                         // the direct child still exists, even after caller timeout.
                         let _ = self.guard.start_kill();
@@ -237,7 +238,7 @@ mod group {
                         }
                         return Err("Foreground guard did not drain");
                     }
-                },
+                }
             };
             // SIGKILL alone is ambiguous. A healthy guardian sends D only
             // after receiving owner EOF and immediately before group kill.
