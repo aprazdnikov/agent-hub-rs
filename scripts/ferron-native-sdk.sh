@@ -4,7 +4,7 @@ set -euo pipefail
 out=${1:?new output directory required}
 rev=$(git rev-parse HEAD)
 mkdir "$out"
-git archive HEAD Cargo.toml Cargo.lock LICENSE crates/hub-local crates/hub-protocol crates/hub-client protocol/ferron 'scripts/FERRON-*.md' 'scripts/ferron-*'|tar xf - -C "$out"
+git archive HEAD Cargo.toml Cargo.lock LICENSE crates/hub-local crates/hub-protocol crates/hub-client protocol/ferron 'scripts/FERRON-*.md' 'scripts/ferron-*'|tar xmf - -C "$out"
 export CARGO_TARGET_DIR="$PWD/target"
 cd "$out"
 sed -i 's|^members = .*|members = ["crates/hub-client", "crates/hub-local", "crates/hub-protocol"]|;/^\[patch.crates-io\]/,+1d' Cargo.toml

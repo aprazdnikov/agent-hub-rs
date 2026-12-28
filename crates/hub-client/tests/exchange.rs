@@ -627,7 +627,8 @@ fn message_page_correlation_and_edit_preview_index() {
     for field in ["ok", "revision", "offset", "next_offset"] {
         let mut welcome = line(include_str!("../../../protocol/ferron/v1/write.jsonl"), 2);
         let actions = json!(["tasks.read", "tasks.write", "messages"]);
-        welcome["result"]["capabilities"] = actions.clone();
+        welcome["result"]["capabilities"] =
+            json!(["tasks.read", "tasks.write", "messages", "context.effective"]);
         let mut grant = grant();
         grant["result"]["actions"] = actions.clone();
         let mut second = line(PAGES, 4);
