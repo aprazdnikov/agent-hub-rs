@@ -100,7 +100,15 @@ def run(root,case):
         assert case=="workspace/tasks.start" and os.getenv("ASK")
         owner.binary=root/"sysroot/usr/bin/agent-hub"
         owner.binary.parent.mkdir(parents=True)
-        shutil.copy2(upgrade,owner.binary)
+        packages = None
+        if os.getenv("H12_DEB"):
+            spec12 = importlib.util.spec_from_file_location("deb", Path(__file__).with_name("h12_deb.py"))
+            deb = importlib.util.module_from_spec(spec12)
+            spec12.loader.exec_module(deb)
+            packages = deb.Packages(root/"sysroot", upgrade, current)
+            packages.apply(packages.old)
+        else:
+            shutil.copy2(upgrade,owner.binary)
         def preinstall():
             hook=Path(__file__).resolve().parents[1]/"packaging/linux/check-idle"
             return sp.run(["/bin/sh",hook,"upgrade"],env=dict(env,DPKG_ROOT=str(root/"sysroot")),capture_output=True,timeout=5)
@@ -117,6 +125,9 @@ def run(root,case):
         settings.parent.mkdir(parents=True)
         settings.write_text('[telegram]\nusers=[]\n[workspace]\nroot="'+str(home)+'"\n')
         env["DBUS_SESSION_BUS_ADDRESS"]=os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        if packages:
+            with settings.open("a") as out:
+                print(f'[qwen]\ncli="{home / "qwen"}"', file=out)
         initial_settings=settings.read_bytes()
     if os.getenv("BROKEN_SETTINGS"):
         cfg=home/"config/agent-hub"
@@ -423,6 +434,11 @@ for line in sys.stdin:
         if os.getenv("ASK"):
             request=owner.until(lambda:next(iter(rpc("approvals.list",scope)["pending"]),None),"permission")
             if upgrade:
+                if packages:
+                    packages.apply(current, busy=True)
+                    packages.apply(busy=True)
+                    assert Path(f"/proc/{pid}/exe").samefile(owner.binary)
+                    assert request == rpc("approvals.list",scope)["pending"][0]
                 verdict=preinstall()
                 assert verdict.returncode and b"update deferred" in verdict.stderr
                 assert sp.run([owner.binary,"--stop-idle-service"],cwd=repo,env=env,capture_output=True,timeout=15).returncode
@@ -539,8 +555,12 @@ for line in sys.stdin:
             for name in ("data","config"):
                 if (home/name).is_dir():
                     shutil.copytree(home/name,backup/name)
-            shutil.copy2(current,owner.binary.with_suffix(".next"))
-            owner.binary.with_suffix(".next").replace(owner.binary)
+            if packages:
+                packages.apply(current)
+                packages.apply(current)
+            else:
+                shutil.copy2(current,owner.binary.with_suffix(".next"))
+                owner.binary.with_suffix(".next").replace(owner.binary)
         else:
             stop()
         rpc,project=start()
@@ -562,18 +582,35 @@ for line in sys.stdin:
                 gui.wait(timeout=5)
                 cmd(owner.binary,"--stop-idle-service")
                 owner.until(lambda:owner.gone(pid),"updated idle exit")
+                if packages:
+                    (home/"data/new-version-only").write_text("keep")
                 # This disposable profile has no bot bindings or credentials.
                 for name in ("data","config"):
                     (home/name).rename(root/("updated-"+name))
                     shutil.copytree(backup/name,home/name)
-                shutil.copy2(upgrade,owner.binary.with_suffix(".prior"))
-                owner.binary.with_suffix(".prior").replace(owner.binary)
+                if packages:
+                    packages.apply()
+                    packages.apply(packages.old)
+                else:
+                    shutil.copy2(upgrade,owner.binary.with_suffix(".prior"))
+                    owner.binary.with_suffix(".prior").replace(owner.binary)
                 rpc,project=start()
                 task.update(project_id=project)
                 assert settings.read_bytes()==initial_settings
                 assert lookup(start_cmd)["operation_id"]==start_cmd["operation_id"]
                 assert get(1)["snapshot_id"]==a["snapshot_id"]
                 assert len((home/"calls").read_text().splitlines())==1
+                if packages:
+                    assert (root/"updated-data/new-version-only").read_text() == "keep"
+                    assert not (home/"data/new-version-only").exists()
+                    for config in (home/"config", root/"updated-config", backup/"config"):
+                        assert not list((config/"autostart").glob("*.desktop"))
+                    gui.terminate()
+                    gui.wait(timeout=5)
+                    cmd(owner.binary,"--stop-idle-service")
+                    owner.until(lambda:owner.gone(pid),"restored idle exit")
+                    packages.apply()
+                    assert settings.read_bytes() == initial_settings
                 print("PASS rollback stopped profile and settings")
             print("PASS",case,"restart")
             return
@@ -644,6 +681,7 @@ if os.getenv("H10_UPGRADE_FROM") and sys.argv[-1] != "--private-upgrade-bus":
         private=dict(HOME=tmp,XDG_CONFIG_HOME=tmp,XDG_DATA_HOME=tmp,XDG_RUNTIME_DIR=tmp,
                      PATH="/usr/bin:/bin",LANG="C.UTF-8",ASK="1",CHECK95="1",
                      H10_UPGRADE_FROM=os.environ["H10_UPGRADE_FROM"])
+        if os.getenv("H12_DEB"): private["H12_DEB"]="1"
         private.update({k:os.environ[k] for k in ("PATH","LD_LIBRARY_PATH") if k in os.environ})
         sys.exit(sp.call(["dbus-run-session","--config-file="+str(conf),"--",
                           sys.executable,"-IBu",*sys.argv,"--private-upgrade-bus"],env=private))
