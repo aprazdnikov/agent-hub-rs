@@ -114,7 +114,8 @@ mod tests {
         first.continuation = true;
         hub_app::git::run(first.clone(), CancellationToken::new()).await.unwrap();
         git(&one, &["switch", "-c", "different"]);
-        hub_app::git::run(first.clone(), CancellationToken::new()).await.unwrap();
+        let switched = hub_app::git::run(first.clone(), CancellationToken::new()).await;
+        assert_eq!(switched.is_ok(), cfg!(target_os = "linux"), "{switched:?}");
         assert_eq!(git(&one, &["branch", "--show-current"]), "different");
         assert_eq!(std::fs::read_to_string(one.join("README")).unwrap(), "task one");
 

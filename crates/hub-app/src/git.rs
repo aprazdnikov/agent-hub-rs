@@ -451,6 +451,9 @@ async fn execute(
         if let Some(sha) = base {
             return Ok(sha);
         }
+        if cfg!(target_os = "linux") && request.continuation {
+            return Ok(git.sha.clone());
+        }
         let head = root_head(&dir, cancel).await?;
         return verify_start(&dir, request, &head, cancel).await;
     }

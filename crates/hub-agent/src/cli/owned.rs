@@ -165,6 +165,8 @@ mod group {
         done: Completion,
         #[cfg(test)]
         fault: UnixStream,
+        #[cfg(test)]
+        guard_pid: u32,
     }
 
     pub(super) const DRAIN: Duration = Duration::from_secs(5);
@@ -224,7 +226,18 @@ mod group {
             };
             let guard = match guardian {
                 Some(result) => result,
-                None => self.guard.wait().await,
+                None => match tokio::time::timeout(DRAIN / 2, self.guard.wait()).await {
+                    Ok(exit) => exit,
+                    Err(_) => {
+                        // The CLI has been reaped. Keep the profile barrier while
+                        // the direct child still exists, even after caller timeout.
+                        let _ = self.guard.start_kill();
+                        if self.guard.wait().await.is_err() {
+                            std::mem::forget(self.barrier.take());
+                        }
+                        return Err("Foreground guard did not drain");
+                    }
+                },
             };
             // SIGKILL alone is ambiguous. A healthy guardian sends D only
             // after receiving owner EOF and immediately before group kill.
@@ -287,6 +300,8 @@ mod group {
                 done: Completion(observed),
                 #[cfg(test)]
                 fault: watcher.control.try_clone()?,
+                #[cfg(test)]
+                guard_pid: watcher.guard.id().unwrap(),
             };
             #[cfg(target_os = "macos")]
             let _ = super::MONITORS.try_with(|group| group.borrow_mut().push(process.done.clone()));
@@ -374,6 +389,31 @@ kill -KILL 0"#,
             assert!(checked.load(std::sync::atomic::Ordering::Acquire));
             assert!(result.is_err());
             assert!(!root.path().join("executed").exists());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn stalled_guard_reports_failure_and_leaves_neighbour_alive() -> io::Result<()> {
+            let launch = || {
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30");
+                Guarded::spawn(cmd)
+            };
+            let mut first = launch()?;
+            let mut other = launch()?;
+            assert!(
+                Command::new("/bin/kill")
+                    .arg("-STOP")
+                    .arg(first.guard_pid.to_string())
+                    .status()
+                    .await?
+                    .success()
+            );
+            first.cancel();
+            assert!(timeout(DRAIN, first.wait()).await?.is_err());
+            assert!(timeout(Duration::from_millis(100), other.wait()).await.is_err());
+            other.cancel();
+            assert!(!timeout(DRAIN, other.wait()).await??.success());
             Ok(())
         }
 

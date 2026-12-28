@@ -17,6 +17,31 @@ pub(super) struct OriginAccess {
     pub git: bool,
     pub review: bool,
 }
+fn workspace_result(
+    book: &tasks::TaskBook,
+    physical: &str,
+    t: &Task,
+    authorized: bool,
+) -> Option<String> {
+    if !authorized
+        || t.isolated
+        || t.git.is_some()
+        || t.transfer.is_some()
+        || book.rules(&t.project).git.is_some()
+        || book.project_key(t.id)? != physical
+        || scope_key(&t.project).ok()? != physical
+    {
+        return None;
+    }
+    let run = t.runs.last()?;
+    if run.state != tasks::RunState::Completed || run.result.trim().is_empty() {
+        return None;
+    }
+    let id = book.context_origin(physical, t.id, run.id, false)?;
+    let source = book.operation(physical, &id.to_string())?;
+    source.key.digest.starts_with("w:").then(|| run.result.clone())
+}
+
 fn opinion_result(
     book: &tasks::TaskBook,
     physical: &str,
@@ -219,6 +244,16 @@ impl Source {
                 let option =
                     |value: &String| (!managed || !value.is_empty()).then(|| value.clone());
                 let reply = serde_json::json!(wire::GetTaskReply {
+                    workspace_result: workspace_result(
+                        book,
+                        &physical,
+                        task,
+                        !cfg!(target_os = "linux")
+                            && selected
+                            && access.review
+                            && access.git
+                            && !busy
+                    ),
                     opinion_result: opinion_result(
                         book,
                         &physical,
@@ -903,4 +938,39 @@ fn add_followups(
                 .filter(|a| a.starts_with("messages.") || a == "queue.resume"),
         );
     }
+}
+
+#[test]
+fn workspace_answer_requires_current_physical_run_and_review() {
+    use tasks::operations::Key;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let physical = scope_key(&root).unwrap();
+    let key = |digest: String| Key {
+        project: physical.clone(),
+        id: uuid::Uuid::new_v4().to_string(),
+        digest,
+    };
+    let mut book = tasks::TaskBook::default();
+    let id = book.create(root.clone(), "claude", "Title", "Draft").unwrap();
+    book.record_operation(key("a".repeat(64)), id, true, None).unwrap();
+    let start = key(format!("w:{}", "a".repeat(62)));
+    book.record_operation(start.clone(), id, false, None).unwrap();
+    let run = book
+        .begin(id, 1, None, jiff::Timestamp::now(), &hub_core::settings::AgentRoles::default())
+        .unwrap();
+    book.record(id, run, "H115_WRITE_OK").unwrap();
+    let read =
+        |b: &tasks::TaskBook, allowed| workspace_result(b, &physical, b.get(id).unwrap(), allowed);
+    assert!(read(&book, true).is_none());
+    book.finish(id, run, tasks::RunState::Completed, jiff::Timestamp::now()).unwrap();
+    assert!(read(&book, true).is_none());
+    book.record_context_run(&start, id, run).unwrap();
+    let book = tasks::TaskBook::decode(&book.encode().unwrap()).unwrap();
+    assert!(read(&book, false).is_none());
+    assert_eq!(read(&book, true).as_deref(), Some("H115_WRITE_OK"));
+    std::fs::rename(&root, temp.path().join("original")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(read(&book, true).is_none());
 }

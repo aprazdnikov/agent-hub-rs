@@ -435,6 +435,9 @@ impl Connection {
         if access.git {
             self.session.check(Right::Git)()?;
         }
+        if detail.get("workspace_result").is_some() {
+            self.session.check(Right::Review)()?;
+        }
         if detail.get("opinion_result").is_some() {
             self.session.check(Right::Extra("handoff"))()?;
         }

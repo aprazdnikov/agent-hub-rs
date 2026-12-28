@@ -422,6 +422,15 @@ fn operation(call: &Call, book: &TaskBook, physical: &str) -> Result<Operation> 
         let id = op.operation_id.0.to_string();
         let old = book.operation(physical, &id);
         let mut hash = operation_digest(method, p)?;
+        // Preserve the digest of receipts created before Workspace review.
+        if !cfg!(target_os = "linux")
+            && method == "tasks.start"
+            && p["snapshot_sha256"].is_string()
+            && p["preview_id"].as_str().is_some_and(|id| id.starts_with("context:confirm:"))
+            && old.is_none_or(|entry| entry.key.digest.starts_with("w:"))
+        {
+            hash.replace_range(..2, "w:");
+        }
         if method.starts_with("teams.")
             && p["task_id"]
                 .as_str()
