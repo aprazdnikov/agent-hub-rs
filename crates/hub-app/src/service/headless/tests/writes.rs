@@ -794,3 +794,56 @@ async fn physical_project_connects_new_desktop_and_ipc_cards() {
     assert!(list.tasks.iter().any(|t| t.title == "IDE"));
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn model_edit_preserves_desktop_pi_approval_and_receipt() {
+    use hub_telegram::hub::tasks::Request;
+    for approval in ["default", "yolo"] {
+        let mut rig = Rig::new();
+        let owner = rig.open_writer();
+        let desktop = |input| {
+            crate::desktop_tasks::request(
+                &rig.source.tasks,
+                &rig.root,
+                hub_core::domain::BackendKind::Pi,
+                input,
+                None,
+                rig.temp.path(),
+            )
+            .unwrap()
+        };
+        desktop(Request::Create { title: "Pi".into(), prompt: "Local draft".into() });
+        desktop(Request::SetOptions {
+            id: 1,
+            revision: 1,
+            options: hub_core::options::OptionsDraft {
+                pi_approval: approval.into(),
+                ..Default::default()
+            },
+        });
+        let (mut client, grant) = rig.writer().await;
+        let project = &grant["project_id"];
+        client.ok("events.subscribe", json!({"project_id":project})).await;
+        let edit = json!({"project_id":project,"task_id":"1","operation_id":fresh(),"expected_revision":"2","options":{"model":"local/test"}});
+        let receipt = client.ok("tasks.edit", edit.clone()).await;
+        assert_eq!(client.ok("tasks.edit", edit.clone()).await, receipt);
+        assert_eq!(
+            client
+                .ok(
+                    "operations.get",
+                    json!({"project_id":project,"operation_id":edit["operation_id"]})
+                )
+                .await,
+            receipt
+        );
+        let mut stale = edit;
+        stale["operation_id"] = json!(fresh());
+        client.error("tasks.edit", stale, "stale_revision").await;
+        let book = rig.source.tasks.read().unwrap();
+        let task = book.get(1).unwrap();
+        assert_eq!(task.options.pi_approval, approval);
+        assert_eq!(task.options.model, "local/test");
+        assert_eq!(task.revision, 3);
+        rig.stop(owner).await;
+    }
+}

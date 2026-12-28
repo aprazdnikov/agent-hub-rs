@@ -837,7 +837,7 @@ impl<C: Connector> Supervisor<C> {
         let method = call.method.as_str();
         let create = method == "tasks.create";
         let external = fixture::mode();
-        let request = draft(method, p)?;
+        let mut request = draft(method, p)?;
         let key = key.ok_or(Kind::Unsupported)?;
         let entry = service
             .edit_if_idle(&root, Kind::Busy, |b| {
@@ -858,6 +858,10 @@ impl<C: Connector> Supervisor<C> {
                     let q: wire::Edit = parse(p)?;
                     let id = q.task_id.parse().map_err(|_| Kind::WrongProject)?;
                     let task = current(b, &root, physical, id, q.expected_revision.0)?;
+                    // IPC TaskOptions does not own the independent Desktop Pi approval.
+                    if let Request::SetOptions { options, .. } = &mut request {
+                        options.pi_approval.clone_from(&task.options.pi_approval);
+                    }
                     if !self.isolated
                         && let Some(options) = q.options
                     {
