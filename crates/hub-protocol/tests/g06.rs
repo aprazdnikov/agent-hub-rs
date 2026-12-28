@@ -67,3 +67,19 @@ fn offline_plan_requires_temporary_second_opinion() {
     plan["execution"]["network"] = json!(true);
     assert_eq!(q.check(&from_value(plan).unwrap()), Ok(()));
 }
+
+#[test]
+fn isolated_template_is_offline_with_effective_policy() {
+    let (mut q, mut plan) = exchange::<TemplatePreview>().unwrap();
+    q.template.git_mode = "isolated".into();
+    plan["template"]["git_mode"] = json!("isolated");
+    plan["execution"]["workspace"] = json!("isolated");
+    plan["execution"]["source_writable"] = json!(false);
+    assert!(q.check(&from_value(plan.clone()).unwrap()).is_ok());
+    plan["execution"]["network"] = json!(false);
+    assert!(q.check(&from_value(plan.clone()).unwrap()).is_err());
+    plan["execution"]["effective"] = json!({"network":false,"source_writable":false,"mode":"read-only/never","approval":"never","effort":null});
+    assert!(q.check(&from_value(plan.clone()).unwrap()).is_ok());
+    plan["execution"]["network"] = json!(true);
+    assert!(q.check(&from_value(plan).unwrap()).is_err());
+}

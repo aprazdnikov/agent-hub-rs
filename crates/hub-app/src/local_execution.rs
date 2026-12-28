@@ -370,11 +370,12 @@ impl Runtime {
         activity.git_only = matches!(action, Action::Prepare(_));
         let team = activity.team.clone();
         check_target(task, project, queued)?;
-        if task.isolated
-            && !activity.git_only
-            && (!isolated_available() || team.is_some() || task.agent_worktrees)
-        {
-            return Err("Для этого режима недоступна защита исходной копии на уровне ОС.".into());
+        if !activity.git_only {
+            check_isolation(
+                if queued { task.selected_worktree() } else { task.isolated },
+                team.is_some() || task.agent_worktrees,
+                isolated_available,
+            )?;
         }
         let session = task_session(task, project)?;
         let workspace = hub_telegram::execution::Workspace::from(task);
@@ -743,6 +744,7 @@ impl Worker {
             Action::Start(next) => next,
             Action::Prepare(_) => return self.prepare_git(task).await,
         };
+        check_isolation(task.isolated, task.agent_worktrees, isolated_available)?;
         let opinion = check_opinion(task)?;
         let session = self.prepare_turn(task, session, opinion).await?;
         #[cfg(target_os = "linux")]
@@ -1439,6 +1441,15 @@ impl StartAdmission<'_> {
                     }
                 }
                 Action::Start(next) => {
+                    let actual = book.get(id)?;
+                    if queued && actual.isolated != task.selected_worktree() {
+                        return Err("Изменился режим очереди.".into());
+                    }
+                    check_isolation(
+                        actual.isolated,
+                        team.is_some() || actual.agent_worktrees,
+                        isolated_available,
+                    )?;
                     let mut probe = book.clone();
                     begin_step(&mut probe, task, next, Timestamp::now(), roles, team)?;
                 }
@@ -1485,4 +1496,15 @@ pub(crate) fn isolated_available() -> bool {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     false
+}
+
+fn check_isolation(
+    isolated: bool,
+    multiple: bool,
+    available: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    if isolated && (multiple || !available()) {
+        return Err("Для этого режима недоступна защита исходной копии на уровне ОС.".into());
+    }
+    Ok(())
 }

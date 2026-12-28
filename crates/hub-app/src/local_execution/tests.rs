@@ -1150,3 +1150,27 @@ async fn ipc_file_channel_seals_before_blocking_delivery() {
     assert_eq!(files[0].caption, "Итог");
     crate::supervisor::writes::review_files::check_delivery(&files[0]);
 }
+
+#[test]
+fn queued_choice_controls_isolation_before_and_after_claim() {
+    let cwd = tempfile::tempdir().unwrap();
+    for selected in [true, false] {
+        let mut book = TaskBook::default();
+        let id = book.create(cwd.path().into(), "qwen", "task", "Inspect").unwrap();
+        book.set_workspace(id, 1, !selected).unwrap();
+        book.enqueue(id, book.get(id).unwrap().revision, None, selected, None).unwrap();
+        let task = book.get(id).unwrap();
+        assert_ne!(task.isolated, selected);
+        assert_eq!(task.selected_worktree(), selected);
+        let rev = task.revision;
+        for _ in 0..2 {
+            assert_eq!(
+                super::check_isolation(task.selected_worktree(), false, || false).is_err(),
+                selected
+            );
+            assert!(task.queue.is_some());
+        }
+        book.claim_with_context(id, rev, false).unwrap();
+        assert_eq!(book.get(id).unwrap().isolated, selected);
+    }
+}
