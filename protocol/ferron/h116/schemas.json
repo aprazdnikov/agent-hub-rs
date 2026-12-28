@@ -108,7 +108,8 @@
         "mode",
         "approval",
         "network",
-        "source_writable"
+        "source_writable",
+        "effort"
       ],
       "title": "Effective",
       "type": "object"
@@ -269,7 +270,8 @@
                   "mode",
                   "approval",
                   "network",
-                  "source_writable"
+                  "source_writable",
+                  "effort"
                 ],
                 "title": "Effective",
                 "type": "object"

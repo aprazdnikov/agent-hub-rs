@@ -25,3 +25,28 @@ fn paired_extensions_and_legacy_card() -> Test {
     assert!(lines.next().is_none());
     Ok(())
 }
+
+#[test]
+fn effort_required_but_nullable() -> Test {
+    let index: serde_json::Value =
+        serde_json::from_str(include_str!("../../../protocol/ferron/h116/schemas.json"))?;
+    for pointer in [
+        "/extensions/context.effective",
+        "/methods/opinion.preview/response/$defs/Execution/properties/effective",
+    ] {
+        let policy = index.pointer(pointer).ok_or("missing policy")?;
+        assert!(
+            policy
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|fields| fields.iter().any(|key| key == "effort"))
+        );
+        assert!(
+            policy
+                .pointer("/properties/effort/type")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|types| types.iter().any(|ty| ty == "null"))
+        );
+    }
+    Ok(())
+}
