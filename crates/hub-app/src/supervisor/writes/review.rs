@@ -24,6 +24,8 @@ const CAPTURE: &str = include_str!("capture.py");
 const CLI: &str = include_str!("../../../../../scripts/ferron-review-cli.py");
 pub(crate) type Tickets = Arc<Mutex<Option<Ticket>>>;
 pub(crate) struct Ticket {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) target: Option<Arc<hub_agent::native_pin::Target>>,
     pub(super) grant: String,
     pub(super) plan: String,
     pub(super) id: String,
@@ -125,6 +127,12 @@ const PYTHON: &str = r"C:\Program Files\Python313\python.exe";
 #[cfg(unix)]
 const PYTHON: &str = "/usr/bin/python3";
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tools_available() -> bool {
+    [PYTHON, crate::git::GIT_PROGRAM]
+        .iter()
+        .all(|path| hub_local::Chain::open(Path::new(path), false).is_ok())
+}
 struct Reader {
     command: std::process::Command,
     #[cfg(any(windows, target_os = "macos"))]
@@ -245,6 +253,27 @@ fn patch(data: &Value, r: &Run, scope: Scope) -> Value {
     json!({"state":state,"files":[],"text":text.unwrap_or_default()})
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
+fn captured(data: &Value) -> bool {
+    ["/run_delta/state", "/all_changes/state"]
+        .iter()
+        .all(|key| matches!(data.pointer(key).and_then(Value::as_str), Some("complete" | "empty")))
+        && data.pointer("/stamp/root_identity").is_some_and(Value::is_object)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_permission(call: &Call) -> Result<()> {
+    if call.method != "results.get" {
+        return Err(Kind::Unsupported);
+    }
+    if !call.rights.write {
+        return Err(Kind::AccessDenied);
+    }
+    (call.check)()?;
+    call.review.as_ref().ok_or(Kind::AccessDenied)?()?;
+    call.git.as_ref().ok_or(Kind::AccessDenied)?()
+}
+
 struct Saved<'a> {
     task: &'a Task,
     run: &'a Run,
@@ -268,6 +297,20 @@ impl<'a> Saved<'a> {
         let run = task.runs.iter().find(|r| r.id == q.run.get()).ok_or(Kind::StaleResult)?;
         if run.state == RunState::Running {
             return Err(Kind::Busy);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let op = book
+                .context_origin_for(physical, id, run.id, true, true)
+                .ok_or(Kind::StaleResult)?;
+            if task.git.is_none()
+                || task.transfer.is_some()
+                || !book
+                    .operation(physical, &op.to_string())
+                    .is_some_and(|e| e.key.digest.starts_with("p:"))
+            {
+                return Err(Kind::StaleResult);
+            }
         }
         let git = call.git.as_ref().is_some_and(|check| check().is_ok());
         let mut history = vec![];
@@ -296,9 +339,9 @@ impl<'a> Saved<'a> {
     }
     fn current(&self) -> bool {
         #[cfg(not(target_os = "linux"))]
-        if self.task.git.is_some()
-            && (self.data.pointer("/run_delta/state").and_then(Value::as_str) != Some("complete")
-                || stamp(&self.task.execution_dir()).as_ref() != Ok(field(&self.data, "stamp")))
+        if self.task.git.is_none()
+            || !captured(&self.data)
+            || verify_stamp(&self.task.execution_dir(), field(&self.data, "stamp")).is_err()
         {
             return false;
         }
@@ -360,7 +403,7 @@ impl<'a> Saved<'a> {
         let attempt =
             self.history.iter().find(|a| a.run.get() == run.id).ok_or(Kind::StaleResult)?;
         let mut actions = vec![];
-        if self.current() && free {
+        if cfg!(target_os = "linux") && self.current() && free {
             actions.push("tasks.accept");
             if call.git.as_ref().is_some_and(|c| c().is_ok()) && self.live().is_ok() {
                 actions.push("review.preview");
@@ -372,12 +415,19 @@ impl<'a> Saved<'a> {
         for output in &self.outputs {
             attachments.push(json!(output.describe(field(&self.address, "snapshot_id"))?));
         }
+        let checkout = self.checkout(call);
+        #[cfg(not(target_os = "linux"))]
+        if checkout.is_none() || !free || !self.current() {
+            return Err(Kind::StaleResult);
+        }
         let stamp = field(&self.data, "stamp");
+        let actual_root =
+            checkout.as_ref().map_or_else(|| field(stamp, "root").clone(), |c| json!(c.worktree));
         let delta = patch(&self.data, run, Scope::RunDelta);
         Ok(
             json!({"attempt":attempt,"history":self.history,"revision":wire::Counter(task.revision),"rules_revision":wire::Counter(self.rules.revision),
-    "checkout":self.checkout(call),"summary":run.result,"base":if stamp.is_null(){"legacy"}else{"attempt_start"},"mode":if stamp.is_null(){"unknown"}else if task.isolated{"isolated"}else{"shared"},
-    "repository_id":(!stamp.is_null()).then_some(&call.scope.repository_id),"actual_root":field(stamp,"root"),"root_identity":field(stamp,"root_identity"),"branch":field(stamp,"branch"),"sha":field(stamp,"sha"),
+    "checkout":checkout,"summary":run.result,"base":if stamp.is_null(){"legacy"}else{"attempt_start"},"mode":if stamp.is_null(){"unknown"}else if task.isolated{"isolated"}else{"shared"},
+    "repository_id":(!stamp.is_null()).then_some(&call.scope.repository_id),"actual_root":actual_root,"root_identity":field(stamp,"root_identity"),"branch":field(stamp,"branch"),"sha":field(stamp,"sha"),
     "started_at":run.started_at.map(|v|v.to_string()),"finished_at":run.finished_at.map(|v|v.to_string()),
     "run_delta":field(&delta,"state"),"all_changes":patch(&self.data,run,Scope::AllChanges).get("state"),"files":field(&delta,"files"),"attachments":attachments,"allowed_actions":actions}),
         )
@@ -451,6 +501,8 @@ impl<C: Connector> Supervisor<C> {
         physical: &str,
     ) -> Result<Answer> {
         (call.check)()?;
+        #[cfg(not(target_os = "linux"))]
+        read_permission(call)?;
         // Committed UUIDs have already been replayed. Consume before any fallible
         // live validation, even when the caller can later restore the old bytes.
         let permit = if call.method == "tasks.rework" {
@@ -472,7 +524,23 @@ impl<C: Connector> Supervisor<C> {
                 .inspect_project(&task.project, |_, busy| !busy)
                 .map_err(|_| Kind::Unavailable)?;
         if call.method.starts_with("results.") {
-            return saved.read(call, free);
+            let reply = saved.read(call, free)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                if !service
+                    .inspect_project(&task.project, |current, busy| {
+                        !busy
+                            && current.get(task.id).ok() == Some(task)
+                            && current.rules(&task.project) == saved.rules
+                    })
+                    .map_err(|_| Kind::Unavailable)?
+                    || scope_key(&task.project)? != physical
+                {
+                    return Err(Kind::StaleResult);
+                }
+                read_permission(call)?;
+            }
+            return Ok(reply);
         }
         if !saved.current() {
             return Err(Kind::StaleResult);
@@ -541,6 +609,42 @@ fn instructions(data: &Value, comments: &[api::Comment]) -> Result<String> {
     Ok(text)
 }
 
+fn preview_rework(
+    call: &Call,
+    saved: &Saved<'_>,
+    q: &api::Preview,
+    prompt: &str,
+    selection: Option<&super::Selection>,
+    plan: String,
+) -> Result<Answer> {
+    let id = format!("review:{}", uuid::Uuid::new_v4());
+    let mut result = json!(q);
+    let fields = result.as_object_mut().ok_or(Kind::Unsupported)?;
+    fields.insert("prompt".into(), json!(prompt));
+    if let Some(s) = selection {
+        let checks = saved
+            .rules
+            .workflow
+            .as_ref()
+            .map(hub_core::tasks::workflow::WorkflowChoice::command)
+            .into_iter()
+            .collect::<Vec<_>>();
+        fields.insert("execution".into(),json!({"agent":saved.task.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}));
+    }
+    fields.insert("preview_id".into(), json!(id));
+    fields.insert("allowed_actions".into(), json!(["tasks.rework"]));
+    let answer = bounded(result)?;
+    *call.ticket.lock().map_err(|_| Kind::Unavailable)? = Some(Ticket {
+        #[cfg(not(target_os = "linux"))]
+        target: None,
+        grant: call.grant.clone(),
+        plan,
+        id,
+        at: Instant::now(),
+    });
+    Ok(answer)
+}
+
 impl<C: Connector> Supervisor<C> {
     fn revise(
         &mut self,
@@ -565,26 +669,7 @@ impl<C: Connector> Supervisor<C> {
         let plan = digest(&json!([q, prompt, saved.rules, selection]));
 
         if call.method == "review.preview" {
-            let id = format!("review:{}", uuid::Uuid::new_v4());
-            let mut result = json!(q);
-            let fields = result.as_object_mut().ok_or(Kind::Unsupported)?;
-            fields.insert("prompt".into(), json!(prompt));
-            if let Some(s) = &selection {
-                let checks = saved
-                    .rules
-                    .workflow
-                    .as_ref()
-                    .map(hub_core::tasks::workflow::WorkflowChoice::command)
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                fields.insert("execution".into(),json!({"agent":task.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}));
-            }
-            fields.insert("preview_id".into(), json!(id));
-            fields.insert("allowed_actions".into(), json!(["tasks.rework"]));
-            let answer = bounded(result)?;
-            *call.ticket.lock().map_err(|_| Kind::Unavailable)? =
-                Some(Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
-            return Ok(answer);
+            return preview_rework(call, saved, &q, &prompt, selection.as_ref(), plan);
         }
         let cmd: api::Rework = parse(&call.params)?;
         let ticket = permit.ok_or(Kind::StaleResult)?;
@@ -667,6 +752,9 @@ pub(crate) struct Capture {
     path: PathBuf,
 }
 async fn capture(cwd: &Path, mode: &str, data: &[u8]) -> Option<Vec<u8>> {
+    capture_with(Reader::new(cwd).ok()?, mode, data).await
+}
+async fn capture_with(reader: Reader, mode: &str, data: &[u8]) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 5 * 1024 * 1024;
     let script = CAPTURE;
@@ -677,7 +765,6 @@ async fn capture(cwd: &Path, mode: &str, data: &[u8]) -> Option<Vec<u8>> {
         script
     };
     let run = async {
-        let reader = Reader::new(cwd).ok()?;
         let mut command = tokio::process::Command::from(reader.command);
         command
             .args([script, mode])
@@ -720,26 +807,53 @@ async fn capture(cwd: &Path, mode: &str, data: &[u8]) -> Option<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(12), run).await.ok().flatten()
 }
 impl Capture {
-    pub(crate) async fn begin(cwd: &Path) -> Option<Self> {
+    pub(crate) async fn begin(
+        cwd: &Path,
+        #[cfg(not(target_os = "linux"))] original: &hub_local::Chain,
+    ) -> Option<Self> {
         if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
             return None;
         }
         let key = crate::local_execution::IPC_PROMPT.try_with(|v| v.as_ref()?.1.clone()).ok()??;
-        if key.digest.starts_with("y:") {
+        if !cfg!(target_os = "linux") && !key.digest.starts_with("p:") {
             return None;
         }
         let id = uuid::Uuid::parse_str(&key.id).ok()?;
         let path = store(&crate::gui::home_or_root(), &key.project, id);
+        let reader = Reader::new(cwd).ok()?;
+        #[cfg(not(target_os = "linux"))]
+        let pins = {
+            let pins = Reader::new(cwd).ok()?.pins;
+            original.check().ok()?;
+            for current in [&reader.pins[0], &pins[0]] {
+                if hub_local::file_identity(current.file()).ok()?
+                    != hub_local::file_identity(original.file()).ok()?
+                {
+                    return None;
+                }
+            }
+            pins
+        };
         Some(Self {
-            #[cfg(any(windows, target_os = "macos"))]
-            pins: Reader::new(cwd).ok()?.pins,
+            #[cfg(not(target_os = "linux"))]
+            pins,
             identity: root_id(cwd)?,
             path,
-            before: capture(cwd, "before", &[]).await?,
+            before: capture_with(reader, "before", &[]).await?,
         })
     }
     pub(crate) async fn finish(self, cwd: &Path) -> Option<()> {
-        let bytes = capture(cwd, "after", &self.before).await?;
+        let reader = Reader::new(cwd).ok()?;
+        #[cfg(not(target_os = "linux"))]
+        for (old, new) in self.pins.iter().zip(&reader.pins) {
+            old.check().ok()?;
+            if hub_local::file_identity(old.file()).ok()?
+                != hub_local::file_identity(new.file()).ok()?
+            {
+                return None;
+            }
+        }
+        let bytes = capture_with(reader, "after", &self.before).await?;
         let mut data: Value = serde_json::from_slice(&bytes).ok()?;
         #[cfg(any(windows, target_os = "macos"))]
         for pin in &self.pins {
@@ -768,6 +882,19 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_review_requires_both_deltas_and_a_stamp() {
+        let mut data = json!({"run_delta":{"state":"empty"},"all_changes":{"state":"complete"},"stamp":{"root_identity":{}}});
+        assert!(captured(&data));
+        data["run_delta"]["state"] = "unavailable".into();
+        assert!(!captured(&data));
+        data["run_delta"]["state"] = "complete".into();
+        data["all_changes"]["state"] = "truncated".into();
+        assert!(!captured(&data));
+        data["all_changes"]["state"] = "empty".into();
+        data["stamp"] = Value::Null;
+        assert!(!captured(&data));
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn capture_binds_checkout_and_rejects_redirects() {

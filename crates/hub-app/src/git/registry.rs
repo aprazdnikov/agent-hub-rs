@@ -104,8 +104,8 @@ pub(super) async fn list(cwd: &Path, cancel: &CancellationToken) -> Result<Vec<E
 // Resolve both halves of a linked worktree registration without decoding
 // Unix filenames. The registry alone only tells us where Git expects it.
 fn pointer(file: &Path, prefix: &[u8]) -> Result<PathBuf, String> {
-    let error = "Не удалось проверить регистрацию worktree.";
     use std::io::Read;
+    let error = "Не удалось проверить регистрацию worktree.";
     let pin = hub_local::Chain::source(file).map_err(|_| error)?;
     let mut bytes = Vec::new();
     pin.file().take(65537).read_to_end(&mut bytes).map_err(|_| error)?;
@@ -120,7 +120,18 @@ fn pointer(file: &Path, prefix: &[u8]) -> Result<PathBuf, String> {
     };
     #[cfg(not(unix))]
     let path = PathBuf::from(std::str::from_utf8(raw).map_err(|_| error)?);
-    std::fs::canonicalize(file.parent().ok_or(error)?.join(path)).map_err(|_| error.into())
+    let parent = file.parent().ok_or(error)?;
+    #[cfg(windows)]
+    let path = if path == Path::new("../..") && file.file_name().is_some_and(|n| n == "commondir") {
+        parent.parent().and_then(Path::parent).ok_or(error)?.to_owned()
+    } else {
+        parent.join(path)
+    };
+    #[cfg(windows)]
+    hub_local::check_local_drive(&path).map_err(|_| error)?;
+    #[cfg(unix)]
+    let path = parent.join(path);
+    std::fs::canonicalize(path).map_err(|_| error.into())
 }
 
 pub(super) fn verify_link(common: &Path, location: &Path, admin: &Path) -> Result<(), String> {
@@ -147,6 +158,8 @@ pub(super) async fn checked(
     use std::{collections::HashSet, fs};
     let error = "Не удалось подтвердить принадлежность worktree. Проверьте git worktree list.";
     let common = super::isolated::common(cwd, cancel).await?;
+    #[cfg(windows)]
+    hub_local::check_local_drive(&common.join("worktrees")).map_err(|_| error)?;
     let mut pending = HashSet::from([common.clone()]);
     match fs::read_dir(common.join("worktrees")) {
         Ok(entries) => {
@@ -163,6 +176,8 @@ pub(super) async fn checked(
     }
     let mut result = Vec::new();
     for mut entry in list(cwd, cancel).await? {
+        #[cfg(windows)]
+        hub_local::check_local_drive(&entry.path).map_err(|_| error)?;
         entry.path = fs::canonicalize(&entry.path).map_err(|_| error)?;
         let admin = fs::canonicalize(super::marker_directory(&entry.path, cancel).await?)
             .map_err(|_| error)?;

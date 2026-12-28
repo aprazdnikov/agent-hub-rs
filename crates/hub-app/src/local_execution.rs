@@ -38,6 +38,23 @@ use uuid::Uuid;
 
 const PREPARING: &str = "Подготовка запуска…";
 
+fn transfer_authorized(tag: &str, parent: Option<u64>, native: bool) -> bool {
+    if native {
+        parent.is_some_and(|id| tag.starts_with(&format!("y:{id}:")))
+    } else {
+        tag.starts_with("c:")
+    }
+}
+#[test]
+fn transfer_authorization_binds_origin_and_transport() {
+    assert!(transfer_authorized("y:5:op", Some(5), true));
+    for tag in ["c:op", "y:55:op", "o:5:op", "p:op"] {
+        assert!(!transfer_authorized(tag, Some(5), true));
+    }
+    assert!(!transfer_authorized("y:5:op", None, true));
+    assert!(!transfer_authorized("y:5:op", Some(5), false));
+    assert!(transfer_authorized("c:op", Some(5), false));
+}
 fn begin_step(
     book: &mut hub_core::tasks::TaskBook,
     task: &Task,
@@ -55,9 +72,13 @@ fn begin_step(
         if team.is_some()
             || !IPC_PROMPT
                 .try_with(|v| {
-                    v.as_ref()
-                        .and_then(|(_, k)| k.as_ref())
-                        .is_some_and(|k| k.digest.starts_with("c:"))
+                    v.as_ref().and_then(|(_, k)| k.as_ref()).is_some_and(|k| {
+                        transfer_authorized(
+                            &k.digest,
+                            task.transfer.as_ref().and_then(|t| t.opinion_of),
+                            !cfg!(target_os = "linux"),
+                        )
+                    })
                 })
                 .unwrap_or(false)
         {
@@ -503,6 +524,8 @@ enum Output<'a> {
     Review,
 }
 struct Attempt {
+    #[cfg(not(target_os = "linux"))]
+    workspace: hub_local::Chain,
     #[cfg(target_os = "linux")]
     workspace: Option<pin::Workspace>,
     service: Arc<TaskService>,
@@ -512,7 +535,39 @@ struct Attempt {
     finished: bool,
 }
 impl Attempt {
+    async fn begin_capture(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<(Option<crate::supervisor::writes::review::Capture>, bool), String> {
+        let requires_capture = !cfg!(target_os = "linux")
+            && IPC_PROMPT
+                .try_with(|input| {
+                    input
+                        .as_ref()
+                        .and_then(|(_, key)| key.as_ref())
+                        .is_some_and(|k| k.digest.starts_with("p:"))
+                })
+                .unwrap_or_default();
+        let capture = if cfg!(target_os = "linux") || requires_capture {
+            crate::supervisor::writes::review::Capture::begin(
+                cwd,
+                #[cfg(not(target_os = "linux"))]
+                &self.workspace,
+            )
+            .await
+        } else {
+            None
+        };
+        self.check_workspace()?;
+        if requires_capture && capture.is_none() {
+            return Err("Не удалось подтвердить исходный снимок Git.".into());
+        }
+        Ok((capture, requires_capture))
+    }
+
     fn check_workspace(&self) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        self.workspace.check().map_err(|_| "Изменился рабочий каталог задачи.")?;
         #[cfg(target_os = "linux")]
         if let Some(workspace) = &self.workspace {
             workspace.check()?;
@@ -682,10 +737,7 @@ impl Worker {
             Action::Start(next) => next,
             Action::Prepare(_) => return self.prepare_git(task).await,
         };
-        let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
-        if opinion && !crate::supervisor::writes::sandbox_available() {
-            return Err("Для второго мнения требуется изолированное окружение.".into());
-        }
+        let opinion = check_opinion(task)?;
         let session = self.prepare_turn(task, session, opinion).await?;
         #[cfg(target_os = "linux")]
         let (session, workspace) = {
@@ -701,6 +753,9 @@ impl Worker {
             self.cancel.cancelled().await;
         }
         Self::verify_input(session.cwd.as_path())?;
+        #[cfg(not(target_os = "linux"))]
+        let workspace = hub_local::Chain::open(session.cwd.as_path(), true)
+            .map_err(|_| "Не подтверждён рабочий каталог.")?;
         let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if self.cancel.is_cancelled() {
                 return Err("Запуск остановлен до начала работы агента.".into());
@@ -743,7 +798,6 @@ impl Worker {
             }
         });
         let mut attempt = Attempt {
-            #[cfg(target_os = "linux")]
             workspace,
             service: self.service.clone(),
             activity: self.activity.clone(),
@@ -917,6 +971,22 @@ impl Worker {
             None
         }
     }
+    async fn save_legacy_diff(
+        &self,
+        attempt: &Attempt,
+        cwd: &std::path::Path,
+        baseline: &crate::task_diff::TaskBaseline,
+    ) -> Result<(), String> {
+        let diff = crate::task_diff::capture_for_task(cwd, baseline).await;
+        attempt.check_workspace()?;
+        if let Err(error) = self.service.access(Access::Internal, |book, _| {
+            attempt.check_workspace()?;
+            book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))
+        }) {
+            tracing::warn!(%error, "Не удалось сохранить изменения запуска");
+        }
+        Ok(())
+    }
     async fn execute_attempt(
         &self,
         session: &TopicSession,
@@ -929,8 +999,16 @@ impl Worker {
         let cwd = session.cwd.as_path();
         let memory = self.attempt_memory(session, &settings).await;
         attempt.check_workspace()?;
-        let mut baseline = self.attempt_baseline(cwd).await;
-        let capture = crate::supervisor::writes::review::Capture::begin(cwd).await;
+        // Never reopen an IPC checkout by name for the legacy diff. The
+        // authenticated snapshot is the only result source on native IPC.
+        let legacy = cfg!(target_os = "linux") || !ipc_check() && !cfg!(target_os = "macos");
+        let mut baseline = if legacy {
+            self.attempt_baseline(cwd).await
+        } else {
+            crate::task_diff::TaskBaseline::Single(None)
+        };
+        attempt.check_workspace()?;
+        let (capture, requires_capture) = attempt.begin_capture(cwd).await?;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
             let outcome =
@@ -968,14 +1046,15 @@ impl Worker {
         };
         attempt.check_workspace()?;
         self.status("Сохранение результата…");
-        let diff = crate::task_diff::capture_for_task(cwd, &baseline).await;
         if let Some(snapshot) = capture {
-            let _ = snapshot.finish(cwd).await;
+            let saved = snapshot.finish(cwd).await;
+            if requires_capture && saved.is_none() {
+                return Err("Не удалось подтвердить снимок результата.".into());
+            }
         }
-        if let Err(error) = self.service.access(Access::Internal, |book, _| {
-            book.record_diffs(attempt.id, attempt.run, &diff.all, Some(&diff.attempt))
-        }) {
-            tracing::warn!(%error, "Не удалось сохранить изменения запуска");
+        attempt.check_workspace()?;
+        if legacy {
+            self.save_legacy_diff(&attempt, cwd, &baseline).await?;
         }
         let checkpoint = self.service.access(Access::Internal, |book, _| {
             attempt.check_workspace()?;
@@ -1035,7 +1114,19 @@ impl Worker {
         let drive = self.drive_channel(session, prompt, settings, attempt, output, channel);
         #[cfg(any(windows, target_os = "macos"))]
         let drive = hub_agent::native_pin::guarded(
-            IPC_GATE.try_with(Clone::clone).unwrap_or_default(),
+            IPC_GATE.try_with(Clone::clone).unwrap_or_default().map(|gate| {
+                let cancel = self.cancel.clone();
+                Arc::new(move |path: &std::path::Path| {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".to_owned());
+                    }
+                    gate(path)?;
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".to_owned());
+                    }
+                    Ok(())
+                }) as LaunchGuard
+            }),
             drive,
         );
         let result =
@@ -1298,4 +1389,12 @@ fn task_session(task: &Task, project: &Path) -> Result<TopicSession, String> {
         AbsolutePath::new(project.to_path_buf()).ok_or("Нужен абсолютный каталог")?,
     );
     Ok(session)
+}
+
+fn check_opinion(task: &Task) -> Result<bool, String> {
+    let opinion = task.transfer.as_ref().is_some_and(|t| t.opinion_of.is_some());
+    if opinion && !crate::supervisor::writes::sandbox_available() {
+        return Err("Для второго мнения требуется изолированное окружение.".into());
+    }
+    Ok(opinion)
 }

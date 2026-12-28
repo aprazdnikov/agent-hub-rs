@@ -149,8 +149,8 @@ pub(crate) fn prepare(cmd: &mut tokio::process::Command) -> io::Result<Option<Ar
 }
 
 // Capture the task-local guard before transferring control to the launch
-// thread. The check runs after the guardian's acknowledgement, before exec.
-#[cfg(target_os = "macos")]
+// thread. Recheck after the guardian's acknowledgement or Job verification,
+// while the target cannot yet execute user code.
 pub(crate) fn release_check(
     pin: Option<Arc<Target>>,
 ) -> impl FnOnce() -> io::Result<()> + Send + 'static {
@@ -169,6 +169,58 @@ pub(crate) fn release_check(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[tokio::test]
+    async fn opinion_cannot_run_without_an_active_ticket() -> io::Result<()> {
+        // A non-IPC command has neither a ticket nor an active guard.
+        release_check(None)()?;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+        cmd.current_dir(&dir);
+        assert!(prepare(&mut cmd)?.is_none());
+        crate::cli::OPINION
+            .scope((dir.clone(), dir.join("source")), async {
+                assert!(prepare(&mut cmd).is_err());
+            })
+            .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_rechecks_the_opinion_guard_and_original_ticket() -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let work = root.join("opinion");
+        std::fs::create_dir(&work)?;
+        #[cfg(windows)]
+        let exe = std::env::current_exe()?;
+        #[cfg(target_os = "macos")]
+        let exe = std::path::PathBuf::from("/bin/sh");
+        let ticket = Arc::new(Target::open(&exe, &root)?);
+        let mut wrapper = Target::open(&exe, &work)?;
+        wrapper.original = Some(ticket.clone());
+        let pin = Arc::new(wrapper);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let flag = revoked.clone();
+        let guard: Guard = Arc::new(move |cwd| {
+            assert_eq!(cwd, work);
+            if flag.load(Ordering::Acquire) {
+                return Err("denied".into());
+            }
+            ticket.arm(&root).map_err(|e| e.to_string())
+        });
+        let release = guarded(Some(guard), async {
+            release_check(Some(pin.clone()))()?;
+            assert!(release_check(None)().is_err());
+            Ok::<_, io::Error>(release_check(Some(pin)))
+        })
+        .await?;
+        revoked.store(true, Ordering::Release);
+        assert!(release().is_err());
+        Ok(())
+    }
 
     #[test]
     fn wrappers_cannot_replace_the_policy_or_target() {

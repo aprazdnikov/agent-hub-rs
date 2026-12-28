@@ -25,7 +25,10 @@ pub fn spawn_owned(mut command: Command) -> io::Result<Child> {
     let _pin = crate::native_pin::prepare(&mut command)?;
     #[cfg(windows)]
     {
-        let (job, mut process) = hub_local::process_job::Job::spawn(command, PROFILE.get())?;
+        let (job, mut process) = hub_local::process_job::Job::spawn(
+            command,
+            crate::native_pin::release_check(_pin.clone()),
+        )?;
         let job = std::sync::Arc::new(job);
         let _ = MONITORS.try_with(|jobs| jobs.borrow_mut().push(job.clone()));
         Ok(Child {
@@ -39,7 +42,7 @@ pub fn spawn_owned(mut command: Command) -> io::Result<Child> {
     #[cfg(target_os = "macos")]
     {
         let mut process =
-            group::Guarded::spawn_checked(command, crate::native_pin::release_check(_pin))?;
+            group::Guarded::spawn_checked(command, crate::native_pin::release_check(_pin.clone()))?;
         Ok(Child {
             stdin: process.stdin.take(),
             stdout: process.stdout.take(),
@@ -92,8 +95,6 @@ type Monitor = group::Completion;
 #[cfg(any(windows, target_os = "macos"))]
 tokio::task_local! { static MONITORS: std::cell::RefCell<Vec<Monitor>>; }
 
-#[cfg(windows)]
-static PROFILE: std::sync::OnceLock<hub_local::process_job::Job> = std::sync::OnceLock::new();
 #[cfg(target_os = "macos")]
 static PROFILE: std::sync::OnceLock<(std::path::PathBuf, std::fs::File)> =
     std::sync::OnceLock::new();
@@ -103,15 +104,18 @@ static PROFILE: std::sync::OnceLock<(std::path::PathBuf, std::fs::File)> =
 #[cfg(any(windows, target_os = "macos"))]
 pub fn drain_foreground(directory: &std::path::Path) -> io::Result<()> {
     #[cfg(windows)]
-    let profile = hub_local::process_job::Job::profile(directory)?;
+    {
+        hub_local::process_job::Job::bind_profile(directory)
+    }
     #[cfg(target_os = "macos")]
-    let profile = {
+    {
         let file = hub_local::pin_directory(directory)?;
         file.lock()?;
         file.unlock()?;
-        (directory.to_owned(), file)
-    };
-    PROFILE.set(profile).map_err(|_| io::Error::other("Foreground profile already bound"))
+        PROFILE
+            .set((directory.to_owned(), file))
+            .map_err(|_| io::Error::other("Foreground profile already bound"))
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -212,14 +216,11 @@ mod group {
                 let _ = child.start_kill();
                 status = Some(child.wait().await);
             }
-            let exit = match status {
-                Some(Ok(exit)) => exit,
-                _ => {
-                    // Without a confirmed reap keep the profile closed until
-                    // owner exit. A PID lookup is not an identity guarantee.
-                    std::mem::forget(self.barrier.take());
-                    return Err("Cannot confirm foreground process exit");
-                }
+            let Some(Ok(exit)) = status else {
+                // Without a confirmed reap keep the profile closed until
+                // owner exit. A PID lookup is not an identity guarantee.
+                std::mem::forget(self.barrier.take());
+                return Err("Cannot confirm foreground process exit");
             };
             let guard = match guardian {
                 Some(result) => result,
@@ -231,7 +232,7 @@ mod group {
             if lost
                 || !guard.is_ok_and(|s| s.signal() == Some(9))
                 || self.ready.read_exact(&mut ack).is_err()
-                || ack != [b'D']
+                || ack != *b"D"
             {
                 return Err("Foreground process guard lost");
             }
@@ -259,7 +260,7 @@ mod group {
                 watcher.control.write_all(b"arm\n")?;
                 let mut ack = [0];
                 watcher.ready.read_exact(&mut ack)?;
-                if ack != [b'K'] || watcher.guard.try_wait()?.is_some() {
+                if ack != *b"K" || watcher.guard.try_wait()?.is_some() {
                     return Err(io::Error::other("Process guard unavailable"));
                 }
                 check()?;
@@ -347,7 +348,7 @@ kill -KILL 0"#,
             .spawn()?;
         let mut byte = [0];
         ready.read_exact(&mut byte)?;
-        if byte != [b'R'] {
+        if byte != *b"R" {
             return Err(io::Error::other("No process guard"));
         }
         Ok(Watcher { guard, control, ready, barrier })

@@ -219,11 +219,10 @@ fn checkout_requires_physical_local_path_syntax() {
         assert!(checkout_path(valid));
     }
     for invalid in [
-        r"C:
-ul.txt",
-        r"D:\COM1	ool.exe",
+        r"C:\nul.txt",
+        r"D:\COM1\tool.exe",
         r"C:\Lpt².exe",
-        r"C:ux .exe",
+        r"C:\aux .exe",
         r"\\server\share",
         r"C:\..\project",
         r"C:repo",

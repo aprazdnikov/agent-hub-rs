@@ -48,9 +48,9 @@ impl Chain {
                 require(meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.mode() & 0o111 != 0)?;
                 if super::uid() != 0 {
                     use std::os::fd::AsRawFd;
-                    // SAFETY: fd is borrowed here; the static string names this directory.
                     if dir {
                         require(
+                            // SAFETY: the directory descriptor is held and the literal is NUL terminated.
                             unsafe {
                                 libc::faccessat(file.as_raw_fd(), c".".as_ptr(), libc::W_OK, 0)
                             } != 0,

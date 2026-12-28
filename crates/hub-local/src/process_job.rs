@@ -28,6 +28,10 @@ fn checked(value: i32) -> io::Result<()> {
     if value == 0 { Err(Error::last_os_error()) } else { Ok(()) }
 }
 
+// Shared by backend launches and Git capture, even across Tokio runtimes.
+// The handle only closes at process termination.
+static PROFILE: std::sync::OnceLock<Job> = std::sync::OnceLock::new();
+
 pub struct Job(OwnedHandle);
 impl Job {
     pub(crate) fn handle(&self) -> HANDLE {
@@ -69,10 +73,12 @@ impl Job {
     }
 
     /// Reject an existing object, never attach to or terminate a previous owner's job.
-    pub fn profile(data: &Path) -> io::Result<Self> {
+    pub fn bind_profile(data: &Path) -> io::Result<()> {
         let profile = super::expected_profile(data)?;
         let name: Vec<_> = format!("Global\\agent-hub-{profile}\0").encode_utf16().collect();
-        Self::new(Some(&name))
+        PROFILE
+            .set(Self::new(Some(&name))?)
+            .map_err(|_| Error::other("Foreground profile already bound"))
     }
 
     pub(crate) fn anonymous() -> io::Result<Self> {

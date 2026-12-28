@@ -289,7 +289,10 @@ pub(super) fn read(
     intent: Option<&'static str>,
 ) -> Result<(Value, Option<Ticket>)> {
     let path = dunce::simplified(Path::new(&scope.actual_root));
-    if !scope.confirmed || path != Path::new(&scope.canonical_root) || !source.writes_to(path) {
+    if !scope.confirmed
+        || path != dunce::simplified(Path::new(&scope.canonical_root))
+        || !source.writes_to(path)
+    {
         return Err(Kind::WrongProject);
     }
     let physical = checked_root(path, root)?;
@@ -301,9 +304,7 @@ pub(super) fn read(
         scope.project_id.check(&query.project_id)?;
         return Ok((json!(applied), None));
     }
-    let mut p = p;
-    let extra: Option<wire::context::RuleProfile> =
-        p.as_object_mut().and_then(|o| o.remove("rule_profile")).map(parse).transpose()?;
+    let (p, extra) = take_profile(p)?;
     let (q, task) = preview_task(p, scope, &book, &physical, &policy)?;
     let selection = select(source, &q, task, &policy, intent.is_some())?;
     let configured = selection.is_some();
@@ -314,32 +315,16 @@ pub(super) fn read(
     }
     let pin = if prepared { Some(crate::git::ready::ReadyPin::open(task)?) } else { None };
     #[cfg(not(target_os = "linux"))]
-    let target = {
-        let (expected, watch) = selection.as_ref().ok_or(Kind::Unsupported)?;
-        let target = hub_agent::native_pin::Target::open(&expected.path, &task.execution_dir())
-            .map_err(|_| Kind::WrongProject)?;
-        if crate::supervisor::writes::Selection::task(&watch.borrow(), task, &policy)? != *expected
-        {
-            return Err(Kind::StaleRules);
-        }
-        std::sync::Arc::new(target)
-    };
+    let target = pin_target(&selection, task, &policy)?;
     let before = if confirm { stamps(path, root, &q)? } else { vec![] };
     let mut base = rules_prefix(&policy, extra.as_ref(), configured, confirm)?;
     let prefix = base.clone();
     base.push_str(&task.prompt);
     let (prompt, sources, total) = build(path, root, &q, base)?;
-    let mut warnings = vec!["git_unknown", "preview_only"];
-    if q.sources.iter().any(|s| s.unsaved) {
-        warnings.insert(0, "unsaved_context");
-    }
-    if prepared {
-        warnings.retain(|w| *w != "git_unknown");
-    }
+    let warnings = preview_warnings(&q, prepared);
     let checkout = if prepared { task.git.as_ref() } else { None };
     let execution = if prepared { task.execution_dir() } else { path.to_owned() };
-    let check = policy.workflow.as_ref().map(hub_core::tasks::workflow::WorkflowChoice::command);
-    let verification = json!({"mode":if check.is_some(){"configured"}else{"disabled"},"checks":check.into_iter().collect::<Vec<_>>(),"reviewer":null});
+    let verification = verification_policy(&policy);
     let hash = text_hash(&prompt);
     let preview_id = format!("context:{}", uuid::Uuid::new_v4());
     let (model, profile, options, access) = presentation(selection.as_ref());
@@ -552,6 +537,10 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
                 })
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    if task.git.is_some() && !crate::supervisor::writes::review::tools_available() {
+        return Err(Kind::Unavailable);
+    }
     if !valid
         || (!cfg!(target_os = "linux") && (task.backend != "claude" || task.transfer.is_some()))
         || (std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
@@ -610,4 +599,39 @@ fn stamps(base: &Path, root: &File, q: &ContextPreview) -> Result<Vec<Option<Sta
                 .transpose()
         })
         .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_target(
+    selection: &Option<Selected>,
+    task: &hub_core::tasks::Task,
+    policy: &ProjectRules,
+) -> Result<std::sync::Arc<hub_agent::native_pin::Target>> {
+    let (expected, watch) = selection.as_ref().ok_or(Kind::Unsupported)?;
+    hub_agent::cli::opinion::validate_cli(&expected.path).map_err(|_| Kind::Unavailable)?;
+    let target = hub_agent::native_pin::Target::open(&expected.path, &task.execution_dir())
+        .map_err(|_| Kind::WrongProject)?;
+    if crate::supervisor::writes::Selection::task(&watch.borrow(), task, policy)? != *expected {
+        return Err(Kind::StaleRules);
+    }
+    Ok(std::sync::Arc::new(target))
+}
+fn preview_warnings(q: &ContextPreview, prepared: bool) -> Vec<&'static str> {
+    let mut warnings = vec!["git_unknown", "preview_only"];
+    if q.sources.iter().any(|s| s.unsaved) {
+        warnings.insert(0, "unsaved_context");
+    }
+    if prepared {
+        warnings.retain(|w| *w != "git_unknown");
+    }
+    warnings
+}
+
+fn verification_policy(policy: &ProjectRules) -> Value {
+    let check = policy.workflow.as_ref().map(hub_core::tasks::workflow::WorkflowChoice::command);
+    json!({"mode":if check.is_some(){"configured"}else{"disabled"},"checks":check.into_iter().collect::<Vec<_>>(),"reviewer":null})
+}
+fn take_profile(mut p: Value) -> Result<(Value, Option<wire::context::RuleProfile>)> {
+    let extra = p.as_object_mut().and_then(|o| o.remove("rule_profile")).map(parse).transpose()?;
+    Ok((p, extra))
 }

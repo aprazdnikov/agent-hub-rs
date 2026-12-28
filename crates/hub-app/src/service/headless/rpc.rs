@@ -131,6 +131,33 @@ impl Connection {
         }
         Ok(version)
     }
+    #[cfg(not(target_os = "linux"))]
+    fn platform_capabilities(&mut self, version: &str, capabilities: &mut Vec<&'static str>) {
+        filter_platform(capabilities);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let native = version == "1.9" && !self.remote && self.source.working();
+            self.confirm &= native;
+            self.source.prepared &= native;
+            self.session.git &= native;
+            if native {
+                capabilities.extend(["context.confirm", "context.snapshot", "execution.workspace"]);
+                if crate::supervisor::writes::review::tools_available() {
+                    capabilities.extend([
+                        "git.prepare",
+                        "git.context",
+                        "review.checkout",
+                        "review",
+                        "execution.shared",
+                        "execution.isolated",
+                    ]);
+                }
+                if crate::supervisor::writes::sandbox_available() {
+                    capabilities.extend(["handoff", "execution.second_opinion"]);
+                }
+            }
+        }
+    }
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
         let version = self.version(&q)?;
@@ -208,29 +235,8 @@ impl Connection {
         {
             return Err(Kind::AccessDenied);
         }
-        filter_platform(&mut capabilities);
         #[cfg(not(target_os = "linux"))]
-        {
-            let native = version == "1.9" && !self.remote && self.source.working();
-            self.confirm &= native;
-            self.source.prepared &= native;
-            self.session.git &= native;
-            if native {
-                capabilities.extend([
-                    "context.confirm",
-                    "context.snapshot",
-                    "execution.workspace",
-                    "git.prepare",
-                    "git.context",
-                    "review.checkout",
-                    "execution.shared",
-                    "execution.isolated",
-                ]);
-                if crate::supervisor::writes::sandbox_available() {
-                    capabilities.extend(["handoff", "execution.second_opinion"]);
-                }
-            }
-        }
+        self.platform_capabilities(version, &mut capabilities);
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
             if version != "1.9" {
@@ -595,20 +601,7 @@ impl Connection {
         }
         Ok(false)
     }
-    async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
-        #[cfg(not(target_os = "linux"))]
-        if !super::instance().is_ok_and(|instance| instance.validate().is_ok()) {
-            return Err(Kind::AccessDenied);
-        }
-        if self.session.client.is_empty() {
-            if method != "system.hello" {
-                return Err(Kind::AccessDenied);
-            }
-            return self.hello(p);
-        }
-        if method == "system.health" {
-            return Ok(json!({"ok":true}));
-        }
+    fn allow_method(&self, method: &str, _params: &Value) -> Result<(), Kind> {
         if self.remote
             && (method == "desktop.open"
                 || method.starts_with("acp.")
@@ -634,8 +627,8 @@ impl Connection {
         ) && (!self.confirm
             || self.subscription.is_none()
             || method == "tasks.preview"
-                && p.get("confirm_method").and_then(Value::as_str) != Some("tasks.start")
-            || method == "tasks.start" && p.get("snapshot_sha256").is_none()
+                && _params.get("confirm_method").and_then(Value::as_str) != Some("tasks.start")
+            || method == "tasks.start" && _params.get("snapshot_sha256").is_none()
             || matches!(
                 method,
                 "handoff.preview" | "tasks.second_opinion" | "opinion.preview" | "opinion.start"
@@ -647,6 +640,23 @@ impl Connection {
             return Err(Kind::Unsupported);
         }
         self.check_adapter(method)?;
+        Ok(())
+    }
+    async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
+        #[cfg(not(target_os = "linux"))]
+        if !super::instance().is_ok_and(|instance| instance.validate().is_ok()) {
+            return Err(Kind::AccessDenied);
+        }
+        if self.session.client.is_empty() {
+            if method != "system.hello" {
+                return Err(Kind::AccessDenied);
+            }
+            return self.hello(p);
+        }
+        if method == "system.health" {
+            return Ok(json!({"ok":true}));
+        }
+        self.allow_method(method, &p)?;
         if method.starts_with("access.") {
             return self.access_call(method, p);
         }
@@ -673,6 +683,18 @@ impl Connection {
         }
         if matches!(method, "git.preview" | "git.prepare" | "git.status") {
             return self.git_call(method, scope, p).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if method == "results.get" {
+            if !self.confirm || self.subscription.is_none() {
+                return Err(Kind::AccessDenied);
+            }
+            self.session.check(Right::Git)()?;
+            self.session.check(Right::Review)()?;
+            let result = self.write(scope, method, p).await?;
+            self.session.check(Right::Git)()?;
+            self.session.check(Right::Review)()?;
+            return Ok(result);
         }
         if crate::supervisor::writes::review_method(method) {
             if !self.session.review {
@@ -789,36 +811,7 @@ impl Connection {
         let messages = message_action(method, &p);
         let write = self.session.check(Right::Write)().is_ok();
         let interactions = self.session.check(Right::Interactions)().is_ok();
-        let right = if method.starts_with("repositories.") || method == "tasks.set_repositories" {
-            Right::Extra("repositories")
-        } else if method.starts_with("teams.") || method == "desktop.open" {
-            Right::Extra("teams")
-        } else if method.starts_with("acp.") {
-            Right::Extra("acp")
-        } else if matches!(
-            method,
-            "handoff.preview"
-                | "tasks.assign"
-                | "tasks.second_opinion"
-                | "opinion.preview"
-                | "opinion.start"
-        ) {
-            Right::Extra("handoff")
-        } else if method.starts_with("templates.") {
-            Right::Extra("templates")
-        } else if crate::supervisor::writes::review_method(method) {
-            Right::Review
-        } else if method == "git.prepare" || prepared {
-            Right::Git
-        } else if matches!(method, "approvals.respond" | "questions.respond")
-            || (method == "operations.get" && !write)
-        {
-            Right::Interactions
-        } else if messages {
-            Right::Messages
-        } else {
-            Right::Write
-        };
+        let right = write_right(method, prepared, messages, write);
         let check = self.session.check(right);
         check()?;
         if self.subscription.is_none() {
@@ -1094,6 +1087,7 @@ fn message_action(method: &str, p: &Value) -> bool {
                 .is_some_and(|s| s.starts_with("messages.")))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn filter_platform(capabilities: &mut Vec<&str>) {
     if !cfg!(target_os = "linux") {
         capabilities.retain(|c| {
@@ -1121,6 +1115,7 @@ fn platform_method(method: &str) -> bool {
                     | "agents.list"
                     | "tasks.list"
                     | "tasks.get"
+                    | "results.get"
                     | "tasks.create"
                     | "tasks.preview"
                     | "tasks.start"
@@ -1142,4 +1137,37 @@ fn platform_method(method: &str) -> bool {
                     | "operations.get"
                     | "desktop.open"
             ))
+}
+
+fn write_right(method: &str, prepared: bool, messages: bool, write: bool) -> Right {
+    if method.starts_with("repositories.") || method == "tasks.set_repositories" {
+        Right::Extra("repositories")
+    } else if method.starts_with("teams.") || method == "desktop.open" {
+        Right::Extra("teams")
+    } else if method.starts_with("acp.") {
+        Right::Extra("acp")
+    } else if matches!(
+        method,
+        "handoff.preview"
+            | "tasks.assign"
+            | "tasks.second_opinion"
+            | "opinion.preview"
+            | "opinion.start"
+    ) {
+        Right::Extra("handoff")
+    } else if method.starts_with("templates.") {
+        Right::Extra("templates")
+    } else if crate::supervisor::writes::review_method(method) {
+        Right::Review
+    } else if method == "git.prepare" || prepared {
+        Right::Git
+    } else if matches!(method, "approvals.respond" | "questions.respond")
+        || (method == "operations.get" && !write)
+    {
+        Right::Interactions
+    } else if messages {
+        Right::Messages
+    } else {
+        Right::Write
+    }
 }

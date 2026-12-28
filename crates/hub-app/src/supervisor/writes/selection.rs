@@ -66,6 +66,10 @@ impl Selection {
             BackendKind::Opencode => (settings.opencode.cli, settings.opencode.model),
         };
         let configured = (!cli.is_empty()).then(|| Path::new(&cli));
+        #[cfg(windows)]
+        if let Some(path) = configured {
+            hub_local::check_local_drive(path).map_err(|_| Kind::Unavailable)?;
+        }
         let path = match backend {
             BackendKind::Codex => hub_codex::version::locate(configured).ok(),
             BackendKind::Qwen => hub_qwen::version::locate(configured).ok(),
@@ -75,6 +79,8 @@ impl Selection {
             BackendKind::Opencode => hub_opencode::version::locate(configured).ok(),
         }
         .ok_or(Kind::Unavailable)?;
+        #[cfg(windows)]
+        hub_local::check_local_drive(&path).map_err(|_| Kind::Unavailable)?;
         let meta = path.metadata().map_err(|_| Kind::Unavailable)?;
         #[cfg(unix)]
         let executable = meta.mode() & 0o111 != 0;

@@ -17,6 +17,50 @@ pub(super) struct Ticket {
     physical: String,
     plan: Preview,
     request: wire::git::Preview,
+    #[cfg(not(target_os = "linux"))]
+    cli: PreparedCli,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct PreparedCli {
+    selection: crate::supervisor::writes::Selection,
+    target: hub_agent::native_pin::Target,
+}
+#[cfg(not(target_os = "linux"))]
+impl PreparedCli {
+    fn open(owner: &Connection, book: &TaskBook, task: &Task) -> Result<Self, Kind> {
+        use crate::supervisor::writes::{Selection, supports_prepared};
+        let rules = book.rules(&task.project);
+        if !owner.source.prepared
+            || !owner.source.working()
+            || task.backend != "claude"
+            || task.transfer.is_some()
+            || task.team.is_some()
+            || task.collection.is_some()
+            || !supports_prepared(&rules)
+        {
+            return Err(Kind::Unsupported);
+        }
+        let selection = Selection::task(&owner.source.snapshot.borrow(), task, &rules)?;
+        let target = hub_agent::native_pin::Target::open(&selection.path, &task.project)
+            .map_err(|_| Kind::Unavailable)?;
+        Ok(Self { selection, target })
+    }
+    fn check(&self, owner: &Connection, book: &TaskBook, task: &Task) -> Result<(), Kind> {
+        self.target.check().map_err(|_| Kind::StaleResult)?;
+        if Self::open(owner, book, task)?.selection != self.selection {
+            return Err(Kind::StaleRules);
+        }
+        Ok(())
+    }
+}
+fn project_root(scope: &wire::Resolved) -> Result<&Path, Kind> {
+    let project = Path::new(&scope.canonical_root);
+    let actual = Path::new(&scope.actual_root);
+    if dunce::simplified(actual) != project {
+        return Err(Kind::WrongProject);
+    }
+    Ok(project)
 }
 fn target<'a>(
     book: &'a TaskBook,
@@ -57,6 +101,10 @@ impl Connection {
         scope: wire::Resolved,
         p: Value,
     ) -> Result<Value, Kind> {
+        #[cfg(not(target_os = "linux"))]
+        if method != "git.status" && !crate::supervisor::writes::review::tools_available() {
+            return Err(Kind::Unavailable);
+        }
         if !self.session.git {
             return Err(Kind::Unsupported);
         }
@@ -66,23 +114,13 @@ impl Connection {
             return Err(Kind::Unavailable);
         }
         let grant = self.session.id.clone().ok_or(Kind::AccessDenied)?;
-        let root = dunce::simplified(Path::new(&scope.actual_root));
-        let canonical = dunce::simplified(Path::new(&scope.canonical_root));
-        if canonical != root || !self.source.writes_to(root) {
+        let root = project_root(&scope)?;
+        if !self.source.writes_to(root) {
             return Err(Kind::WrongProject);
         }
         let physical = operations::scope_key(root)?;
         #[cfg(windows)]
-        let _held = {
-            let held = hub_local::Chain::open(root, true).map_err(|_| Kind::WrongProject)?;
-            if hub_local::file_identity(held.file()).map_err(|_| Kind::WrongProject)?
-                != hub_local::identity(Path::new(&scope.canonical_root))
-                    .map_err(|_| Kind::WrongProject)?
-            {
-                return Err(Kind::WrongProject);
-            }
-            held
-        };
+        let _held = pin_project_root(root, &scope)?;
         let service = self.source.tasks.clone();
         let book = service.read().map_err(|_| Kind::Unavailable)?;
         let cancel = CancellationToken::new();
@@ -132,6 +170,8 @@ impl Connection {
         let lease = service.reserve_project(root).map_err(|_| Kind::Busy)?;
         let current = service.read().map_err(|_| Kind::Unavailable)?;
         let task = target(&current, root, &physical, &query)?;
+        #[cfg(not(target_os = "linux"))]
+        ticket.cli.check(self, &current, task)?;
         if !plan.matches_task(task, &current.rules(root)) {
             return Err(Kind::StaleRevision);
         }
@@ -139,6 +179,8 @@ impl Connection {
             self.reason = Some(reason);
             Kind::StaleResult
         })?;
+        #[cfg(not(target_os = "linux"))]
+        ticket.cli.check(self, &current, task)?;
         check()?;
         if std::time::Instant::now() >= ticket.expires {
             return Err(Kind::Expired);
@@ -163,7 +205,7 @@ impl Connection {
         grant: String,
     ) -> Result<Value, Kind> {
         let check = self.session.check(Right::Git);
-        let root = Path::new(&scope.actual_root);
+        let root = project_root(scope)?;
         let service = self.source.tasks.clone();
         let cancel = CancellationToken::new();
         self.ticket = None;
@@ -172,6 +214,8 @@ impl Connection {
             return Err(Kind::Busy);
         }
         let task = target(book, root, &physical, &q)?;
+        #[cfg(not(target_os = "linux"))]
+        let cli = PreparedCli::open(self, book, task)?;
         let rules = book.rules(root);
         let plan = Preview::inspect(task, &rules, &q.branch, &cancel).await.map_err(|err| {
             self.reason = Some(match Code::parse(&err) {
@@ -190,6 +234,8 @@ impl Connection {
                 return Err(Kind::StaleResult);
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        cli.check(self, book, task)?;
         check()?;
         if operations::scope_key(root)? != physical {
             return Err(Kind::WrongProject);
@@ -205,6 +251,8 @@ impl Connection {
                 if allowed {
                     view.allowed_actions.push("git.prepare".into());
                     self.ticket = Some(Ticket {
+                        #[cfg(not(target_os = "linux"))]
+                        cli,
                         grant,
                         physical,
                         plan,
@@ -217,4 +265,15 @@ impl Connection {
             .map_err(|_| Kind::Unavailable)??;
         Ok(json!(view))
     }
+}
+
+#[cfg(windows)]
+fn pin_project_root(root: &Path, scope: &wire::Resolved) -> Result<hub_local::Chain, Kind> {
+    let held = hub_local::Chain::open(root, true).map_err(|_| Kind::WrongProject)?;
+    if hub_local::file_identity(held.file()).map_err(|_| Kind::WrongProject)?
+        != hub_local::identity(Path::new(&scope.actual_root)).map_err(|_| Kind::WrongProject)?
+    {
+        return Err(Kind::WrongProject);
+    }
+    Ok(held)
 }

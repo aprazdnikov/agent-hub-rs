@@ -88,14 +88,14 @@ impl Job {
     /// Explicit backend environment contract. All three streams are piped.
     pub fn spawn(
         command: tokio::process::Command,
-        profile: Option<&Self>,
+        release: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<(Self, Process)> {
-        launch(command.into_std(), profile, false, |_| Ok(()))
+        launch(command.into_std(), PROFILE.get(), false, |_| release())
     }
 
     /// Git capture inherits only the environment explicitly supplied by the caller.
     pub fn spawn_clean(command: process::Command) -> io::Result<(Self, Process)> {
-        launch(command, None, true, |_| Ok(()))
+        launch(command, PROFILE.get(), true, |_| Ok(()))
     }
 }
 
@@ -222,6 +222,29 @@ mod tests {
             Ok("target") => fs::write("executed", [])?,
             _ => {}
         }
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_after_create_does_not_resume() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut command = helper("target")?;
+        command.current_dir(dir.path());
+        let profile = Job::anonymous()?;
+        let mut checked = false;
+        let result = launch(command, Some(&profile), false, |_| {
+            checked = true;
+            assert_eq!(profile.active()?, 1);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert!(checked);
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while profile.active()? > 0 {
+            crate::require(Instant::now() < deadline)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!dir.path().join("executed").exists());
         Ok(())
     }
 

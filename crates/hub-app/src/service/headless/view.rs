@@ -415,9 +415,10 @@ impl Source {
         .then(|| Selection::task(&self.snapshot.borrow(), t, &rules).ok())
         .flatten();
         let ready = |cwd: &Path| {
-            selection
-                .as_ref()
-                .is_some_and(|s| hub_agent::native_pin::Target::open(&s.path, cwd).is_ok())
+            selection.as_ref().is_some_and(|s| {
+                hub_agent::cli::opinion::validate_cli(&s.path).is_ok()
+                    && hub_agent::native_pin::Target::open(&s.path, cwd).is_ok()
+            })
         };
         card.allowed_actions.retain(|a| match a.as_str() {
             "tasks.edit" | "tasks.archive" | "tasks.stop" => true,
@@ -425,7 +426,9 @@ impl Source {
                 ready(&t.execution_dir()) && super::context::check_launch(t, &rules).is_ok()
             }
             "git.preview" => {
-                ready(&t.project) && crate::supervisor::writes::supports_prepared(&rules)
+                ready(&t.project)
+                    && crate::supervisor::writes::review::tools_available()
+                    && crate::supervisor::writes::supports_prepared(&rules)
             }
             "tasks.second_opinion" => {
                 handoff

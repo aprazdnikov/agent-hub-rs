@@ -75,9 +75,6 @@ pub(super) fn physical(path: &Path) -> bool {
 }
 
 pub(super) fn open(path: &Path, size: u64) -> Result<fs::File> {
-    if !physical(path) || !path.is_file() {
-        return Err(Kind::Unavailable);
-    }
     let pin = hub_local::Chain::source(path).map_err(|_| Kind::Unavailable)?;
     let file = pin.file().try_clone().map_err(|_| Kind::Unavailable)?;
     let meta = file.metadata().map_err(|_| Kind::Unavailable)?;
@@ -184,8 +181,8 @@ mod tests {
             let link = root.join("alias");
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(open(&link, 4).is_err());
-            fs::hard_link(&path, root.join("other")).unwrap();
-            assert!(open(&path, 4).is_err());
         }
+        fs::hard_link(&path, root.join("other")).unwrap();
+        assert!(open(&path, 4).is_err());
     }
 }

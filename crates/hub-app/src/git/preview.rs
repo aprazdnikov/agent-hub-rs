@@ -268,6 +268,18 @@ impl GitRunner for Preview {
 }
 
 #[cfg(any(any(target_os = "linux", target_os = "macos", windows), feature = "git-ipc"))]
+fn wire_execution_dir(actual: &str, task: &Task) -> Result<String, String> {
+    let root = std::path::Path::new(actual);
+    let execution = hub_core::tasks::queue::execution_dir(root, task.id, task.isolated);
+    if dunce::simplified(root) != task.project
+        || dunce::simplified(&execution) != task.execution_dir()
+    {
+        return Err("Рабочий каталог задачи изменился.".into());
+    }
+    Ok(execution.to_str().ok_or("Недоступный путь")?.to_owned())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, feature = "git-ipc"))]
 impl Preview {
     pub(crate) fn wire(
         &self,
@@ -301,7 +313,7 @@ impl Preview {
             preview_id: self.handle.to_string(),
             repository_id: scope.repository_id.clone(),
             actual_root: scope.actual_root.clone(),
-            execution_dir: task.execution_dir().to_str().ok_or("Недоступный путь")?.to_owned(),
+            execution_dir: wire_execution_dir(&scope.actual_root, task)?,
             mode: if self.isolated { Mode::Isolated } else { Mode::Shared },
             current_branch: self
                 .current_branch
@@ -321,4 +333,19 @@ impl Preview {
             allowed_actions: vec![],
         })
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn verbatim_wire_paths_keep_owner_project_and_execution_in_agreement() {
+    let mut book = hub_core::tasks::TaskBook::default();
+    let id = book.create(r"C:\project".into(), "claude", "Title", "Input").unwrap();
+    let mut task = book.get(id).unwrap().clone();
+    assert_eq!(wire_execution_dir(r"\\?\C:\project", &task).unwrap(), r"\\?\C:\project");
+    task.isolated = true;
+    assert_eq!(
+        wire_execution_dir(r"\\?\C:\project", &task).unwrap(),
+        format!(r"\\?\C:\project\.agent-hub-worktrees\{id}")
+    );
+    assert!(wire_execution_dir(r"\\?\C:\other", &task).is_err());
 }

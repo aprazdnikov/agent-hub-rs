@@ -265,13 +265,29 @@ fn card_and_receipt_filter_preserves_order_on_replay() {
 
 #[test]
 fn opinion_receipt_keeps_parent_and_run_after_reload() {
-    use hub_core::tasks::{TaskBook, operations::Key};
+    use hub_core::tasks::{RunState, StepAction, TaskBook, Transfer, operations::Key};
     use hub_protocol::Method;
     let mut book = TaskBook::default();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
-    let source = book.create(root.clone(), "claude", "Source", "Input").unwrap();
-    let task = book.create(root, "claude", "Opinion", "Selected").unwrap();
+    let source = book.create(root, "claude", "Source", "Input").unwrap();
+    let roles = hub_core::settings::AgentRoles::default();
+    let now = jiff::Timestamp::now();
+    let run = book.begin(source, 1, None, now, &roles).unwrap();
+    book.finish(source, run, RunState::Completed, now).unwrap();
+    let task = book
+        .transfer_step(
+            source,
+            book.get(source).unwrap().revision,
+            Transfer {
+                opinion_of: Some(source),
+                prior_runs: None,
+                input: "Selected".into(),
+                agent: "claude".into(),
+            },
+            String::new(),
+        )
+        .unwrap();
     let preview = wire::g06::OpinionPreview {
         project_id: wire::ProjectId("p".into()),
         task_id: task.to_string(),
@@ -289,12 +305,23 @@ fn opinion_receipt_keeps_parent_and_run_after_reload() {
     assert!(digest.starts_with(&format!("y:{source}:")));
     assert_ne!(digest, operation_digest("tasks.second_opinion", &params).unwrap());
     let key = Key { project: "a".repeat(64), id: start.operation_id.0.to_string(), digest };
+    let create = Key {
+        project: key.project.clone(),
+        id: uuid::Uuid::new_v4().to_string(),
+        digest: operation_digest("tasks.second_opinion", &json!({"task_id":source.to_string()}))
+            .unwrap(),
+    };
+    book.record_operation(create, task, true, None).unwrap();
     let token = uuid::Uuid::new_v4().to_string();
     let entry = book.record_operation(key.clone(), task, false, Some(token.clone())).unwrap();
     assert!(receipt(&start.preview.project_id, &entry).unwrap().is_none());
-    book.edit_prompt(task, 1, "Confirmed").unwrap();
-    book.link_operation(&token, task, 1).unwrap();
-    let book: TaskBook = serde_json::from_value(json!(book)).unwrap();
+    let attempt = book.begin_transfer(task, 1, &StepAction::Next(None), now, &roles).unwrap();
+    book.link_operation(&token, task, attempt).unwrap();
+    book.record_context_run(&key, task, attempt).unwrap();
+    book.record(task, attempt, "Opinion result").unwrap();
+    book.finish(task, attempt, RunState::Completed, now).unwrap();
+    let book = TaskBook::decode(&book.encode().unwrap()).unwrap();
+    assert_eq!(book.context_origin(&key.project, task, attempt, false), Some(start.operation_id.0));
     let saved = book.operation(&key.project, &key.id).unwrap();
     let value = receipt(&start.preview.project_id, saved).unwrap().unwrap();
     let mut reply: wire::Receipt = serde_json::from_value(value).unwrap();

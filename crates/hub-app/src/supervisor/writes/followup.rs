@@ -128,6 +128,8 @@ impl<C: Connector> Supervisor<C> {
         if preview {
             let answer = review::bounded(json!(result))?;
             *call.ticket.lock().map_err(|_| Kind::Unavailable)? = Some(review::Ticket {
+                #[cfg(not(target_os = "linux"))]
+                target: None,
                 grant: call.grant.clone(),
                 plan,
                 id: result.plan.preview_id,

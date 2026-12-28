@@ -67,15 +67,38 @@ fn probe_sandbox() -> std::io::Result<()> {
     hub_agent::cli::opinion::probe(scratch.path(), source.path())
 }
 
-pub(super) fn offer(call: &Call, plan: String, mut result: Value) -> Result<Answer> {
+pub(super) fn offer(call: &Call, plan: String, result: Value) -> Result<Answer> {
+    offer_for(
+        call,
+        plan,
+        result,
+        #[cfg(not(target_os = "linux"))]
+        None,
+    )
+}
+fn offer_for(
+    call: &Call,
+    plan: String,
+    mut result: Value,
+    #[cfg(not(target_os = "linux"))] target: Option<Arc<hub_agent::native_pin::Target>>,
+) -> Result<Answer> {
     let id = format!("{}:{}", call.method, uuid::Uuid::new_v4());
     result.as_object_mut().ok_or(Kind::Unavailable)?.insert("preview_id".into(), json!(id));
     let response = review::bounded(result)?;
-    *call.ticket.lock().map_err(|_| Kind::Unavailable)? =
-        Some(review::Ticket { grant: call.grant.clone(), plan, id, at: Instant::now() });
+    *call.ticket.lock().map_err(|_| Kind::Unavailable)? = Some(review::Ticket {
+        #[cfg(not(target_os = "linux"))]
+        target,
+        grant: call.grant.clone(),
+        plan,
+        id,
+        at: Instant::now(),
+    });
     Ok(response)
 }
 pub(super) fn consent(call: &Call, plan: &str) -> Result<()> {
+    take_consent(call, plan).map(drop)
+}
+fn take_consent(call: &Call, plan: &str) -> Result<review::Ticket> {
     let t = call.ticket.lock().map_err(|_| Kind::Unavailable)?.take().ok_or(Kind::StaleResult)?;
     if t.grant != call.grant
         || t.plan != plan
@@ -84,7 +107,8 @@ pub(super) fn consent(call: &Call, plan: &str) -> Result<()> {
     {
         return Err(Kind::StaleResult);
     }
-    (call.check)()
+    (call.check)()?;
+    Ok(t)
 }
 pub(super) fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> Value {
     let checks = rules
@@ -175,6 +199,8 @@ fn history_step<'a>(
 }
 
 struct TurnLaunch {
+    #[cfg(not(target_os = "linux"))]
+    target: Arc<hub_agent::native_pin::Target>,
     action: StepAction,
     prompt: String,
     selection: Selection,
@@ -328,7 +354,7 @@ impl<C: Connector> Supervisor<C> {
         }
         if method.starts_with("opinion.") {
             let q = opinion_request(call, book, physical, task, &rules)?;
-            self.opinion_turn(call, key, task, physical, rules, q)
+            self.opinion_turn(call, key, task, physical, rules, &q)
         } else if acp {
             self.turn(call, key, task, physical, rules, &session)
         } else {
@@ -342,7 +368,7 @@ impl<C: Connector> Supervisor<C> {
         task: &Task,
         physical: &str,
         rules: ProjectRules,
-        q: wire::g06::OpinionPreview,
+        q: &wire::g06::OpinionPreview,
     ) -> Result<Answer> {
         let selection = Selection::task(&self.state, task, &rules)?;
         #[cfg(not(target_os = "linux"))]
@@ -364,22 +390,47 @@ impl<C: Connector> Supervisor<C> {
         ]));
         (call.check)()?;
         if call.method == "opinion.preview" {
-            return offer(
+            #[cfg(not(target_os = "linux"))]
+            let target = {
+                let held = hub_agent::native_pin::Target::open(&selection.path, &task.project)
+                    .map_err(|_| Kind::Unavailable)?;
+                if scope_key(&task.project)? != physical
+                    || Selection::task(&call.snapshot.borrow(), task, &rules)? != selection
+                {
+                    return Err(Kind::StaleResult);
+                }
+                (call.check)()?;
+                Arc::new(held)
+            };
+            return offer_for(
                 call,
                 plan,
                 json!({"project_id":q.project_id,"task_id":q.task_id,"opinion_of":q.opinion_of,
                 "backend":task.backend,"revision":q.expected_revision,"rules_revision":q.rules_revision,
                 "prompt":prompt,"prompt_sha256":wire::context::text_hash(&prompt),"execution":execution,
                 "limitations":limitations,"allowed_actions":["opinion.start"]}),
+                #[cfg(not(target_os = "linux"))]
+                Some(target),
             );
         }
+        #[cfg(not(target_os = "linux"))]
+        let target = take_consent(call, &plan)?.target.ok_or(Kind::StaleResult)?;
+        #[cfg(target_os = "linux")]
         consent(call, &plan)?;
         self.launch_turn(
             call,
             key,
             task,
             physical,
-            TurnLaunch { action: StepAction::Next(None), prompt, selection, pin: None, rules },
+            TurnLaunch {
+                #[cfg(not(target_os = "linux"))]
+                target,
+                action: StepAction::Next(None),
+                prompt,
+                selection,
+                pin: None,
+                rules,
+            },
         )
     }
 
@@ -458,7 +509,18 @@ impl<C: Connector> Supervisor<C> {
             key,
             task,
             physical,
-            TurnLaunch { action, prompt, selection, pin, rules },
+            TurnLaunch {
+                #[cfg(not(target_os = "linux"))]
+                target: Arc::new(
+                    hub_agent::native_pin::Target::open(&selection.path, &task.execution_dir())
+                        .map_err(|_| Kind::Unavailable)?,
+                ),
+                action,
+                prompt,
+                selection,
+                pin,
+                rules,
+            },
         )
     }
     fn launch_turn(
@@ -469,7 +531,15 @@ impl<C: Connector> Supervisor<C> {
         physical: &str,
         launch: TurnLaunch,
     ) -> Result<Answer> {
-        let TurnLaunch { action, prompt, selection, pin, rules } = launch;
+        let TurnLaunch {
+            #[cfg(not(target_os = "linux"))]
+            target,
+            action,
+            prompt,
+            selection,
+            pin,
+            rules,
+        } = launch;
         let id = task.id;
         let root = &task.project;
         let service = self.connector.task_service().ok_or(Kind::Unavailable)?;
@@ -482,10 +552,7 @@ impl<C: Connector> Supervisor<C> {
         let revision = rules.revision;
         let backend = selection.backend;
         #[cfg(not(target_os = "linux"))]
-        let target = Arc::new(
-            hub_agent::native_pin::Target::open(&selection.path, &task.execution_dir())
-                .map_err(|_| Kind::Unavailable)?,
-        );
+        target.check().map_err(|_| Kind::StaleResult)?;
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
             check().map_err(|_| "access_denied")?;
             #[cfg(not(target_os = "linux"))]

@@ -178,7 +178,7 @@ impl AccessPanel {
  "automation.publish"=>"Публикация выбранных замечаний в GitLab",
  "repositories"=>"Просмотр и выбор репозиториев для задачи",
                         _=>"Неизвестное право"});}
-                        if row.review {ui.strong("Ревью: чтение снимков и файлов, запуск доработки и принятие задачи");}
+                        if row.review && !cfg!(target_os="linux") {ui.strong("Чтение сводки проверенного снимка Git");}else if row.review {ui.strong("Ревью: чтение снимков и файлов, запуск доработки и принятие задачи");}
                         if row.git {ui.strong("Подготовка Git: fetch, изменение веток, индекса и файлов, создание worktree");}
                         if row.interactions {
                             ui.strong("Доступ к решениям по запросам инструментов и ответам на вопросы агентов");

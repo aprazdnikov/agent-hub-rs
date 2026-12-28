@@ -165,6 +165,8 @@ async fn marker_directory(
     };
     #[cfg(not(unix))]
     let path = std::path::PathBuf::from(String::from_utf8(raw).map_err(|_| error)?);
+    #[cfg(windows)]
+    hub_local::check_local_drive(&path).map_err(|_| error)?;
     if !path.is_absolute() || !std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
         return Err(error.into());
     }

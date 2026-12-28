@@ -64,6 +64,22 @@ async fn failed_add(
     ))
 }
 
+async fn resolve_base(
+    project: &Path,
+    base: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let Some(revision) = base else {
+        return Ok(None);
+    };
+    let error = if revision == "HEAD" {
+        "Для отдельного worktree нужен исходный коммит. Проверьте HEAD проекта или выберите общую рабочую копию."
+    } else {
+        "Не удалось определить исходный коммит worktree."
+    };
+    required(project, &["rev-parse", "--verify", revision], cancel, error).await.map(Some)
+}
+
 pub(super) async fn resolve(
     project: &Path,
     id: u64,
@@ -78,22 +94,7 @@ pub(super) async fn resolve(
     root(project, cancel).await?;
     let dir = hub_core::tasks::queue::execution_dir(project, id, true);
     let home = dir.parent().ok_or("Не удалось определить каталог worktree")?;
-    let base = match base {
-        Some(revision) => Some(
-            required(
-                project,
-                &["rev-parse", "--verify", revision],
-                cancel,
-                if revision == "HEAD" {
-                    "Для отдельного worktree нужен исходный коммит. Проверьте HEAD проекта или выберите общую рабочую копию."
-                } else {
-                    "Не удалось определить исходный коммит worktree."
-                },
-            )
-            .await?,
-        ),
-        None => None,
-    };
+    let base = resolve_base(project, base, cancel).await?;
     let mut resume = false;
     if let Some(sha) = &base {
         let target = super::ownership::inspect(project, id, branch, sha, checkout, cancel).await?;
@@ -273,11 +274,13 @@ pub(super) async fn registered(
     let admin = fs::canonicalize(super::marker_directory(expected, cancel).await?)
         .map_err(|e| e.to_string())?;
     super::registry::verify_link(&common, expected, &admin)?;
-    if !super::registry::list(project, cancel)
-        .await?
-        .iter()
-        .any(|entry| fs::canonicalize(&entry.path).ok().as_deref() == Some(expected))
-    {
+    if !super::registry::list(project, cancel).await?.iter().any(|entry| {
+        #[cfg(windows)]
+        if hub_local::check_local_drive(&entry.path).is_err() {
+            return false;
+        }
+        fs::canonicalize(&entry.path).ok().as_deref() == Some(expected)
+    }) {
         return Err("Каталог задачи не зарегистрирован как worktree проекта.".into());
     }
     Ok(())
@@ -291,6 +294,8 @@ pub(super) async fn common(cwd: &Path, cancel: &CancellationToken) -> Result<Pat
         "Не удалось проверить принадлежность worktree",
     )
     .await?;
+    #[cfg(windows)]
+    hub_local::check_local_drive(Path::new(&common)).map_err(|e| e.to_string())?;
     fs::canonicalize(common).map_err(|e| e.to_string())
 }
 

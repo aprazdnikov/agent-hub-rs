@@ -55,7 +55,7 @@ impl LaunchGate {
         self.0.write_all(b"C")?;
         let mut byte = [0];
         self.0.read_exact(&mut byte)?;
-        super::require(byte == [b'A'])
+        super::require(byte == *b"A")
     }
 
     pub fn release(mut self) -> io::Result<()> {
