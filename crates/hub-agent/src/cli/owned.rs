@@ -110,8 +110,7 @@ pub fn drain_foreground(directory: &std::path::Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let file = hub_local::pin_directory(directory)?;
-        file.lock()?;
-        file.unlock()?;
+        wait_for_profile(&file, std::time::Duration::from_secs(2))?;
         PROFILE
             .set((directory.to_owned(), file))
             .map_err(|_| io::Error::other("Foreground profile already bound"))
@@ -475,3 +474,45 @@ kill -KILL 0"#,
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn wait_for_profile(file: &std::fs::File, limit: std::time::Duration) -> std::io::Result<()> {
+    use std::{
+        fs::TryLockError,
+        time::{Duration, Instant},
+    };
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return file.unlock(),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Профиль занят предыдущим исполнителем. Повторите после его завершения.",
+            ));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn shared_profile_times_out_and_can_be_reopened() -> std::io::Result<()> {
+    use std::{fs::File, time::Duration};
+    let root = tempfile::tempdir()?;
+    let owner = File::open(root.path())?;
+    owner.lock_shared()?;
+    let contender = File::open(root.path())?;
+    let limit = Duration::from_millis(50);
+    assert_eq!(
+        wait_for_profile(&contender, limit).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(owner);
+    wait_for_profile(&contender, limit)
+}

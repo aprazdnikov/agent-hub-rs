@@ -806,6 +806,33 @@ async fn capture_with(reader: Reader, mode: &str, data: &[u8]) -> Option<Vec<u8>
     };
     tokio::time::timeout(Duration::from_secs(12), run).await.ok().flatten()
 }
+// Desktop comparisons stay in memory and never acquire an IPC address.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+pub(crate) struct DesktopDiff(Capture);
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+impl DesktopDiff {
+    pub(crate) async fn begin(
+        cwd: &Path,
+        #[cfg(target_os = "macos")] original: &hub_local::Chain,
+    ) -> Option<Self> {
+        Capture::begin_at(
+            cwd,
+            PathBuf::new(),
+            #[cfg(target_os = "macos")]
+            original,
+        )
+        .await
+        .map(Self)
+    }
+    pub(crate) async fn finish(self, cwd: &Path) -> Option<(String, String)> {
+        let data = self.0.compare(cwd).await?;
+        let all = data.pointer("/all_changes/text")?.as_str()?;
+        let delta = data.pointer("/run_delta/text")?.as_str()?;
+        (captured(&data) && all.len() <= 65_536 && delta.len() <= 65_536)
+            .then(|| (all.to_owned(), delta.to_owned()))
+    }
+}
+
 impl Capture {
     pub(crate) async fn begin(
         cwd: &Path,
@@ -820,6 +847,19 @@ impl Capture {
         }
         let id = uuid::Uuid::parse_str(&key.id).ok()?;
         let path = store(&crate::gui::home_or_root(), &key.project, id);
+        Self::begin_at(
+            cwd,
+            path,
+            #[cfg(not(target_os = "linux"))]
+            original,
+        )
+        .await
+    }
+    async fn begin_at(
+        cwd: &Path,
+        path: PathBuf,
+        #[cfg(not(target_os = "linux"))] original: &hub_local::Chain,
+    ) -> Option<Self> {
         let reader = Reader::new(cwd).ok()?;
         #[cfg(not(target_os = "linux"))]
         let pins = {
@@ -842,7 +882,7 @@ impl Capture {
             before: capture_with(reader, "before", &[]).await?,
         })
     }
-    pub(crate) async fn finish(self, cwd: &Path) -> Option<()> {
+    async fn compare(&self, cwd: &Path) -> Option<Value> {
         let reader = Reader::new(cwd).ok()?;
         #[cfg(not(target_os = "linux"))]
         for (old, new) in self.pins.iter().zip(&reader.pins) {
@@ -865,6 +905,10 @@ impl Capture {
         data.get_mut("stamp")?
             .as_object_mut()?
             .insert("root_identity".into(), json!(self.identity));
+        Some(data)
+    }
+    pub(crate) async fn finish(self, cwd: &Path) -> Option<()> {
+        let data = self.compare(cwd).await?;
         let bytes = serde_json::to_vec(&data).ok()?;
         let dir = self.path.parent()?;
         fs::create_dir_all(dir).ok()?;
@@ -895,11 +939,11 @@ mod tests {
         data["stamp"] = Value::Null;
         assert!(!captured(&data));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn capture_binds_checkout_and_rejects_redirects() {
         let home = tempfile::tempdir().unwrap();
-        let repo = home.path().join("repo");
+        let repo = home.path().canonicalize().unwrap().join("repo");
         let sub = repo.join("sub");
         fs::create_dir_all(&sub).unwrap();
         let git = |args: &[&str]| {
@@ -922,7 +966,16 @@ mod tests {
         git(&["add", "sub"]);
         git(&["commit", "-qm", "init"]);
         let before = capture(&repo, "before", &[]).await.unwrap();
+        let desktop = DesktopDiff::begin(
+            &repo,
+            #[cfg(target_os = "macos")]
+            &hub_local::Chain::open(&repo, true).unwrap(),
+        )
+        .await
+        .unwrap();
         fs::write(&file, b"new").unwrap();
+        let (all, delta) = desktop.finish(&repo).await.unwrap();
+        assert!(all.contains("+new") && delta.contains("-old"));
         let output = capture(&repo, "after", &before).await.unwrap();
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value.pointer("/run_delta/files/0/status").unwrap(), "modified");

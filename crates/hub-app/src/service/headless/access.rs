@@ -421,7 +421,7 @@ impl Session {
         let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
         #[cfg(not(target_os = "linux"))]
-        check_extensions(review, actions, &extras, self.git)?;
+        check_extensions(review, actions, &extras, self.extensions.automation && source.working())?;
         let (git, requested) = self.git_rights(actions)?;
         let (interactions, actions) = interaction_right(requested);
         let messages = actions == ["tasks.read", "tasks.write", "messages"];
@@ -726,9 +726,14 @@ fn check_platform(actions: &[String]) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_extensions(review: bool, actions: &[String], extras: &[String], git: bool) -> Result<()> {
+fn check_extensions(
+    review: bool,
+    actions: &[String],
+    extras: &[String],
+    native: bool,
+) -> Result<()> {
     if (review && !actions.iter().any(|a| a == "git.prepare"))
-        || (!extras.is_empty() && (!git || !crate::supervisor::writes::sandbox_available()))
+        || (!extras.is_empty() && (!native || !crate::supervisor::writes::sandbox_available()))
     {
         return Err(Kind::Unsupported);
     }

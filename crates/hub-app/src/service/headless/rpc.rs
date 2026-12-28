@@ -139,10 +139,11 @@ impl Connection {
             let native = version == "1.9" && !self.remote && self.source.working();
             self.confirm &= native;
             self.source.prepared &= native;
-            self.session.git &= native;
+            self.session.git &= native && crate::supervisor::writes::review::tools_available();
+            self.session.review &= self.session.git;
             if native {
                 capabilities.extend(["context.confirm", "context.snapshot", "execution.workspace"]);
-                if crate::supervisor::writes::review::tools_available() {
+                if self.session.git {
                     capabilities.extend([
                         "git.prepare",
                         "git.context",
@@ -265,7 +266,7 @@ impl Connection {
         if !self.context
             || (self.source.working()
                 && method == "tasks.preview"
-                && (!self.session.review || self.subscription.is_none()))
+                && (!self.agent_selection() || self.subscription.is_none()))
         {
             return Err(Kind::Unsupported);
         }
@@ -351,7 +352,8 @@ impl Connection {
         {
             return Ok(true);
         }
-        if contextual && !(self.source.working() && self.session.review && method == "tasks.create")
+        if contextual
+            && !(self.source.working() && self.agent_selection() && method == "tasks.create")
         {
             return Err(Kind::Unsupported);
         }
@@ -372,11 +374,14 @@ impl Connection {
         }
         Ok(false)
     }
+    fn agent_selection(&self) -> bool {
+        self.session.review || (!cfg!(target_os = "linux") && self.session.extensions.negotiated)
+    }
     fn agents(&self, scope: &wire::Resolved) -> Vec<Value> {
         let mut agents =
             agent_list(&self.source.snapshot.borrow(), std::path::Path::new(&scope.actual_root));
         if self.source.working()
-            && self.session.review
+            && self.agent_selection()
             && self.subscription.is_some()
             && self.session.check(Right::Write)().is_ok()
         {
@@ -689,7 +694,7 @@ impl Connection {
         }
         #[cfg(not(target_os = "linux"))]
         if method == "results.get" {
-            if !self.confirm || self.subscription.is_none() {
+            if !self.confirm || !self.session.review || self.subscription.is_none() {
                 return Err(Kind::AccessDenied);
             }
             self.session.check(Right::Git)()?;
@@ -787,7 +792,7 @@ impl Connection {
         {
             return Err(Kind::Unsupported);
         }
-        if self.source.working() && (!self.session.review && method == "tasks.create") {
+        if self.source.working() && (!self.agent_selection() && method == "tasks.create") {
             return Err(Kind::Unsupported);
         }
         let prepared = method == "prepared.preview"

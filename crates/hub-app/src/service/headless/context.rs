@@ -538,7 +538,9 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
         }
     };
     #[cfg(not(target_os = "linux"))]
-    if task.git.is_some() && !crate::supervisor::writes::review::tools_available() {
+    if policy.workflow.is_some()
+        || (task.git.is_some() && !crate::supervisor::writes::review::tools_available())
+    {
         return Err(Kind::Unavailable);
     }
     if !valid

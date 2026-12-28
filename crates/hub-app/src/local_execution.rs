@@ -987,6 +987,30 @@ impl Worker {
         }
         Ok(())
     }
+    fn checkpoint(
+        &self,
+        attempt: &Attempt,
+        session: &TopicSession,
+        state: RunState,
+    ) -> Result<hub_memory::WriteRequest, String> {
+        self.service.access(Access::Internal, |book, _| {
+            attempt.check_workspace()?;
+            attempt.finish(book, state)?;
+            let task = book.get(attempt.id)?;
+            let run = task.runs.last().ok_or("У задачи нет запусков")?;
+            let passed = run.workflow_report.checks.iter().filter(|check| check.passed).count();
+            let checks = run.workflow_report.checks.len();
+            let review = if run.workflow_report.review.is_empty() { "нет" } else { "сохранено" };
+            Ok(hub_memory::WriteRequest {
+                key: format!("hub-task-{}-run-{}", task.id, run.id),
+                expected_revision: 0,
+                kind: hub_memory::EntryKind::Progress,
+                title: format!("Задача #{} · запуск {}", task.id, run.id),
+                body: format!("{} · {}. Состояние: {}. Проверки пройдены: {passed}/{checks}. Ревью: {review}.", task.title, session.backend.name(), state.label()),
+                sources: vec![format!("/task history {} {}", task.id, run.id)],
+            })
+        })
+    }
     async fn execute_attempt(
         &self,
         session: &TopicSession,
@@ -1008,6 +1032,16 @@ impl Worker {
             crate::task_diff::TaskBaseline::Single(None)
         };
         attempt.check_workspace()?;
+        #[cfg(target_os = "macos")]
+        let desktop = if !IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+            && self.executor.capture_changes()
+            && self.channel.worktree_workspace.get().is_none()
+            && hub_agent::cli::OPINION.try_with(|_| ()).is_err()
+        {
+            crate::supervisor::writes::review::DesktopDiff::begin(cwd, &attempt.workspace).await
+        } else {
+            None
+        };
         let (capture, requires_capture) = attempt.begin_capture(cwd).await?;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
@@ -1053,26 +1087,19 @@ impl Worker {
             }
         }
         attempt.check_workspace()?;
+        #[cfg(target_os = "macos")]
+        if let Some(diff) = desktop
+            && let Some((all, delta)) = diff.finish(cwd).await
+        {
+            self.service.access(Access::Internal, |book, _| {
+                attempt.check_workspace()?;
+                book.record_diffs(attempt.id, attempt.run, &all, Some(&delta))
+            })?;
+        }
         if legacy {
             self.save_legacy_diff(&attempt, cwd, &baseline).await?;
         }
-        let checkpoint = self.service.access(Access::Internal, |book, _| {
-            attempt.check_workspace()?;
-            attempt.finish(book, state)?;
-            let task = book.get(attempt.id)?;
-            let run = task.runs.last().ok_or("У задачи нет запусков")?;
-            let passed = run.workflow_report.checks.iter().filter(|check| check.passed).count();
-            let checks = run.workflow_report.checks.len();
-            let review = if run.workflow_report.review.is_empty() { "нет" } else { "сохранено" };
-            Ok(hub_memory::WriteRequest {
-                key: format!("hub-task-{}-run-{}", task.id, run.id),
-                expected_revision: 0,
-                kind: hub_memory::EntryKind::Progress,
-                title: format!("Задача #{} · запуск {}", task.id, run.id),
-                body: format!("{} · {}. Состояние: {}. Проверки пройдены: {passed}/{checks}. Ревью: {review}.", task.title, session.backend.name(), state.label()),
-                sources: vec![format!("/task history {} {}", task.id, run.id)],
-            })
-        })?;
+        let checkpoint = self.checkpoint(&attempt, session, state)?;
         attempt.finished = true;
         if let Some(memory) = memory {
             let saved = tokio::task::spawn_blocking(move || {
