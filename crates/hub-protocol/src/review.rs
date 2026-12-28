@@ -99,6 +99,8 @@ scoped!(Preview {expected_revision:Counter,rules_revision:Counter,comments:Vec<C
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Published schemas are immutable. IPC 1.9 extensions have a separate schema.
+    #[schemars(skip)]
     pub effective: Option<crate::effective::Effective>,
     pub agent: String,
     pub cli: String,

@@ -17,6 +17,8 @@ macro_rules! record {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Published schemas are immutable. IPC 1.9 extensions have a separate schema.
+    #[schemars(skip)]
     pub effective: Option<crate::effective::Effective>,
     pub mode: Option<String>,
     pub effort: Option<String>,
