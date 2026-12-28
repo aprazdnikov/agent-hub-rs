@@ -816,6 +816,7 @@ mod tests {
     #[case(PiThinking::Medium)]
     #[case(PiThinking::High)]
     #[case(PiThinking::Xhigh)]
+    #[case(PiThinking::Max)]
     fn mode_reaches_the_backend_settings(#[case] thinking: PiThinking) {
         let mut settings = settings();
         let raw = Mode::Pi(thinking).wire();

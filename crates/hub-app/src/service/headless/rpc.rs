@@ -238,6 +238,9 @@ impl Connection {
         }
         #[cfg(not(target_os = "linux"))]
         self.platform_capabilities(version, &mut capabilities);
+        if version == "1.9" && self.source.working() && capabilities.contains(&"context.confirm") {
+            capabilities.push("context.effective");
+        }
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
             if version != "1.9" {

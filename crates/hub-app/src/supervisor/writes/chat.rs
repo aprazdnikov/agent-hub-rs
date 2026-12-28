@@ -117,7 +117,7 @@ pub(super) fn execution(s: &Selection, rules: &ProjectRules, opinion: bool) -> V
         .filter(|_| !opinion)
         .map(hub_core::tasks::workflow::WorkflowChoice::command)
         .collect::<Vec<_>>();
-    json!({"agent":s.backend.name(),"cli":s.path,"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":!opinion || cfg!(target_os="linux"),"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
+    json!({"agent":s.backend.name(),"cli":s.path,"effective":s.effective(!opinion || cfg!(target_os="linux"),!opinion),"mode":s.mode,"effort":s.effort,"model":s.model,"policy":"configured","approval":"provider","network":!opinion || cfg!(target_os="linux"),"checks":checks,"workspace":if opinion{"temporary"}else{"workspace"},"source_writable":!opinion})
 }
 fn checkout(
     call: &Call,
@@ -143,6 +143,7 @@ fn checkout(
 fn describe_copy(mut execution: Value, task: &Task) -> Value {
     if let (Some(prep), Some(obj)) = (&task.git, execution.as_object_mut()) {
         obj.insert("workspace".into(), json!(if task.isolated { "isolated" } else { "shared" }));
+        obj["effective"]["source_writable"] = json!(!task.isolated);
         obj.insert("source_writable".into(), json!(!task.isolated));
         obj.insert(
             "checkout".into(),

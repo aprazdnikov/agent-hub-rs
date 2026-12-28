@@ -629,7 +629,7 @@ fn preview_rework(
             .map(hub_core::tasks::workflow::WorkflowChoice::command)
             .into_iter()
             .collect::<Vec<_>>();
-        fields.insert("execution".into(),json!({"agent":saved.task.backend,"cli":s.path,"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}));
+        fields.insert("execution".into(),json!({"agent":saved.task.backend,"source_writable":!saved.task.isolated,"cli":s.path,"effective":s.effective(true,!saved.task.isolated),"model":s.model,"policy":"configured","approval":"provider","network":true,"checks":checks}));
     }
     fields.insert("preview_id".into(), json!(id));
     fields.insert("allowed_actions".into(), json!(["tasks.rework"]));

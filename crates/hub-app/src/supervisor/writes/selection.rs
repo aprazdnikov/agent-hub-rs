@@ -12,10 +12,38 @@ pub(crate) struct Selection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     pub path: std::path::PathBuf,
+    pi_approval: Option<String>,
     revision: u64,
     identity: (u64, u64, i64, i64),
 }
 impl Selection {
+    fn apply(&mut self, effective: hub_core::options::Effective) {
+        self.pi_approval = effective.pi_approval.map(|p| p.wire().to_owned());
+        self.model = effective.model;
+        self.mode = effective.mode.map(hub_core::options::Mode::wire);
+        self.effort = effective.effort.map(|v| v.wire().to_owned());
+    }
+    pub(crate) fn effective(
+        &self,
+        network: bool,
+        source_writable: bool,
+    ) -> hub_protocol::effective::Effective {
+        let mode = self.mode.as_deref().unwrap_or("default");
+        let approval = match self.backend {
+            BackendKind::Pi => self.pi_approval.as_deref().unwrap_or(""),
+            BackendKind::Codex => mode.split_once('/').map_or("", |(_, ask)| ask),
+            BackendKind::Opencode => "provider",
+            _ => mode,
+        };
+        hub_protocol::effective::Effective {
+            mode: mode.into(),
+            approval: approval.into(),
+            network,
+            source_writable,
+            effort: self.effort.clone(),
+        }
+    }
+
     pub(crate) fn project(state: &Snapshot, agent: &str, root: &Path) -> Result<Self> {
         let mut selection = Self::resolve(state, agent)?;
         let draft = state.saved.clone().unwrap_or_default();
@@ -28,9 +56,7 @@ impl Selection {
                 &hub_core::options::OptionsDraft::default(),
             )
             .map_err(|_| Kind::Unavailable)?;
-        selection.model = effective.model;
-        selection.mode = effective.mode.map(hub_core::options::Mode::wire);
-        selection.effort = effective.effort.map(|v| v.wire().to_owned());
+        selection.apply(effective);
         Ok(selection)
     }
     pub(crate) fn task(
@@ -46,9 +72,7 @@ impl Selection {
             .task_execution(task, rules, &crate::gui::home_or_root())
             .map_err(|_| Kind::Unavailable)?;
         let effective = hub_core::options::Effective::global(selection.backend, &settings);
-        selection.model = effective.model;
-        selection.mode = effective.mode.map(hub_core::options::Mode::wire);
-        selection.effort = effective.effort.map(|v| v.wire().to_owned());
+        selection.apply(effective);
         Ok(selection)
     }
     pub(crate) fn resolve(state: &Snapshot, agent: &str) -> Result<Self> {
@@ -95,6 +119,8 @@ impl Selection {
             effort: None,
             model: (!model.is_empty()).then_some(model),
             path: path.clone(),
+            pi_approval: (backend == BackendKind::Pi)
+                .then(|| settings.pi.approval.wire().to_owned()),
             revision: state.save_revision,
             #[cfg(windows)]
             identity: {
@@ -112,4 +138,54 @@ impl Selection {
 fn invalid_settings_never_fall_back_to_path() {
     let state = Snapshot { settings_error: Some("invalid".to_owned()), ..Snapshot::default() };
     assert_eq!(Selection::resolve(&state, "codex"), Err(Kind::Unavailable));
+}
+
+#[test]
+fn approval_changes_at_constant_thinking_and_revision() {
+    use hub_core::options::{Options, OptionsDraft, Preferences};
+    use hub_core::settings::{Draft, ExecutionSettings};
+    let root = std::env::temp_dir();
+    let settings = Draft {
+        token: "1:a".into(),
+        chat: "-100".into(),
+        users: "1".into(),
+        workspace_root: root.display().to_string(),
+        ..Draft::default()
+    }
+    .parse(&root)
+    .unwrap();
+    let backend = BackendKind::Pi;
+    let project = Preferences::for_project(
+        "p",
+        "Project",
+        Options::parse(
+            backend,
+            &OptionsDraft { mode: "max".into(), pi_approval: "yolo".into(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    let mut resolved = project.resolve(backend, &settings).unwrap();
+    let mut selection = Selection {
+        backend,
+        mode: None,
+        model: None,
+        effort: None,
+        path: root,
+        revision: 1,
+        identity: (0, 0, 0, 0),
+        pi_approval: None,
+    };
+    selection.apply(project.resolve(backend, &settings).unwrap());
+    let before = selection.clone();
+    assert_eq!(before.effective(true, true).approval, "yolo");
+    resolved
+        .apply_task_options(&OptionsDraft { pi_approval: "default".into(), ..Default::default() })
+        .unwrap();
+    let mut runtime = ExecutionSettings::from(&settings);
+    resolved.apply_execution(&mut runtime);
+    selection.apply(hub_core::options::Effective::global(backend, &runtime));
+    assert_ne!(before, selection);
+    assert_eq!(before.mode, selection.mode);
+    assert_eq!(selection.effective(true, true).mode, "max");
+    assert_eq!(selection.effective(true, true).approval, "default");
 }
