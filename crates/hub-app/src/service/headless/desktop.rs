@@ -173,7 +173,7 @@ impl AccessPanel {
                             ui.strong("Остановка заданий GitLab и подготовка черновиков по сбоям CI");
                         }
                         for right in &row.extras {ui.strong(match right.as_str() {"acp"=>"Чат ACP: запуск и остановка через адаптер","handoff" if !cfg!(target_os="linux")=>"Создание и отдельный запуск второго мнения без сети и доступа к проекту","handoff"=>"Передача задачи и второе мнение","templates"=>"Чтение и изменение шаблонов",
-                        "teams"=>"Команды агентов, запуск, передача и продолжение шагов",
+                        "teams"=>"Команды агентов. Просмотр состава и плана. Без изоляции команды запуск, передача и продолжение недоступны. Остановить текущую задачу можно только с правом изменения задач и при доступном действии «Остановить».",
                         "automation.read"=>"Чтение заданий GitLab и результатов CI",
  "automation.publish"=>"Публикация выбранных замечаний в GitLab",
  "repositories"=>"Просмотр и выбор репозиториев для задачи",
@@ -331,6 +331,30 @@ impl eframe::App for Desktop {
         });
     }
 }
+#[cfg(test)]
+fn check_extra_permissions(frame: &egui::FullOutput, extras: &[&str], write: bool) {
+    for (right, caption) in [
+        ("automation.publish", "Публикация выбранных замечаний"),
+        ("automation.read", "Чтение заданий GitLab"),
+        ("teams", "Команды агентов. Просмотр состава и плана."),
+        ("teams", "Без изоляции команды запуск, передача и продолжение недоступны."),
+        (
+            "teams",
+            "Остановить текущую задачу можно только с правом изменения задач и при доступном действии «Остановить».",
+        ),
+        ("repositories", "Просмотр и выбор репозиториев"),
+        ("future", "Неизвестное право"),
+        ("templates", "Чтение и изменение шаблонов"),
+    ] {
+        assert_eq!(
+            frame.shapes.iter().any(
+                |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(caption))
+            ),
+            extras.contains(&right)
+        );
+    }
+    assert_eq!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Остановка заданий GitLab"))),write && extras.contains(&"automation.read"));
+}
 #[test]
 fn desktop_consent_clicks_target_only_displayed_request() {
     let (tx, rows) = watch::channel(None);
@@ -345,6 +369,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
     };
     for (extras, write, approve) in [
         (vec!["teams"], false, "Разрешить чтение"),
+        (vec!["teams"], true, write_consent()),
         (vec!["repositories"], false, "Разрешить чтение"),
         (vec!["teams", "repositories"], false, "Разрешить чтение"),
         (vec!["future"], false, "Разрешить чтение"),
@@ -377,17 +402,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             }]))
             .unwrap();
             let frame = draw(vec![]);
-            for (right, caption) in [
-                ("automation.publish", "Публикация выбранных замечаний"),
-                ("automation.read", "Чтение заданий GitLab"),
-                ("teams", "Команды агентов"),
-                ("repositories", "Просмотр и выбор репозиториев"),
-                ("future", "Неизвестное право"),
-                ("templates", "Чтение и изменение шаблонов"),
-            ] {
-                assert_eq!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(caption))),extras.contains(&right));
-            }
-            assert_eq!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Остановка заданий GitLab"))),write && extras.contains(&"automation.read"));
+            check_extra_permissions(&frame, &extras, write);
             for expected in ["/tmp/A/src", r#""/tmp/A""#, "req"] {
                 assert!(frame.shapes.iter().any(
                 |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(expected))
