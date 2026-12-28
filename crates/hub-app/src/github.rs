@@ -15,10 +15,56 @@ pub struct GitHub {
     client: reqwest::Client,
 }
 
+fn allowed_redirect(url: &reqwest::Url, hops: usize) -> bool {
+    hops <= 5
+        && url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "api.github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        )
+}
+
+#[test]
+fn https_redirects_are_bounded() {
+    for raw in [
+        "https://release-assets.githubusercontent.com/file?sig=test",
+        "https://github.com/download",
+    ] {
+        let url = reqwest::Url::parse(raw).unwrap();
+        assert!(allowed_redirect(&url, 5));
+        assert!(!allowed_redirect(&url, 6));
+    }
+    for raw in [
+        "http://github.com/a",
+        "https://github.com.example.invalid/a",
+        "https://github.com:444/a",
+        "https://x@github.com/a",
+    ] {
+        assert!(!allowed_redirect(&reqwest::Url::parse(raw).unwrap(), 1));
+    }
+}
+
 impl GitHub {
     pub fn new() -> Result<Self, UpdateError> {
         reqwest::Client::builder()
             .user_agent(concat!("agent-hub/", env!("CARGO_PKG_VERSION")))
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if allowed_redirect(attempt.url(), attempt.previous().len()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("untrusted release redirect")
+                }
+            }))
             .connect_timeout(CHECK_TIMEOUT)
             .build()
             .map(|client| Self { client })

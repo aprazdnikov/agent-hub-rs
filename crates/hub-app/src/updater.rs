@@ -305,6 +305,7 @@ mod tests {
         files: HashMap<String, Vec<u8>>,
         checks: AtomicUsize,
         downloads: AtomicUsize,
+        reject: std::sync::atomic::AtomicBool,
     }
 
     impl Source for Arc<FakeSource> {
@@ -314,7 +315,13 @@ mod tests {
             _: Target,
             _: &'a [u8],
         ) -> BoxFuture<'a, Result<(), UpdateError>> {
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                if self.reject.load(Ordering::SeqCst) {
+                    Err(UpdateError::Download("signature".into()))
+                } else {
+                    Ok(())
+                }
+            })
         }
         fn latest(&self) -> BoxFuture<'_, Result<String, UpdateError>> {
             self.checks.fetch_add(1, Ordering::SeqCst);
@@ -389,6 +396,7 @@ mod tests {
             ]),
             checks: AtomicUsize::new(0),
             downloads: AtomicUsize::new(0),
+            reject: std::sync::atomic::AtomicBool::new(false),
         });
         let installer = Arc::new(FakeInstaller { manual, ..FakeInstaller::default() });
         let snapshot = Snapshot {
@@ -462,7 +470,23 @@ mod tests {
                 until(&mut h.state, |s| matches!(s, UpdateState::Failed(_))).await;
             }
             assert_eq!(h.source.downloads.load(Ordering::SeqCst), 0);
+            assert!(h.installer.installed.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn valid_checksum_does_not_replace_authorization() {
+        let mut h = harness(Ok(release("v0.2.0")), &sha256_line(BINARY), UpdateCheck::Enabled);
+        until(&mut h.state, |s| matches!(s, UpdateState::Available(_))).await;
+        h.source.reject.store(true, Ordering::SeqCst);
+        h.commands.send(UpdateCommand::Install).await.unwrap();
+        until(&mut h.state, |s| matches!(s, UpdateState::Failed(_))).await;
+        assert_eq!(
+            *h.state.borrow(),
+            UpdateState::Failed(UpdateError::Download("signature".into()).to_string())
+        );
+        assert_eq!(h.source.downloads.load(Ordering::SeqCst), 2);
+        assert!(h.installer.installed.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
