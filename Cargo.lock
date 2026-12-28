@@ -2003,6 +2003,7 @@ dependencies = [
 name = "hub-client"
 version = "1.6.0"
 dependencies = [
+ "hub-local",
  "hub-protocol",
  "jiff",
  "serde_json",
@@ -2061,6 +2062,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "hub-local"
+version = "1.6.0"
+dependencies = [
+ "directories",
+ "hex",
+ "libc",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
