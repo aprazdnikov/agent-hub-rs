@@ -17,6 +17,18 @@ pub(super) struct OriginAccess {
     pub git: bool,
     pub review: bool,
 }
+fn task_mode(task: &Task, book: &tasks::TaskBook) -> &'static str {
+    if task.transfer.as_ref().is_some_and(|x| x.opinion_of.is_some()) {
+        "workspace"
+    } else if task.isolated {
+        "isolated"
+    } else if task.git.is_some() || book.rules(&task.project).git.is_some() {
+        "shared"
+    } else {
+        "workspace"
+    }
+}
+
 fn workspace_result(
     book: &tasks::TaskBook,
     physical: &str,
@@ -262,20 +274,7 @@ impl Source {
                     ),
                     prepared: None,
                     backend: selected.then(|| task.backend.clone()),
-                    git_mode: selected.then(|| if task
-                        .transfer
-                        .as_ref()
-                        .is_some_and(|x| x.opinion_of.is_some())
-                    {
-                        "workspace"
-                    } else if task.isolated {
-                        "isolated"
-                    } else if task.git.is_some() || book.rules(root).git.is_some() {
-                        "shared"
-                    } else {
-                        "workspace"
-                    }
-                    .to_owned()),
+                    git_mode: selected.then(|| task_mode(task, book).to_owned()),
                     attempts,
                     project_id: scope.project_id.clone(),
                     task: card,
