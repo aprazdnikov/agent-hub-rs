@@ -182,7 +182,8 @@ impl Office<'_> {
             actions.push("tasks.stop");
         }
         if git
-            && !task.isolated
+            && crate::local_execution::team_execution_available()
+            && task.isolated
             && !task.agent_worktrees
             && settings.team_alpha
             && !task.archived
@@ -222,7 +223,7 @@ impl Office<'_> {
         }
         Choices { git, actions, points, dispatches }
     }
-    fn publish(&self, choices: &Choices) -> Result<Answer> {
+    fn publish(&self, choices: &Choices, teams: &[api::Team]) -> Result<Answer> {
         let Self { call, task, group, dispatch, active, token, steps, transfer, rules, .. } = self;
         let Choices { actions, points, dispatches, .. } = choices;
         let project = &call.scope.project_id;
@@ -267,7 +268,7 @@ impl Office<'_> {
         });
 
         review::bounded(
-            json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"run_token":current_token,"group":group.map(name),"stage":phase,"steps":steps,"next_step":team.map(hub_core::tasks::team::Team::next_step),"resume_steps":points,"transfer":transfer,"wait_reason":waiting,"result":result,"allowed_actions":actions,"dispatch":dispatch.map(mode),"dispatches":dispatches}),
+            json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"run_token":current_token,"group":group.map(name),"stage":phase,"steps":steps,"next_step":team.map(hub_core::tasks::team::Team::next_step),"resume_steps":points,"transfer":transfer,"teams":teams,"wait_reason":waiting.or(Some("team_isolation_unavailable")),"result":result,"allowed_actions":actions,"dispatch":dispatch.map(mode),"dispatches":dispatches}),
         )
     }
     fn selection(
@@ -498,7 +499,7 @@ impl Office<'_> {
         let change = self.transfer_preview(&q, selected, points, local)?;
         let mut limits=vec![
             rules.describe(),
-            "Access: configured CLI, provider approval, network permitted. Provider unknown. Project memory disabled. Shared checkout is writable.".into(),
+            "Access: configured CLI, approval per role, network permitted. Provider unknown. Project memory disabled. Shared checkout is writable.".into(),
         ];
         if q.step.is_some_and(|i| points.first() != Some(&i)) {
             limits.push("Работа с выбранного шага будет повторена на текущих файлах. Отката файлов не будет.".into());
@@ -517,6 +518,9 @@ impl Office<'_> {
             .collect::<Vec<_>>();
         let preview = json!({"project_id":project,"task_id":task_id,"revision":revision,"rules_revision":rules_revision,"action":q.action,"prompt":prompt,"teams":teams,"steps":if routes.is_some(){json!(q.steps)}else{json!(steps.iter().map(|s|&s.step).collect::<Vec<_>>())},"repositories":repos,"checks":checks,"limitations":limits,"allowed_actions":[q.action],"preview_id":"pending"});
         wire::Method::check(&q, &parse(&preview)?)?;
+        if !wire::effective::matches_team_plan(&preview) {
+            return Err(Kind::Unavailable);
+        }
         let hash = digest(&json!([physical, q, preview, selections, steps, transfer, stamp]));
         Ok((
             Admission { selected, dispatch: d, change, routes, pins, selections, resume: q.step },
@@ -542,7 +546,10 @@ impl<C: Connector> Supervisor<C> {
                 for (role, pos) in line.positions() {
                     let backend = pos.backend.name();
                     let s = Selection::resolve(&self.state, backend).ok();
+                    let resolved = s.as_ref().and_then(|base| base.role(pos, settings).ok());
+                    let options = resolved.as_ref();
                     roles.push(api::Role {
+                        effective: options.map(|r| r.effective(true, true)),
                         role: match role {
                             hub_core::tasks::team::Role::Planner => "planner",
                             hub_core::tasks::team::Role::Implementer => "implementer",
@@ -550,11 +557,13 @@ impl<C: Connector> Supervisor<C> {
                         }
                         .into(),
                         backend: backend.into(),
-                        model: option(&pos.options.model),
-                        mode: option(&pos.options.mode),
-                        effort: option(&pos.options.effort),
-                        cli: s.as_ref().map(|s| s.path.to_string_lossy().into_owned()),
-                        available: s.is_some(),
+                        model: options
+                            .map_or_else(|| option(&pos.options.model), |r| r.model.clone()),
+                        mode: options.map_or_else(|| option(&pos.options.mode), |r| r.mode.clone()),
+                        effort: options
+                            .map_or_else(|| option(&pos.options.effort), |r| r.effort.clone()),
+                        cli: options.map(|s| s.path.to_string_lossy().into_owned()),
+                        available: options.is_some(),
                     });
                     if let Some(s) = s {
                         selections.push(s);
@@ -565,6 +574,8 @@ impl<C: Connector> Supervisor<C> {
                 Some("disabled")
             } else if roles.len() != 3 || roles.iter().any(|r| !r.available) {
                 Some("unavailable")
+            } else if !crate::local_execution::team_execution_available() {
+                Some("team_isolation_unavailable")
             } else if activities.iter().any(|(id, a)| Some(*id) != token && a.holds(g)) {
                 Some("busy")
             } else {
@@ -588,9 +599,7 @@ impl<C: Connector> Supervisor<C> {
         key: Option<Key>,
         physical: &str,
     ) -> Result<Answer> {
-        if !call.extensions.office.teams {
-            return Err(Kind::AccessDenied);
-        }
+        check_office_method(call.extensions.office.teams, &call.method)?;
         let root = self.request_root(call);
         let settings = self
             .state
@@ -659,7 +668,7 @@ impl<C: Connector> Supervisor<C> {
         };
         let choices = office.actions();
         if method == "teams.plan" {
-            return office.publish(&choices);
+            return office.publish(&choices, &teams);
         }
         let (admission, preview, hash) = office.preview(teams, selections, local, &choices)?;
         if method == "teams.preview" {
@@ -709,12 +718,14 @@ impl<C: Connector> Supervisor<C> {
         let state = call.snapshot.clone();
         let progress = service.clone();
         let expected_rules = rules.clone();
+        let expected_settings = self.state.saved.clone();
 
         let guard: crate::local_execution::LaunchGuard = Arc::new(move |_| {
             check().map_err(|_| "access_denied")?;
-            if selections
-                .iter()
-                .any(|s| Selection::resolve(&state.borrow(), s.backend.name()).as_ref() != Ok(s))
+            if state.borrow().saved != expected_settings
+                || selections.iter().any(|s| {
+                    Selection::resolve(&state.borrow(), s.backend.name()).as_ref() != Ok(s)
+                })
             {
                 return Err("stale_rules".into());
             }
@@ -763,5 +774,30 @@ impl<C: Connector> Supervisor<C> {
                 .map_err(|_| Kind::OutcomeUnknown)?
                 .ok_or(Kind::OutcomeUnknown)?,
         ))
+    }
+}
+
+// Receipt replay is resolved by operation() before this admission check.
+fn check_office_method(granted: bool, method: &str) -> Result<()> {
+    if !granted {
+        return Err(Kind::AccessDenied);
+    }
+    if !matches!(method, "teams.list" | "teams.plan" | "desktop.open")
+        && !crate::local_execution::team_execution_available()
+    {
+        return Err(Kind::Unavailable);
+    }
+    Ok(())
+}
+
+#[test]
+fn team_read_access_never_authorizes_unprotected_launch() {
+    for name in ["teams.list", "teams.plan", "desktop.open"] {
+        assert_eq!(check_office_method(true, name), Ok(()));
+        assert_eq!(check_office_method(false, name), Err(Kind::AccessDenied));
+    }
+    for name in ["teams.preview", "teams.start", "teams.resume", "teams.handoff"] {
+        assert_eq!(check_office_method(true, name), Err(Kind::Unavailable));
+        assert_eq!(check_office_method(false, name), Err(Kind::AccessDenied));
     }
 }

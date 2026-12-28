@@ -1515,6 +1515,11 @@ pub(crate) fn isolated_available() -> bool {
     false
 }
 
+// Assignment::prepare requires isolated execution for every team.
+pub(crate) fn team_execution_available() -> bool {
+    check_isolation(true, true, isolated_available).is_ok()
+}
+
 fn check_isolation(
     isolated: bool,
     multiple: bool,

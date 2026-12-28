@@ -23,6 +23,19 @@ impl Selection {
         self.mode = effective.mode.map(hub_core::options::Mode::wire);
         self.effort = effective.effort.map(|v| v.wire().to_owned());
     }
+    pub(super) fn role(
+        &self,
+        pos: &hub_core::tasks::team::Position,
+        base: &hub_core::settings::ExecutionSettings,
+    ) -> Result<Self> {
+        if self.backend != pos.backend {
+            return Err(Kind::StaleRules);
+        }
+        let settings = pos.execution(base).map_err(|_| Kind::Unavailable)?;
+        let mut role = self.clone();
+        role.apply(hub_core::options::Effective::global(pos.backend, &settings));
+        Ok(role)
+    }
     pub(crate) fn effective(
         &self,
         network: bool,
@@ -188,4 +201,59 @@ fn approval_changes_at_constant_thinking_and_revision() {
     assert_eq!(before.mode, selection.mode);
     assert_eq!(selection.effective(true, true).mode, "max");
     assert_eq!(selection.effective(true, true).approval, "default");
+}
+
+#[test]
+fn role_policy_tracks_position_execution_and_changes_digest() {
+    use hub_core::{options::OptionsDraft, tasks::team::Position};
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = hub_core::settings::Draft::default().execution(dir.path()).unwrap();
+    let resolve = |backend, mode: &str, approval: &str| {
+        let base = Selection {
+            backend,
+            model: None,
+            mode: None,
+            effort: None,
+            path: dir.path().to_owned(),
+            pi_approval: None,
+            revision: 1,
+            identity: (0, 0, 0, 0),
+        };
+        let pos = Position {
+            backend,
+            options: OptionsDraft {
+                mode: mode.into(),
+                pi_approval: approval.into(),
+                ..Default::default()
+            },
+        };
+        let selected = base.role(&pos, &runtime).unwrap();
+        let actual =
+            hub_core::options::Effective::global(backend, &pos.execution(&runtime).unwrap())
+                .to_draft();
+        let policy = selected.effective(true, true);
+        assert!(policy.valid(backend.name()), "{policy:?}");
+        assert_eq!(selected.mode.as_deref().unwrap_or_default(), actual.mode);
+        assert_eq!(selected.effort.as_deref().unwrap_or_default(), actual.effort);
+        if backend == BackendKind::Pi {
+            assert_eq!(policy.approval, actual.pi_approval);
+        }
+        super::digest(&serde_json::json!({"effective":policy}))
+    };
+    for (backend, mode) in [
+        (BackendKind::Claude, "plan"),
+        (BackendKind::Qwen, "auto-edit"),
+        (BackendKind::Opencode, "build"),
+    ] {
+        resolve(backend, mode, "");
+    }
+    assert_ne!(resolve(BackendKind::Pi, "max", "default"), resolve(BackendKind::Pi, "max", "yolo"));
+    assert_ne!(
+        resolve(BackendKind::Hermes, "dont_ask", ""),
+        resolve(BackendKind::Hermes, "yolo", "")
+    );
+    assert_ne!(
+        resolve(BackendKind::Codex, "read-only/never", ""),
+        resolve(BackendKind::Codex, "read-only/on-request", "")
+    );
 }

@@ -526,7 +526,7 @@ impl Source {
         if access.office.repositories {
             result.allowed_actions.push("repositories.list".into());
         }
-        if access.office.teams && !t.isolated {
+        if access.office.teams {
             result.allowed_actions.push("teams.plan".into());
         }
         let opinion = t.transfer.as_ref().and_then(|x| x.opinion_of);

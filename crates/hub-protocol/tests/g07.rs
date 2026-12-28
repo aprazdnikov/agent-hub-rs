@@ -188,3 +188,41 @@ fn rule_supplements_are_bounded_and_bound_by_name_and_text() {
         assert!(profile.prefix().is_err());
     }
 }
+
+#[test]
+fn negotiated_roles_are_complete_even_on_busy_teams() {
+    use hub_protocol::effective::{matches_team_plan, matches_team_roster};
+    let mut plan = json!({"teams":(["north","south","lobby"].map(|group|json!({
+        "group":group,"available":group=="north",
+        "roles":(["planner","implementer","reviewer"].map(|role|json!({
+            "role":role,"available":true,"backend":"pi","mode":"max","effort":null,
+            "effective":{"mode":"max","approval":"default","network":true,"source_writable":true,"effort":null}
+        })))
+    })))});
+    assert!(matches_team_plan(&plan));
+    plan["teams"][0]["available"] = json!(false);
+    assert!(matches_team_roster(&plan));
+    assert!(!matches_team_plan(&plan));
+    let role = &mut plan["teams"][1]["roles"][2];
+    role["effective"]["approval"] = json!("yolo");
+    assert!(matches_team_roster(&plan));
+    for field in ["mode", "approval", "network", "effort", "source_writable"] {
+        let mut bad = plan.clone();
+        bad["teams"][1]["roles"][2]["effective"].as_object_mut().unwrap().remove(field);
+        assert!(!matches_team_roster(&bad));
+    }
+    for (field, v) in [
+        ("mode", json!("high")),
+        ("approval", json!("unknown")),
+        ("network", json!(false)),
+        ("source_writable", json!(false)),
+    ] {
+        let mut bad = plan.clone();
+        bad["teams"][1]["roles"][2]["effective"][field] = v;
+        assert!(!matches_team_roster(&bad));
+    }
+    plan["teams"][1]["roles"][2]["available"] = json!(false);
+    assert!(!matches_team_roster(&plan));
+    plan["teams"][1]["roles"][2].as_object_mut().unwrap().remove("effective");
+    assert!(matches_team_roster(&plan));
+}
