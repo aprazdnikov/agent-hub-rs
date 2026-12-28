@@ -248,11 +248,15 @@ fn presentation(
     writable: bool,
 ) -> (Option<&str>, &'static str, Value, Value) {
     if let Some((s, _)) = selection {
+        let mut access = json!({"profile":"configured","approval":"provider","network":writable,"cli":s.path,"effective":s.effective(writable,writable)});
+        if !writable && let Some(map) = access.as_object_mut() {
+            map.insert("source_protection".into(), json!("os_readonly"));
+        }
         (
             s.model.as_deref(),
             "configured",
             json!({"model":s.model,"mode":null,"effort":null}),
-            json!({"profile":"configured","approval":"provider","network":true,"cli":s.path,"effective":s.effective(true,writable)}),
+            access,
         )
     } else {
         (
@@ -330,12 +334,7 @@ pub(super) fn read(
     let verification = verification_policy(&policy);
     let hash = text_hash(&prompt);
     let preview_id = format!("context:{}", uuid::Uuid::new_v4());
-    let (model, profile, options, mut access) = presentation(selection.as_ref(), !task.isolated);
-    if task.isolated && configured {
-        access["source_protection"] = json!("os_readonly");
-        access["network"] = json!(false);
-        access["effective"]["network"] = json!(false);
-    }
+    let (model, profile, options, access) = presentation(selection.as_ref(), !task.isolated);
     let answer = json!({"project_id":scope.project_id,"task_id":q.task_id,"revision":q.expected_revision,"rules_revision":q.rules_revision,
         "preview_id":preview_id,"prompt":prompt,"agent":q.agent,"model":model,"provider":null,"policy":profile,"base":q.target.base,
         "allowed_actions":[],"wait_reason":null,"occupied_by":null,"last_run":null,

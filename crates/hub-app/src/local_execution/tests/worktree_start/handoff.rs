@@ -16,6 +16,9 @@ use hub_core::{
 struct Gated;
 
 impl Executor for Gated {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,

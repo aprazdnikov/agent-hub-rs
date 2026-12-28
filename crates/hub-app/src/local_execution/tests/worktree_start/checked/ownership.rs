@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Count(Arc<AtomicUsize>);
 impl Executor for Count {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,

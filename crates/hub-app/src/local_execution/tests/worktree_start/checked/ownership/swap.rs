@@ -53,6 +53,9 @@ impl GitRunner for Verify {
     }
 }
 impl Executor for Switch {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn capture_changes(&self) -> bool {
         self.trigger(Stage::BeforeRun);
         false

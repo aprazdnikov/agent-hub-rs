@@ -146,7 +146,9 @@ fn checkout(
 fn describe_copy(mut execution: Value, task: &Task) -> Value {
     if let (Some(prep), Some(obj)) = (&task.git, execution.as_object_mut()) {
         obj.insert("workspace".into(), json!(if task.isolated { "isolated" } else { "shared" }));
-        obj["effective"]["source_writable"] = json!(!task.isolated);
+        if let Some(value) = obj.get_mut("effective").and_then(|e| e.get_mut("source_writable")) {
+            *value = json!(!task.isolated);
+        }
         obj.insert("source_writable".into(), json!(!task.isolated));
         obj.insert(
             "checkout".into(),

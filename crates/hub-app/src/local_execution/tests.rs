@@ -56,6 +56,9 @@ fn check_attempt_patch<'a>(run: &'a hub_core::tasks::Run, added: &str) -> &'a st
 }
 struct Fake;
 impl Executor for Fake {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,
@@ -234,7 +237,11 @@ impl TaskStorage for BrokenStore {
     }
 }
 struct MustNotRun;
+struct RefuseSpawn;
 impl Executor for MustNotRun {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         _: &'a TopicSession,
@@ -1172,5 +1179,48 @@ fn queued_choice_controls_isolation_before_and_after_claim() {
         }
         book.claim_with_context(id, rev, false).unwrap();
         assert_eq!(book.get(id).unwrap().isolated, selected);
+    }
+}
+
+#[tokio::test]
+async fn unavailable_isolated_queue_never_claims_or_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let mut book = TaskBook::default();
+    let id = book.create(cwd.into(), "qwen", "queued", "Inspect").unwrap();
+    book.enqueue(id, 1, None, true, None).unwrap();
+    let service = Arc::new(TaskService::new(Box::new(Store(book))));
+    let runtime = SharedRuntime::new(Runtime::new(
+        service.clone(),
+        Arc::new(RefuseSpawn),
+        Arc::new(crate::git::LocalGitRunner),
+    ));
+    let settings = Arc::new(hub_core::settings::Draft::default().execution(cwd).unwrap());
+    let revision = service.pending(false).unwrap().revision;
+    super::DENY_ISOLATION
+        .scope((), async {
+            for _ in 0..2 {
+                let error = runtime
+                    .dispatch(cwd, Request::RunQueued { id, revision }, settings.clone())
+                    .unwrap_err();
+                assert!(error.contains("защита исходной копии"), "{error}");
+                let pending = service.pending(false).unwrap();
+                assert_eq!((pending.id, pending.revision), (id, revision));
+                let saved = service.read().unwrap();
+                let task = saved.get(id).unwrap();
+                assert!(task.runs.is_empty() && task.selected_worktree() && !task.isolated);
+            }
+        })
+        .await;
+}
+impl Executor for RefuseSpawn {
+    fn run<'a>(
+        &'a self,
+        _: &'a TopicSession,
+        _: Prompt,
+        _: Conversation,
+        _: Arc<ExecutionSettings>,
+    ) -> BoxFuture<'a, ()> {
+        panic!("isolation failure must precede launch")
     }
 }

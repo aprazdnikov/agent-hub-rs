@@ -163,6 +163,9 @@ async fn failed_isolated_starts_remain_on_their_drafts_across_slot_reuse_and_ret
 
 struct WriteBranch(std::path::PathBuf);
 impl Executor for WriteBranch {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,
@@ -358,6 +361,9 @@ async fn replaced_child_cannot_create_worktree_in_another_project() {
 
 struct EditTwoRepositories;
 impl Executor for EditTwoRepositories {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,
@@ -449,6 +455,9 @@ async fn agent_attaches_two_repositories_on_demand_and_preserves_them_on_followu
 
 struct WriteWithoutAttach;
 impl Executor for WriteWithoutAttach {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,
@@ -502,6 +511,9 @@ struct TeamExecutor {
     pause_second: bool,
 }
 impl Executor for TeamExecutor {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,

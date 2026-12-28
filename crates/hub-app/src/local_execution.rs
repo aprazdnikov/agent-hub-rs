@@ -126,6 +126,10 @@ pub(crate) fn worktree_prompt(task: &Task, cwd: &Path, prompt: Prompt) -> Result
 }
 
 pub trait Executor: Send + Sync + 'static {
+    #[cfg(test)]
+    fn simulated(&self) -> bool {
+        false
+    }
     fn capture_changes(&self) -> bool {
         true
     }
@@ -346,6 +350,27 @@ impl Runtime {
     ) -> Result<(), String> {
         self.dispatch_with_occupied(project, request, settings, &[], std::sync::Weak::new(), None)
     }
+    fn reserve(
+        &self,
+        reservation: Option<GitAdmission>,
+        project: &Path,
+        action: &Action,
+    ) -> Result<GitAdmission, String> {
+        match reservation {
+            Some(r)
+                if matches!(action, Action::Prepare(_))
+                    && r.lease.covers(&self.service, project) =>
+            {
+                Ok(r)
+            }
+            Some(_) => Err("Резерв не соответствует проекту или владельцу подготовки.".into()),
+            None => Ok(GitAdmission {
+                lease: self.service.reserve_project(project)?,
+                runner: self.git.clone(),
+                operation: None,
+            }),
+        }
+    }
     fn dispatch_with_occupied(
         &mut self,
         project: &Path,
@@ -370,30 +395,19 @@ impl Runtime {
         activity.git_only = matches!(action, Action::Prepare(_));
         let team = activity.team.clone();
         check_target(task, project, queued)?;
+        let isolation = Isolation::for_executor(self.executor.as_ref(), team.is_some());
         if !activity.git_only {
-            check_isolation(
-                if queued { task.selected_worktree() } else { task.isolated },
-                team.is_some() || task.agent_worktrees,
-                isolated_available,
-            )?;
+            isolation.check(task, queued)?;
         }
         let session = task_session(task, project)?;
         let workspace = hub_telegram::execution::Workspace::from(task);
         workspace.check_capacity(occupied)?;
         // Reservation covers Git check and the durable begin, not the agent's entire run.
-        let (lease, git, operation) = match reservation {
-            Some(GitAdmission { lease, runner, operation })
-                if matches!(action, Action::Prepare(_)) && lease.covers(&self.service, project) =>
-            {
-                (lease, runner, operation)
-            }
-            Some(_) => {
-                return Err("Резерв не соответствует проекту или владельцу подготовки.".into());
-            }
-            None => (self.service.reserve_project(project)?, self.git.clone(), None),
-        };
+        let GitAdmission { lease, runner: git, operation } =
+            self.reserve(reservation, project, &action)?;
         let token = Uuid::new_v4();
         let task = StartAdmission {
+            isolation,
             task,
             action: &action,
             revision,
@@ -731,6 +745,27 @@ impl Worker {
         };
         Ok((session, opinion_dir))
     }
+    fn track(
+        &self,
+        id: u64,
+        run: u32,
+        #[cfg(target_os = "linux")] workspace: Option<pin::Workspace>,
+        #[cfg(not(target_os = "linux"))] workspace: hub_local::Chain,
+    ) -> Attempt {
+        self.view.send_modify(|view| {
+            if let Some(view) = view {
+                view.run = Some(run);
+            }
+        });
+        Attempt {
+            workspace,
+            service: self.service.clone(),
+            activity: self.activity.clone(),
+            id,
+            run,
+            finished: false,
+        }
+    }
     async fn execute(
         &self,
         task: &mut Task,
@@ -744,7 +779,8 @@ impl Worker {
             Action::Start(next) => next,
             Action::Prepare(_) => return self.prepare_git(task).await,
         };
-        check_isolation(task.isolated, task.agent_worktrees, isolated_available)?;
+        let isolation = Isolation::for_executor(self.executor.as_ref(), self.team.is_some());
+        isolation.check(task, false)?;
         let opinion = check_opinion(task)?;
         let session = self.prepare_turn(task, session, opinion).await?;
         #[cfg(target_os = "linux")]
@@ -765,22 +801,7 @@ impl Worker {
         let workspace = hub_local::Chain::open(session.cwd.as_path(), true)
             .map_err(|_| "Не подтверждён рабочий каталог.")?;
         #[cfg(target_os = "linux")]
-        let sandbox = if task.isolated {
-            let error =
-                "Изолированный запуск требует bwrap, seccomp и защищённую отдельную рабочую копию.";
-            let pin = hub_agent::cli::isolated::Checkout::open(session.cwd.as_path())
-                .map_err(|_| error)?;
-            if pin.directory != task.execution_dir()
-                || pin.directory == task.project
-                || !pin.directory.starts_with(&task.project)
-            {
-                return Err(error.into());
-            }
-            pin.probe().await.map_err(|_| error)?;
-            Some(pin)
-        } else {
-            None
-        };
+        let sandbox = isolation.sandbox(task, session.cwd.as_path()).await?;
         let (run, step, text, workflow) = self.service.access(Access::Internal, |book, _| {
             if self.cancel.is_cancelled() {
                 return Err("Запуск остановлен до начала работы агента.".into());
@@ -817,19 +838,7 @@ impl Worker {
             let step = book.get(task.id)?.runs.last().ok_or("Запуск не найден")?.step.clone();
             Ok((run, step, text, workflow))
         })?;
-        self.view.send_modify(|view| {
-            if let Some(view) = view {
-                view.run = Some(run);
-            }
-        });
-        let mut attempt = Attempt {
-            workspace,
-            service: self.service.clone(),
-            activity: self.activity.clone(),
-            id: task.id,
-            run,
-            finished: false,
-        };
+        let mut attempt = self.track(task.id, run, workspace);
         self.bind_files(task.id, run, &session)?;
         drop(lease);
         if self.cancel.is_cancelled() {
@@ -850,23 +859,16 @@ impl Worker {
         if let Some(dir) = &opinion_dir {
             let mut isolated = settings;
             Arc::make_mut(&mut isolated).memory.enabled = false;
-            return hub_agent::cli::OPINION
-                .scope(
-                    (dir.path().to_owned(), task.project.clone()),
-                    self.execute_attempt(&session, prompt, isolated, attempt, None),
-                )
-                .await;
+            let turn = self.execute_attempt(&session, prompt, isolated, attempt, None);
+            let paths = (dir.path().to_owned(), task.project.clone());
+            return hub_agent::cli::OPINION.scope(paths, turn).await;
         }
         #[cfg(target_os = "linux")]
         if let Some(pin) = sandbox {
             let mut settings = settings;
             Arc::make_mut(&mut settings).memory.enabled = false;
-            return hub_agent::cli::isolated::CHECKOUT
-                .scope(
-                    pin,
-                    self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()),
-                )
-                .await;
+            let turn = self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref());
+            return hub_agent::cli::isolated::CHECKOUT.scope(pin, turn).await;
         }
         self.execute_attempt(&session, prompt, settings, attempt, workflow.as_ref()).await
     }
@@ -1222,13 +1224,16 @@ impl Worker {
                 let bound = hub_agent::cli::isolated::CHECKOUT
                     .try_with(|pin| {
                         let mut bound = session.clone();
-                        bound.cwd =
-                            AbsolutePath::new(pin.directory.clone()).expect("canonical checkout");
-                        bound
+                        bound.cwd = AbsolutePath::new(pin.directory.clone())?;
+                        Some(bound)
                     })
                     .ok();
                 #[cfg(target_os = "linux")]
-                let session = bound.as_ref().unwrap_or(session);
+                let session = match &bound {
+                    None => session,
+                    Some(Some(s)) => s,
+                    Some(None) => return,
+                };
                 self.executor.run(session, prompt, conversation, settings).await;
             }
         };
@@ -1400,6 +1405,7 @@ fn host_check(
 }
 
 struct StartAdmission<'a> {
+    isolation: Isolation,
     task: &'a Task,
     action: &'a Action,
     revision: u64,
@@ -1416,8 +1422,17 @@ impl StartAdmission<'_> {
         roles: hub_core::settings::AgentRoles,
         team: Option<&team::Assignment>,
     ) -> Result<Task, String> {
-        let Self { task, action, revision, rules_revision, project, queued, operation, token } =
-            self;
+        let Self {
+            isolation,
+            task,
+            action,
+            revision,
+            rules_revision,
+            project,
+            queued,
+            operation,
+            token,
+        } = self;
         let id = task.id;
         service.access(Access::Internal, |book, _| {
             if book.get(id)?.revision != revision || book.rules(project).revision != rules_revision
@@ -1445,11 +1460,7 @@ impl StartAdmission<'_> {
                     if queued && actual.isolated != task.selected_worktree() {
                         return Err("Изменился режим очереди.".into());
                     }
-                    check_isolation(
-                        actual.isolated,
-                        team.is_some() || actual.agent_worktrees,
-                        isolated_available,
-                    )?;
+                    isolation.check(actual, false)?;
                     let mut probe = book.clone();
                     begin_step(&mut probe, task, next, Timestamp::now(), roles, team)?;
                 }
@@ -1482,7 +1493,13 @@ fn check_opinion(task: &Task) -> Result<bool, String> {
     Ok(opinion)
 }
 
+#[cfg(test)]
+tokio::task_local! { static DENY_ISOLATION: (); }
 pub(crate) fn isolated_available() -> bool {
+    #[cfg(test)]
+    if DENY_ISOLATION.try_with(|()| ()).is_ok() {
+        return false;
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1507,4 +1524,56 @@ fn check_isolation(
         return Err("Для этого режима недоступна защита исходной копии на уровне ОС.".into());
     }
     Ok(())
+}
+
+struct Isolation {
+    team: bool,
+    external: bool,
+}
+impl Isolation {
+    fn for_executor(executor: &dyn Executor, team: bool) -> Self {
+        #[cfg(not(test))]
+        let external = {
+            let _ = executor;
+            true
+        };
+        #[cfg(test)]
+        let external = !executor.simulated();
+        Self { team, external }
+    }
+    fn required(&self, selected: bool) -> bool {
+        self.external && selected
+    }
+    fn check(&self, task: &Task, queued: bool) -> Result<(), String> {
+        let selected = if queued { task.selected_worktree() } else { task.isolated };
+        check_isolation(
+            self.required(selected),
+            self.team || task.agent_worktrees,
+            isolated_available,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    async fn sandbox(
+        &self,
+        task: &Task,
+        cwd: &Path,
+    ) -> Result<Option<hub_agent::cli::isolated::Checkout>, String> {
+        let pin = if self.required(task.isolated) {
+            let error =
+                "Изолированный запуск требует bwrap, seccomp и защищённую отдельную рабочую копию.";
+            let pin = hub_agent::cli::isolated::Checkout::open(cwd).map_err(|_| error)?;
+            if pin.directory != task.execution_dir()
+                || pin.directory == task.project
+                || !pin.directory.starts_with(&task.project)
+            {
+                return Err(error.into());
+            }
+            pin.probe().await.map_err(|_| error)?;
+            Some(pin)
+        } else {
+            None
+        };
+
+        Ok(pin)
+    }
 }

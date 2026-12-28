@@ -158,6 +158,15 @@ impl Connection {
             }
         }
     }
+    fn policy_capabilities(&self, version: &str, capabilities: &mut Vec<&'static str>) {
+        if version == "1.9" && self.source.working() && capabilities.contains(&"context.confirm") {
+            capabilities.push("context.effective");
+            if !self.remote && self.source.prepared && crate::local_execution::isolated_available()
+            {
+                capabilities.push("context.isolated.source_readonly");
+            }
+        }
+    }
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
         let version = self.version(&q)?;
@@ -237,13 +246,7 @@ impl Connection {
         }
         #[cfg(not(target_os = "linux"))]
         self.platform_capabilities(version, &mut capabilities);
-        if version == "1.9" && self.source.working() && capabilities.contains(&"context.confirm") {
-            capabilities.push("context.effective");
-            if !self.remote && self.source.prepared && crate::local_execution::isolated_available()
-            {
-                capabilities.push("context.isolated.source_readonly");
-            }
-        }
+        self.policy_capabilities(version, &mut capabilities);
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
             if version != "1.9" {
@@ -269,7 +272,8 @@ impl Connection {
         scope: wire::Resolved,
         p: Value,
     ) -> Result<Value, Kind> {
-        if p.pointer("/target/mode").is_some_and(|m| m == "isolated")
+        if self.source.working()
+            && p.pointer("/target/mode").is_some_and(|m| m == "isolated")
             && (self.remote
                 || !self.session.extensions.automation
                 || !crate::local_execution::isolated_available())

@@ -9,6 +9,9 @@ struct Workers {
 }
 
 impl Executor for Workers {
+    fn simulated(&self) -> bool {
+        true
+    }
     fn run<'a>(
         &'a self,
         session: &'a TopicSession,
