@@ -92,6 +92,13 @@ fn unsupported_ipc(command: Option<&std::ffi::OsStr>) -> bool {
         Some("--acp" | "--stdio-bridge" | "--remote-access" | "--project-rules")
     )
 }
+#[cfg(windows)]
+fn run_opinion_worker(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    match hub_local::opinion::worker(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
 fn main() -> ExitCode {
     #[cfg(any(windows, target_os = "macos"))]
     let _lifetime = hub_app::service::ProcessLifetime;
@@ -99,10 +106,7 @@ fn main() -> ExitCode {
     let command = args.next();
     #[cfg(windows)]
     if command.as_deref().is_some_and(|v| v == hub_local::opinion::WORKER) {
-        return match hub_local::opinion::worker(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
+        return run_opinion_worker(args);
     }
     #[cfg(not(target_os = "linux"))]
     if unsupported_ipc(command.as_deref()) {
