@@ -1,6 +1,7 @@
 //! The real update source (GitHub Releases) and installer (`self-replace`).
 
 mod manifest;
+pub(crate) use manifest::SOURCE;
 use std::io::Write;
 
 use futures::future::BoxFuture;

@@ -228,6 +228,15 @@ impl<S: Source, I: Installer> Updater<S, I> {
     }
 
     async fn fetch_and_replace(&self, found: &Offer) -> Result<(), UpdateError> {
+        let expected = format!(
+            "{}/releases/download/v{}/{}",
+            crate::github::SOURCE,
+            found.version,
+            self.target.binary()
+        );
+        if found.binary != expected || found.checksum != format!("{expected}.sha256") {
+            return Err(UpdateError::Download("Неверный адрес файла поставки".into()));
+        }
         let late = |what: &str| UpdateError::Download(format!("{what}: время ожидания истекло"));
         let binary = tokio::time::timeout(
             DOWNLOAD_TIMEOUT,
@@ -284,8 +293,8 @@ mod tests {
     fn release(tag: &str) -> String {
         format!(
             r#"{{"tag_name": "{tag}", "assets": [
-                {{"name": "agent-hub-x86_64-unknown-linux-gnu", "browser_download_url": "bin"}},
-                {{"name": "agent-hub-x86_64-unknown-linux-gnu.sha256", "browser_download_url": "sum"}}
+                {{"name": "agent-hub-x86_64-unknown-linux-gnu", "browser_download_url": "https://github.com/aprazdnikov/agent-hub-rs/releases/download/{tag}/agent-hub-x86_64-unknown-linux-gnu"}},
+                {{"name": "agent-hub-x86_64-unknown-linux-gnu.sha256", "browser_download_url": "https://github.com/aprazdnikov/agent-hub-rs/releases/download/{tag}/agent-hub-x86_64-unknown-linux-gnu.sha256"}}
             ]}}"#
         )
     }
@@ -375,8 +384,8 @@ mod tests {
         let source = Arc::new(FakeSource {
             latest: StdMutex::new(Some(latest)),
             files: HashMap::from([
-                ("bin".to_owned(), BINARY.to_vec()),
-                ("sum".to_owned(), sum.as_bytes().to_vec()),
+                ("https://github.com/aprazdnikov/agent-hub-rs/releases/download/v0.2.0/agent-hub-x86_64-unknown-linux-gnu".to_owned(), BINARY.to_vec()),
+                ("https://github.com/aprazdnikov/agent-hub-rs/releases/download/v0.2.0/agent-hub-x86_64-unknown-linux-gnu.sha256".to_owned(), sum.as_bytes().to_vec()),
             ]),
             checks: AtomicUsize::new(0),
             downloads: AtomicUsize::new(0),
@@ -428,6 +437,32 @@ mod tests {
         assert!(reply.send(Some(Box::new(guard))).is_ok());
         drop(task.await.unwrap().unwrap());
         assert!(done.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_before_any_download() {
+        let good = release("v0.2.0");
+        for bad in [
+            good.replacen("github.com", "example.invalid", 1),
+            good.replace(".sha256", ".sha256?x").replacen(".sha256?x", ".sha256", 1),
+            good.replacen(".sha256", "", 1),
+            release("v00.2.0"),
+            release("v+0.2.0"),
+            release("0.2.0"),
+        ] {
+            assert_ne!(good, bad);
+            let mut h = harness(Ok(bad), "", UpdateCheck::Disabled);
+            h.commands.send(UpdateCommand::Check).await.unwrap();
+            until(&mut h.state, |s| {
+                matches!(s, UpdateState::Available(_) | UpdateState::CheckFailed(_))
+            })
+            .await;
+            if matches!(*h.state.borrow(), UpdateState::Available(_)) {
+                h.commands.send(UpdateCommand::Install).await.unwrap();
+                until(&mut h.state, |s| matches!(s, UpdateState::Failed(_))).await;
+            }
+            assert_eq!(h.source.downloads.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

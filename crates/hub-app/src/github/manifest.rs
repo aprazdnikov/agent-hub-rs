@@ -3,7 +3,7 @@ use super::{GitHub, Source, UpdateError};
 use crate::updates::{Offer, Target, sha256_hex};
 use serde::Deserialize;
 
-const SOURCE: &str = "https://github.com/aprazdnikov/agent-hub-rs";
+pub(crate) const SOURCE: &str = "https://github.com/aprazdnikov/agent-hub-rs";
 const MANIFEST: &str = "agent-hub-manifest.json";
 
 pub(super) fn pin() -> Option<[u8; 32]> {

@@ -97,6 +97,8 @@ pub enum ReleaseError {
     Json(#[from] serde_json::Error),
     #[error("непонятная версия релиза «{0}»")]
     Version(String),
+    #[error("повтор имени файла поставки")]
+    Duplicate,
 }
 
 #[derive(Deserialize)]
@@ -113,7 +115,13 @@ struct AssetJson {
 
 pub fn parse_release(raw: &str) -> Result<Release, ReleaseError> {
     let ReleaseJson { tag_name, assets } = serde_json::from_str(raw)?;
-    let version = Version::parse(&tag_name).ok_or(ReleaseError::Version(tag_name))?;
+    let mut names = std::collections::HashSet::new();
+    if assets.iter().any(|a| !names.insert(&a.name)) {
+        return Err(ReleaseError::Duplicate);
+    }
+    let version = Version::parse(&tag_name)
+        .filter(|v| tag_name == format!("v{v}"))
+        .ok_or(ReleaseError::Version(tag_name))?;
     let assets = assets
         .into_iter()
         .map(|AssetJson { name, browser_download_url }| Asset { name, url: browser_download_url })
