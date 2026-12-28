@@ -76,7 +76,7 @@ impl Child {
             tokio::time::timeout(group::DRAIN, self.wait()).await??;
         }
         #[cfg(windows)]
-        self.wait().await?;
+        tokio::time::timeout(std::time::Duration::from_secs(4), self.wait()).await??;
         Ok(())
     }
 }
