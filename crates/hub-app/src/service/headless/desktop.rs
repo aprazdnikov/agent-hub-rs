@@ -208,7 +208,7 @@ impl AccessPanel {
                                     } else if manage {
                                         "Разрешить изменение задач и управление заданиями CI"
                                     } else if row.git {"Разрешить доступ и подготовку Git"}else if row.write && !cfg!(target_os="linux") { card_consent(row.interactions) } else if row.interactions { "Разрешить доступ и ответы" } else if row.write {
-                                        "Разрешить изменение и запуск"
+                                        write_consent()
                                     } else {
                                         "Разрешить чтение"
                                     })
@@ -357,15 +357,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             true,
             "Разрешить публикацию в GitLab и управление заданиями CI",
         ),
-        (
-            vec![],
-            true,
-            if cfg!(target_os = "linux") {
-                "Разрешить изменение и запуск"
-            } else {
-                card_consent(false)
-            },
-        ),
+        (vec![], true, write_consent()),
     ] {
         for label in ["Отказать", approve, "Отозвать доступ"] {
             tx.send(Some(vec![Row {
@@ -498,5 +490,13 @@ fn card_consent_describes_only_granted_actions() {
         assert!(!label.contains("запуск"));
         assert!(label.contains("изменение") && label.contains("останов"));
         assert_eq!(label.contains("ответы"), answers);
+    }
+}
+
+fn write_consent() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Разрешить изменение и запуск"
+    } else {
+        card_consent(false)
     }
 }
