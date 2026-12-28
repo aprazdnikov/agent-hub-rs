@@ -34,6 +34,7 @@ impl Checkout {
             .arg(self.dev.to_string())
             .arg(self.ino.to_string());
     }
+    #[must_use]
     pub fn supported(&self) -> bool {
         let mut cmd = Command::new("/usr/bin/timeout");
         cmd.arg("3");
