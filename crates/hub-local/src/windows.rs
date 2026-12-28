@@ -180,6 +180,7 @@ pub fn check_private(path: &Path) -> io::Result<()> {
 }
 pub fn private_directory(path: &Path) -> io::Result<()> {
     check_local_drive(path)?;
+    check_local_drive(path)?;
     if let Some(parent) = path.parent() {
         open_path(parent)?;
     }

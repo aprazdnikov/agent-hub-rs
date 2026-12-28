@@ -1,4 +1,4 @@
-//! Linux profile owner. Owner commands require the same executable and UID.
+//! Profile owner. Control requires the same executable and OS account.
 #[cfg(unix)]
 use std::{fs, io};
 mod desktop;
@@ -159,6 +159,34 @@ async fn request(path: &Path, op: u8) -> Result<i32> {
     .await?
 }
 
+// A free owner lock cannot overrule a live or untrusted endpoint.
+#[cfg(not(target_os = "linux"))]
+async fn idle_endpoints(dirs: &AppDirs) -> Result<()> {
+    use std::io::ErrorKind;
+    instance()?.validate()?;
+    let control = dirs.endpoint();
+    let run = control.parent().context("Missing endpoint directory")?;
+    if matches!(std::fs::symlink_metadata(run), Err(e) if e.kind()==ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let pin = hub_local::pin_directory(run)?;
+    for path in [control.clone(), control.with_file_name("ferron.sock")] {
+        let Some(stamp) = hub_local::endpoint_id(&path)? else { continue };
+        let absent = if cfg!(windows) { ErrorKind::NotFound } else { ErrorKind::ConnectionRefused };
+        ensure!(
+            matches!(UnixStream::connect(&path).await, Err(e) if e.kind()==absent)
+                && hub_local::endpoint_id(&path)? == Some(stamp),
+            "Unverified service endpoint"
+        );
+    }
+    ensure!(
+        hub_local::file_identity(&pin)?
+            == hub_local::file_identity(&hub_local::pin_directory(run)?)?,
+        "Service directory changed"
+    );
+    Ok(())
+}
+
 // Never send commands to a different executable. Wait for the previous owner
 // to release its own lock, or for a concurrent launcher to become ready.
 async fn current_owner(dirs: &AppDirs) -> Result<Option<i32>> {
@@ -167,9 +195,14 @@ async fn current_owner(dirs: &AppDirs) -> Result<Option<i32>> {
             if let Ok(pid) = request(&dirs.endpoint(), PING).await {
                 return Ok(Some(pid));
             }
+            #[cfg(target_os = "linux")]
             if !dirs.lock().exists() { return Ok(None); }
             match InstanceLock::acquire(&dirs.lock()) {
-                Ok(_) => return Ok(None),
+                Ok(_guard) => {
+                    #[cfg(not(target_os = "linux"))]
+                    idle_endpoints(dirs).await?;
+                    return Ok(None);
+                },
                 Err(crate::instance::InstanceError::Running) => sleep(Duration::from_millis(50)).await,
                 Err(e) => return Err(e.into()),
             }
@@ -222,10 +255,15 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
                 && status.code() != Some(75)
             {
                 use std::io::Read;
-                let _ = child
-                    .stderr
-                    .take()
-                    .map(|s| std::io::copy(&mut s.take(8192), &mut std::io::sink()));
+                let mut diagnostic = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = stderr.take(8192).read_to_end(&mut diagnostic);
+                }
+                // Only report known categories. A source error can contain private paths.
+                if String::from_utf8_lossy(&diagnostic).contains("Не удалось восстановить задачи")
+                {
+                    bail!("Не удалось восстановить задачи");
+                }
                 bail!("Сервис не запущен. Проверьте профиль и права.");
             }
             sleep(Duration::from_millis(25)).await;

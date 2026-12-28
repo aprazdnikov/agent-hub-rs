@@ -763,3 +763,34 @@ async fn reservation_blocks_direct_plans_and_preserves_operation_id() {
     }
     rig.stop(owner).await;
 }
+
+#[tokio::test]
+async fn physical_project_connects_new_desktop_and_ipc_cards() {
+    use hub_telegram::hub::tasks::Request;
+    let mut rig = Rig::new();
+    let owner = rig.open_writer();
+    let desktop = |input| {
+        crate::desktop_tasks::request(
+            &rig.source.tasks,
+            &rig.root,
+            hub_core::domain::BackendKind::Qwen,
+            input,
+            None,
+            rig.temp.path(),
+        )
+        .unwrap()
+    };
+    desktop(Request::Create { title: "Desktop".into(), prompt: "Local draft".into() });
+    let (mut client, grant) = rig.writer().await;
+    let project = &grant["project_id"];
+    let view = client.ok("events.subscribe", json!({"project_id":project})).await;
+    assert_eq!(view["tasks"][0]["title"], "Desktop");
+    let create =
+        json!({"project_id":project,"operation_id":fresh(),"title":"IDE","prompt":"Draft"});
+    let receipt = client.ok("tasks.create", create.clone()).await;
+    assert_eq!(client.ok("tasks.create", create).await, receipt);
+    let list = desktop(Request::List);
+    assert_eq!(list.tasks.len(), 2);
+    assert!(list.tasks.iter().any(|t| t.title == "IDE"));
+    rig.stop(owner).await;
+}
