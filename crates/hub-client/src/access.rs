@@ -78,6 +78,9 @@ impl Session {
 }
 
 pub trait Call: Method {
+    fn requested_actions(&self) -> &[String] {
+        &[]
+    }
     fn validate_selection(_response: &Self::Output) -> bool {
         true
     }
@@ -184,6 +187,9 @@ impl Call for Rework {}
 
 impl Call for hub_protocol::g06::TemplateReceipt {}
 impl Call for hub_protocol::SessionRequest {
+    fn requested_actions(&self) -> &[String] {
+        &self.0.actions
+    }
     fn authorize(&self, session: Option<&Session>) -> Result<(), Kind> {
         self.0.authorize(session)
     }
@@ -197,6 +203,9 @@ impl Call for hub_protocol::SessionRequest {
     }
 }
 impl Call for AccessRequest {
+    fn requested_actions(&self) -> &[String] {
+        &self.actions
+    }
     fn authorize(&self, _session: Option<&Session>) -> Result<(), Kind> {
         if self.root.trim().is_empty() {
             return Err(Kind::WrongProject);
@@ -558,3 +567,50 @@ followup_call!(
     ConfirmMessage,
     ConfirmMessagesResume
 );
+
+pub(crate) fn check_native_request(caps: &[String], actions: &[String]) -> Result<(), Kind> {
+    let has = |c: &str| caps.iter().any(|a| a == c);
+    if has("execution.workspace")
+        && actions.iter().any(|a| matches!(a.as_str(), "review" | "git.prepare"))
+        && ![
+            "tasks.read",
+            "tasks.write",
+            "access.session",
+            "git.prepare",
+            "git.context",
+            "review",
+            "review.checkout",
+            "execution.shared",
+            "execution.isolated",
+        ]
+        .into_iter()
+        .all(has)
+    {
+        return Err(Kind::Unsupported);
+    }
+    Ok(())
+}
+
+#[test]
+fn no_native_review_request_without_tools() {
+    let actions = ["tasks.read", "tasks.write", "git.prepare", "review"].map(String::from);
+    let mut caps = actions.to_vec();
+    caps.extend(
+        [
+            "execution.workspace",
+            "execution.shared",
+            "execution.isolated",
+            "access.session",
+            "git.context",
+            "review.checkout",
+        ]
+        .map(String::from),
+    );
+    assert!(check_native_request(&caps, &actions).is_ok());
+    for name in ["git.prepare", "review", "review.checkout", "git.context"] {
+        let mut partial = caps.clone();
+        partial.retain(|c| c != name);
+        assert!(check_native_request(&partial, &actions).is_err());
+        assert!(check_native_request(&partial, &actions[..2]).is_ok());
+    }
+}

@@ -13,9 +13,9 @@ fn main() -> std::io::Result<()> {
     let fail = || Error::other("Workspace proof unavailable");
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [program, root, task, start, grant] = args.as_slice() else { return Err(fail()) };
-    let operation_id = OperationId(start.parse().map_err(|_| fail())?);
+    let discover = task == "discover" && start == "auto";
     let access_id = OperationId(grant.parse().map_err(|_| fail())?);
-    if access_id == operation_id
+    if !discover && access_id == OperationId(start.parse().map_err(|_| fail())?)
         || !Path::new(program).is_absolute()
         || !Path::new(root).is_absolute()
     {
@@ -29,6 +29,24 @@ fn main() -> std::io::Result<()> {
     let mut client = Client::new(BufReader::new(stream.try_clone()?), stream);
     let welcome = client.hello_g08().map_err(|_| fail())?;
     if hub_protocol::g08::local_profile(&welcome) != Some(local::expected_profile(&data)?.as_str())
+    {
+        return Err(fail());
+    }
+    if welcome.version != "1.9"
+        || ![
+            "tasks.read",
+            "tasks.write",
+            "access.session",
+            "execution.workspace",
+            "execution.shared",
+            "execution.isolated",
+            "git.prepare",
+            "git.context",
+            "review",
+            "review.checkout",
+        ]
+        .iter()
+        .all(|cap| welcome.capabilities.iter().any(|c| c == cap))
     {
         return Err(fail());
     }
@@ -59,19 +77,35 @@ fn main() -> std::io::Result<()> {
     }
     let project_id = scope.project_id;
     client.subscribe(project_id.clone()).map_err(|_| fail())?;
+    let view = client.view().ok_or_else(fail)?;
+    let found = if discover {
+        let [one] = view.results.as_slice() else { return Err(fail()) };
+        one
+    } else {
+        view.results.iter().rev().find(|r| r.task_id == *task).ok_or_else(fail)?
+    };
+    let task = found.task_id.clone();
+    let run = found.run;
+    let operation_id = found.operation_id.clone().ok_or_else(fail)?;
+    if found.state != hub_protocol::RunState::Completed
+        || (!discover && start != &operation_id.0.to_string())
+    {
+        return Err(fail());
+    }
     let receipt = client
         .call(OperationGet { project_id: project_id.clone(), operation_id: operation_id.clone() })
         .map_err(|_| fail())?;
     let detail = client.call(GetTask { project_id, task_id: task.clone() }).map_err(|_| fail())?;
     let last = detail.attempts.last().ok_or_else(fail)?;
-    if receipt.task.task_id != *task
+    if receipt.task.task_id != task
+        || last.run != run
         || receipt.operation_id != operation_id
         || last.operation_id.as_ref() != Some(&operation_id)
         || detail.workspace_result.as_deref() != Some("H115_WRITE_OK")
     {
         return Err(fail());
     }
-    println!("H115_WRITE_OK run={}", last.run);
+    println!("H115_WRITE_OK task={task} run={run} operation_id={}", operation_id.0);
     Ok(())
 }
 #[cfg(not(any(windows, target_os = "macos")))]
