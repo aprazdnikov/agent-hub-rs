@@ -47,3 +47,19 @@ fn current_schemas() {
             .unwrap()
     );
 }
+
+#[test]
+fn offline_plan_requires_temporary_second_opinion() {
+    let (mut q, mut plan) = exchange::<Preview>().unwrap();
+    assert_eq!(q.action, "tasks.second_opinion");
+    plan["execution"]["network"] = json!(false);
+    assert_eq!(q.check(&from_value(plan.clone()).unwrap()), Ok(()));
+    plan["execution"]["source_writable"] = json!(true);
+    assert!(q.check(&from_value(plan.clone()).unwrap()).is_err());
+    plan["execution"]["workspace"] = json!("workspace");
+    plan["allowed_actions"] = json!(["tasks.assign"]);
+    q.action = "tasks.assign".into();
+    assert!(q.check(&from_value(plan.clone()).unwrap()).is_err());
+    plan["execution"]["network"] = json!(true);
+    assert_eq!(q.check(&from_value(plan).unwrap()), Ok(()));
+}
