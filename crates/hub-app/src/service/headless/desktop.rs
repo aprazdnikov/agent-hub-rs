@@ -207,7 +207,7 @@ impl AccessPanel {
                                         "Разрешить публикацию в GitLab"
                                     } else if manage {
                                         "Разрешить изменение задач и управление заданиями CI"
-                                    } else if row.git {"Разрешить доступ и подготовку Git"}else if row.interactions { "Разрешить доступ и ответы" } else if row.write {
+                                    } else if row.git {"Разрешить доступ и подготовку Git"}else if row.write && !cfg!(target_os="linux") { card_consent(row.interactions) } else if row.interactions { "Разрешить доступ и ответы" } else if row.write {
                                         "Разрешить изменение и запуск"
                                     } else {
                                         "Разрешить чтение"
@@ -357,7 +357,15 @@ fn desktop_consent_clicks_target_only_displayed_request() {
             true,
             "Разрешить публикацию в GitLab и управление заданиями CI",
         ),
-        (vec![], true, "Разрешить изменение и запуск"),
+        (
+            vec![],
+            true,
+            if cfg!(target_os = "linux") {
+                "Разрешить изменение и запуск"
+            } else {
+                card_consent(false)
+            },
+        ),
     ] {
         for label in ["Отказать", approve, "Отозвать доступ"] {
             tx.send(Some(vec![Row {
@@ -473,4 +481,22 @@ pub(super) use remote::{REMOTE, TERMINAL, terminal};
 pub(crate) fn profile_id() -> Result<String> {
     super::instance()?.validate()?;
     Ok(hub_local::expected_profile(&hub_local::data_dir()?)?)
+}
+
+fn card_consent(interactions: bool) -> &'static str {
+    if interactions {
+        "Разрешить изменение, остановку задач и ответы"
+    } else {
+        "Разрешить изменение и остановку задач"
+    }
+}
+
+#[test]
+fn card_consent_describes_only_granted_actions() {
+    for answers in [false, true] {
+        let label = card_consent(answers);
+        assert!(!label.contains("запуск"));
+        assert!(label.contains("изменение") && label.contains("останов"));
+        assert_eq!(label.contains("ответы"), answers);
+    }
 }

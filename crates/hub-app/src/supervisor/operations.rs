@@ -26,7 +26,7 @@ pub(crate) fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option
             "task_id":id,"run_token":token,"run":effect.run,"role":"agent"
         })
     });
-    let allowed = if entry.key.digest.starts_with("d:") || entry.key.digest.starts_with("e:") {
+    let mut allowed = if entry.key.digest.starts_with("d:") || entry.key.digest.starts_with("e:") {
         let mut actions = draft_actions(effect.attempts_exhausted);
         if entry.key.digest.starts_with("d:")
             && !effect.attempts_exhausted
@@ -44,6 +44,7 @@ pub(crate) fn receipt(project: &wire::ProjectId, entry: &Entry) -> Result<Option
     } else {
         vec![]
     };
+    filter_actions(&mut allowed, cfg!(target_os = "linux"));
     let mut reply = json!({"project_id":project,"operation_id":entry.key.id,
         "task":{"task_id":id,"revision":effect.revision.to_string(),"title":effect.title,
                 "status":effect.status,"archived":entry.key.digest.starts_with("a:"),"allowed_actions":allowed},"active":active});
@@ -223,5 +224,34 @@ pub(crate) mod git {
             "revision":task.revision.to_string(),"state":state,"reason":reason,
             "prepared_sha":(state==State::Ready).then_some(&git.sha),"fetched_sha":fetched}),
         )
+    }
+}
+
+pub(crate) fn filter_actions(actions: &mut Vec<String>, execution: bool) {
+    if !execution {
+        actions.retain(|a| {
+            matches!(
+                a.as_str(),
+                "tasks.edit"
+                    | "tasks.stop"
+                    | "tasks.archive"
+                    | "approvals.respond"
+                    | "questions.respond"
+            )
+        });
+    }
+}
+
+#[test]
+fn card_and_receipt_filter_preserves_order_on_replay() {
+    let mut actions = ["tasks.edit", "tasks.preview", "queue.enqueue", "tasks.archive"]
+        .map(String::from)
+        .to_vec();
+    let full = actions.clone();
+    filter_actions(&mut actions, true);
+    assert_eq!(actions, full);
+    for _ in 0..2 {
+        filter_actions(&mut actions, false);
+        assert_eq!(actions, ["tasks.edit", "tasks.archive"]);
     }
 }

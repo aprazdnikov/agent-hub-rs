@@ -356,7 +356,10 @@ impl Source {
             write && !preparing && eligible(book, t, physical).is_ok(),
             &mut result,
         );
-        filter_card(&mut result);
+        crate::supervisor::operations::filter_actions(
+            &mut result.allowed_actions,
+            cfg!(target_os = "linux"),
+        );
         result
     }
     fn restrict_card(&self, t: &Task, result: &mut wire::Card) {
@@ -798,20 +801,5 @@ fn add_followups(
                 .into_iter()
                 .filter(|a| a.starts_with("messages.") || a == "queue.resume"),
         );
-    }
-}
-
-fn filter_card(result: &mut wire::Card) {
-    if !cfg!(target_os = "linux") {
-        result.allowed_actions.retain(|a| {
-            matches!(
-                a.as_str(),
-                "tasks.edit"
-                    | "tasks.stop"
-                    | "tasks.archive"
-                    | "approvals.respond"
-                    | "questions.respond"
-            )
-        });
     }
 }
