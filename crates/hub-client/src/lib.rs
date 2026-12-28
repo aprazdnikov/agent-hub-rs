@@ -499,7 +499,7 @@ impl<R: BufRead, W: Write> Client<R, W> {
                     .is_none_or(|v| v != "os_readonly")
                     || !hub_protocol::effective::matches_plan(&msg["result"]))
             {
-                return Err(Kind::Unavailable.into());
+                return Err(Kind::StaleResult.into());
             }
             if (context
                 || matches!(
