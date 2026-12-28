@@ -356,18 +356,7 @@ impl Source {
             write && !preparing && eligible(book, t, physical).is_ok(),
             &mut result,
         );
-        if !cfg!(target_os = "linux") {
-            result.allowed_actions.retain(|a| {
-                matches!(
-                    a.as_str(),
-                    "tasks.edit"
-                        | "tasks.stop"
-                        | "tasks.archive"
-                        | "approvals.respond"
-                        | "questions.respond"
-                )
-            });
-        }
+        filter_card(&mut result);
         result
     }
     fn restrict_card(&self, t: &Task, result: &mut wire::Card) {
@@ -809,5 +798,20 @@ fn add_followups(
                 .into_iter()
                 .filter(|a| a.starts_with("messages.") || a == "queue.resume"),
         );
+    }
+}
+
+fn filter_card(result: &mut wire::Card) {
+    if !cfg!(target_os = "linux") {
+        result.allowed_actions.retain(|a| {
+            matches!(
+                a.as_str(),
+                "tasks.edit"
+                    | "tasks.stop"
+                    | "tasks.archive"
+                    | "approvals.respond"
+                    | "questions.respond"
+            )
+        });
     }
 }

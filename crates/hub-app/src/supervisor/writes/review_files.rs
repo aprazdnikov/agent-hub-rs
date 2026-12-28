@@ -128,7 +128,8 @@ fn encode(bytes: &[u8]) -> Result<String> {
     Ok(hex)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+#[cfg(test)]
 pub(crate) fn check_delivery(file: &ResultFile) {
     let snapshot = json!("s");
     let output = Output::load(file);

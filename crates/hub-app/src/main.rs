@@ -93,6 +93,8 @@ fn unsupported_ipc(command: Option<&std::ffi::OsStr>) -> bool {
     )
 }
 fn main() -> ExitCode {
+    #[cfg(any(windows, target_os = "macos"))]
+    let _lifetime = hub_app::service::ProcessLifetime;
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     #[cfg(not(target_os = "linux"))]

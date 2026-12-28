@@ -33,7 +33,7 @@ impl Address {
         Ok(address)
     }
     pub fn validate(&self) -> Result<[u8; 32]> {
-        let user = uid()?;
+        let user = uid();
         let mut hash = Sha256::new();
         hash.update(self.path.as_os_str().as_encoded_bytes());
         ensure!(self.path.canonicalize()? == self.path, "Перенаправление адреса");

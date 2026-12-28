@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run("--version") == "agent-hub " + version
     cap = json.loads(run("--capabilities-json"))
     assert cap["app_version"] == version
-    assert cap["ipc_versions"] == ([f"1.{i}" for i in range(10)] if linux else [])
+    assert cap["ipc_versions"] == [f"1.{i}" for i in range(10)]
     handshake = dict(id=1, method="initialize", params=dict(protocolVersion="2025-11-25",
                      capabilities={}, clientInfo=dict(name="smoke", version="1")))
     output = run("--memory-mcp", "--project-dir", str(root), "--store-dir",
@@ -43,7 +43,6 @@ with tempfile.TemporaryDirectory() as tmp:
         handshake["params"] = dict(protocolVersion=1, clientCapabilities={})
         assert json.loads(run("--acp", frames=[handshake]))["result"]["protocolVersion"] == 1
     else:
-        for mode in ("--service", "--start-service", "--stop-idle-service",
-                     "--project-rules", "--remote-access", "--stdio-bridge", "--acp"):
+        for mode in ("--project-rules", "--remote-access", "--stdio-bridge", "--acp"):
             assert not run(mode, success=False)
     print("PASS", sys.platform, version, "redirected stdio, capabilities and IPC modes")

@@ -42,7 +42,7 @@ def inventory(args):
                 digest = hashlib.file_digest(f, "sha256").hexdigest()
             artifacts.append(dict(target=target, kind=fmt, name=name,
                                   size=path.stat().st_size, sha256=digest,
-                                  ipc=[f"1.{i}" for i in range(10)] if target == LINUX else []))
+                                  ipc=[f"1.{i}" for i in range(10)]))
     return dict(schema=1, source=SOURCE, revision=args.revision,
                 version=args.version, artifacts=artifacts)
 

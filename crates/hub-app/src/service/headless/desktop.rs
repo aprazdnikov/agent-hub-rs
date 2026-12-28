@@ -193,7 +193,8 @@ impl AccessPanel {
                             if row.granted {
                                 if ui.ctx().data(|d|d.get_temp::<bool>(ui.scope_id())).unwrap_or_default(){ui.strong("Отзыв не отправлен. Повторите после восстановления связи.");}
                                 if ui.button("Отозвать доступ").clicked() {
-                                    if self.actions.try_send(Action::Revoke(row.id.clone())).is_err(){ui.ctx().data_mut(|d|d.insert_temp(ui.scope_id(),true));}
+                                    let failed = self.actions.try_send(Action::Revoke(row.id.clone())).is_err();
+                                    ui.ctx().data_mut(|d|d.insert_temp(ui.scope_id(),failed));
                                 }
                             } else {
                                 if ui.button("Отказать").clicked() {
@@ -430,7 +431,8 @@ fn desktop_consent_clicks_target_only_displayed_request() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+#[cfg(test)]
 mod tests;
 
 pub(super) const RULES: u8 = 8;

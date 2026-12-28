@@ -307,3 +307,24 @@ async fn transient_loss_restores_only_text_for_same_generation() {
     let draft = &desktop.draft.as_ref().unwrap().1;
     assert!(draft.title.is_empty() && draft.prompt.is_empty());
 }
+
+#[tokio::test]
+async fn bound_desktop_does_not_follow_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, _listener) = address(temp.path());
+    let owner = Owner { pid: 1, generation: uuid::Uuid::new_v4() };
+    let (tx, observed) = watch::channel(Some(owner));
+    let mut desktop = Desktop {
+        bound: Some(owner),
+        path,
+        core: tokio::runtime::Handle::current(),
+        observed,
+        current: None,
+        draft: None,
+    };
+    desktop.refresh();
+    assert!(desktop.current.is_some());
+    tx.send(Some(Owner { generation: uuid::Uuid::new_v4(), ..owner })).unwrap();
+    desktop.refresh();
+    assert!(desktop.current.is_none());
+}

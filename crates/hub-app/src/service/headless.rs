@@ -45,9 +45,7 @@ const PING: u8 = 1;
 const STOP_IDLE: u8 = 2;
 
 #[cfg(unix)]
-fn uid() -> io::Result<u32> {
-    Ok(hub_local::uid())
-}
+use hub_local::uid;
 
 #[cfg(unix)]
 pub fn isolated() -> Result<(AppDirs, PathBuf)> {
@@ -63,7 +61,7 @@ pub fn isolated() -> Result<(AppDirs, PathBuf)> {
     );
     let meta = fs::metadata(&home)?;
     ensure!(
-        meta.is_dir() && meta.uid() == uid()? && meta.mode() & 0o777 == 0o700,
+        meta.is_dir() && meta.uid() == uid() && meta.mode() & 0o777 == 0o700,
         "Нужен личный каталог 0700"
     );
     let dirs = AppDirs::locate().context("Нет профиля")?;
@@ -140,7 +138,7 @@ pub fn run_isolated(mode: &str) -> Result<()> {
 #[cfg(target_os = "linux")]
 fn peer(stream: &UnixStream) -> Result<i32> {
     let cred = stream.peer_cred()?;
-    ensure!(cred.uid() == uid()?, "Другой владелец соединения");
+    ensure!(cred.uid() == uid(), "Другой владелец соединения");
     let pid = cred.pid().context("Нет PID")?;
     let executable = fs::metadata(format!("/proc/{pid}/exe"))?;
     let current = fs::metadata("/proc/self/exe")?;
@@ -264,11 +262,11 @@ impl Endpoint {
         }
         let m = fs::symlink_metadata(dir)?;
         ensure!(
-            m.is_dir() && m.uid() == uid()? && m.mode() & 0o777 == 0o700,
+            m.is_dir() && m.uid() == uid() && m.mode() & 0o777 == 0o700,
             "Небезопасный каталог сервиса"
         );
         if let Ok(old) = fs::symlink_metadata(&path) {
-            ensure!(old.file_type().is_socket() && old.uid() == uid()?, "Чужой адрес сервиса");
+            ensure!(old.file_type().is_socket() && old.uid() == uid(), "Чужой адрес сервиса");
             ensure!(
                 matches!(timeout(WAIT, UnixStream::connect(&path)).await?, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused),
                 "Адрес сервиса занят"
@@ -543,14 +541,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
         if pinned.validate().ok() != Some(selected) {
             continue;
         }
-        if peer(&client).is_err() {
-            continue;
-        }
-        let Some(op) = read_operation(&mut client, &identity).await else { continue };
-        if op == PING {
-            let _ = client.write_u8(PING).await;
-            continue;
-        }
+        let Some(op) = control_operation(&mut client, &identity).await else { continue };
         if !isolated && matches!(op, desktop::bridge::UPLOAD | desktop::bridge::WINDOW) {
             if let Ok(permit) = windows.clone().try_acquire_owned() {
                 spawn_window(
@@ -594,7 +585,8 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+#[cfg(test)]
 mod tests;
 
 #[cfg(windows)]
@@ -615,11 +607,47 @@ fn peer(stream: &UnixStream) -> Result<i32> {
     Ok(pid.try_into()?)
 }
 #[cfg(not(target_os = "linux"))]
-fn instance() -> Result<&'static hub_local::Instance> {
-    static PROCESS: std::sync::OnceLock<hub_local::Instance> = std::sync::OnceLock::new();
-    if let Some(value) = PROCESS.get() {
-        return Ok(value);
+mod lifetime {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    enum State {
+        New,
+        Live(Arc<hub_local::Instance>),
+        Closed,
     }
-    let _ = PROCESS.set(hub_local::Instance::acquire()?);
-    PROCESS.get().context("Missing process identity")
+    static PROCESS: Mutex<State> = Mutex::new(State::New);
+
+    pub(super) fn instance() -> Result<Arc<hub_local::Instance>> {
+        let mut state = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            State::Live(value) => return Ok(value.clone()),
+            State::Closed => anyhow::bail!("Process is shutting down"),
+            State::New => {}
+        }
+        let value = Arc::new(hub_local::Instance::acquire()?);
+        *state = State::Live(value.clone());
+        Ok(value)
+    }
+
+    pub struct ProcessLifetime;
+    impl Drop for ProcessLifetime {
+        fn drop(&mut self) {
+            *PROCESS.lock().unwrap_or_else(|e| e.into_inner()) = State::Closed;
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub use lifetime::ProcessLifetime;
+#[cfg(not(target_os = "linux"))]
+use lifetime::instance;
+
+async fn control_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> {
+    peer(client).ok()?;
+    let op = read_operation(client, identity).await?;
+    if op == PING {
+        let _ = client.write_u8(PING).await;
+        return None;
+    }
+    Some(op)
 }

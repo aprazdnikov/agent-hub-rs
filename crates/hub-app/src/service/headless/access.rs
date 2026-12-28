@@ -382,19 +382,39 @@ impl Session {
         extras.reverse();
         Ok((extras, prefix))
     }
+    fn check_requested(
+        &self,
+        source: &Source,
+        root: &str,
+        canonical: &str,
+        actions: &[String],
+        extended: bool,
+    ) -> Result<()> {
+        if actions != ["tasks.read", "tasks.write"]
+            && actions != ["tasks.read", "tasks.write", "messages"]
+            && actions != ["tasks.read"]
+        {
+            return Err(Kind::Unsupported);
+        }
+        if extended {
+            if !self.extended {
+                return Err(Kind::Unsupported);
+            }
+            if Path::new(canonical) != dunce::simplified(Path::new(root))
+                || !source.writes_to(Path::new(root))
+            {
+                return Err(Kind::WrongProject);
+            }
+        }
+        Ok(())
+    }
     fn request(
         &mut self,
         q: wire::AccessRequest,
         source: &Source,
         session_only: bool,
     ) -> Result<Value> {
-        if !cfg!(target_os = "linux")
-            && q.actions
-                .iter()
-                .any(|a| !matches!(a.as_str(), "tasks.read" | "tasks.write" | "interactions"))
-        {
-            return Err(Kind::Unsupported);
-        }
+        check_platform(&q.actions)?;
         let resolved = source.resolve(&q.root)?;
         // TaskService may call the grant guard inside an edit. Never take its lock under Registry.
         let checkout = source.checkout(&resolved)?;
@@ -432,19 +452,13 @@ impl Session {
             }
             return Ok(reply);
         }
-        if !write && actions != ["tasks.read"] {
-            return Err(Kind::Unsupported);
-        }
-        if write || interactions || automation {
-            if !self.extended {
-                return Err(Kind::Unsupported);
-            }
-            if Path::new(&resolved.canonical_root) != dunce::simplified(Path::new(&q.root))
-                || !source.writes_to(Path::new(&q.root))
-            {
-                return Err(Kind::WrongProject);
-            }
-        }
+        self.check_requested(
+            source,
+            &q.root,
+            &resolved.canonical_root,
+            actions,
+            write || interactions || automation,
+        )?;
         if self.id.is_some() {
             return Err(Kind::Busy);
         }
@@ -667,14 +681,16 @@ impl Session {
         Ok(g.resolved.clone())
     }
 }
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+#[cfg(test)]
 impl Registry {
     pub fn expire(&mut self) {
         self.grants[0].expires = Instant::now();
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+#[cfg(test)]
 impl Registry {
     pub(super) fn ticket_count(&self, id: &str) -> usize {
         self.all().filter(|g| g.row.id == id).map(|g| g.tickets.len()).sum()
@@ -686,4 +702,15 @@ fn interaction_right(requested: &[String]) -> (bool, &[String]) {
         .split_last()
         .filter(|(name, _)| name.as_str() == "interactions")
         .map_or((false, requested), |(_, prefix)| (true, prefix))
+}
+
+fn check_platform(actions: &[String]) -> Result<()> {
+    if !cfg!(target_os = "linux")
+        && actions
+            .iter()
+            .any(|a| !matches!(a.as_str(), "tasks.read" | "tasks.write" | "interactions"))
+    {
+        return Err(Kind::Unsupported);
+    }
+    Ok(())
 }

@@ -256,6 +256,8 @@ mod tests {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod headless;
+#[cfg(any(windows, target_os = "macos"))]
+pub use headless::ProcessLifetime;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use headless::{Desktop, Working, isolated, profile_paths, run_isolated, set_rules, start};
 

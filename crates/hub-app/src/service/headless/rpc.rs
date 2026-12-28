@@ -85,6 +85,12 @@ impl Connection {
                 && (!cfg!(feature = "git-context") || self.source.prepared)
     }
     fn version(&self, q: &wire::Hello) -> Result<&'static str, Kind> {
+        if self.remote != (q.client == "ferron-remote") {
+            return Err(Kind::AccessDenied);
+        }
+        if self.remote && (q.min_version != "1.9" || q.max_version != "1.9") {
+            return Err(Kind::IncompatibleVersion);
+        }
         let mut version = if (self.source.working() || cfg!(feature = "git-ipc"))
             && self.source.writer.is_some()
             && crate::local_execution::fixture::mode().is_none()
@@ -127,12 +133,6 @@ impl Connection {
     }
     fn hello(&mut self, p: Value) -> Result<Value, Kind> {
         let q: wire::Hello = parse(p)?;
-        if self.remote != (q.client == "ferron-remote") {
-            return Err(Kind::AccessDenied);
-        }
-        if self.remote && (q.min_version != "1.9" || q.max_version != "1.9") {
-            return Err(Kind::IncompatibleVersion);
-        }
         let version = self.version(&q)?;
         self.session.extended = version != "1.0";
         self.context =
@@ -208,20 +208,7 @@ impl Connection {
         {
             return Err(Kind::AccessDenied);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            capabilities.retain(|c| {
-                matches!(
-                    *c,
-                    "tasks.read"
-                        | "tasks.write"
-                        | "interactions"
-                        | "agents.select"
-                        | "access.session"
-                        | "context"
-                )
-            });
-        }
+        filter_platform(&mut capabilities);
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
             if version != "1.9" {
@@ -589,29 +576,7 @@ impl Connection {
         {
             return Err(Kind::Unsupported);
         }
-        if !cfg!(target_os = "linux")
-            && !(method.starts_with("access.")
-                || matches!(
-                    method,
-                    "projects.list"
-                        | "projects.resolve"
-                        | "projects.rules"
-                        | "agents.list"
-                        | "tasks.list"
-                        | "tasks.get"
-                        | "tasks.create"
-                        | "tasks.edit"
-                        | "tasks.archive"
-                        | "tasks.stop"
-                        | "queue.list"
-                        | "approvals.list"
-                        | "approvals.respond"
-                        | "questions.respond"
-                        | "events.subscribe"
-                        | "operations.get"
-                        | "desktop.open"
-                ))
-        {
+        if !platform_method(method) {
             return Err(Kind::Unsupported);
         }
         self.check_adapter(method)?;
@@ -958,7 +923,7 @@ pub(super) async fn serve(
         let mut bounded = (&mut input).take(left as u64);
         let active = c.subscription.is_some();
         let received = tokio::select! {
-            _ = tokio::time::sleep_until(hello_deadline), if c.session.client.is_empty()=>return Ok(()),
+            () = tokio::time::sleep_until(hello_deadline), if c.session.client.is_empty()=>return Ok(()),
             n = bounded.read_until(b'\n', &mut frame) => Some(n?),
             _ = tick.tick(), if active || (c.confirm && c.session.id.is_some()) => {
                 if !active {let _=c.session.authorized();continue;}
@@ -1053,4 +1018,45 @@ fn message_action(method: &str, p: &Value) -> bool {
                 .or_else(|| p.get("action"))
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.starts_with("messages.")))
+}
+
+fn filter_platform(capabilities: &mut Vec<&str>) {
+    if !cfg!(target_os = "linux") {
+        capabilities.retain(|c| {
+            matches!(
+                *c,
+                "tasks.read"
+                    | "tasks.write"
+                    | "interactions"
+                    | "agents.select"
+                    | "access.session"
+                    | "context"
+            )
+        });
+    }
+}
+
+fn platform_method(method: &str) -> bool {
+    cfg!(target_os = "linux")
+        || (method.starts_with("access.")
+            || matches!(
+                method,
+                "projects.list"
+                    | "projects.resolve"
+                    | "projects.rules"
+                    | "agents.list"
+                    | "tasks.list"
+                    | "tasks.get"
+                    | "tasks.create"
+                    | "tasks.edit"
+                    | "tasks.archive"
+                    | "tasks.stop"
+                    | "queue.list"
+                    | "approvals.list"
+                    | "approvals.respond"
+                    | "questions.respond"
+                    | "events.subscribe"
+                    | "operations.get"
+                    | "desktop.open"
+            ))
 }

@@ -1,5 +1,6 @@
 """Offline release inventory tests using a disposable Ed25519 key."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -57,6 +58,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not manifest.exists() and not sig.exists()
     check(True)
     check()
+    artifacts = json.loads(manifest.read_bytes())["artifacts"]
+    assert len(artifacts) == 12
+    assert all(a["ipc"] == [f"1.{i}" for i in range(10)] for a in artifacts)
     for item in (manifest, sig, side, dist / name):
         item.rename(real)
         item.symlink_to(real)
