@@ -554,7 +554,7 @@ impl<C: Connector> Supervisor<C> {
     fn apply_call(&mut self, call: &Call) -> Result<Answer> {
         let root = self.request_root(call);
         if root != Path::new(&call.scope.canonical_root)
-            || root.canonicalize().ok().as_ref() != Some(&root)
+            || !root.canonicalize().is_ok_and(|p| crate::service::headless::equivalent(&p, &root))
         {
             return Err(Kind::WrongProject);
         }

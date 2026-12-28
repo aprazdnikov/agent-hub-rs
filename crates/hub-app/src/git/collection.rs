@@ -175,13 +175,13 @@ fn origin(layout: &Layout, state: &State, repo: &Path) -> Result<PathBuf, String
 pub fn bases(workspace: &Path) -> Result<BTreeMap<PathBuf, String>, String> {
     // A pinned IPC working directory is /proc/<owner>/fd/<n>. Resolve
     // only this process's handle for the manifest, keep Git on the handle.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let bound = workspace
         .starts_with(format!("/proc/{}/fd", std::process::id()))
         .then(|| workspace.canonicalize())
         .transpose()
         .map_err(|e| e.to_string())?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let workspace = bound.as_deref().unwrap_or(workspace);
     let layout = Layout::from_workspace(workspace, false)?;
     let state = layout.state()?;
@@ -350,7 +350,7 @@ pub(crate) fn identity(parent: &Path, relative: &Path) -> Result<String, String>
     if !admin.is_dir() || admin.is_symlink() || path != parent.join(relative) {
         return Err("Invalid repository".into());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         use crate::supervisor::operations::scope_key;
         [parent, path.as_path(), admin.as_path()]
@@ -358,6 +358,6 @@ pub(crate) fn identity(parent: &Path, relative: &Path) -> Result<String, String>
             .map(|p| scope_key(p).map_err(|_| "Invalid repository".to_owned()))
             .collect()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Err("Unsupported platform".into())
 }

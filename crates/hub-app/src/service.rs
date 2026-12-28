@@ -36,7 +36,10 @@ pub struct Profile {
 }
 
 pub struct Owner {
-    #[cfg(all(any(test, feature = "g03"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "g03"),
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     pub(crate) control: Option<Arc<dyn crate::local_execution::Control>>,
     pub tasks: Arc<hub_core::tasks::service::TaskService>,
     pub automation: automation::Handle,
@@ -161,13 +164,19 @@ impl Profile {
         let supervisor = supervisor.with_notifications(notifications);
         let supervisor =
             if mode == Mode::Isolated { supervisor.without_integrations() } else { supervisor };
-        #[cfg(all(any(test, feature = "g03"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "g03"),
+            any(target_os = "linux", target_os = "macos", windows)
+        ))]
         let control = supervisor.fixture_control();
         let supervisor = core.spawn(supervisor.run(inbox));
 
         let uploads = Uploads::start(dirs.topics(), lock)?;
         Ok(Owner {
-            #[cfg(all(any(test, feature = "g03"), target_os = "linux"))]
+            #[cfg(all(
+                any(test, feature = "g03"),
+                any(target_os = "linux", target_os = "macos", windows)
+            ))]
             control,
             tasks,
             automation,
@@ -245,14 +254,14 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod headless;
-#[cfg(target_os = "linux")]
-pub use headless::{
-    Desktop, Working, isolated, profile_paths, remote_cli, run_isolated, set_rules, start,
-};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use headless::{Desktop, Working, isolated, profile_paths, run_isolated, set_rules, start};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn run_isolated(_mode: &str) -> anyhow::Result<()> {
     anyhow::bail!("Тестовый сервис доступен только на Linux")
 }
+#[cfg(target_os = "linux")]
+pub use headless::remote_cli;

@@ -131,7 +131,7 @@ impl Drop for Uploads {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Batch {
     project: PathBuf,
@@ -140,7 +140,7 @@ pub(crate) struct Batch {
     existing: Vec<Upload>,
     images: Vec<([usize; 2], Vec<u8>)>,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Batch {
     pub(crate) fn import(self, client: &Client) -> Result<Imported, String> {
         let mut images = vec![];
@@ -153,7 +153,7 @@ impl Batch {
         client.import(self.project, self.task, self.paths, images, self.existing)
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Uploads {
     pub(crate) fn remote(
         import: impl Fn(Batch) -> Result<Imported, String> + Send + 'static,

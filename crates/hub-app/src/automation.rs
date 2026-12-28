@@ -1,5 +1,5 @@
 //! Durable, opt-in rules for external events. Only the provider can publish a review.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use runtime::ipc;
 mod bots;
 mod brief;
@@ -156,7 +156,7 @@ pub struct Job {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos", windows), derive(Serialize, Deserialize))]
 pub struct PluginView {
     pub id: String,
     pub name: String,
@@ -165,9 +165,12 @@ pub struct PluginView {
     pub publish_kinds: Vec<String>,
 }
 #[derive(Clone, Default)]
-#[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos", windows), derive(Serialize, Deserialize))]
 pub struct View {
-    #[cfg_attr(target_os = "linux", serde(with = "progress::wire"))]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "macos", windows),
+        serde(with = "progress::wire")
+    )]
     pub(crate) progress: std::collections::BTreeMap<String, watch::Receiver<progress::Progress>>,
     pub(crate) registrations: std::collections::BTreeMap<String, String>,
     pub bots: Vec<Bot>,
@@ -180,12 +183,12 @@ pub struct View {
     pub notice: Option<String>,
 }
 
-#[cfg_attr(target_os = "linux", derive(Serialize, Deserialize))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos", windows), derive(Serialize, Deserialize))]
 pub enum Command {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[serde(skip)]
     Ipc(Box<ipc::Request>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[serde(skip)]
     PauseForUpdate {
         explicit_stop: bool,
@@ -194,13 +197,13 @@ pub enum Command {
     SaveBot {
         bot: Box<Bot>,
         secrets: SecretEdits,
-        #[cfg_attr(target_os = "linux", serde(skip))]
+        #[cfg_attr(any(target_os = "linux", target_os = "macos", windows), serde(skip))]
         reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     },
     RemoveBot(String),
     PollBinding(String),
     RunBot(String),
-    #[cfg_attr(target_os = "linux", serde(skip))]
+    #[cfg_attr(any(target_os = "linux", target_os = "macos", windows), serde(skip))]
     HookSecret {
         binding: String,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
@@ -209,7 +212,7 @@ pub enum Command {
         revision: String,
         command: Box<Command>,
     },
-    #[cfg_attr(target_os = "linux", serde(skip))]
+    #[cfg_attr(any(target_os = "linux", target_os = "macos", windows), serde(skip))]
     Remote {
         scope: hub_telegram::review_control::Scope,
         owner: hub_core::domain::UserId,
@@ -225,7 +228,7 @@ pub enum Command {
         enabled: bool,
     },
     #[cfg(test)]
-    #[cfg_attr(target_os = "linux", serde(skip))]
+    #[cfg_attr(any(target_os = "linux", target_os = "macos", windows), serde(skip))]
     SaveRule(Box<Rule>),
     Start(String),
     Skip(String),
@@ -245,7 +248,7 @@ pub struct Handle {
     commands: mpsc::Sender<Command>,
 }
 impl Handle {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn proxy(view: watch::Receiver<Arc<View>>, commands: mpsc::Sender<Command>) -> Self {
         Self { view, commands }
     }

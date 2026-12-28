@@ -22,7 +22,7 @@ pub(super) struct Proof {
     directory: String,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn check_pinned(
     task: &hub_core::tasks::Task,
     file: &fs::File,
@@ -38,9 +38,9 @@ pub(crate) async fn check_pinned(
         cancel,
     )
     .await?;
-    let stat = file.metadata().map_err(|_| UNOWNED)?;
+    let (volume, index) = hub_local::file_identity(file).map_err(|_| UNOWNED)?;
     match proof {
-        Target::Owned(p) if p.directory == physical_id(&stat) => Ok(()),
+        Target::Owned(p) if p.directory == format!("{volume}:{index}") => Ok(()),
         _ => Err(UNOWNED.into()),
     }
 }
@@ -62,7 +62,9 @@ fn physical(path: &Path) -> Result<String, String> {
     }
     #[cfg(not(unix))]
     {
-        metadata.created().map(|t| format!("{path:?}:{t:?}")).map_err(|e| e.to_string())
+        hub_local::identity(path)
+            .map(|(volume, index)| format!("{volume}:{index}"))
+            .map_err(|e| e.to_string())
     }
 }
 

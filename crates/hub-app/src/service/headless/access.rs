@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -64,11 +63,25 @@ struct Grant {
     deadline: String,
 }
 fn same(file: &File, path: &str) -> bool {
-    let key = |m: fs::Metadata| (m.dev(), m.ino());
-    file.metadata().is_ok_and(|m| {
-        fs::canonicalize(path).is_ok_and(|p| p == Path::new(path))
-            && fs::metadata(path).is_ok_and(|n| key(m) == key(n))
+    let p = Path::new(path);
+    hub_local::file_identity(file).is_ok_and(|key| {
+        fs::canonicalize(p).is_ok_and(|current| equivalent(&current, p))
+            && hub_local::identity(p).ok() == Some(key)
     })
+}
+pub(crate) fn equivalent(actual: &Path, path: &Path) -> bool {
+    if actual == path {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return actual
+            .to_str()
+            .and_then(|p| p.strip_prefix(r"\\?\"))
+            .is_some_and(|p| Path::new(p) == path);
+    }
+    #[cfg(unix)]
+    false
 }
 impl Grant {
     fn refresh(&mut self) {
@@ -370,6 +383,13 @@ impl Session {
         source: &Source,
         session_only: bool,
     ) -> Result<Value> {
+        if !cfg!(target_os = "linux")
+            && q.actions
+                .iter()
+                .any(|a| !matches!(a.as_str(), "tasks.read" | "tasks.write" | "interactions"))
+        {
+            return Err(Kind::Unsupported);
+        }
         let resolved = source.resolve(&q.root)?;
         let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
@@ -448,8 +468,9 @@ impl Session {
             },
             delivered: false,
             pins: Some((
-                File::open(&resolved.canonical_root).map_err(|_| Kind::WrongProject)?,
-                File::open(&q.root).map_err(|_| Kind::WrongProject)?,
+                hub_local::open_path(Path::new(&resolved.canonical_root))
+                    .map_err(|_| Kind::WrongProject)?,
+                hub_local::open_path(Path::new(&q.root)).map_err(|_| Kind::WrongProject)?,
             )),
             channel: self.channel,
             operation: q.operation_id,

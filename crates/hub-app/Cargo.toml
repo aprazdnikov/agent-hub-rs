@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 same-file = "1.0.6"
+hub-local = { path = "../hub-local" }
 hub-protocol = { path = "../hub-protocol" }
 anyhow.workspace = true
 directories.workspace = true

@@ -117,7 +117,7 @@ pub(crate) fn scope_key(root: &Path) -> Result<String> {
     Ok(metadata_key(root, &stat))
 }
 #[cfg(not(unix))]
-fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
+pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
     // Test stand only. Admission also compares open handles with same_file.
     digest(&json!([root, format!("{:?}", stat.created().ok())]))
 }
@@ -126,7 +126,7 @@ pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
     digest(&json!([root, stat.dev(), stat.ino(), format!("{:?}", stat.created().ok())]))
 }
 
-#[cfg(any(test, any(target_os = "linux", feature = "git-ipc")))]
+#[cfg(any(test, any(target_os = "linux", windows, target_os = "macos", feature = "git-ipc")))]
 pub(crate) mod git {
     use super::{Entry, Kind, Result, Value, json, operation_digest, receipt, wire};
     use hub_core::tasks::operations::Key;

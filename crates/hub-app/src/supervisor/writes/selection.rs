@@ -1,5 +1,6 @@
 use super::{BackendKind, Kind, Path, Result};
 use crate::supervisor::Snapshot;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -75,7 +76,11 @@ impl Selection {
         }
         .ok_or(Kind::Unavailable)?;
         let meta = path.metadata().map_err(|_| Kind::Unavailable)?;
-        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        #[cfg(unix)]
+        let executable = meta.mode() & 0o111 != 0;
+        #[cfg(windows)]
+        let executable = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"));
+        if !meta.is_file() || !executable {
             return Err(Kind::Unavailable);
         }
         Ok(Self {
@@ -83,8 +88,15 @@ impl Selection {
             mode: None,
             effort: None,
             model: (!model.is_empty()).then_some(model),
-            path,
+            path: path.clone(),
             revision: state.save_revision,
+            #[cfg(windows)]
+            identity: {
+                let (d, i) = hub_local::identity(&path).map_err(|_| Kind::Unavailable)?;
+                use std::os::windows::fs::MetadataExt;
+                (d, i, meta.creation_time() as i64, meta.last_write_time() as i64)
+            },
+            #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
         })
     }

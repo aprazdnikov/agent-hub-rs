@@ -65,6 +65,10 @@ impl AppDirs {
 
     #[must_use]
     pub fn endpoint(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Ok(dir) = hub_local::run_dir(&self.data) {
+            return dir.join("owner.sock");
+        }
         self.data.join("run/owner.sock")
     }
 

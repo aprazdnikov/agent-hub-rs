@@ -95,7 +95,11 @@ impl Input {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Dashboard {
-    #[cfg(all(test, target_os = "linux", feature = "context-queue"))]
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "context-queue"
+    ))]
     #[serde(skip)]
     pub context_snapshots: usize,
     pub tasks: Vec<Row>,
@@ -126,7 +130,7 @@ pub struct Row {
 }
 impl<C: Connector> Supervisor<C> {
     pub(super) fn matches_fixture(&self, book: &hub_core::tasks::TaskBook, id: u64) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(key) = book.project_key(id) {
             return super::writes::scope_key(&crate::local_execution::fixture::root(&self.home))
                 .is_ok_and(|v| v == key);
@@ -203,7 +207,11 @@ impl<C: Connector> Supervisor<C> {
             (tasks, report)
         })?;
         Ok(Dashboard {
-            #[cfg(all(test, target_os = "linux", feature = "context-queue"))]
+            #[cfg(all(
+                test,
+                any(target_os = "linux", target_os = "macos", windows),
+                feature = "context-queue"
+            ))]
             context_snapshots: self.context_queue.len(),
             shutdown_blocked: total != live.len(),
             mode,
@@ -301,7 +309,7 @@ impl<C: Connector> Supervisor<C> {
         {
             return Err("Доступны только новые тестовые задачи в repo текущего профиля".into());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if target.is_none() {
             let key = super::writes::scope_key(&project).map_err(|_| "Проверьте repo")?;
             let service = self.connector.task_service().ok_or("Нет хранилища")?;
@@ -310,13 +318,13 @@ impl<C: Connector> Supervisor<C> {
             self.fixture_tasks.insert(snapshot.tasks.first().ok_or("Нет новой задачи")?.id);
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let removed = match &request {
             Request::Unqueue { id, .. } => Some(*id),
             _ => None,
         };
         let snapshot = self.local_request(&project, BackendKind::Qwen, request)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(id) = removed {
             self.context_queue.remove(&id);
         }

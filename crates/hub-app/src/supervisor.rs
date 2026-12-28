@@ -30,12 +30,12 @@ pub const RETRY_MAX: Duration = Duration::from_mins(5);
 const OUTBOX_REFRESH: Duration = Duration::from_secs(5);
 
 pub mod console;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) mod operations;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod writes;
 pub enum Command {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Ferron(Box<writes::Call>),
     Console(console::Input, oneshot::Sender<Result<console::Dashboard, String>>),
     RefreshTaskIndex,
@@ -322,7 +322,7 @@ struct Bot {
 pub struct Supervisor<C: Connector> {
     isolated: bool,
     auto_queue: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     context_queue: std::collections::BTreeMap<u64, (writes::Confirmed, writes::Guard)>,
     fixture_tasks: std::collections::BTreeSet<u64>,
     connector: C,
@@ -505,7 +505,7 @@ impl<C: Connector> Supervisor<C> {
         Self {
             isolated: false,
             auto_queue: true,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             context_queue: std::collections::BTreeMap::new(),
             fixture_tasks: std::collections::BTreeSet::new(),
             connector,
@@ -541,7 +541,7 @@ impl<C: Connector> Supervisor<C> {
         self
     }
 
-    #[cfg(all(any(test, feature = "g03"), target_os = "linux"))]
+    #[cfg(all(any(test, feature = "g03"), any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) fn fixture_control(&self) -> Option<Arc<dyn crate::local_execution::Control>> {
         self.local.as_ref().ok().map(|r| r.clone() as Arc<dyn crate::local_execution::Control>)
     }
@@ -647,7 +647,7 @@ impl<C: Connector> Supervisor<C> {
         if self.auto_queue {
             self.pump_queue();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.prune_context_queue();
         if Instant::now() >= self.task_index_next {
             self.refresh_task_index();
@@ -724,7 +724,7 @@ impl<C: Connector> Supervisor<C> {
                 let _ = reply.send(result);
                 return running;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Event::Command(Some(Command::Ferron(call))) => self.ferron(*call),
             Event::Command(Some(_)) if self.isolated => {}
             Event::Command(Some(command)) => {
@@ -808,7 +808,7 @@ impl<C: Connector> Supervisor<C> {
         };
         let Ok(runtime) = self.local.clone() else { return };
         if let Err(error) = service.dispatch_pending(false, |pending| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if self.context_queue.contains_key(&pending.id) {
                 #[cfg(feature = "git-context")]
                 if self.isolated
@@ -848,7 +848,7 @@ impl<C: Connector> Supervisor<C> {
     }
 
     /// Purge revoked snapshots even if automatic dispatch is disabled or all slots are busy.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn prune_context_queue(&mut self) {
         if self.context_queue.is_empty() {
             return;
@@ -919,7 +919,7 @@ impl<C: Connector> Supervisor<C> {
             let task = snapshot.tasks.first().ok_or("Задача не найдена")?;
             let project = task.project.clone();
             let mut draft = self.state.saved.clone().unwrap_or_default();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if crate::local_execution::IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
                 || matches!(request, Request::StartTeam { .. })
                     && crate::local_execution::IPC_START.try_with(|_| ()).is_ok()
@@ -1075,7 +1075,7 @@ impl<C: Connector> Supervisor<C> {
             }
             Command::ResetTopic(key) => tell(self.mailbox(), HubMessage::Reset(key)).await,
             // Shutdown commands are handled by apply_event before dispatch.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Command::Ferron(_) => {}
             Command::UpdateLease(_)
             | Command::Console(..)

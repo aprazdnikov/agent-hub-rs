@@ -3,7 +3,6 @@ use crate::{gui::ferron::Target, local_execution};
 use hub_core::tasks::{self, Task};
 use hub_protocol::{self as wire, Counter, Cursor, Kind, ProjectId, Resolved, View};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::MetadataExt;
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -30,11 +29,12 @@ impl Source {
     // physical object as well as the spelling so a replacement gets a new ID.
     fn identity(&self, domain: &str, path: &Path) -> Result<String> {
         let metadata = path.metadata().map_err(|_| Kind::WrongProject)?;
+        let (device, inode) = hub_local::identity(path).map_err(|_| Kind::WrongProject)?;
         let mut hash = Sha256::new();
         hash.update(self.namespace.as_bytes());
         hash.update(domain);
-        hash.update(metadata.dev().to_le_bytes());
-        hash.update(metadata.ino().to_le_bytes());
+        hash.update(device.to_le_bytes());
+        hash.update(inode.to_le_bytes());
         hash.update(format!("{:?}", metadata.created().ok()));
         hash.update(path.as_os_str().as_encoded_bytes());
         let bytes: [u8; 32] = hash.finalize().into();
@@ -73,7 +73,7 @@ impl Source {
             || root.chars().any(char::is_control)
             || !path.is_absolute()
             || !path.is_dir()
-            || !path.canonicalize().is_ok_and(|p| p == path)
+            || !path.canonicalize().is_ok_and(|p| super::access::equivalent(&p, path))
         {
             return Err(Kind::WrongProject);
         }
@@ -107,7 +107,7 @@ impl Source {
                     [] if !in_copy => (path, path),
                     _ => return Err(Kind::WrongProject),
                 };
-                if !project.canonicalize().is_ok_and(|p| p == project) {
+                if !project.canonicalize().is_ok_and(|p| super::access::equivalent(&p, project)) {
                     return Err(Kind::WrongProject);
                 }
                 Ok(Resolved {
@@ -352,6 +352,18 @@ impl Source {
             write && !preparing && eligible(book, t, physical).is_ok(),
             &mut result,
         );
+        if !cfg!(target_os = "linux") {
+            result.allowed_actions.retain(|a| {
+                matches!(
+                    a.as_str(),
+                    "tasks.edit"
+                        | "tasks.stop"
+                        | "tasks.archive"
+                        | "approvals.respond"
+                        | "questions.respond"
+                )
+            });
+        }
         result
     }
     fn restrict_card(&self, t: &Task, result: &mut wire::Card) {

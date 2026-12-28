@@ -6,13 +6,15 @@ use hub_protocol::{
     self as wire, Counter, Kind, Resolved,
     context::{ContextPreview, Origin, Rules, RulesQuery, SourceInfo, text_hash},
 };
+#[cfg(target_os = "linux")]
 use nix::libc;
 use serde_json::{Value, json};
+use std::{fs::File, path::Path};
+#[cfg(target_os = "linux")]
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{ErrorKind, Read},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
 };
 
 type Result<T> = std::result::Result<T, Kind>;
@@ -31,6 +33,7 @@ fn rules(scope: &Resolved, r: &ProjectRules) -> Rules {
 
 // Resolve each component relative to an open directory, never by reopening the grant path.
 // O_PATH first avoids opening a FIFO or device while checking the file type.
+#[cfg(target_os = "linux")]
 fn open_source(root: &File, path: &str) -> Result<Option<File>> {
     let mut file = root.try_clone().map_err(|_| Kind::Unavailable)?;
     for part in path.split('/') {
@@ -64,6 +67,7 @@ fn location(s: &wire::context::Source) -> Option<&str> {
     };
     Some(path)
 }
+#[cfg(target_os = "linux")]
 fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
     let Some(path) = location(s) else {
         return Ok("not_applicable");
@@ -92,6 +96,7 @@ fn disk(root: &File, s: &wire::context::Source) -> Result<&'static str> {
 }
 
 // A line range has no columns. Only a whole-line selection is unambiguous.
+#[cfg(target_os = "linux")]
 fn compare_lines(content: &str, text: &str, start: u32, end: u32) -> &'static str {
     let mut lines = content.split_inclusive('\n').skip((start - 1) as usize);
     let mut range = String::new();
@@ -378,6 +383,7 @@ pub(super) fn read(
 }
 
 type Stamp = (u64, u64, i64, i64, u64);
+#[cfg(target_os = "linux")]
 fn stamps(root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
     use std::os::unix::fs::MetadataExt;
     q.sources
@@ -516,4 +522,16 @@ pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) 
         return Err(Kind::Unsupported);
     }
     Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn disk(_: &File, s: &wire::context::Source) -> Result<&'static str> {
+    if location(s).is_some() { Err(Kind::Unsupported) } else { Ok("not_applicable") }
+}
+#[cfg(not(target_os = "linux"))]
+fn stamps(_: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
+    if q.sources.iter().any(|s| location(s).is_some()) {
+        Err(Kind::Unsupported)
+    } else {
+        Ok(vec![])
+    }
 }

@@ -33,7 +33,7 @@ pub(super) fn stage(message: impl Into<String>) {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) mod wire {
     use super::{Instant, Progress, watch};
     use serde::{Deserialize, Serialize};

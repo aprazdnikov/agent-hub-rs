@@ -1,4 +1,5 @@
 //! Same executable, UID, profile and owner generation only. No command replay.
+use super::UnixStream;
 use super::{Address, Desktop, Owner, channel, connect, receive, send};
 use crate::supervisor::{Command, Snapshot};
 use anyhow::{Result, ensure};
@@ -10,7 +11,6 @@ use hub_core::{
 use hub_telegram::{execution::Answer, hub::tasks::Request};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
-    net::UnixStream,
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };

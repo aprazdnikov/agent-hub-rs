@@ -12,7 +12,6 @@ mod workflow;
 pub use activity::Activity;
 pub(crate) use activity::Turn;
 pub(crate) use channel::Channel;
-#[cfg(target_os = "linux")]
 pub(crate) use channel::Refusal;
 pub use channel::{Answer, Interaction, Kind};
 use futures::future::BoxFuture;
@@ -47,7 +46,6 @@ fn begin_step(
     roles: hub_core::settings::AgentRoles,
     team: Option<&team::Assignment>,
 ) -> Result<u32, String> {
-    #[cfg(target_os = "linux")]
     if let Some(key) = book.project_key(task.id)
         && !crate::supervisor::writes::scope_key(&task.project).is_ok_and(|current| current == key)
     {
@@ -926,7 +924,6 @@ impl Worker {
         let memory = self.attempt_memory(session, &settings).await;
         attempt.check_workspace()?;
         let mut baseline = self.attempt_baseline(cwd).await;
-        #[cfg(target_os = "linux")]
         let capture = crate::supervisor::writes::review::Capture::begin(cwd).await;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
@@ -966,7 +963,6 @@ impl Worker {
         attempt.check_workspace()?;
         self.status("Сохранение результата…");
         let diff = crate::task_diff::capture_for_task(cwd, &baseline).await;
-        #[cfg(target_os = "linux")]
         if let Some(snapshot) = capture {
             let _ = snapshot.finish(cwd).await;
         }

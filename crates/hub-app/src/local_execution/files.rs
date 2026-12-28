@@ -58,7 +58,7 @@ impl FileTarget {
                 return Err("Файл превышает допустимый размер".into());
             }
             copy.as_file().sync_all().map_err(|e| e.to_string())?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() || self.seal {
                 crate::supervisor::writes::review_files::seal(
                     root,

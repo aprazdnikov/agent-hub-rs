@@ -1,9 +1,25 @@
 //! Linux profile owner. Owner commands require the same executable and UID.
+#[cfg(unix)]
+use std::{fs, io};
 mod desktop;
+#[cfg(target_os = "linux")]
+pub use desktop::remote_cli;
+#[cfg(windows)]
+mod pipe;
 pub use desktop::bridge::Working;
 pub(crate) use desktop::profile_id as owner_profile_id;
-pub use desktop::{Desktop, remote_cli, set_rules};
+pub use desktop::{Desktop, set_rules};
+#[cfg(windows)]
+use pipe::{Endpoint, Stream as UnixStream};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    process::CommandExt,
+};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 mod access;
+pub(crate) use access::equivalent;
 mod context;
 #[cfg(feature = "g03")]
 mod g03;
@@ -13,11 +29,7 @@ use super::{AppDirs, Command, Notifications, Profile};
 use crate::{instance::InstanceLock, logging};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    env, fs, io,
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
+    env,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -25,7 +37,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     time::{sleep, timeout},
 };
 
@@ -33,10 +44,12 @@ const WAIT: Duration = Duration::from_secs(5);
 const PING: u8 = 1;
 const STOP_IDLE: u8 = 2;
 
+#[cfg(unix)]
 fn uid() -> io::Result<u32> {
-    Ok(fs::metadata("/proc/self")?.uid())
+    Ok(hub_local::uid())
 }
 
+#[cfg(unix)]
 pub fn isolated() -> Result<(AppDirs, PathBuf)> {
     let home = PathBuf::from(
         env::var_os("AGENT_HUB_ISOLATED_PROFILE")
@@ -70,9 +83,24 @@ pub fn isolated() -> Result<(AppDirs, PathBuf)> {
 }
 
 pub fn profile_paths() -> Result<(AppDirs, PathBuf)> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        ensure!(
+            env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none(),
+            "Use a disposable local account"
+        );
+        let data = hub_local::data_dir()?;
+        if let Some(parent) = data.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        hub_local::private_directory(&data)?;
+    }
     if env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
         return isolated();
     }
+    #[cfg(windows)]
+    let home = directories::BaseDirs::new().context("home")?.home_dir().to_owned();
+    #[cfg(unix)]
     let home = PathBuf::from(env::var_os("HOME").context("HOME")?);
     ensure!(home.is_absolute(), "HOME");
     Ok((AppDirs::locate().context("XDG")?, home))
@@ -111,6 +139,7 @@ pub fn run_isolated(mode: &str) -> Result<()> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn peer(stream: &UnixStream) -> Result<i32> {
     let cred = stream.peer_cred()?;
     ensure!(cred.uid() == uid()?, "Другой владелец соединения");
@@ -152,6 +181,7 @@ async fn current_owner(dirs: &AppDirs) -> Result<Option<i32>> {
     }).await.context("Профиль занят или сервис не отвечает. Завершите задачи, отключите ботов и закройте прежнее окно перед обновлением.")?
 }
 
+#[cfg(target_os = "linux")]
 fn replaced(program: &Path) -> bool {
     fs::symlink_metadata(program).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
         && matches!(same_file::is_same_file("/proc/self/exe", program), Ok(false))
@@ -174,10 +204,13 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
     } else {
         cmd.env_remove("AGENT_HUB_FIXTURE");
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
     let mut child = cmd
         .arg("--service")
         .current_dir(home)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -193,11 +226,11 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
                 && status.code() != Some(75)
             {
                 use std::io::Read;
-                let mut reason = String::new();
-                if let Some(stderr) = child.stderr.take() {
-                    stderr.take(8192).read_to_string(&mut reason)?;
-                }
-                bail!("Сервис не запущен. {}", reason.trim());
+                let _ = child
+                    .stderr
+                    .take()
+                    .map(|s| std::io::copy(&mut s.take(8192), &mut std::io::sink()));
+                bail!("Сервис не запущен. Проверьте профиль и права.");
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -206,11 +239,13 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
     .context("Нет ответа сервиса. Проверьте владельца профиля")?
 }
 
+#[cfg(unix)]
 struct Endpoint {
     path: PathBuf,
     ino: u64,
     listener: UnixListener,
 }
+#[cfg(unix)]
 impl Drop for Endpoint {
     fn drop(&mut self) {
         if fs::symlink_metadata(&self.path)
@@ -220,6 +255,7 @@ impl Drop for Endpoint {
         }
     }
 }
+#[cfg(unix)]
 impl Endpoint {
     async fn bind(path: PathBuf, _owner: &InstanceLock) -> Result<Self> {
         let dir = path.parent().context("Нет каталога сервиса")?;
@@ -259,11 +295,11 @@ async fn read_operation(client: &mut UnixStream, identity: &[u8]) -> Option<u8> 
             .ok()?
             .ok()
             .filter(|v| matches!(*v, PING | STOP_IDLE)),
+        #[cfg(target_os = "linux")]
+        desktop::REMOTE | desktop::TERMINAL => Some(op),
         desktop::bridge::UPLOAD
         | desktop::bridge::WINDOW
         | desktop::RULES
-        | desktop::REMOTE
-        | desktop::TERMINAL
         | desktop::ADMIN
         | desktop::TASKS
         | desktop::SETTINGS => Some(op),
@@ -423,17 +459,33 @@ async fn access_channel(
     if op == desktop::ADMIN {
         return timeout(Duration::from_secs(1), desktop::serve(&mut client, registry)).await?;
     }
-    desktop::send(&mut client, &desktop::profile_id()?).await?;
-    if op == desktop::REMOTE {
-        spawn_public(true, client, slots, registry, source);
-        Ok(())
-    } else {
-        timeout(WAIT, desktop::terminal(&mut client, registry)).await?
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (slots, source);
+        bail!("unsupported channel")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desktop::send(&mut client, &desktop::profile_id()?).await?;
+        if op == desktop::REMOTE {
+            spawn_public(true, client, slots, registry, source);
+            Ok(())
+        } else {
+            timeout(WAIT, desktop::terminal(&mut client, registry)).await?
+        }
     }
 }
 
 fn is_access_channel(op: u8, isolated: bool) -> bool {
-    op == desktop::ADMIN || (!isolated && matches!(op, desktop::REMOTE | desktop::TERMINAL))
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = isolated;
+        op == desktop::ADMIN
+    }
+    #[cfg(target_os = "linux")]
+    {
+        op == desktop::ADMIN || (!isolated && matches!(op, desktop::REMOTE | desktop::TERMINAL))
+    }
 }
 
 async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
@@ -539,3 +591,24 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(windows)]
+pub fn isolated() -> Result<(AppDirs, PathBuf)> {
+    bail!("Use a disposable Windows account")
+}
+#[cfg(not(target_os = "linux"))]
+fn replaced(_program: &Path) -> bool {
+    false
+}
+#[cfg(not(target_os = "linux"))]
+fn peer(stream: &UnixStream) -> Result<i32> {
+    #[cfg(windows)]
+    let (pid, image) = stream.peer()?;
+    #[cfg(unix)]
+    let (pid, image) = hub_local::client_peer(stream)?;
+    ensure!(
+        hub_local::identity(&image)? == hub_local::identity(&env::current_exe()?)?,
+        "Unexpected program"
+    );
+    Ok(pid.try_into()?)
+}

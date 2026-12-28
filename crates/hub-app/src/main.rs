@@ -6,24 +6,25 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use anyhow::Context as _;
 use eframe::egui;
 use hub_app::autostart::{self, Launch, Window};
 use hub_app::dirs::AppDirs;
 use hub_app::github::{GitHub, SelfReplace};
 use hub_app::gui::app::{AppSetup, Exit, HubApp};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use hub_app::gui::home_or_root;
 use hub_app::gui::tray::{Tray, app_icon};
 use hub_app::instance::{InstanceError, InstanceLock};
 use hub_app::logging::{LogBuffer, Repaint};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use hub_app::supervisor::Command;
 use hub_app::supervisor::Snapshot;
 use hub_app::updater::{self, UpdateCommand, UpdateState, UpdaterSetup};
 use hub_app::updates::{Target, Version};
 use tokio::sync::{mpsc, watch};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use {
     hub_app::{gui::app::ExitChoice, logging, supervisor::STOP_TIMEOUT},
     std::sync::PoisonError,
@@ -31,7 +32,7 @@ use {
 };
 
 const UPDATE_COMMANDS: usize = 4;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 const RUNTIME_GRACE: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
@@ -66,7 +67,7 @@ fn print_capabilities() {
         "{}",
         serde_json::json!({
             "app_version":env!("CARGO_PKG_VERSION"),
-            "ipc_versions":if cfg!(target_os="linux"){vec!["1.0","1.1","1.2","1.3","1.4","1.5","1.6","1.7","1.8","1.9"]}else{vec![]},
+            "ipc_versions":if cfg!(any(target_os="linux",target_os="macos",windows)){vec!["1.0","1.1","1.2","1.3","1.4","1.5","1.6","1.7","1.8","1.9"]}else{vec![]},
             "features":features
         })
     );
@@ -88,15 +89,7 @@ fn run_service(mode: &str) -> ExitCode {
 fn unsupported_ipc(command: Option<&std::ffi::OsStr>) -> bool {
     matches!(
         command.and_then(|v| v.to_str()),
-        Some(
-            "--acp"
-                | "--stdio-bridge"
-                | "--remote-access"
-                | "--project-rules"
-                | "--service"
-                | "--start-service"
-                | "--stop-idle-service"
-        )
+        Some("--acp" | "--stdio-bridge" | "--remote-access" | "--project-rules")
     )
 }
 fn main() -> ExitCode {
@@ -143,7 +136,7 @@ fn main() -> ExitCode {
         print_capabilities();
         return ExitCode::SUCCESS;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
         && let Err(error) = hub_app::service::isolated()
     {
@@ -195,9 +188,9 @@ fn main() -> ExitCode {
 }
 
 fn start_desktop() -> ExitCode {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let result = profile_window();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let result = run();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -217,7 +210,7 @@ fn alert(text: &str) {
         .show();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn profile_window() -> anyhow::Result<()> {
     let (dirs, home) = hub_app::service::profile_paths()?;
     if Launch::from_args(std::env::args_os().skip(1)) == Launch::Login {
@@ -264,14 +257,14 @@ fn profile_window() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct Connected {
     app: HubApp,
     desktop: hub_app::service::Desktop,
     access: bool,
     pid: i32,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl eframe::App for Connected {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(300));
@@ -291,7 +284,7 @@ impl eframe::App for Connected {
         self.app.ui(ui, frame);
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn working_window(
     core: &tokio::runtime::Handle,
     dirs: AppDirs,
@@ -374,7 +367,7 @@ fn working_window(
     Ok((requested == Exit::Restarting).then_some(restart_path))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run() -> anyhow::Result<()> {
     let launch = Launch::from_args(std::env::args_os().skip(1));
     // Taken before an update can replace the file: on Linux the path of a replaced running
@@ -476,7 +469,7 @@ async fn watch_desktop(lock: std::path::PathBuf, context: egui::Context) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn restart_after_shutdown(
     requested: bool,
     save_status: hub_app::supervisor::SaveStatus,
@@ -580,7 +573,7 @@ fn spawn_updater(
 }
 
 /// Stops the bot so topics get «⏹ Остановлено», within a bounded wait.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn stop_core(runtime: &tokio::runtime::Runtime, commands: &mpsc::Sender<Command>) {
     let (done, stopped) = oneshot::channel();
     if commands.blocking_send(Command::Quit(done)).is_ok() {

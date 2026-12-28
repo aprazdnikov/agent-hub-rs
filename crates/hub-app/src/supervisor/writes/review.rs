@@ -102,13 +102,13 @@ fn material(home: &Path, project: &str, id: uuid::Uuid) -> Result<Value> {
 }
 
 fn root_id(cwd: &Path) -> Option<Value> {
-    use std::os::unix::fs::MetadataExt;
+    let (device, inode) = hub_local::identity(cwd).ok()?;
     let meta = cwd.metadata().ok()?;
     let birth =
         u64::try_from(meta.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
             .ok()?;
     Some(
-        json!({"device":meta.dev().to_string(),"inode":meta.ino().to_string(),"birth_ns":birth.to_string()}),
+        json!({"device":device.to_string(),"inode":inode.to_string(),"birth_ns":birth.to_string()}),
     )
 }
 fn verify_stamp(cwd: &Path, expected: &Value) -> Result<()> {

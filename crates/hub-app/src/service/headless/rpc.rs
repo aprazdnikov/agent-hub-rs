@@ -1,3 +1,4 @@
+use super::UnixStream;
 use super::access::{Right, Session, Shared, fresh};
 use crate::supervisor::{AgentState, Snapshot};
 use anyhow::{Result, ensure};
@@ -8,7 +9,6 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::watch,
     time::timeout,
 };
@@ -207,6 +207,19 @@ impl Connection {
             || q.client.chars().any(char::is_control)
         {
             return Err(Kind::AccessDenied);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            capabilities.retain(|c| {
+                matches!(
+                    *c,
+                    "tasks.read"
+                        | "tasks.write"
+                        | "interactions"
+                        | "agents.select"
+                        | "access.session"
+                )
+            });
         }
         let mut capabilities: Vec<String> = capabilities.into_iter().map(String::from).collect();
         if self.remote {
@@ -571,6 +584,30 @@ impl Connection {
         {
             return Err(Kind::Unsupported);
         }
+        if !cfg!(target_os = "linux")
+            && !(method.starts_with("access.")
+                || matches!(
+                    method,
+                    "projects.list"
+                        | "projects.resolve"
+                        | "agents.list"
+                        | "tasks.list"
+                        | "tasks.get"
+                        | "tasks.create"
+                        | "tasks.edit"
+                        | "tasks.archive"
+                        | "tasks.stop"
+                        | "queue.list"
+                        | "approvals.list"
+                        | "approvals.respond"
+                        | "questions.respond"
+                        | "events.subscribe"
+                        | "operations.get"
+                        | "desktop.open"
+                ))
+        {
+            return Err(Kind::Unsupported);
+        }
         self.check_adapter(method)?;
         if method.starts_with("access.") {
             return self.access_call(method, p);
@@ -860,7 +897,7 @@ impl Connection {
             .map(|params| json!({"jsonrpc":"2.0","method":"events.changed","params":params})))
     }
 }
-async fn send(out: &mut tokio::net::unix::OwnedWriteHalf, v: &Value) -> Result<()> {
+async fn send(out: &mut tokio::io::WriteHalf<UnixStream>, v: &Value) -> Result<()> {
     let mut bytes = vec![];
     wire::write(&mut bytes, v)?;
     // No pending queue. A blocked reader must reconnect and resubscribe.
@@ -873,15 +910,11 @@ pub(super) async fn serve(
     source: Source,
     remote: bool,
 ) -> Result<()> {
-    let cred = stream.peer_cred()?;
-    ensure!(cred.uid() == super::uid()?, "peer");
-    let executable = std::fs::read_link(format!(
-        "/proc/{}/exe",
-        cred.pid().ok_or_else(|| anyhow::anyhow!("peer"))?
-    ))?
-    .into_os_string()
-    .into_string()
-    .map_err(|_| anyhow::anyhow!("peer"))?;
+    #[cfg(windows)]
+    let (_, image) = stream.peer()?;
+    #[cfg(unix)]
+    let (_, image) = hub_local::client_peer(&stream)?;
+    let executable = image.into_os_string().into_string().map_err(|_| anyhow::anyhow!("peer"))?;
     let session = Session {
         registry,
         extended: false,
@@ -909,7 +942,7 @@ pub(super) async fn serve(
         source,
         subscription: None,
     };
-    let (input, mut out) = stream.into_split();
+    let (input, mut out) = tokio::io::split(stream);
     let mut input = BufReader::new(input);
     let mut frame = vec![];
     let mut tick = tokio::time::interval(Duration::from_millis(250));

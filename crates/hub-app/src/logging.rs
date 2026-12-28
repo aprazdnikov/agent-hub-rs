@@ -55,7 +55,7 @@ impl LogBuffer {
         let _ = self.repaint.set(repaint);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn replace(&self, next: Vec<LogLine>) {
         let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if lines.iter().eq(&next) {

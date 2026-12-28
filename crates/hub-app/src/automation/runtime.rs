@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod ipc;
 mod management;
 use super::{
@@ -82,7 +82,7 @@ pub(super) fn prepare_on_port(
         load_error,
         due: BTreeMap::new(),
         poll_errors: BTreeMap::new(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         ipc_activity: Arc::new(()),
         workers: JoinSet::new(),
         polling: false,
@@ -137,7 +137,7 @@ struct Engine {
     poll_errors: BTreeMap<(String, String), String>,
     // Only the serialized dispatcher can issue a reference. A pending
     // GitLab read between two commands must keep the owner alive too.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ipc_activity: Arc<()>,
     workers: JoinSet<Outcome>,
     polling: bool,
@@ -234,9 +234,9 @@ impl Engine {
 
     async fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Command::Ipc(request) => request.apply(self),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Command::PauseForUpdate { .. } => unreachable!("handled before dispatch"),
             Command::Remote { scope, owner, decision, reply } => {
                 let _ = reply.send(self.remote_decision(scope, owner, decision));
@@ -593,7 +593,7 @@ impl Engine {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
                     // Serialize with RunBot, timer wakes and both phases of IPC publication.
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux",target_os = "macos",windows))]
                     if let Command::PauseForUpdate{explicit_stop,reply} = command {
                         if (self.load_error.is_some() && !explicit_stop) || !self.workers.is_empty()
                             || Arc::strong_count(&self.ipc_activity) != 1

@@ -1928,6 +1928,7 @@ dependencies = [
  "hub-codex",
  "hub-core",
  "hub-hermes",
+ "hub-local",
  "hub-memory",
  "hub-opencode",
  "hub-pi",

@@ -22,11 +22,14 @@ impl Executor for Fixture {
                     .unwrap()
                     .push((session.cwd.as_path().to_path_buf(), prompt.text().to_owned()));
             }
-            #[cfg(all(feature = "git-context", target_os = "linux"))]
+            #[cfg(all(
+                feature = "git-context",
+                any(target_os = "linux", target_os = "macos", windows)
+            ))]
             if super::IPC_GATE.try_with(Option::is_some).unwrap_or_default() {
                 let _ = trace_input(session.cwd.as_path(), prompt.text());
             }
-            #[cfg(all(feature = "review", target_os = "linux"))]
+            #[cfg(all(feature = "review", any(target_os = "linux", target_os = "macos", windows)))]
             let review_input =
                 super::IPC_PROMPT.try_with(Clone::clone).ok().flatten().and_then(|(_, key)| key);
             let _ = &prompt;
@@ -64,7 +67,10 @@ impl Executor for Fixture {
                     .await;
 
                 if answer == Decision::Allowed {
-                    #[cfg(all(feature = "review", target_os = "linux"))]
+                    #[cfg(all(
+                        feature = "review",
+                        any(target_os = "linux", target_os = "macos", windows)
+                    ))]
                     if let Some(key) = review_input
                         && std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")
                             .map(std::path::PathBuf::from)
@@ -148,7 +154,7 @@ impl External {
             })
             .await?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if self.mode != "team" {
             use std::os::unix::fs::MetadataExt;
             let pinned = session.cwd.as_path().metadata()?;
@@ -261,7 +267,7 @@ fn large_questions(root: &std::path::Path) -> Option<Vec<hub_core::domain::Quest
 pub(crate) static RECEIVED: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> =
     std::sync::Mutex::new(Vec::new());
 
-#[cfg(all(feature = "git-context", target_os = "linux"))]
+#[cfg(all(feature = "git-context", any(target_os = "linux", target_os = "macos", windows)))]
 fn trace_input(cwd: &std::path::Path, prompt: &str) -> Option<()> {
     let home = std::path::PathBuf::from(std::env::var_os("AGENT_HUB_ISOLATED_PROFILE")?);
     if !home.join("git-stand").is_file() {
@@ -286,7 +292,7 @@ pub(crate) fn root(home: &std::path::Path) -> std::path::PathBuf {
     home.join("repo")
 }
 
-#[cfg(all(feature = "review", target_os = "linux"))]
+#[cfg(all(feature = "review", any(target_os = "linux", target_os = "macos", windows)))]
 async fn send_report(cwd: &std::path::Path, conversation: &Conversation) -> bool {
     use hub_core::domain::{FileDelivery, OutgoingFile};
     use std::io::Write;

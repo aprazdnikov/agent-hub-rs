@@ -95,7 +95,7 @@ impl SharedRuntime {
             (lanes.iter().filter_map(Runtime::snapshot).collect(), !task_slot_available(lanes))
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn decision_target(
         &self,
         project: &Path,
@@ -116,7 +116,7 @@ impl SharedRuntime {
         .flatten()
     }
     /// Capture the current channel, never a reusable lane or task number.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn stop_target(
         &self,
         project: &Path,
@@ -235,7 +235,7 @@ impl SharedRuntime {
             lanes: Arc::new(Mutex::new(Some(vec![runtime]))),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn transcript(&self, token: Uuid) -> Option<String> {
         self.access(|lanes| {
             let job = lanes.iter().filter_map(|r| r.job.as_ref()).find(|j| j.token == token)?;

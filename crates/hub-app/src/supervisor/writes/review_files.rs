@@ -7,7 +7,6 @@ use std::{
     fs,
     io::{self, Read, Seek, Write},
     ops::Range,
-    os::fd::AsRawFd,
     path::Path,
 };
 
@@ -65,8 +64,8 @@ fn open(path: &Path, size: u64) -> Result<fs::File> {
     let meta = file.metadata().map_err(|_| Kind::Unavailable)?;
     if !meta.is_file()
         || meta.len() != size
-        || fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).as_deref().ok()
-            != Some(path)
+        || !hub_local::file_identity(&file)
+            .is_ok_and(|id| hub_local::identity(path).ok() == Some(id))
     {
         return Err(Kind::Unavailable);
     }

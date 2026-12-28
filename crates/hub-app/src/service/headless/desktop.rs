@@ -1,3 +1,4 @@
+use super::UnixStream;
 pub(super) mod bridge;
 use super::{
     access::{Action, Row, Shared},
@@ -7,7 +8,6 @@ use anyhow::{Result, ensure};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
     sync::{mpsc, watch},
     time::timeout,
 };
@@ -30,6 +30,7 @@ pub(super) async fn serve(stream: &mut UnixStream, registry: &Shared) -> Result<
     let rows = registry.lock().map_err(|_| anyhow::anyhow!("Права доступа"))?.manage(&action);
     send(stream, &rows).await
 }
+#[cfg_attr(not(target_os = "linux"), path = "desktop/native_address.rs")]
 mod address;
 mod tasks;
 use address::Address;
@@ -447,7 +448,15 @@ pub(super) async fn configure(
     send(stream, &result).await
 }
 
+#[cfg(target_os = "linux")]
 mod remote;
+#[cfg(target_os = "linux")]
 pub(crate) use remote::profile_id;
+#[cfg(target_os = "linux")]
 pub use remote::remote_cli;
+#[cfg(target_os = "linux")]
 pub(super) use remote::{REMOTE, TERMINAL, terminal};
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn profile_id() -> Result<String> {
+    Ok(hub_local::expected_profile(&hub_local::data_dir()?)?)
+}
