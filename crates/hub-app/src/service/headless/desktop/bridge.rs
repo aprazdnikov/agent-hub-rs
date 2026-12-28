@@ -28,16 +28,26 @@ pub struct Working {
 }
 pub struct Shutdown(Address, Owner);
 impl Shutdown {
+    pub async fn disconnected(&self) -> bool {
+        !matches!(timeout(Duration::from_secs(2),connect(&self.0,super::IDENTITY)).await,Ok(Ok((_,owner))) if owner==self.1)
+    }
     pub async fn stop(&self) -> Result<()> {
         use super::super::STOP_IDLE;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         timeout(Duration::from_secs(10), async {
             let mut socket = channel(&self.0, self.1, super::BOOTSTRAP).await?;
+            #[cfg(windows)]
+            let process = hub_local::Process::pin(self.1.pid.try_into()?)?;
             socket.write_u8(STOP_IDLE).await?;
             ensure!(
                 socket.read_u8().await? == STOP_IDLE,
                 "Сервис занят. Завершите задачи и отключите ботов перед остановкой."
             );
+            #[cfg(windows)]
+            while !process.exited()? {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            #[cfg(unix)]
             while self.0.path.exists() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -203,10 +213,14 @@ async fn forward(path: &Address, owner: Owner, command: Command) -> Result<()> {
     exchange(path, owner, input).await
 }
 impl Desktop {
-    pub async fn working(&self, pid: i32) -> Result<Working> {
+    pub async fn working(&mut self, pid: i32) -> Result<Working> {
+        timeout(Duration::from_secs(10), self.attach(pid)).await?
+    }
+    async fn attach(&mut self, pid: i32) -> Result<Working> {
         let path = self.path.clone();
         let (_, owner) = connect(&path, super::IDENTITY).await?;
         ensure!(owner.pid == pid, "Сервис перезапущен");
+        self.bound = Some(owner);
         let shutdown = Shutdown(path.clone(), owner);
         let (automation, logs, clicks) = automation::mirror(path.clone(), owner).await?;
         let initial = exchange(&path, owner, Input::Poll).await?;
@@ -317,6 +331,7 @@ fn hold_until_disconnect(
     });
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn slow_install_holds_both_dispatchers_until_disconnect() {
     let (installer, owner) = UnixStream::pair().unwrap();

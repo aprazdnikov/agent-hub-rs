@@ -34,6 +34,10 @@ pub(super) async fn serve(stream: &mut UnixStream, registry: &Shared) -> Result<
 mod address;
 mod tasks;
 use address::Address;
+#[cfg(not(target_os = "linux"))]
+pub(super) fn pin_owner(path: PathBuf) -> Result<Address> {
+    Address::pin(path)
+}
 pub(super) fn fingerprint(path: PathBuf) -> Result<[u8; 32]> {
     Address::pin(path)?.validate()
 }
@@ -179,15 +183,17 @@ impl AccessPanel {
                         if row.interactions {
                             ui.strong("Доступ к решениям по запросам инструментов и ответам на вопросы агентов");
                         }
-                        ui.label(if row.messages {format!("Чтение, изменение, запуск и следующие сообщения задач проекта {:?}",row.root)} else if row.write {
+                        ui.label(if row.session_only {"До отключения клиента или отзыва"}else{"До отзыва или остановки сервиса"});
+                        ui.label(if !cfg!(target_os="linux") && row.write {format!("Чтение, создание, изменение, архивирование и остановка задач проекта {:?}",row.root)} else if row.messages {format!("Чтение, изменение, запуск и следующие сообщения задач проекта {:?}",row.root)} else if row.write {
                             format!("Чтение, изменение и запуск задач проекта {:?}", row.root)
                         } else {
                             format!("Чтение задач проекта {:?}", row.root)
                         });
                         ui.horizontal(|ui| {
                             if row.granted {
+                                if ui.ctx().data(|d|d.get_temp::<bool>(ui.scope_id())).unwrap_or_default(){ui.strong("Отзыв не отправлен. Повторите после восстановления связи.");}
                                 if ui.button("Отозвать доступ").clicked() {
-                                    let _ = self.actions.try_send(Action::Revoke(row.id.clone()));
+                                    if self.actions.try_send(Action::Revoke(row.id.clone())).is_err(){ui.ctx().data_mut(|d|d.insert_temp(ui.scope_id(),true));}
                                 }
                             } else {
                                 if ui.button("Отказать").clicked() {
@@ -228,6 +234,7 @@ pub struct Desktop {
     core: tokio::runtime::Handle,
     path: Address,
     observed: watch::Receiver<Option<Owner>>,
+    bound: Option<Owner>,
     current: Option<(Owner, AccessPanel)>,
     draft: Option<(Owner, Draft)>,
 }
@@ -281,12 +288,15 @@ impl Desktop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         });
-        Ok(Self { core: core.clone(), path, observed, current: None, draft: None })
+        Ok(Self { core: core.clone(), path, observed, bound: None, current: None, draft: None })
     }
     fn refresh(&mut self) {
         let (next, changed) = {
             let value = self.observed.borrow_and_update();
-            (*value, value.has_changed())
+            (
+                value.filter(|owner| self.bound.is_none_or(|bound| bound == *owner)),
+                value.has_changed(),
+            )
         };
         if changed || self.current.as_ref().map(|(owner, _)| *owner) != next {
             self.current = next.map(|owner| {
@@ -350,6 +360,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
     ] {
         for label in ["Отказать", approve, "Отозвать доступ"] {
             tx.send(Some(vec![Row {
+                session_only: false,
                 id: "req".into(),
                 client: "ferron".into(),
                 executable: "/bin/test".into(),
@@ -419,7 +430,7 @@ fn desktop_consent_clicks_target_only_displayed_request() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 pub(super) const RULES: u8 = 8;
@@ -458,5 +469,6 @@ pub use remote::remote_cli;
 pub(super) use remote::{REMOTE, TERMINAL, terminal};
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn profile_id() -> Result<String> {
+    super::instance()?.validate()?;
     Ok(hub_local::expected_profile(&hub_local::data_dir()?)?)
 }

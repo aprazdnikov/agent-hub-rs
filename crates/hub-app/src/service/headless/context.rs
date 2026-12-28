@@ -159,7 +159,7 @@ fn preview_task<'a>(
     physical: &str,
     policy: &ProjectRules,
 ) -> Result<(ContextPreview, &'a hub_core::tasks::Task)> {
-    let path = Path::new(&scope.actual_root);
+    let path = dunce::simplified(Path::new(&scope.actual_root));
     if p.get("options")
         .and_then(Value::as_object)
         .is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "model" | "mode" | "effort")))
@@ -186,6 +186,13 @@ fn preview_task<'a>(
     Ok((q, task))
 }
 fn checked_root(path: &Path, root: &File) -> Result<String> {
+    #[cfg(windows)]
+    let physical = metadata_key(
+        path,
+        &root.metadata().map_err(|_| Kind::WrongProject)?,
+        hub_local::file_identity(root).map_err(|_| Kind::WrongProject)?,
+    );
+    #[cfg(unix)]
     let physical = metadata_key(path, &root.metadata().map_err(|_| Kind::WrongProject)?);
     if scope_key(path)? != physical {
         return Err(Kind::WrongProject);
@@ -280,8 +287,8 @@ pub(super) fn read(
     only_rules: bool,
     intent: Option<&'static str>,
 ) -> Result<(Value, Option<Ticket>)> {
-    let path = Path::new(&scope.actual_root);
-    if !scope.confirmed || scope.actual_root != scope.canonical_root || !source.writes_to(path) {
+    let path = dunce::simplified(Path::new(&scope.actual_root));
+    if !scope.confirmed || path != Path::new(&scope.canonical_root) || !source.writes_to(path) {
         return Err(Kind::WrongProject);
     }
     let physical = checked_root(path, root)?;

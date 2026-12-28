@@ -19,6 +19,18 @@ pub fn manage(
 ) -> Result<Snapshot, String> {
     manage_inner(service, project, backend, request, None)
 }
+pub fn create_desktop(
+    service: &TaskService,
+    project: &Path,
+    backend: BackendKind,
+    request: Request,
+    key: String,
+) -> Result<Snapshot, String> {
+    if !matches!(request, Request::Create { .. } | Request::CreateConfigured { .. }) {
+        return Err("Ожидалось создание задачи".into());
+    }
+    manage_inner(service, project, backend, request, Some(key))
+}
 pub fn create_bound(
     service: &TaskService,
     project: &Path,

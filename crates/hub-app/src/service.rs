@@ -37,7 +37,7 @@ pub struct Profile {
 
 pub struct Owner {
     #[cfg(all(
-        any(test, feature = "g03"),
+        any(all(test, target_os = "linux"), feature = "g03"),
         any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub(crate) control: Option<Arc<dyn crate::local_execution::Control>>,
@@ -165,7 +165,7 @@ impl Profile {
         let supervisor =
             if mode == Mode::Isolated { supervisor.without_integrations() } else { supervisor };
         #[cfg(all(
-            any(test, feature = "g03"),
+            any(all(test, target_os = "linux"), feature = "g03"),
             any(target_os = "linux", target_os = "macos", windows)
         ))]
         let control = supervisor.fixture_control();
@@ -174,7 +174,7 @@ impl Profile {
         let uploads = Uploads::start(dirs.topics(), lock)?;
         Ok(Owner {
             #[cfg(all(
-                any(test, feature = "g03"),
+                any(all(test, target_os = "linux"), feature = "g03"),
                 any(target_os = "linux", target_os = "macos", windows)
             ))]
             control,

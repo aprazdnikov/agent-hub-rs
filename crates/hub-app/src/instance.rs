@@ -19,6 +19,10 @@ pub struct InstanceLock {
 impl InstanceLock {
     pub fn acquire(path: &Path) -> Result<Self, InstanceError> {
         let failed = |error| InstanceError::Io { path: path.to_path_buf(), error };
+        #[cfg(any(windows, target_os = "macos"))]
+        if path.parent() == Some(hub_local::data_dir().map_err(failed)?.as_path()) {
+            hub_local::prepare_profile().map_err(failed)?;
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(failed)?;
         }

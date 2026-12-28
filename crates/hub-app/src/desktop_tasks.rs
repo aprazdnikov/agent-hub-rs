@@ -31,6 +31,18 @@ pub fn request(
             return Err("Выбранный каталог находится вне настроенного корня проектов.".into());
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if matches!(request, Request::Create { .. } | Request::CreateConfigured { .. }) {
+        let key = crate::supervisor::writes::scope_key(project.as_path())
+            .map_err(|_| "Проверьте корень проекта")?;
+        return hub_telegram::hub::tasks::manage::create_desktop(
+            service,
+            project.as_path(),
+            backend,
+            request,
+            key,
+        );
+    }
     manage(service, project.as_path(), backend, request)
 }
 

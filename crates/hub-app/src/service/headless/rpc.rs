@@ -218,6 +218,7 @@ impl Connection {
                         | "interactions"
                         | "agents.select"
                         | "access.session"
+                        | "context"
                 )
             });
         }
@@ -568,6 +569,10 @@ impl Connection {
         Ok(false)
     }
     async fn call(&mut self, method: &str, p: Value) -> Result<Value, Kind> {
+        #[cfg(not(target_os = "linux"))]
+        if !super::instance().is_ok_and(|instance| instance.validate().is_ok()) {
+            return Err(Kind::AccessDenied);
+        }
         if self.session.client.is_empty() {
             if method != "system.hello" {
                 return Err(Kind::AccessDenied);
@@ -590,6 +595,7 @@ impl Connection {
                     method,
                     "projects.list"
                         | "projects.resolve"
+                        | "projects.rules"
                         | "agents.list"
                         | "tasks.list"
                         | "tasks.get"
@@ -946,11 +952,13 @@ pub(super) async fn serve(
     let mut input = BufReader::new(input);
     let mut frame = vec![];
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let left = wire::MAX + 1 - frame.len();
         let mut bounded = (&mut input).take(left as u64);
         let active = c.subscription.is_some();
         let received = tokio::select! {
+            _ = tokio::time::sleep_until(hello_deadline), if c.session.client.is_empty()=>return Ok(()),
             n = bounded.read_until(b'\n', &mut frame) => Some(n?),
             _ = tick.tick(), if active || (c.confirm && c.session.id.is_some()) => {
                 if !active {let _=c.session.authorized();continue;}

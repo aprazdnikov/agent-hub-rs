@@ -233,6 +233,7 @@ async fn disconnect_between_frames_closes_both_workers_and_forgets_confirmation(
     let owner = Owner { pid: 1, generation: uuid::Uuid::new_v4() };
     let (tx, observed) = watch::channel(Some(owner));
     let mut desktop = Desktop {
+        bound: None,
         path,
         core: tokio::runtime::Handle::current(),
         observed,
@@ -280,6 +281,7 @@ async fn transient_loss_restores_only_text_for_same_generation() {
     let owner = Owner { pid: 1, generation: uuid::Uuid::new_v4() };
     let (tx, observed) = watch::channel(Some(owner));
     let mut desktop = Desktop {
+        bound: None,
         path,
         core: tokio::runtime::Handle::current(),
         observed,

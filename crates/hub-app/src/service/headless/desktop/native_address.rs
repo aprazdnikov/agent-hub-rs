@@ -2,9 +2,9 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::PathBuf, sync::Arc};
 #[derive(Clone)]
-pub(super) struct Address {
+pub(in crate::service::headless) struct Address {
     pub path: PathBuf,
-    pins: Arc<[(PathBuf, File); 2]>,
+    pins: Arc<[(PathBuf, File); 3]>,
 }
 impl Address {
     pub fn pin(path: PathBuf) -> Result<Self> {
@@ -15,7 +15,7 @@ impl Address {
             let f = hub_local::pin_directory(&p)?;
             Ok((p, f))
         };
-        let pins = Arc::new([pin(data)?, pin(run)?]);
+        let pins = Arc::new([pin(data)?, pin(run)?, pin(hub_local::config_dir()?)?]);
         Ok(Self { path, pins })
     }
     pub fn validate(&self) -> Result<[u8; 32]> {

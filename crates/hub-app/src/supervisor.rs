@@ -541,7 +541,10 @@ impl<C: Connector> Supervisor<C> {
         self
     }
 
-    #[cfg(all(any(test, feature = "g03"), any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(all(
+        any(all(test, target_os = "linux"), feature = "g03"),
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     pub(crate) fn fixture_control(&self) -> Option<Arc<dyn crate::local_execution::Control>> {
         self.local.as_ref().ok().map(|r| r.clone() as Arc<dyn crate::local_execution::Control>)
     }

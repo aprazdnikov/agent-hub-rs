@@ -113,13 +113,21 @@ pub(crate) fn operation_digest(method: &str, p: &Value) -> Result<String> {
     Ok(hash)
 }
 pub(crate) fn scope_key(root: &Path) -> Result<String> {
+    #[cfg(windows)]
+    let id = hub_local::identity(root).map_err(|_| Kind::WrongProject)?;
     let stat = root.metadata().map_err(|_| Kind::WrongProject)?;
-    Ok(metadata_key(root, &stat))
+    #[cfg(windows)]
+    {
+        Ok(metadata_key(root, &stat, id))
+    }
+    #[cfg(unix)]
+    {
+        Ok(metadata_key(root, &stat))
+    }
 }
 #[cfg(not(unix))]
-pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {
-    // Test stand only. Admission also compares open handles with same_file.
-    digest(&json!([root, format!("{:?}", stat.created().ok())]))
+pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata, id: (u64, u64)) -> String {
+    digest(&json!([root, id, format!("{:?}", stat.created().ok())]))
 }
 #[cfg(unix)]
 pub(crate) fn metadata_key(root: &Path, stat: &std::fs::Metadata) -> String {

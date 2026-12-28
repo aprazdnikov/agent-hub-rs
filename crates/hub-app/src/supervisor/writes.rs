@@ -858,6 +858,10 @@ impl<C: Connector> Supervisor<C> {
                         }
                     }
                 }
+                (call.check)()?;
+                if scope_key(&root)? != physical {
+                    return Err(Kind::WrongProject);
+                }
                 let task = apply_draft(b, &root, request).map_err(|_| Kind::Unsupported)?;
                 b.record_operation(key, task.id, create, None).map_err(|_| Kind::OperationConflict)
             })

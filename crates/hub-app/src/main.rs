@@ -231,7 +231,7 @@ fn profile_window() -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     };
     let core = runtime.handle().clone();
-    let desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
+    let mut desktop = hub_app::service::Desktop::new(&core, dirs.endpoint())?;
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none() {
         let connection = runtime.block_on(desktop.working(pid))?;
         let restart = working_window(&core, dirs, home, pid, desktop, connection)?;
@@ -354,6 +354,9 @@ fn working_window(
                     return false;
                 }
                 if let Err(error) = driver.block_on(shutdown.stop()) {
+                    if how == Exit::Quitting && driver.block_on(shutdown.disconnected()) {
+                        return true;
+                    }
                     alert(&format!("{error:#}"));
                     return false;
                 }

@@ -19,6 +19,7 @@ pub(super) fn fresh() -> String {
 // Independent, backward-compatible flags on the private Desktop wire.
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Row {
+    pub session_only: bool,
     pub id: String,
     pub client: String,
     pub executable: String,
@@ -86,6 +87,10 @@ pub(crate) fn equivalent(actual: &Path, path: &Path) -> bool {
 impl Grant {
     fn refresh(&mut self) {
         let now = tokio::time::Instant::now();
+        #[cfg(not(target_os = "linux"))]
+        if !super::instance().is_ok_and(|instance| instance.validate().is_ok()) {
+            self.state = State::Revoked;
+        }
         self.tickets.retain(|(_, t)| t.expires > now);
         if self.state == State::Pending && Instant::now() >= self.expires {
             self.state = State::Expired;
@@ -391,6 +396,8 @@ impl Session {
             return Err(Kind::Unsupported);
         }
         let resolved = source.resolve(&q.root)?;
+        // TaskService may call the grant guard inside an edit. Never take its lock under Registry.
+        let checkout = source.checkout(&resolved)?;
         let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
         let (git, requested) = self.git_rights(actions)?;
@@ -432,7 +439,9 @@ impl Session {
             if !self.extended {
                 return Err(Kind::Unsupported);
             }
-            if resolved.canonical_root != q.root || !source.writes_to(Path::new(&q.root)) {
+            if Path::new(&resolved.canonical_root) != dunce::simplified(Path::new(&q.root))
+                || !source.writes_to(Path::new(&q.root))
+            {
                 return Err(Kind::WrongProject);
             }
         }
@@ -451,8 +460,9 @@ impl Session {
         let g = Grant {
             session_only,
             tickets: std::collections::VecDeque::new(),
-            checkout: source.checkout(&resolved)?,
+            checkout,
             row: Row {
+                session_only,
                 id: fresh(),
                 client: self.client.clone(),
                 executable: self.executable.clone(),
@@ -657,14 +667,14 @@ impl Session {
         Ok(g.resolved.clone())
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Registry {
     pub fn expire(&mut self) {
         self.grants[0].expires = Instant::now();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Registry {
     pub(super) fn ticket_count(&self, id: &str) -> usize {
         self.all().filter(|g| g.row.id == id).map(|g| g.tickets.len()).sum()

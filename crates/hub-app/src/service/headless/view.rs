@@ -69,6 +69,8 @@ impl Source {
     }
     pub fn resolve(&self, root: &str) -> Result<Resolved> {
         let path = Path::new(root);
+        #[cfg(windows)]
+        hub_local::check_local_drive(path).map_err(|_| Kind::WrongProject)?;
         if root.len() > 4096
             || root.chars().any(char::is_control)
             || !path.is_absolute()
@@ -77,6 +79,8 @@ impl Source {
         {
             return Err(Kind::WrongProject);
         }
+        #[cfg(windows)]
+        let path = dunce::simplified(path);
         self.tasks
             .inspect(|book| {
                 let in_copy = path.components().any(|c| c.as_os_str() == ".agent-hub-worktrees");
@@ -140,7 +144,7 @@ impl Source {
             })
             .map_err(|_| Kind::Unavailable)
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn view(&self, scope: &Resolved) -> Result<View> {
         self.project_view(scope, Rights::default(), OriginAccess::default())
     }

@@ -89,11 +89,9 @@ pub fn profile_paths() -> Result<(AppDirs, PathBuf)> {
             env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_none(),
             "Use a disposable local account"
         );
-        let data = hub_local::data_dir()?;
-        if let Some(parent) = data.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        hub_local::private_directory(&data)?;
+        hub_local::prepare_profile()
+            .context("Проверьте владельца и приватность каталогов данных и настроек Agent Hub")?;
+        instance()?.validate()?;
     }
     if env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some() {
         return isolated();
@@ -498,6 +496,8 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let endpoint = Endpoint::bind(dirs.endpoint(), &guard).await?;
     let public = Endpoint::bind(dirs.endpoint().with_file_name("ferron.sock"), &guard).await?;
     let selected = desktop::fingerprint(dirs.endpoint())?;
+    #[cfg(not(target_os = "linux"))]
+    let pinned = desktop::pin_owner(dirs.endpoint())?;
     let watched = profile.watched.clone();
     let registry = access::Shared::default();
     let windows = Arc::new(tokio::sync::Semaphore::new(32));
@@ -532,12 +532,17 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
             }
             accepted = public.listener.accept() => {
                 let (stream, _) = accepted?;
+                #[cfg(not(target_os="linux"))] if pinned.validate().ok()!=Some(selected){continue}
                 spawn_public(false,stream,&slots,&registry,&source);
                 continue;
             },
             accepted=endpoint.listener.accept()=>accepted?,
             result=&mut owner.supervisor=>{result?;bail!("Сервис задач остановлен");}
         };
+        #[cfg(not(target_os = "linux"))]
+        if pinned.validate().ok() != Some(selected) {
+            continue;
+        }
         if peer(&client).is_err() {
             continue;
         }
@@ -589,7 +594,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 #[cfg(windows)]
@@ -606,9 +611,15 @@ fn peer(stream: &UnixStream) -> Result<i32> {
     let (pid, image) = stream.peer()?;
     #[cfg(unix)]
     let (pid, image) = hub_local::client_peer(stream)?;
-    ensure!(
-        hub_local::identity(&image)? == hub_local::identity(&env::current_exe()?)?,
-        "Unexpected program"
-    );
+    instance()?.check_peer(pid, &image)?;
     Ok(pid.try_into()?)
+}
+#[cfg(not(target_os = "linux"))]
+fn instance() -> Result<&'static hub_local::Instance> {
+    static PROCESS: std::sync::OnceLock<hub_local::Instance> = std::sync::OnceLock::new();
+    if let Some(value) = PROCESS.get() {
+        return Ok(value);
+    }
+    let _ = PROCESS.set(hub_local::Instance::acquire()?);
+    PROCESS.get().context("Missing process identity")
 }
