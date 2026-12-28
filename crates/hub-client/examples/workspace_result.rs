@@ -38,8 +38,6 @@ fn main() -> std::io::Result<()> {
             "tasks.write",
             "access.session",
             "execution.workspace",
-            "execution.shared",
-            "execution.isolated",
             "git.prepare",
             "git.context",
             "review",

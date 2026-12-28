@@ -99,7 +99,7 @@ cargo run --locked --offline -p hub-client --example workspace_result -- "<аб�
 Подставьте затем чужой UUID запуска. Требуется отказ без текста результата.
 Просмотр Workspace в IDE требует общего набора review. Перед запросом
 проверьте IPC 1.9, local.profile, tasks.read, tasks.write, access.session,
-execution.workspace, execution.shared, execution.isolated, git.prepare,
+execution.workspace, git.prepare,
 git.context, review и review.checkout. При отсутствии инструментов Git или
 Python запуск Workspace без проверок проекта остаётся доступен, но согласие
 на review запрашивать нельзя. Для запуска из IDE оставьте команду workflow

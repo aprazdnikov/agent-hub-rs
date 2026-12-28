@@ -570,22 +570,20 @@ followup_call!(
 
 pub(crate) fn check_native_request(caps: &[String], actions: &[String]) -> Result<(), Kind> {
     let has = |c: &str| caps.iter().any(|a| a == c);
-    if has("execution.workspace")
-        && actions.iter().any(|a| matches!(a.as_str(), "review" | "git.prepare"))
-        && ![
-            "tasks.read",
-            "tasks.write",
-            "access.session",
-            "git.prepare",
-            "git.context",
-            "review",
-            "review.checkout",
-            "execution.shared",
-            "execution.isolated",
-        ]
+    let review = actions.iter().any(|a| a == "review");
+    let git = actions.iter().any(|a| a == "git.prepare");
+    if !has("execution.workspace") || !(git || review) {
+        return Ok(());
+    }
+    let base = ["tasks.read", "tasks.write", "access.session", "git.prepare", "git.context"]
         .into_iter()
-        .all(has)
-    {
+        .all(has);
+    let supported = if review {
+        git && has("review") && has("review.checkout")
+    } else {
+        has("execution.shared") || has("execution.isolated")
+    };
+    if !base || !supported {
         return Err(Kind::Unsupported);
     }
     Ok(())
@@ -607,6 +605,11 @@ fn no_native_review_request_without_tools() {
         .map(String::from),
     );
     assert!(check_native_request(&caps, &actions).is_ok());
+    for mode in ["execution.shared", "execution.isolated"] {
+        caps.retain(|c| c != mode);
+        assert!(check_native_request(&caps, &actions).is_ok());
+        assert_eq!(check_native_request(&caps, &actions[..3]).is_ok(), mode == "execution.shared");
+    }
     for name in ["git.prepare", "review", "review.checkout", "git.context"] {
         let mut partial = caps.clone();
         partial.retain(|c| c != name);
