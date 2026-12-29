@@ -570,8 +570,9 @@ followup_call!(
 
 pub(crate) fn check_native_request(caps: &[String], actions: &[String]) -> Result<(), Kind> {
     let has = |c: &str| caps.iter().any(|a| a == c);
-    if caps.iter().any(|s| s == "execution.workspace") && actions.iter().any(|s| s == "acp") {
-        if actions != ["tasks.read", "tasks.write", "interactions", "acp"]
+    if has("execution.workspace")
+        && actions.iter().any(|s| s == "acp")
+        && (actions != ["tasks.read", "tasks.write", "interactions", "acp"]
             || caps.iter().any(|s| s == "remote")
             || ![
                 "tasks.read",
@@ -583,10 +584,9 @@ pub(crate) fn check_native_request(caps: &[String], actions: &[String]) -> Resul
                 "context.effective",
             ]
             .into_iter()
-            .all(|cap| caps.iter().any(|s| s == cap))
-        {
-            return Err(Kind::Unsupported);
-        }
+            .all(has))
+    {
+        return Err(Kind::Unsupported);
     }
     let review = actions.iter().any(|a| a == "review");
     let git = actions.iter().any(|a| a == "git.prepare");
@@ -634,4 +634,25 @@ fn no_native_review_request_without_tools() {
         assert!(check_native_request(&partial, &actions).is_err());
         assert!(check_native_request(&partial, &actions[..2]).is_ok());
     }
+}
+
+#[test]
+fn native_acp_requires_exact_actions_and_capabilities() {
+    let actions = ["tasks.read", "tasks.write", "interactions", "acp"].map(str::to_string);
+    let mut caps = actions.to_vec();
+    caps.extend(
+        ["execution.workspace", "acp.workspace", "acp.history", "context.effective"]
+            .map(str::to_string),
+    );
+    assert!(check_native_request(&caps, &actions).is_ok());
+    for cap in ["acp.workspace", "acp.history", "context.effective", "interactions"] {
+        let mut missing = caps.clone();
+        missing.retain(|c| c != cap);
+        assert!(check_native_request(&missing, &actions).is_err());
+    }
+    let mut other = actions.clone();
+    other.swap(0, 1);
+    assert!(check_native_request(&caps, &other).is_err());
+    caps.push("remote".into());
+    assert!(check_native_request(&caps, &actions).is_err());
 }
