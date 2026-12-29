@@ -71,6 +71,8 @@ struct Connection {
     remote: bool,
     ticket: Option<git::Ticket>,
     reason: Option<&'static str>,
+    #[cfg(not(target_os = "linux"))]
+    reviewed: Option<crate::supervisor::writes::review::Reviewed>,
     review_ticket: crate::supervisor::writes::review::Tickets,
     context: bool,
     confirm: bool,
@@ -85,7 +87,9 @@ impl Connection {
                 && (!cfg!(feature = "git-context") || self.source.prepared)
     }
     fn version(&self, q: &wire::Hello) -> Result<&'static str, Kind> {
-        if self.remote != (q.client == "ferron-remote") {
+        if self.remote != (q.client == "ferron-remote")
+            || (q.client == "agent-hub-acp" && self.session.adapter_pid.is_none())
+        {
             return Err(Kind::AccessDenied);
         }
         if self.remote && (q.min_version != "1.9" || q.max_version != "1.9") {
@@ -148,6 +152,7 @@ impl Connection {
                         "git.prepare",
                         "git.context",
                         "review.checkout",
+                        "review.snapshot.read",
                         "review",
                         "execution.shared",
                     ]);
@@ -681,6 +686,10 @@ impl Connection {
         if method == "system.health" {
             return Ok(json!({"ok":true}));
         }
+        #[cfg(not(target_os = "linux"))]
+        if method.starts_with("access.") || matches!(method, "events.subscribe" | "results.get") {
+            self.reviewed = None;
+        }
         self.allow_method(method, &p)?;
         if method.starts_with("access.") {
             return self.access_call(method, p);
@@ -697,6 +706,14 @@ impl Connection {
             }
             _ => {}
         }
+        self.scoped_call(scope, method, p).await
+    }
+    async fn scoped_call(
+        &mut self,
+        scope: wire::Resolved,
+        method: &str,
+        p: Value,
+    ) -> Result<Value, Kind> {
         let q: wire::Subscribe = parse(p.clone())?;
         let id = q.project_id;
         scope.project_id.check(&id)?;
@@ -710,15 +727,24 @@ impl Connection {
             return self.git_call(method, scope, p).await;
         }
         #[cfg(not(target_os = "linux"))]
-        if method == "results.get" {
+        if crate::supervisor::writes::review::snapshot_method(method) {
             if !self.confirm || !self.session.review || self.subscription.is_none() {
                 return Err(Kind::AccessDenied);
             }
             self.session.check(Right::Git)()?;
             self.session.check(Right::Review)()?;
+            if method != "results.get" && self.reviewed.is_none() {
+                return Err(Kind::AccessDenied);
+            }
             let result = self.write(scope, method, p).await?;
             self.session.check(Right::Git)()?;
             self.session.check(Right::Review)()?;
+            if method == "results.get" {
+                self.reviewed = Some(crate::supervisor::writes::review::Reviewed::new(
+                    self.session.id.as_deref().ok_or(Kind::AccessDenied)?,
+                    &result,
+                ));
+            }
             return Ok(result);
         }
         if crate::supervisor::writes::review_method(method) {
@@ -876,6 +902,8 @@ impl Connection {
             admission,
             prepared: self.source.prepared,
             review: self.session.review.then(|| Arc::new(self.session.check(Right::Review)) as _),
+            #[cfg(not(target_os = "linux"))]
+            reviewed: self.reviewed.clone(),
             ticket: self.review_ticket.clone(),
             admission_preview: matches!(method, "prepared.preview" | "workspace.preview"),
             git: self.session.git.then(|| Arc::new(self.session.check(Right::Git)) as _),
@@ -967,16 +995,16 @@ async fn send(out: &mut tokio::io::WriteHalf<UnixStream>, v: &Value) -> Result<(
     timeout(Duration::from_secs(1), out.write_all(&bytes)).await??;
     Ok(())
 }
-pub(super) async fn serve(
-    stream: UnixStream,
+fn connection(
+    stream: &UnixStream,
     registry: Shared,
     source: Source,
     remote: bool,
-) -> Result<()> {
+) -> Result<Connection> {
     #[cfg(windows)]
     let (_, image) = stream.peer()?;
     #[cfg(unix)]
-    let (_, image) = hub_local::client_peer(&stream)?;
+    let (_, image) = hub_local::client_peer(stream)?;
     let executable = image.into_os_string().into_string().map_err(|_| anyhow::anyhow!("peer"))?;
     let session = Session {
         registry,
@@ -988,22 +1016,42 @@ pub(super) async fn serve(
             office: false,
             automation: false,
         },
-        adapter_pid: if remote { None } else { super::peer(&stream).ok() },
+        adapter_pid: if remote { None } else { super::peer(stream).ok() },
         client: String::new(),
         executable,
         channel: Uuid::new_v4(),
         id: None,
     };
-    let mut c = Connection {
+    Ok(Connection {
         remote,
         ticket: None,
         reason: None,
+        #[cfg(not(target_os = "linux"))]
+        reviewed: None,
         review_ticket: Arc::default(),
         context: false,
         confirm: false,
         session,
         source,
         subscription: None,
+    })
+}
+pub(super) async fn serve(
+    stream: UnixStream,
+    registry: Shared,
+    source: Source,
+    remote: bool,
+) -> Result<()> {
+    let mut c = connection(&stream, registry, source, remote)?;
+    #[cfg(target_os = "linux")]
+    let profile =
+        (remote || c.session.adapter_pid.is_some()).then(super::desktop::profile_id).transpose()?;
+    #[cfg(target_os = "linux")]
+    let verify_profile = || -> anyhow::Result<()> {
+        if let Some(expected) = &profile {
+            ensure!(expected == &super::desktop::profile_id()?, "profile changed");
+        }
+        Ok(())
     };
     let (input, mut out) = tokio::io::split(stream);
     let mut input = BufReader::new(input);
@@ -1024,6 +1072,8 @@ pub(super) async fn serve(
             result = c.source.commits.changed(), if active => {result?; None},
             result = c.source.snapshot.changed(), if active => {result?; None},
         };
+        #[cfg(target_os = "linux")]
+        verify_profile()?;
         let value = match received {
             Some(0) => return Ok(()),
             Some(_) => {
@@ -1064,6 +1114,8 @@ pub(super) async fn serve(
         if c.subscription.is_some() && c.session.authorized().is_err() {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        verify_profile()?;
         send(&mut out, &value).await?;
     }
 }
@@ -1141,6 +1193,8 @@ fn platform_method(method: &str) -> bool {
                     | "tasks.list"
                     | "tasks.get"
                     | "results.get"
+                    | "results.diff"
+                    | "results.checks"
                     | "tasks.create"
                     | "tasks.preview"
                     | "tasks.start"

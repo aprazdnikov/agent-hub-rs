@@ -95,8 +95,11 @@ with ExitStack() as stack:
     s.run(['git','init','-q',root],check=True,env=dict(HOME=str(temp),PATH='/usr/bin:/bin',GIT_CONFIG_NOSYSTEM='1'))
     a=service(temp/'a',stack)
     b=service(temp/'b',stack)
-    refused=conn(a)
-    assert "error" in rpc(refused,"system.hello",client="ferron",min_version="1.0",max_version="1.9")
+    for client,version,kind in [("ferron","1.9","access_denied"),("agent-hub-acp","1.9","access_denied"),("ferron-remote","1.8","incompatible_version")]:
+        refused=conn(a)
+        reply=rpc(refused,"system.hello",client=client,min_version=version,max_version=version)
+        assert reply["error"]["data"]["kind"]==kind,reply
+        refused.stdin.close()
     assert s.run([binary,"--remote-access"],env=a,stdin=s.DEVNULL,capture_output=True).returncode
     denied=conn(a)
     profile(denied)

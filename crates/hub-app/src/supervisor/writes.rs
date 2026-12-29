@@ -132,6 +132,8 @@ pub struct Call {
     pub(crate) prepared: bool,
     pub(crate) review: Option<Guard>,
     pub(crate) ticket: review::Tickets,
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) reviewed: Option<review::Reviewed>,
     pub(crate) admission_preview: bool,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) snapshot: watch::Receiver<super::Snapshot>,

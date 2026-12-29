@@ -261,17 +261,58 @@ fn captured(data: &Value) -> bool {
         && data.pointer("/stamp/root_identity").is_some_and(Value::is_object)
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
+pub(crate) fn snapshot_method(method: &str) -> bool {
+    matches!(method, "results.get" | "results.diff" | "results.checks")
+}
+
+// Never supplied by the caller. The connection retains only a fingerprint,
+// not the previous result, and only after the summary passes all checks.
+#[cfg(any(test, not(target_os = "linux")))]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Reviewed(String);
+
+#[cfg(any(test, not(target_os = "linux")))]
+impl Reviewed {
+    pub(crate) fn new(grant: &str, summary: &Value) -> Self {
+        Self(digest(&json!([grant, summary])))
+    }
+    fn check(previous: Option<&Self>, grant: &str, summary: &Value) -> Result<()> {
+        let previous = previous.ok_or(Kind::AccessDenied)?;
+        if previous != &Self::new(grant, summary) {
+            return Err(Kind::StaleResult);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn read_permission(call: &Call) -> Result<()> {
-    if call.method != "results.get" {
+    check_snapshot(
+        &call.method,
+        call.rights.write,
+        &call.check,
+        call.review.as_ref(),
+        call.git.as_ref(),
+    )
+}
+#[cfg(any(test, not(target_os = "linux")))]
+fn check_snapshot(
+    method: &str,
+    write: bool,
+    read: &super::Guard,
+    review: Option<&super::Guard>,
+    git: Option<&super::Guard>,
+) -> Result<()> {
+    if !snapshot_method(method) {
         return Err(Kind::Unsupported);
     }
-    if !call.rights.write {
+    if !write {
         return Err(Kind::AccessDenied);
     }
-    (call.check)()?;
-    call.review.as_ref().ok_or(Kind::AccessDenied)?()?;
-    call.git.as_ref().ok_or(Kind::AccessDenied)?()
+    read()?;
+    review.ok_or(Kind::AccessDenied)?()?;
+    git.ok_or(Kind::AccessDenied)?()
 }
 
 struct Saved<'a> {
@@ -420,7 +461,7 @@ impl<'a> Saved<'a> {
         }
         let checkout = self.checkout(call);
         #[cfg(not(target_os = "linux"))]
-        if checkout.is_none() || !free || !self.current() {
+        if task.isolated || checkout.is_none() || !free || !self.current() {
             return Err(Kind::StaleResult);
         }
         let stamp = field(&self.data, "stamp");
@@ -527,6 +568,12 @@ impl<C: Connector> Supervisor<C> {
                 .inspect_project(&task.project, |_, busy| !busy)
                 .map_err(|_| Kind::Unavailable)?;
         if call.method.starts_with("results.") {
+            #[cfg(not(target_os = "linux"))]
+            if call.method != "results.get" {
+                let mut summary = saved.summary(call, free)?;
+                add_address(&mut summary, &saved.address)?;
+                Reviewed::check(call.reviewed.as_ref(), &call.grant, &summary)?;
+            }
             let reply = saved.read(call, free)?;
             #[cfg(not(target_os = "linux"))]
             {
@@ -932,6 +979,47 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_chain_requires_live_rights_and_identical_summary() -> Result<()> {
+        let yes: super::super::Guard = Arc::new(|| Ok(()));
+        let revoked: super::super::Guard = Arc::new(|| Err(Kind::AccessDenied));
+        let summary = json!({"project_id":"p","task_id":"1","run":1,"snapshot_id":"s","root_identity":{"inode":"1"},"actual_root":"/a","branch":"b","sha":"abc","revision":"1","rules_revision":"2","attempt":{"operation_id":"op"}});
+        let mut previous = None;
+        for method in ["results.get", "results.diff", "results.checks"] {
+            for missing in 0..4 {
+                let guard = |i| if i == missing { &revoked } else { &yes };
+                assert!(
+                    check_snapshot(method, missing != 1, guard(0), Some(guard(2)), Some(guard(3)))
+                        .is_err()
+                );
+            }
+            check_snapshot(method, true, &yes, Some(&yes), Some(&yes))?;
+            if method == "results.get" {
+                assert!(Reviewed::check(None, "a", &summary).is_err());
+                previous = Some(Reviewed::new("a", &summary));
+                continue;
+            }
+            Reviewed::check(previous.as_ref(), "a", &summary)?;
+            assert!(Reviewed::check(previous.as_ref(), "b", &summary).is_err());
+            for key in summary.as_object().ok_or(Kind::Unsupported)?.keys() {
+                let mut changed = summary.clone();
+                changed[key] = Value::Null;
+                assert!(Reviewed::check(previous.as_ref(), "a", &changed).is_err(), "{key}");
+            }
+        }
+        for method in [
+            "results.file",
+            "review.preview",
+            "tasks.accept",
+            "tasks.rework",
+            "tasks.get",
+            "results.diff.extra",
+        ] {
+            assert!(check_snapshot(method, true, &yes, Some(&yes), Some(&yes)).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_review_requires_both_deltas_and_a_stamp() {
         let mut data = json!({"run_delta":{"state":"empty"},"all_changes":{"state":"complete"},"stamp":{"root_identity":{}}});
