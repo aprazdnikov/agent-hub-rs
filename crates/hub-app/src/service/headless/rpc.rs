@@ -1044,12 +1044,13 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let mut c = connection(&stream, registry, source, remote)?;
     #[cfg(target_os = "linux")]
-    let profile =
-        (remote || c.session.adapter_pid.is_some()).then(super::desktop::profile_id).transpose()?;
+    let profile = (remote || c.session.adapter_pid.is_some()).then(super::desktop::profile_id);
     #[cfg(target_os = "linux")]
-    let verify_profile = || -> anyhow::Result<()> {
-        if let Some(expected) = &profile {
-            ensure!(expected == &super::desktop::profile_id()?, "profile changed");
+    let verify_profile = |client: &str| -> anyhow::Result<()> {
+        // A same-image peer is only an ACP candidate until system.hello.
+        if remote || client == "agent-hub-acp" {
+            let current = super::desktop::profile_id()?;
+            ensure!(matches!(&profile,Some(Ok(expected)) if expected==&current), "profile changed");
         }
         Ok(())
     };
@@ -1073,7 +1074,7 @@ pub(super) async fn serve(
             result = c.source.snapshot.changed(), if active => {result?; None},
         };
         #[cfg(target_os = "linux")]
-        verify_profile()?;
+        verify_profile(&c.session.client)?;
         let value = match received {
             Some(0) => return Ok(()),
             Some(_) => {
@@ -1115,7 +1116,7 @@ pub(super) async fn serve(
             return Ok(());
         }
         #[cfg(target_os = "linux")]
-        verify_profile()?;
+        verify_profile(&c.session.client)?;
         send(&mut out, &value).await?;
     }
 }
