@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import select
 
 launcher = Path(__file__).resolve().parents[1] / "crates/hub-agent/src/cli/isolated.py"
 with tempfile.TemporaryDirectory() as home:
@@ -39,12 +40,51 @@ with tempfile.TemporaryDirectory() as home:
         subprocess.run([*cmd, *args, script], check=True, timeout=10)
         assert secret.read_text() == "unchanged" and config.read_bytes() == before
         assert (copy / "allowed").read_text().strip() == "changed"
+    # A hostile inherited temp path must not alter either tree. A new
+    # Workflow process cannot reuse an earlier CLI's scratch files.
+    os.environ.update(TMPDIR=str(source), TMP=str(copy), TEMP=str(source))
+    def status():
+        return subprocess.check_output(["git", "-C", copy, "status", "--porcelain", "-uall"])
+    baseline = status()
+    temp_check = """
+        set -eu
+        test "$TMPDIR" = "$TEMP" && test "$TMP" = "$TMPDIR"
+        test "$(stat -c %a "$TMPDIR")" = 700
+        echo ok > "$TMPDIR/marker"
+        sh -c 'test "$(cat "$TMPDIR/marker")" = ok'
+        echo "$TMPDIR"
+    """
+    def scratch():
+        path = Path(subprocess.check_output([*cmd, "/bin/sh", "-c", temp_check],
+                                           timeout=10, text=True).strip())
+        assert path.parent == Path("/dev/shm") and not path.exists()
+        return path
+    first = scratch()
+    with subprocess.Popen([*cmd, "/bin/sh", "-c", temp_check + "sleep 30 & wait"],
+                          stdout=subprocess.PIPE, text=True) as process:
+        try:
+            assert select.select([process.stdout], [], [], 5)[0]
+            pending = Path(process.stdout.readline().strip())
+            assert pending.parent == first.parent and pending != first
+        finally:
+            process.kill()
+            process.wait(timeout=5)
+        # EOF also requires the descendant to release its inherited stdout.
+        assert select.select([process.stdout], [], [], 5)[0] and process.stdout.read(1) == ""
+    assert not pending.exists() and scratch() not in (first, pending)
+    assert status() == baseline and not (source / "marker").exists()
+    print("PASS private temporary files, cancellation, unchanged Git status")
     os.link(secret, copy / "hardlink")
     def refused():
         result = subprocess.run([*cmd, "/usr/bin/touch", "executed"], timeout=10)
         assert result.returncode != 0 and not (copy / "executed").exists()
     refused()
+    (copy / "hardlink").unlink()
+    held = os.open(copy, os.O_DIRECTORY)
+    cmd[4] = f"/proc/{os.getpid()}/fd/{held}"
     copy.rename(copy.with_name("old"))
     copy.mkdir()
     refused()
+    assert not (copy.with_name("old") / "executed").exists()
+    os.close(held)
     print("PASS direct, descendant, symlink, hardlink, Git config, network, replacement")

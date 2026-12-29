@@ -22,7 +22,7 @@ def filter_fd():
     return str(fd)
 
 guard = """
-import os, stat, sys
+import os, stat, sys, tempfile
 def stop(error):
     raise error
 root = os.stat(".")
@@ -38,13 +38,25 @@ for _, dirs, files, parent in os.fwalk(".", onerror=stop):
         if entry.st_dev != root.st_dev or not (stat.S_ISDIR(entry.st_mode) or
                 (stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1)):
             sys.exit(125)
+# --dev provides a fresh tmpfs per launch. Never overlay /tmp (the
+# checkout or executable may live there), nor use a host-provided temp path.
+shm = os.stat("/dev/shm", follow_symlinks=False)
+if not stat.S_ISDIR(shm.st_mode) or shm.st_dev != os.stat("/dev").st_dev or shm.st_dev == root.st_dev:
+    sys.exit(125)
+scratch = tempfile.mkdtemp(prefix="hub-", dir="/dev/shm")
+os.environ.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
 os.execv(sys.argv[3], sys.argv[3:])
 """
 path, dest, dev, ino, *command = sys.argv[1:]
 fd = os.open(path, os.O_DIRECTORY | os.O_PATH)
 os.set_inheritable(fd, True)
 info = os.fstat(fd)
-if (info.st_dev, info.st_ino) != (int(dev), int(ino)) or dest == "/":
+# A held FD can still point to a renamed checkout. Never mount it over
+# a different directory that appeared at the confirmed name.
+named = os.stat(dest, follow_symlinks=False)
+if (os.path.realpath(dest) != dest or dest == "/" or
+        (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino) or
+        (info.st_dev, info.st_ino) != (int(dev), int(ino))):
     sys.exit(125)
 argv = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--disable-userns",
         "--cap-drop", "ALL", "--ro-bind", "/", "/", "--bind-fd", str(fd), dest,

@@ -897,6 +897,94 @@ mod tests {
         assert_eq!((launch_args(&settings), child_env(&settings)), (args.to_vec(), env.to_vec()));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_qwen_and_workflow_get_separate_scratch() -> std::io::Result<()> {
+        use hub_agent::cli::isolated::{CHECKOUT, Checkout};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir()?;
+        let copy = root.path().join("checkout");
+        fs::create_dir(&copy)?;
+        let cli = root.path().join("qwen");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > argv
+echo "$TMPDIR" > first
+echo child > "$TMPDIR/data"
+sh -c 'cat "$TMPDIR/data" > inherited'
+"#,
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700))?;
+        let pin = Checkout::open(&copy)?;
+        let probe = pin.probe().await;
+        let supported = probe.is_ok();
+        if std::env::var_os("H13_REQUIRE_ISOLATION").is_some() {
+            probe?;
+        }
+        let config = settings(QwenDraft {
+            model: "lab-model".to_owned(),
+            approval: QwenApproval::AutoEdit,
+            ..QwenDraft::default()
+        });
+        CHECKOUT.scope(pin, async {
+            let (drain, _events) = drain_channel();
+            let mut agent = QwenProcess::spawn(&cli, &config, handler(conversation().0.channel, drain))?;
+            let status = agent.child.wait().await?;
+            agent.stop().await;
+            if !supported {
+                assert!(!status.success() && !copy.join("argv").exists());
+                return Ok(());
+            }
+            assert!(status.success());
+            assert_eq!(fs::read_to_string(copy.join("argv"))?, "--acp\n--approval-mode\nauto-edit\n-m\nlab-model\n");
+            assert_eq!(fs::read_to_string(copy.join("inherited"))?, "child\n");
+            let check = r#"test ! -e "$(cat first)/data" && echo ok > "$TMPDIR/report" && cat "$TMPDIR/report" > checked"#;
+            let run = || {
+                let mut shell = hub_agent::cli::owned_shell()?;
+                shell.current_dir(&copy).args(["-c", check]);
+                Ok::<_, std::io::Error>(shell)
+            };
+            assert!(run()?.status().await?.success());
+            assert_eq!(fs::read_to_string(copy.join("checked"))?, "ok\n");
+            fs::remove_file(copy.join("checked"))?;
+            fs::hard_link(&cli, copy.join("late-link"))?;
+            assert!(!run()?.status().await?.success());
+            assert!(!copy.join("checked").exists());
+            Ok(())
+        }).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_unavailable_never_runs_the_payload() -> std::io::Result<()> {
+        use hub_agent::cli::isolated::{CHECKOUT, Checkout};
+        let root = tempfile::tempdir()?;
+        let copy = root.path().join("checkout");
+        std::fs::create_dir(&copy)?;
+        let pin = Checkout::open(&copy)?;
+        std::fs::rename(&copy, root.path().join("previous"))?;
+        std::fs::create_dir(&copy)?;
+        assert!(pin.probe().await.is_err());
+        let status = CHECKOUT
+            .scope(pin, async {
+                hub_agent::cli::owned_command(Path::new("/usr/bin/touch"))?
+                    .current_dir(&copy)
+                    .arg("executed")
+                    .status()
+                    .await
+            })
+            .await?;
+        assert!(
+            !status.success()
+                && !copy.join("executed").exists()
+                && !root.path().join("previous/executed").exists()
+        );
+        Ok(())
+    }
+
     #[test]
     fn auth_follows_the_endpoint() {
         let own = settings(QwenDraft::default());
