@@ -396,6 +396,8 @@ async fn refuse(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod isolated_adapters;
     use std::time::Duration;
 
     use futures::future::BoxFuture;

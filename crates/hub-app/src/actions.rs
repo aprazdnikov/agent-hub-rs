@@ -330,3 +330,57 @@ impl Tail {
         text
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn isolated_workflow_checks_each_spawn_and_cancels() -> io::Result<()> {
+    use hub_agent::cli::isolated::{CHECKOUT, Checkout};
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let copy = root.path().join("checkout");
+    fs::create_dir(&copy)?;
+    let pin = Checkout::open(&copy)?;
+    let probe = pin.probe().await;
+    let supported = probe.is_ok();
+    if std::env::var_os("H13_REQUIRE_ISOLATION").is_some() {
+        probe?;
+    }
+    CHECKOUT
+        .scope(pin, async {
+            let first = run(
+                r#"echo test > "$TMPDIR/work" && cat "$TMPDIR/work" > result"#,
+                &copy,
+                CancellationToken::new(),
+            )
+            .await;
+            let success = ProcessStatus::Completed(Some(0));
+            if !supported {
+                assert_ne!(first.status, success);
+                assert!(!copy.join("result").exists());
+                return Ok(());
+            }
+            assert_eq!(first.status, success, "{}", first.stderr);
+            assert_eq!(fs::read_to_string(copy.join("result"))?, "test\n");
+            let cancel = CancellationToken::new();
+            let stop = async {
+                while !copy.join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                cancel.cancel();
+            };
+            let command = run("sh -c 'touch started; sleep 1; touch late'", &copy, cancel.clone());
+            let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(command, stop)
+            })
+            .await?;
+            assert_eq!(stopped.status, ProcessStatus::Stopped);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert!(!copy.join("late").exists());
+            fs::hard_link(copy.join("result"), root.path().join("outside"))?;
+            let denied = run("touch repeated", &copy, CancellationToken::new()).await;
+            assert_ne!(denied.status, success);
+            assert!(!copy.join("repeated").exists());
+            Ok(())
+        })
+        .await
+}
