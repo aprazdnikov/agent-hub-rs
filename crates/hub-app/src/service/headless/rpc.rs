@@ -146,13 +146,21 @@ impl Connection {
             self.session.git &= native && crate::supervisor::writes::review::tools_available();
             self.session.review &= self.session.git;
             if native {
-                capabilities.extend(["context.confirm", "context.snapshot", "execution.workspace"]);
+                capabilities.extend([
+                    "context.confirm",
+                    "context.snapshot",
+                    "execution.workspace",
+                    "acp",
+                    "acp.history",
+                    "acp.workspace",
+                ]);
                 if self.session.git {
                     capabilities.extend([
                         "git.prepare",
                         "git.context",
                         "review.checkout",
                         "review.snapshot.read",
+                        "review.snapshot.file",
                         "review",
                         "execution.shared",
                     ]);
@@ -666,6 +674,15 @@ impl Connection {
         {
             return Err(Kind::Unsupported);
         }
+        #[cfg(not(target_os = "linux"))]
+        if method.starts_with("acp.")
+            && (!self.confirm
+                || self.subscription.is_none()
+                || self.session.adapter_pid.is_none()
+                || !self.origin_access(true).extensions.acp)
+        {
+            return Err(Kind::AccessDenied);
+        }
         if !platform_method(method) {
             return Err(Kind::Unsupported);
         }
@@ -1075,6 +1092,8 @@ pub(super) async fn serve(
         };
         #[cfg(target_os = "linux")]
         verify_profile(&c.session.client)?;
+        #[cfg(not(target_os = "linux"))]
+        anyhow::ensure!(super::access::verify_peer(c.session.adapter_pid).is_ok(), "peer changed");
         let value = match received {
             Some(0) => return Ok(()),
             Some(_) => {
@@ -1117,6 +1136,8 @@ pub(super) async fn serve(
         }
         #[cfg(target_os = "linux")]
         verify_profile(&c.session.client)?;
+        #[cfg(not(target_os = "linux"))]
+        anyhow::ensure!(super::access::verify_peer(c.session.adapter_pid).is_ok(), "peer changed");
         send(&mut out, &value).await?;
     }
 }
@@ -1196,6 +1217,10 @@ fn platform_method(method: &str) -> bool {
                     | "results.get"
                     | "results.diff"
                     | "results.checks"
+                    | "results.file"
+                    | "acp.state"
+                    | "acp.preview"
+                    | "acp.start"
                     | "tasks.create"
                     | "tasks.preview"
                     | "tasks.start"

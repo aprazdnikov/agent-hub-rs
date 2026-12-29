@@ -534,6 +534,30 @@ impl Ticket {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn acp_workspace(
+    book: &hub_core::tasks::TaskBook,
+    physical: &str,
+    task: &hub_core::tasks::Task,
+    rules: &ProjectRules,
+) -> Result<()> {
+    if task.transfer.is_some()
+        || task.runs.iter().any(|r| {
+            !book.has_chat_run(physical, task.id, r.id) || r.backend.as_ref() != Some(&task.backend)
+        })
+        || task.git.is_some()
+        || rules.git.is_some()
+        || task.isolated
+        || task.agent_worktrees
+        || task.repository.is_some()
+        || task.collection.is_some()
+        || task.next_backend.is_some()
+        || task.archived
+    {
+        return Err(Kind::Unsupported);
+    }
+    check_launch(task, rules)
+}
 pub(super) fn check_launch(task: &hub_core::tasks::Task, policy: &ProjectRules) -> Result<()> {
     if task.isolated && (!crate::local_execution::isolated_available() || task.agent_worktrees) {
         return Err(Kind::Unavailable);

@@ -1,8 +1,12 @@
 //! ACP stdio is a subscriber of the normal owner. No task writes on EOF.
 use anyhow::{Context, Result, ensure};
+#[cfg(not(target_os = "linux"))]
+use hub_local::Stream as Transport;
 use hub_protocol::{read, write};
 use serde_json::{Value as V, json};
-use std::{io::BufReader, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream as Transport;
+use std::{io::BufReader, sync::mpsc, time::Duration};
 trait Frame {
     fn field(&self, path: &str) -> &V;
 }
@@ -26,9 +30,66 @@ fn error(id: &V, e: &str) -> Result<()> {
     }
     emit(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e,"data":{"kind":e}}}))
 }
-struct Owner(BufReader<UnixStream>);
+struct Owner(BufReader<Transport>, #[cfg(not(target_os = "linux"))] hub_local::Instance);
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn verify_owner(meta: &V, pid: u32, profile: &str, welcome: &V) -> Result<()> {
+    ensure!(
+        pid != 0
+            && meta["owner_pid"].as_u64() == Some(u64::from(pid))
+            && meta["profile"] == profile,
+        "access_denied"
+    );
+    let caps = welcome["capabilities"].as_array().context("unsupported")?;
+    ensure!(
+        welcome["version"] == "1.9"
+            && [
+                "acp",
+                "acp.workspace",
+                "acp.history",
+                "execution.workspace",
+                "context.effective",
+                profile
+            ]
+            .iter()
+            .all(|name| caps.iter().any(|c| c == name))
+            && !caps
+                .iter()
+                .any(|c| c == "remote"
+                    || c.as_str().is_some_and(|x| x.starts_with("remote.profile.")))
+            && caps
+                .iter()
+                .filter(|c| c.as_str().is_some_and(|x| x.starts_with("local.profile.")))
+                .count()
+                == 1,
+        "unsupported"
+    );
+    Ok(())
+}
+
 impl Owner {
-    fn connect() -> Result<Self> {
+    #[cfg(not(target_os = "linux"))]
+    fn connect(meta: &V) -> Result<Self> {
+        let instance = hub_local::Instance::acquire()?;
+        let data = hub_local::data_dir()?;
+        let expected = hub_local::expected_profile(&data)?;
+        let timeout = Duration::from_secs(8);
+        let stream = hub_local::connect_verified(&data, &std::env::current_exe()?, timeout)?
+            .context("unavailable")?;
+        let pid = stream.peer_pid();
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let mut owner = Self(BufReader::new(stream), instance);
+        let welcome = owner.rpc(
+            "system.hello",
+            &json!({"client":"agent-hub-acp","min_version":"1.9","max_version":"1.9"}),
+        )?;
+        verify_owner(meta, pid, &expected, &welcome)?;
+        ensure!(hub_local::expected_profile(&data)? == expected, "access_denied");
+        Ok(owner)
+    }
+    #[cfg(target_os = "linux")]
+    fn connect(_meta: &V) -> Result<Self> {
         let (dirs, home) = hub_app::service::profile_paths()?;
         let stream = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
             async {
@@ -67,11 +128,20 @@ impl Owner {
             }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    fn verify(&self) -> Result<()> {
+        self.1.check_peer(self.0.get_ref().peer_pid(), &std::env::current_exe()?)?;
+        Ok(())
+    }
     fn rpc(&mut self, method: &str, params: &V) -> Result<V> {
+        #[cfg(not(target_os = "linux"))]
+        self.verify()?;
         let id = uuid();
         write(self.0.get_mut(), &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         loop {
             let msg: V = read(&mut self.0)?;
+            #[cfg(not(target_os = "linux"))]
+            self.verify()?;
             if (*msg.field("/method")) == "events.changed" {
                 continue;
             }
@@ -102,7 +172,7 @@ impl Chat {
             "unsupported"
         );
         let hub = p.field("/_meta/hub");
-        let mut owner = Owner::connect()?;
+        let mut owner = Owner::connect(hub)?;
         let grant = owner.rpc(
             "access.bind",
             &json!({"root":(*p.field("/cwd")),"operation_id":uuid(),"binding_id":(*hub.field("/binding_id"))}),
@@ -127,6 +197,14 @@ impl Chat {
             }
         }
         let meta = json!({"operation_id":(*state.field("/operation_id")),"project_id":project,"task_id":task,"run":(*state.field("/run")),"run_token":(*state.field("/run_token"))});
+        #[cfg(not(target_os = "linux"))]
+        let meta = {
+            let mut verified = meta;
+            for k in ["owner_pid", "profile"] {
+                verified[k] = hub[k].clone();
+            }
+            verified
+        };
         ensure!(!history || state.field("/history").is_string(), "unsupported");
         Ok((
             Self {
@@ -236,7 +314,7 @@ impl Chat {
             self.permission(
                 &key,
                 "Confirm launch",
-                &json!({"kind":"plan","execution":(*plan.field("/execution")),"prompt":(*plan.field("/prompt"))}),
+                &json!({"kind":"plan","input_sha256":hub_protocol::context::text_hash(cmd.field("/text").as_str().context("unsupported")?),"prompt_sha256":hub_protocol::context::text_hash(plan.field("/prompt").as_str().context("unsupported")?),"execution":(*plan.field("/execution")),"prompt":(*plan.field("/prompt"))}),
             )?;
             cmd.as_object_mut()
                 .context("unsupported")?
@@ -341,7 +419,7 @@ pub fn run() -> Result<()> {
                     initialized = true;
                     answer(
                         id,
-                        &json!({"protocolVersion":1,"_meta":{"hub":{"history":true,"effective":true}},"agentCapabilities":{"loadSession":true}}),
+                        &json!({"protocolVersion":1,"_meta":{"hub":{"history":true,"effective":true,"workspace":cfg!(not(target_os="linux")),"pid":std::process::id()}},"agentCapabilities":{"loadSession":true}}),
                     )?;
                 } else if initialized
                     && chat.is_none()
@@ -393,4 +471,52 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
     }
+}
+
+#[test]
+fn adapter_requires_exact_owner_and_local_workspace() -> Result<()> {
+    let meta = json!({"owner_pid":31,"profile":"local.profile.a"});
+    let hello = json!({"version":"1.9","capabilities":["acp","acp.workspace","acp.history","execution.workspace","context.effective","local.profile.a"]});
+    verify_owner(&meta, 31, "local.profile.a", &hello)?;
+    assert!(verify_owner(&meta, 32, "local.profile.a", &hello).is_err());
+    assert!(verify_owner(&meta, 31, "local.profile.b", &hello).is_err());
+    for name in ["remote", "remote.profile.b", "local.profile.b", "local.profile.a"] {
+        let mut bad = hello.clone();
+        bad["capabilities"].as_array_mut().context("caps")?.push(json!(name));
+        assert!(verify_owner(&meta, 31, "local.profile.a", &bad).is_err());
+    }
+    for i in 0..6 {
+        let mut bad = hello.clone();
+        bad["capabilities"][i] = V::Null;
+        assert!(verify_owner(&meta, 31, "local.profile.a", &bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn foreign_session_and_cancelled_permission_never_start() -> Result<()> {
+    let (a, b) = Transport::pair()?;
+    let mut c = Chat {
+        owner: Owner(BufReader::new(a)),
+        project: json!("project"),
+        task: json!("1"),
+        session: json!("bound"),
+        meta: V::Null,
+        turn: None,
+        plan: Some(("ticket".into(), json!({}))),
+        pending: None,
+        status: V::Null,
+        sent: String::new(),
+    };
+    assert!(c.handle(&json!({"method":"session/cancel","params":{"sessionId":"other"}})).is_err());
+    assert!(c.plan.is_some());
+    c.handle(&json!({"method":"session/cancel","params":{"sessionId":"bound"}}))?;
+    assert!(c.plan.is_none());
+    c.handle(
+        &json!({"id":"ticket","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
+    )?;
+    drop(c);
+    assert_eq!(std::io::Read::read(&mut &b, &mut [0])?, 0);
+    Ok(())
 }

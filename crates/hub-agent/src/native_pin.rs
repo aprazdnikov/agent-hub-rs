@@ -170,6 +170,26 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    #[test]
+    fn workspace_cannot_follow_a_replaced_directory_before_release() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let work = root.join("workspace");
+        std::fs::create_dir(&work)?;
+        let target = Target::open(&std::env::current_exe()?, &work)?;
+        target.check()?;
+        match std::fs::rename(&work, root.join("moved")) {
+            Ok(()) => {
+                std::fs::create_dir(&work)?;
+                assert!(target.check().is_err());
+            }
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                target.check()?
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn opinion_cannot_run_without_an_active_ticket() -> io::Result<()> {
         // A non-IPC command has neither a ticket nor an active guard.

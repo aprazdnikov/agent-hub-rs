@@ -185,4 +185,18 @@ with ExitStack() as stack:
     assert profile(revoked)==key
     assert 'error' in rpc(revoked,'access.bind',operation_id=uid(),**bind)
     assert "error" in rpc(revoked,"templates.receipt",**scope,operation_id=save["operation_id"])
+    old=conn(b)
+    profile(old)
+    data=temp/"b/data/agent-hub"
+    moved=temp/"b/saved"
+    data.rename(moved)
+    try:
+        data.mkdir(mode=0o700)
+        print(json.dumps(dict(jsonrpc="2.0",id=uid(),method="system.health",params={})),file=old.stdin,flush=True)
+        old.wait(timeout=6)
+        assert not old.stdout.read()
+        print("PASS profile replacement")
+    finally:
+        data.rmdir()
+        moved.rename(data)
     print('PASS')

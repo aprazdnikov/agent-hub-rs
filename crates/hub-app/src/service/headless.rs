@@ -20,7 +20,7 @@ use std::os::unix::{
 use tokio::net::{UnixListener, UnixStream};
 mod access;
 pub(crate) use access::equivalent;
-mod context;
+pub(crate) mod context;
 #[cfg(feature = "g03")]
 mod g03;
 mod rpc;

@@ -263,6 +263,26 @@ fn opinion_request(
     Ok(q)
 }
 
+fn chat_task<'a>(
+    p: &Value,
+    book: &'a TaskBook,
+    physical: &str,
+    root: &std::path::Path,
+) -> Result<&'a Task> {
+    let id = p["task_id"]
+        .as_str()
+        .ok_or(Kind::Unsupported)?
+        .parse::<u64>()
+        .map_err(|_| Kind::Unsupported)?;
+    let task = book.get(id).map_err(|_| Kind::WrongProject)?;
+    if task.project != root
+        || !book.created_here(physical, id)
+        || p.get("task_id").and_then(Value::as_str) != Some(id.to_string().as_str())
+    {
+        return Err(Kind::WrongProject);
+    }
+    Ok(task)
+}
 impl<C: Connector> Supervisor<C> {
     pub(super) fn chat(
         &mut self,
@@ -273,24 +293,22 @@ impl<C: Connector> Supervisor<C> {
     ) -> Result<Answer> {
         let p = &call.params;
         let root = self.request_root(call);
-        let id = p["task_id"]
-            .as_str()
-            .ok_or(Kind::Unsupported)?
-            .parse::<u64>()
-            .map_err(|_| Kind::Unsupported)?;
-        let task = book.get(id).map_err(|_| Kind::WrongProject)?;
-        if task.project != root
-            || !book.created_here(physical, id)
-            || p.get("task_id").and_then(Value::as_str) != Some(id.to_string().as_str())
-        {
-            return Err(Kind::WrongProject);
-        }
+        let task = chat_task(p, book, physical, &root)?;
+        let id = task.id;
         let rules = book.rules(&root);
         let opinion = task.transfer.as_ref().and_then(|t| t.opinion_of).is_some();
         let method = call.method.as_str();
         let acp = method.starts_with("acp.");
         if task.team.is_some() || task.collection.is_some() {
             return Err(Kind::Unsupported);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if acp {
+            crate::service::headless::context::acp_workspace(book, physical, task, &rules)?;
+            if !call.extensions.acp || !call.rights.write || !call.rights.interactions {
+                return Err(Kind::AccessDenied);
+            }
+            (call.check)()?;
         }
         if acp && !opinion && (task.git.is_some() || rules.git.is_some() || task.isolated) {
             call.git.as_ref().ok_or(Kind::AccessDenied)?()?;
@@ -509,12 +527,31 @@ impl<C: Connector> Supervisor<C> {
             prompt
         ]));
         if method == "acp.preview" {
-            return offer(
+            #[cfg(not(target_os = "linux"))]
+            let target = {
+                hub_agent::cli::opinion::validate_cli(&selection.path)
+                    .map_err(|_| Kind::Unavailable)?;
+                let held = hub_agent::native_pin::Target::open(&selection.path, &task.project)
+                    .map_err(|_| Kind::Unavailable)?;
+                if scope_key(&task.project)? != physical
+                    || Selection::task(&call.snapshot.borrow(), task, &rules)? != selection
+                {
+                    return Err(Kind::StaleResult);
+                }
+                (call.check)()?;
+                Arc::new(held)
+            };
+            return offer_for(
                 call,
                 plan,
                 json!({"prompt":prompt,"execution":describe_copy(execution(&selection,&rules,opinion),task)}),
+                #[cfg(not(target_os = "linux"))]
+                Some(target),
             );
         }
+        #[cfg(not(target_os = "linux"))]
+        let target = take_consent(call, &plan)?.target.ok_or(Kind::StaleResult)?;
+        #[cfg(target_os = "linux")]
         consent(call, &plan)?;
         self.launch_turn(
             call,
@@ -523,10 +560,7 @@ impl<C: Connector> Supervisor<C> {
             physical,
             TurnLaunch {
                 #[cfg(not(target_os = "linux"))]
-                target: Arc::new(
-                    hub_agent::native_pin::Target::open(&selection.path, &task.execution_dir())
-                        .map_err(|_| Kind::Unavailable)?,
-                ),
+                target,
                 action,
                 prompt,
                 selection,

@@ -454,6 +454,10 @@ impl Source {
         };
         card.allowed_actions.retain(|a| match a.as_str() {
             "tasks.edit" | "tasks.archive" | "tasks.stop" => true,
+            "acp" | "acp.resume" => {
+                ready(&t.project)
+                    && super::context::acp_workspace(book, physical, t, &rules).is_ok()
+            }
             "tasks.preview" => {
                 ready(&t.execution_dir()) && super::context::check_launch(t, &rules).is_ok()
             }

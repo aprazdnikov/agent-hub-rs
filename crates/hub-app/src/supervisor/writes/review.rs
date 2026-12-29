@@ -263,7 +263,7 @@ fn captured(data: &Value) -> bool {
 
 #[cfg(any(test, not(target_os = "linux")))]
 pub(crate) fn snapshot_method(method: &str) -> bool {
-    matches!(method, "results.get" | "results.diff" | "results.checks")
+    matches!(method, "results.get" | "results.diff" | "results.checks" | "results.file")
 }
 
 // Never supplied by the caller. The connection retains only a fingerprint,
@@ -456,7 +456,7 @@ impl<'a> Saved<'a> {
         let mut attachments:Vec<_>=field(&self.data,"blobs").as_object().into_iter().flatten().map(|(id,b)|{
         json!({"id":id,"path":field(b,"path"),"size":field(b,"size"),"kind":field(b,"kind"),"sha256":field(b,"sha256")})
     }).collect();
-        for output in &self.outputs {
+        for output in self.outputs.iter().filter(|_| cfg!(target_os = "linux")) {
             attachments.push(json!(output.describe(field(&self.address, "snapshot_id"))?));
         }
         let checkout = self.checkout(call);
@@ -498,6 +498,11 @@ impl<'a> Saved<'a> {
             }
             "results.file" => {
                 let q: api::File = parse(&call.params)?;
+                #[cfg(not(target_os = "linux"))]
+                verify_blob(
+                    field(&self.data, "blobs").get(&q.artifact_id).ok_or(Kind::StaleResult)?,
+                    &q.artifact_id,
+                )?;
                 if field(&self.data, "blobs").get(&q.artifact_id).is_some() {
                     chunk(&self.data, &q)?
                 } else {
@@ -521,6 +526,45 @@ fn add_address(value: &mut Value, address: &Value) -> Result<()> {
         .ok_or(Kind::Unavailable)?
         .extend(address.as_object().ok_or(Kind::Unavailable)?.clone());
     Ok(())
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn verify_blob(b: &Value, id: &str) -> Result<()> {
+    let a:api::Artifact=serde_json::from_value(json!({"id":id,"kind":field(b,"kind"),"path":field(b,"path"),"size":field(b,"size"),"sha256":field(b,"sha256")})).map_err(|_|Kind::StaleResult)?;
+    let hex = field(b, "hex").as_str().ok_or(Kind::StaleResult)?;
+    if a.size > 98304
+        || hex.len() != a.size as usize * 2
+        || !hex.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(Kind::StaleResult);
+    }
+    let bytes = hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| {
+            u8::from_str_radix(std::str::from_utf8(p).map_err(|_| Kind::StaleResult)?, 16)
+                .map_err(|_| Kind::StaleResult)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    a.verify_snapshot(&bytes)
+}
+
+#[test]
+fn every_range_checks_the_entire_snapshot() -> Result<()> {
+    use hub_protocol::context::text_hash;
+    let id = text_hash("new\0x\0abc");
+    let mut b = json!({"kind":"new","path":"x","size":3,"sha256":text_hash("abc"),"hex":"616263"});
+    verify_blob(&b, &id)?;
+    for hex in ["616264", "61626", "6162+1", "6162zz", "6162é"] {
+        *b.get_mut("hex").ok_or(Kind::Unavailable)? = json!(hex);
+        assert_eq!(verify_blob(&b, &id), Err(Kind::StaleResult));
+    }
+    verify_blob(
+        &json!({"kind":"old","path":"x","size":0,"sha256":text_hash(""),"hex":""}),
+        &text_hash("old\0x\0"),
+    )
 }
 fn chunk(data: &Value, q: &api::File) -> Result<Value> {
     let b =
@@ -985,7 +1029,7 @@ mod tests {
         let revoked: super::super::Guard = Arc::new(|| Err(Kind::AccessDenied));
         let summary = json!({"project_id":"p","task_id":"1","run":1,"snapshot_id":"s","root_identity":{"inode":"1"},"actual_root":"/a","branch":"b","sha":"abc","revision":"1","rules_revision":"2","attempt":{"operation_id":"op"}});
         let mut previous = None;
-        for method in ["results.get", "results.diff", "results.checks"] {
+        for method in ["results.get", "results.diff", "results.checks", "results.file"] {
             for missing in 0..4 {
                 let guard = |i| if i == missing { &revoked } else { &yes };
                 assert!(
@@ -1008,7 +1052,7 @@ mod tests {
             }
         }
         for method in [
-            "results.file",
+            "results.files",
             "review.preview",
             "tasks.accept",
             "tasks.rework",

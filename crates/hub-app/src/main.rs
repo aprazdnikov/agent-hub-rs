@@ -1,5 +1,4 @@
 #![windows_subsystem = "windows"]
-#[cfg(target_os = "linux")]
 mod acp_server;
 
 use std::process::ExitCode;
@@ -89,7 +88,7 @@ fn run_service(mode: &str) -> ExitCode {
 fn unsupported_ipc(command: Option<&std::ffi::OsStr>) -> bool {
     matches!(
         command.and_then(|v| v.to_str()),
-        Some("--acp" | "--stdio-bridge" | "--remote-access" | "--project-rules")
+        Some("--stdio-bridge" | "--remote-access" | "--project-rules")
     )
 }
 #[cfg(windows)]
@@ -125,7 +124,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    #[cfg(target_os = "linux")]
     if command.as_deref().is_some_and(|a| a == "--acp") {
         return if args.next().is_none() && acp_server::run().is_ok() {
             ExitCode::SUCCESS

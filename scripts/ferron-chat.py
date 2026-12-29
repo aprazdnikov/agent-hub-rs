@@ -1,4 +1,5 @@
 """Live private owner, Xvfb, separate Python panel, Hub stdio adapter and synthetic Qwen."""
+import hashlib
 import json
 import subprocess as sp
 import uuid
@@ -45,6 +46,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
         proc=sp.Popen([owner.binary,"--acp"],env=env,cwd=home,stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0)
         send("initialize",dict(protocolVersion=1,clientCapabilities={}))
         init=read()["result"]
+        assert init["_meta"]["hub"]["pid"]==proc.pid
         assert init["agentCapabilities"]["loadSession"] and init["_meta"]["hub"]["history"]
         body=dict(cwd=str(root),mcpServers=[],_meta=dict(hub=dict(binding_id=binding or rpc.binding,task_id=task["task_id"])))
         if run is not None:body["_meta"]["hub"]["run"]=run
@@ -105,9 +107,23 @@ def run(owner,home,env,rpc,task,create,start,stop):
     print("PASS quota")
     session=open_session()
     cmd=dict(sessionId=session,prompt=[dict(type="text",text="Fix test")],_meta=dict(hub=dict(operation_id=uid())))
+    send("session/prompt",dict(cmd,sessionId="different"))
+    read("wrong_project")
+    assert not (home/"calls").exists()
+    cancelled=send("session/prompt",cmd)
+    ticket=read()
+    send("session/cancel",dict(sessionId=session))
+    response=read()
+    assert response["id"]==cancelled and response["result"]["stopReason"]=="cancelled"
+    allow(ticket)
     turn=send("session/prompt",cmd)
     plan=read()
-    assert plan["params"]["_meta"]["hub"]["kind"]=="plan"
+    meta=plan["params"]["_meta"]["hub"]
+    assert meta["kind"]=="plan" and meta["execution"]["workspace"]=="workspace"
+    assert meta["input_sha256"]==hashlib.sha256(b"Fix test").hexdigest()
+    assert meta["prompt_sha256"]==hashlib.sha256(meta["prompt"].encode()).hexdigest()
+    assert not (home/"calls").exists()
+    print("PASS ACP PID, foreign session, cancelled ticket, input and prompt")
     allow(plan)
     streamed=""
     closed=False

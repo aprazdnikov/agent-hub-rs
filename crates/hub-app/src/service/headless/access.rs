@@ -191,7 +191,11 @@ impl Registry {
     fn detach(&mut self, channel: Uuid) {
         for g in &mut self.grants {
             g.tickets.retain(|(owner, _)| *owner != channel);
-            if g.channel == channel && (!g.delivered || g.session_only) {
+            if g.channel == channel
+                && (!g.delivered
+                    || g.session_only
+                    || (!cfg!(target_os = "linux") && g.row.extras.iter().any(|a| a == "acp")))
+            {
                 g.state = State::Revoked;
             }
         }
@@ -421,17 +425,16 @@ impl Session {
         let (extras, prefix) = self.extension_rights(&q.actions)?;
         let (review, actions) = self.review_rights(prefix)?;
         #[cfg(not(target_os = "linux"))]
-        check_extensions(review, actions, &extras, self.extensions.automation && source.working())?;
+        check_extensions(
+            review,
+            actions,
+            &extras,
+            self.extensions.automation && source.working(),
+            session_only,
+        )?;
         let (git, requested) = self.git_rights(actions)?;
         let (interactions, actions) = interaction_right(requested);
-        let messages = actions == ["tasks.read", "tasks.write", "messages"];
-        let write = messages || actions == ["tasks.read", "tasks.write"];
-        let automation = extras.iter().any(|e| e == "automation.read");
-        if extras.iter().any(|e| e == "automation.publish") && !automation
-            || (git || review || extras.iter().any(|e| !e.starts_with("automation."))) && !write
-        {
-            return Err(Kind::AccessDenied);
-        }
+        let (messages, write, automation) = requested_rights(actions, &extras, git, review)?;
         let mut r = self.registry.lock().map_err(|_| Kind::Unavailable)?;
         r.refresh();
         if let Some(previous) = r.operation(
@@ -644,7 +647,11 @@ impl Session {
     pub fn check(&self, right: Right) -> impl Fn() -> Result<()> + Send + Sync + use<> {
         let grants = self.registry.clone();
         let id = self.id.clone();
+        #[cfg(not(target_os = "linux"))]
+        let pid = self.adapter_pid;
         move || {
+            #[cfg(not(target_os = "linux"))]
+            verify_peer(pid)?;
             let mut r = grants.lock().map_err(|_| Kind::Unavailable)?;
             r.refresh();
             if r.grants.iter().any(|g| {
@@ -716,6 +723,7 @@ fn check_platform(actions: &[String]) -> Result<()> {
                     | "interactions"
                     | "git.prepare"
                     | "handoff"
+                    | "acp"
                     | "review"
             )
         })
@@ -725,17 +733,78 @@ fn check_platform(actions: &[String]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(test, not(target_os = "linux")))]
 fn check_extensions(
     review: bool,
     actions: &[String],
     extras: &[String],
     native: bool,
+    session_only: bool,
 ) -> Result<()> {
+    if extras.iter().any(|a| a == "acp") {
+        if native
+            && !session_only
+            && !review
+            && extras == ["acp"]
+            && actions == ["tasks.read", "tasks.write", "interactions"]
+        {
+            return Ok(());
+        }
+        return Err(Kind::Unsupported);
+    }
     if (review && !actions.iter().any(|a| a == "git.prepare"))
         || (!extras.is_empty() && (!native || !crate::supervisor::writes::sandbox_available()))
     {
         return Err(Kind::Unsupported);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn verify_peer(pid: Option<i32>) -> Result<()> {
+    let instance = super::instance().map_err(|_| Kind::AccessDenied)?;
+    if let Some(pid) = pid {
+        instance.check_peer(
+            pid.try_into().map_err(|_| Kind::AccessDenied)?,
+            &std::env::current_exe().map_err(|_| Kind::AccessDenied)?,
+        )
+    } else {
+        instance.validate()
+    }
+    .map_err(|_| Kind::AccessDenied)
+}
+
+fn requested_rights(
+    actions: &[String],
+    extras: &[String],
+    git: bool,
+    review: bool,
+) -> Result<(bool, bool, bool)> {
+    let messages = actions == ["tasks.read", "tasks.write", "messages"];
+    let write = messages || actions == ["tasks.read", "tasks.write"];
+    let automation = extras.iter().any(|e| e == "automation.read");
+    if extras.iter().any(|e| e == "automation.publish") && !automation
+        || (git || review || extras.iter().any(|e| !e.starts_with("automation."))) && !write
+    {
+        return Err(Kind::AccessDenied);
+    }
+    Ok((messages, write, automation))
+}
+
+#[test]
+fn native_chat_requires_persistent_exact_grant() -> Result<()> {
+    let base = ["tasks.read", "tasks.write", "interactions"].map(str::to_string);
+    let extras = ["acp".to_owned()];
+    check_extensions(false, &base, &extras, true, false)?;
+    for i in 0..base.len() {
+        let mut reduced = base.to_vec();
+        reduced.remove(i);
+        assert!(check_extensions(false, &reduced, &extras, true, false).is_err());
+    }
+    for (review, native, session) in
+        [(true, true, false), (false, false, false), (false, true, true)]
+    {
+        assert!(check_extensions(review, &base, &extras, native, session).is_err());
     }
     Ok(())
 }
