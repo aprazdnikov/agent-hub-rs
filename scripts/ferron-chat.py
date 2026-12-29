@@ -120,7 +120,7 @@ def run(owner,home,env,rpc,task,create,start,stop):
     plan=read()
     meta=plan["params"]["_meta"]["hub"]
     assert meta["kind"]=="plan" and meta["execution"]["workspace"]=="workspace"
-    assert meta["input_sha256"]==hashlib.sha256(b"Fix test").hexdigest()
+    assert meta["input_sha256"]==hashlib.sha256(cmd["prompt"][0]["text"].encode()).hexdigest()
     assert meta["prompt_sha256"]==hashlib.sha256(meta["prompt"].encode()).hexdigest()
     assert not (home/"calls").exists()
     print("PASS ACP PID, foreign session, cancelled ticket, input and prompt")
@@ -171,7 +171,6 @@ def run(owner,home,env,rpc,task,create,start,stop):
     assert len((home/"calls").read_text().splitlines())==1
     original=rpc("tasks.get",task)
     print("SOURCE",original)
-    import hashlib
     source=dict(kind="file",path="sample.txt",text="unsaved42",unsaved=True,sha256=hashlib.sha256(b"unsaved42").hexdigest())
     preview=dict(**task,expected_revision=original["task"]["revision"],rules_revision="1",backend="qwen",action="tasks.second_opinion",summary="Please review",runs=[1],options=create["options"],sources=[source])
     plan=rpc("handoff.preview",preview)
