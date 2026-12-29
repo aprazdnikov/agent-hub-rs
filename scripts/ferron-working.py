@@ -145,7 +145,7 @@ if "--version" in sys.argv:
 for line in sys.stdin:
     msg=json.loads(line)
     method=msg["method"]
-    if not os.getenv("G06") or (Path.cwd()/"price.txt").exists():
+    if not ISOLATED_FIXTURE and (not os.getenv("G06") or (Path.cwd()/"price.txt").exists()):
         with (Path(__file__).parent/"acp").open("a") as out:print(method,file=out)
     if method=="initialize": result={"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"offline","version":"0.25.0"}}
     elif method in ("session/new","session/load"): os.chdir(msg["params"]["cwd"]); result={"sessionId":"s-1"}
@@ -197,13 +197,28 @@ for line in sys.stdin:
                 continue
         p.write_text("42\\n" if first else "042\\n")
         Path("label.txt").write_text("total\\n" if first else "Total\\n")
-        with (Path.home()/"calls").open("a") as out:
+        log=Path.home()/"calls"
+        if ISOLATED_FIXTURE:
+            import errno
+            source=Path(__file__).parent/"A/магазин"
+            assert not source.samefile(Path.cwd())
+            for path in (source/"price.txt",source/".git/config"):
+                try:
+                    with path.open("ab"): pass
+                except OSError as error:
+                    assert error.errno==errno.EROFS,error
+                else:
+                    raise AssertionError(path)
+            log=Path(".fixture-calls")
+        with log.open("a") as out:
             print(json.dumps([os.getcwd(),msg["params"]["prompt"]]),file=out)
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}),flush=True)
         result={"stopReason":"end_turn"}
     else: continue
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
 ''')
+    isolated=case=="isolated/tasks.start"
+    cli.write_text(cli.read_text().replace("ISOLATED_FIXTURE",str(isolated)))
     cli.chmod(0o700)
     if case=="workspace/g06" or os.getenv("ASSIGN96"):
         shutil.copy2(cli,home/"opencode")
@@ -216,6 +231,8 @@ for line in sys.stdin:
     (repo/"sample.txt").write_text("old\n")
     (repo/"test.py").write_text('from pathlib import Path\nassert int(Path("price.txt").read_text())==42\n')
     cmd("git","init","-q","-b","main")
+    if isolated:
+        (repo/".git/info/exclude").write_text("/.fixture-calls\n")
     cmd("git","add",".")
     cmd("git","-c","user.name=Test","-c","user.email=t@example.invalid","commit","-qm","init")
     cmd("git","clone","-q","--bare",".",str(home/"remote"))
@@ -246,7 +263,7 @@ for line in sys.stdin:
         if not first:gui=sp.Popen([owner.binary],env=env,cwd=home)
         owner.until(lambda:sp.run(["xdotool","search","--onlyvisible","--name",str(pid)+"$"],capture_output=True).returncode==0,"Desktop")
         time.sleep(.7)
-        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" or os.getenv("ASSIGN96") else "1.9" if os.getenv("CHECK95") else None)
+        return owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,data_home=Path(env["XDG_DATA_HOME"]),review_version="1.9" if isolated else "1.8" if case=="isolated/g07" else "1.7" if case=="workspace/g06" or os.getenv("ASSIGN96") else "1.9" if os.getenv("CHECK95") else None)
     def stop():
         if gui and gui.poll() is None:
             gui.terminate()
@@ -401,6 +418,10 @@ for line in sys.stdin:
             sp.run([os.environ["SDK_REPLAY"]],input=json.dumps(rpc.transcript[:4]+rpc.transcript[-1:]).encode(),env=env,check=True,timeout=10)
         print(plan["agent"],plan["policy"],plan["preview_id"])
         cwd=Path(plan["context"]["target"]["actual_root"])
+        if isolated:
+            access=plan["context"]["access"]
+            assert access["source_protection"]=="os_readonly" and access["network"] is False
+            config=(repo/".git/config").read_bytes()
         start_cmd=owner.confirmation_body(query,plan)
         accepted=rpc(method,start_cmd)
         assert accepted["operation_id"]==start_cmd["operation_id"]
@@ -541,7 +562,8 @@ for line in sys.stdin:
             cmd("git","-C",cwd,"switch",a["branch"])
             assert get(1)["checkout"]==checkout
             print("PASS checkout",mode)
-        first=json.loads((home/"calls").read_text().splitlines()[0])
+        calls=cwd/".fixture-calls" if isolated else home/"calls"
+        first=json.loads(calls.read_text().splitlines()[0])
         assert first[0]==str(cwd) and any(t.get("text")==plan["prompt"] for t in first[1]),first
         identity=a["root_identity"]
         assert int(identity["device"])==cwd.stat().st_dev and int(identity["inode"])==cwd.stat().st_ino and int(identity["birth_ns"])>0
@@ -620,29 +642,39 @@ for line in sys.stdin:
             return dict(**task,run=result["run"],snapshot_id=result["snapshot_id"],expected_revision=result["revision"],rules_revision=result["rules_revision"])
         comments=[dict(path=name,side="new",line=1,fragment=value,text="Revise "+name) for name,value in [("price.txt","42"),("label.txt","total")]]
         review=dict(**target(recovered),comments=comments)
-        revision=rpc("review.preview",review)
-        assert revision["execution"]["agent"]=="qwen" and revision["execution"]["checks"]==["python3 -I -B test.py"]
-        redo=dict(**review,operation_id=uid(),preview_id=revision["preview_id"])
-        rpc("tasks.rework",redo,drop=True)
-        if os.getenv("CHANGE_CLI"):
-            replace_cli_during_final_stamp(pid, cli)
-        rpc,project=owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,binding=rpc.binding)
-        task.update(project_id=project)
-        rpc("events.subscribe",dict(project_id=project))
-        owner.until(lambda:completed(2),"rework")
-        time.sleep(.5)
-        if os.getenv("CHANGE_CLI"):
-            attempt=completed(2)["attempts"][-1]
-            assert attempt["state"]!="completed",attempt
-            assert len((home/"calls").read_text().splitlines())==1
-            print("PASS rework CLI replaced at final stamp",attempt)
-            return
-        b=get(2)
-        assert b["attempt"]["rework_of"]==1 and b["attempt"]["state"]=="completed",b
-        redo.update(project_id=project)
-        assert lookup(redo)==rpc("tasks.rework",redo)
-        assert get(1)["snapshot_id"]==a["snapshot_id"]
-        assert len((home/"calls").read_text().splitlines())==2
+        if isolated:
+            assert "review.preview" not in recovered["allowed_actions"]
+            rpc("review.preview",review,expected="unavailable")
+            rpc("tasks.rework",dict(review,operation_id=uid(),preview_id="review:"+uid()),expected="stale_result")
+            assert len(rpc("tasks.get",task)["attempts"])==1
+            assert len(calls.read_text().splitlines())==1
+            assert (repo/"price.txt").read_text()=="41\n" and (repo/"label.txt").read_text()=="sum\n"
+            assert (repo/".git/config").read_bytes()==config
+            b=recovered
+        else:
+            revision=rpc("review.preview",review)
+            assert revision["execution"]["agent"]=="qwen" and revision["execution"]["checks"]==["python3 -I -B test.py"]
+            redo=dict(**review,operation_id=uid(),preview_id=revision["preview_id"])
+            rpc("tasks.rework",redo,drop=True)
+            if os.getenv("CHANGE_CLI"):
+                replace_cli_during_final_stamp(pid, cli)
+            rpc,project=owner.write_session(root,home,git=True,prepared=True,review=True,decisions=True,binding=rpc.binding)
+            task.update(project_id=project)
+            rpc("events.subscribe",dict(project_id=project))
+            owner.until(lambda:completed(2),"rework")
+            time.sleep(.5)
+            if os.getenv("CHANGE_CLI"):
+                attempt=completed(2)["attempts"][-1]
+                assert attempt["state"]!="completed",attempt
+                assert len((home/"calls").read_text().splitlines())==1
+                print("PASS rework CLI replaced at final stamp",attempt)
+                return
+            b=get(2)
+            assert b["attempt"]["rework_of"]==1 and b["attempt"]["state"]=="completed",b
+            redo.update(project_id=project)
+            assert lookup(redo)==rpc("tasks.rework",redo)
+            assert get(1)["snapshot_id"]==a["snapshot_id"]
+            assert len((home/"calls").read_text().splitlines())==2
         def state():
             return [cmd("git","-C",cwd,*args) for args in [("diff","--binary"),("ls-files","-s"),("rev-parse","HEAD"),("worktree","list","--porcelain")]]
         before=state()
@@ -656,7 +688,7 @@ for line in sys.stdin:
             assert get(1)["root_identity"]==identity
             assert str(cwd.stat().st_ino)!=identity["inode"] or int(cmd("stat","-c","%W",cwd))!=int(identity["birth_ns"])//1000000000
         if os.getenv("REVIEW_BOOK"):shutil.copyfile(home/"data/agent-hub/topics.tasks.json",os.environ["REVIEW_BOOK"])
-        print("PASS",case,"restart, loss, rework, accept",flush=True)
+        print("PASS",case,"restart, denied rework, accept" if isolated else "restart, loss, rework, accept",flush=True)
     finally:
         if sys.exc_info()[0]:
             for f in [home/"acp",*home.glob("data/agent-hub/logs/*")]:
