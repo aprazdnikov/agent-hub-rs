@@ -13,7 +13,8 @@ fn main() -> std::io::Result<()> {
     let fail = || Error::other("Workspace proof unavailable");
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [program, root, task, start, grant] = args.as_slice() else { return Err(fail()) };
-    let discover = task == "discover" && start == "auto";
+    let snapshot = matches!(task.as_str(), "snapshot" | "before-get") && start == "auto";
+    let discover = snapshot || task == "discover" && start == "auto";
     let access_id = OperationId(grant.parse().map_err(|_| fail())?);
     if !discover && access_id == OperationId(start.parse().map_err(|_| fail())?)
         || !Path::new(program).is_absolute()
@@ -29,6 +30,13 @@ fn main() -> std::io::Result<()> {
     let mut client = Client::new(BufReader::new(stream.try_clone()?), stream);
     let welcome = client.hello_g08().map_err(|_| fail())?;
     if hub_protocol::g08::local_profile(&welcome) != Some(local::expected_profile(&data)?.as_str())
+    {
+        return Err(fail());
+    }
+    if snapshot
+        && !["review.snapshot.read", "execution.shared"]
+            .iter()
+            .all(|cap| welcome.capabilities.iter().any(|c| c == cap))
     {
         return Err(fail());
     }
@@ -64,7 +72,9 @@ fn main() -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(500));
         grant = client.call(AccessStatus { request_id: grant.request_id }).map_err(|_| fail())?;
     }
-    if grant.state != AccessState::Granted {
+    if grant.state != AccessState::Granted
+        || grant.actions != ["tasks.read", "tasks.write", "git.prepare", "review"]
+    {
         return Err(fail());
     }
     let scope = client.call(Resolve { root: root.clone() }).map_err(|_| fail())?;
@@ -82,6 +92,7 @@ fn main() -> std::io::Result<()> {
     } else {
         view.results.iter().rev().find(|r| r.task_id == *task).ok_or_else(fail)?
     };
+    let before = task == "before-get";
     let task = found.task_id.clone();
     let run = found.run;
     let operation_id = found.operation_id.clone().ok_or_else(fail)?;
@@ -93,6 +104,66 @@ fn main() -> std::io::Result<()> {
     let receipt = client
         .call(OperationGet { project_id: project_id.clone(), operation_id: operation_id.clone() })
         .map_err(|_| fail())?;
+    if snapshot {
+        use hub_protocol::review::{Checks, Diff, Get, Scope};
+        if receipt.task.task_id != task || receipt.operation_id != operation_id {
+            return Err(fail());
+        }
+        let get = Get { project_id: project_id.clone(), task_id: task.clone(), run };
+        if before {
+            let early = Checks {
+                project_id: project_id.clone(),
+                task_id: task.clone(),
+                run,
+                snapshot_id: "0".repeat(64),
+            };
+            if !matches!(client.call(early),Err(hub_client::Error::Remote(e)) if e.data.kind==hub_protocol::Kind::AccessDenied)
+            {
+                return Err(fail());
+            }
+            println!("H14 before-get access_denied");
+            return Ok(());
+        }
+        let summary = client.call(get.clone()).map_err(|_| fail())?;
+        if summary.checkout.is_none()
+            || summary.mode != "shared"
+            || !summary.allowed_actions.is_empty()
+            || summary.attempt.operation_id.as_ref() != Some(&operation_id)
+        {
+            return Err(fail());
+        }
+        let checks = Checks {
+            project_id: project_id.clone(),
+            task_id: task.clone(),
+            run,
+            snapshot_id: summary.snapshot_id.clone(),
+        };
+        let fresh = client.call(get).map_err(|_| fail())?;
+        if fresh.snapshot_id != summary.snapshot_id {
+            return Err(fail());
+        }
+        for scope in [Scope::RunDelta, Scope::AllChanges] {
+            client
+                .call(Diff {
+                    project_id: project_id.clone(),
+                    task_id: task.clone(),
+                    run,
+                    snapshot_id: summary.snapshot_id.clone(),
+                    scope,
+                })
+                .map_err(|_| fail())?;
+        }
+        client.call(checks.clone()).map_err(|_| fail())?;
+        let mut wrong = checks.clone();
+        let replacement = if wrong.snapshot_id.starts_with('0') { "1" } else { "0" };
+        wrong.snapshot_id.replace_range(..1, replacement);
+        if !matches!(client.call(wrong),Err(hub_client::Error::Remote(e)) if e.data.kind==hub_protocol::Kind::StaleResult)
+        {
+            return Err(fail());
+        }
+        println!("H14 snapshot task={task} run={run}");
+        return Ok(());
+    }
     let detail = client.call(GetTask { project_id, task_id: task.clone() }).map_err(|_| fail())?;
     let last = detail.attempts.last().ok_or_else(fail)?;
     if receipt.task.task_id != task

@@ -364,6 +364,28 @@ impl<R: BufRead, W: Write> Client<R, W> {
             &self.welcome.as_ref().ok_or(Kind::Unavailable)?.capabilities,
             params.requested_actions(),
         )?;
+        let hello = self.welcome.as_ref().ok_or(Kind::Unavailable)?;
+        if M::REVIEW_V1_6 && hello.capabilities.iter().any(|c| c == "execution.workspace") {
+            let has = |name: &str| hello.capabilities.iter().any(|c| c == name);
+            if hello.version != "1.9"
+                || has("remote")
+                || !has("review.checkout")
+                || !has("git.context")
+                || !(M::NAME == "results.get"
+                    || matches!(M::NAME, "results.diff" | "results.checks")
+                        && has("review.snapshot.read")
+                        && has("execution.shared"))
+            {
+                return Err(Kind::Unsupported.into());
+            }
+            let grant = self.access.as_ref().ok_or(Kind::AccessDenied)?;
+            for right in ["tasks.read", "tasks.write", "git.prepare", "review"] {
+                grant.require(params.project().ok_or(Kind::WrongProject)?, right)?;
+            }
+            if self.view.is_none() {
+                return Err(Kind::AccessDenied.into());
+            }
+        }
         if params.selected() {
             self.check_selection(params.project())?;
         }
