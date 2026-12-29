@@ -22,3 +22,38 @@ fn followup_requires_matching_attempt_execution_and_action() {
         assert!(q.check(&r).is_err());
     }
 }
+
+#[test]
+fn retry_and_queue_bind_the_exact_workflow_and_executor() -> serde_json::Result<()> {
+    for method in ["tasks.retry", "queue.resume"] {
+        let q: FollowupPreview = serde_json::from_value(json!({
+            "project_id":"p", "task_id":"1", "expected_revision":"4",
+            "rules_revision":"2", "confirm_method":method, "run":1
+        }))?;
+        let mut r: FollowupPlan = serde_json::from_value(json!({
+            "project_id":"p", "task_id":"1", "revision":"4", "rules_revision":"2",
+            "last_run":1, "preview_id":"followup:test", "agent":"qwen",
+            "policy":"configured", "base":"workspace", "prompt":"Check",
+            "allowed_actions":[method], "snapshot_sha256":"",
+            "execution":{"workspace":"workspace","source_writable":true,"agent":"qwen",
+                "cli":"/test/qwen","policy":"configured","approval":"provider",
+                "network":true,"checks":["python3 -I test.py"]}
+        }))?;
+        r.snapshot_sha256 = q.snapshot(&r).unwrap();
+        q.check(&r).unwrap();
+        for (key, changed) in [
+            ("checks", json!(["python3 -I other.py"])),
+            ("checks", json!([])),
+            ("agent", json!("pi")),
+            ("cli", json!("/other/qwen")),
+            ("mode", json!("yolo")),
+            ("model", json!("other")),
+            ("workspace", json!("isolated")),
+        ] {
+            let mut altered = serde_json::to_value(&r)?;
+            altered["execution"][key] = changed;
+            assert!(q.check(&serde_json::from_value(altered)?).is_err(), "{method} {key}");
+        }
+    }
+    Ok(())
+}
