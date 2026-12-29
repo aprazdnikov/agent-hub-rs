@@ -570,6 +570,24 @@ followup_call!(
 
 pub(crate) fn check_native_request(caps: &[String], actions: &[String]) -> Result<(), Kind> {
     let has = |c: &str| caps.iter().any(|a| a == c);
+    if caps.iter().any(|s| s == "execution.workspace") && actions.iter().any(|s| s == "acp") {
+        if actions != ["tasks.read", "tasks.write", "interactions", "acp"]
+            || caps.iter().any(|s| s == "remote")
+            || ![
+                "tasks.read",
+                "tasks.write",
+                "interactions",
+                "acp",
+                "acp.workspace",
+                "acp.history",
+                "context.effective",
+            ]
+            .into_iter()
+            .all(|cap| caps.iter().any(|s| s == cap))
+        {
+            return Err(Kind::Unsupported);
+        }
+    }
     let review = actions.iter().any(|a| a == "review");
     let git = actions.iter().any(|a| a == "git.prepare");
     if !has("execution.workspace") || !(git || review) {
