@@ -320,7 +320,13 @@ impl<C: Connector> Supervisor<C> {
                     published_turn(book.chat_operation(physical, id, &token), run)
                 })
                 .transpose()?;
-            if live.is_none() && task.active() {
+            // A short turn can finish between supervisor ticks. Do not send
+            // end_turn while the next preview still sees a preparing job.
+            // Owner::state retries this read with a bounded deadline.
+            if live.is_none()
+                && (task.active()
+                    || (p["observed_token"].is_string() && self.preparing(call, task, false)))
+            {
                 return Err(Kind::Busy);
             }
             let history = history_step(book, physical, task, run, &p["history_run"])?;

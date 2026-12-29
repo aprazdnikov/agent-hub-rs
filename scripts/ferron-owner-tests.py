@@ -831,14 +831,41 @@ def run(root, case):
         click(438, 139)
         until(lambda: book.exists() and json.loads(book.read_bytes())["tasks"], "create")
         time.sleep(.65)
+        if mode == "team":
+            def error_pixels():
+                # Dashboard renders the owner's refusal in error_fg_color
+                # between the heading and the draft fields (Xvfb BGRX).
+                pixels = (root / "Xvfb_screen0").read_bytes()[-1200 * 900 * 4:]
+                row = pixels[108*4800:155*4800]
+                return sum(r > 140 and r > g + 55 and r > b + 40
+                           for b, g, r in zip(row[::4], row[1::4], row[2::4]))
+            before = error_pixels()
+            saved = task()
         click(402 if crash else 302, 183)
         started = home / "started"
+        if mode == "team":
+            # A multi-role launch needs multiple writable copies. The owner
+            # must refuse before claim, even with working single-copy isolation.
+            def untouched():
+                draft = task()
+                assert draft == saved
+                assert draft["isolated"] and not draft["runs"] and not draft.get("queue")
+                assert not invocations() and not started.exists() and not (home / "planned").exists()
+                assert (home / "repo/sample.txt").read_bytes() == b"before\n"
+            until(lambda: error_pixels() > before + 50, "visible refusal of isolated team")
+            untouched()
+            close_gui()
+            open_gui()
+            assert owner() == pid
+            untouched()
+            print("team isolated refused, draft unchanged after GUI reopen")
+            return
         until(lambda: started.exists() and started.stat().st_size, "external CLI")
         child, folder = started.read_text().strip().split(" ", 1)
         child = int(child)
         assert int(Path(f"/proc/{child}/stat").read_text().split()[3]) == pid
         assert attempt()["state"] == "running" and not task().get("queue")
-        assert invocations() == (["implement", "plan"] if mode == "team" else ["implement"])
+        assert invocations() == ["implement"]
         original = attempt()
         assert original["id"] == 1
         if case == "cancel":
@@ -968,8 +995,7 @@ def run(root, case):
         def stages(run):
             return [step.get("label") for step in run.get("activity", []) if "label" in step]
         assert stages(final)[:len(stages(original))] == stages(original)
-        assert invocations() == (["implement", "plan", "review"] if mode == "team"
-                                 else ["implement", "review"])
+        assert invocations() == ["implement", "review"]
         assert outside.read_bytes() == b"untouched"
         assert sp.check_output(["git", "diff", "--name-only"], cwd=folder, env=env) == b"sample.txt\n"
         assert "-before\n+after" in final["attempt_diff"]
@@ -977,11 +1003,6 @@ def run(root, case):
         [check] = flow["checks"]
         assert check["passed"] and "after" in check["output"]
         assert "fixture review passed" == flow["review"]
-        if mode == "team":
-            team = task()["team"]
-            assert team["plan"] and len(team["reports"]) == 1 and team["attempt"] == 1
-            assert (home / "repo/sample.txt").read_text() == "before\n"
-            assert (home / "planned").exists()
         open_gui()
         first = report()
         assert sum(v > 130 for v in first[::4]) > 1200

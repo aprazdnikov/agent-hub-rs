@@ -1224,3 +1224,13 @@ impl Executor for RefuseSpawn {
         panic!("isolation failure must precede launch")
     }
 }
+
+#[test]
+fn isolated_team_refuses_even_when_single_copy_is_supported() {
+    assert_eq!(
+        super::check_isolation(true, true, || true),
+        Err("Для этого режима недоступна защита исходной копии на уровне ОС.".to_owned())
+    );
+    assert!(!super::team_execution_available());
+    assert!(super::check_isolation(true, false, || true).is_ok());
+}
