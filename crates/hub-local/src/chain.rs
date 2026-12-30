@@ -155,7 +155,9 @@ fn open(path: &Path, _parent: Option<&File>, dir: bool) -> io::Result<File> {
     let mut opts = File::options();
     opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     if dir {
-        opts.access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        // Attribute-only opens do not participate in Windows share checks.
+        opts.access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     } else {
         opts.read(true).share_mode(FILE_SHARE_READ);
     }
@@ -250,8 +252,17 @@ mod tests {
         let moved = root.join("old");
         #[cfg(windows)]
         {
-            assert!(std::fs::rename(&sub, moved).is_err());
+            assert!(std::fs::rename(&sub, &moved).is_err());
             pin.check()?;
+            drop(pin);
+            std::fs::rename(&sub, &moved)?;
+            let child = moved.join("child");
+            std::fs::create_dir(&child)?;
+            let nested = Chain::open(&child, true)?;
+            assert!(std::fs::rename(&moved, &sub).is_err());
+            nested.check()?;
+            drop(nested);
+            std::fs::rename(&moved, &sub)?;
         }
         #[cfg(unix)]
         {
