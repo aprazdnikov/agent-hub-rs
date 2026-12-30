@@ -184,7 +184,7 @@ mod tests {
                 assert!(target.check().is_err());
             }
             Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {
-                target.check()?
+                target.check()?;
             }
             Err(e) => return Err(e),
         }
