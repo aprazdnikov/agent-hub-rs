@@ -55,6 +55,9 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then
             export TMPDIR=/private/tmp
+            # Keep unrelated Git process groups out of the ARM runner's concurrent
+            # fixture load. Tests that launch competing operations still do so.
+            if [[ "$RUNNER_ARCH" == ARM64 ]]; then export RUST_TEST_THREADS=1; fi
             # Concurrent previews hold one descriptor per pinned path component.
             if (( $(ulimit -Sn) < 4096 )); then ulimit -Sn 4096; fi
           fi

@@ -257,6 +257,8 @@ impl Drop for ProcessTree {
 }
 
 fn failure(context: &str, error: &io::Error) -> ProcessStatus {
+    #[cfg(test)]
+    eprintln!("{context}: {:?}, OS {:?}", error.kind(), error.raw_os_error());
     ProcessStatus::Failed(format!(
         "{context} ({:?}, код ОС {:?})",
         error.kind(),
