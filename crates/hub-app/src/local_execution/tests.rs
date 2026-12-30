@@ -916,13 +916,7 @@ async fn queue_runs_four_isolated_jobs_and_routes_approvals_to_the_correct_attem
     );
     runtime.respond(one.token, one.interaction.unwrap().id, Answer::Allow).unwrap();
     runtime.respond(two.token, two.interaction.unwrap().id, Answer::Deny).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while runtime.busy() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    worktree_start::wait_for_finish(&runtime).await;
     let saved = service.read().unwrap();
     assert_eq!(saved.get(first).unwrap().runs[0].state, RunState::Completed);
     assert_eq!(saved.get(second).unwrap().runs[0].state, RunState::Failed);

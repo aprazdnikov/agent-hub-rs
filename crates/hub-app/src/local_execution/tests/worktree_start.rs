@@ -82,7 +82,7 @@ pub(super) fn start(runtime: &SharedRuntime, task: &Task) {
         .unwrap();
 }
 
-async fn wait_for_finish(runtime: &SharedRuntime) {
+pub(super) async fn wait_for_finish(runtime: &SharedRuntime) {
     tokio::time::timeout(GIT_STAGE_TIMEOUT, async {
         while runtime.busy() {
             tokio::time::sleep(Duration::from_millis(20)).await;

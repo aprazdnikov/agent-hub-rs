@@ -98,7 +98,12 @@ pub(crate) async fn observe_stdout(
             };
         }
     };
-    let mut tree = ProcessTree { process, armed: true };
+    let mut tree = ProcessTree {
+        #[cfg(target_os = "macos")]
+        group: process.id().and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 1),
+        process,
+        armed: true,
+    };
     let stdout = tree.process.stdout().take();
     let stderr = tree.process.stderr().take();
     let finished = CancellationToken::new();
@@ -173,6 +178,8 @@ fn shell(command: &str) -> io::Result<Command> {
 }
 
 struct ProcessTree {
+    #[cfg(target_os = "macos")]
+    group: Option<i32>,
     process: Box<dyn ChildWrapper>,
     armed: bool,
 }
@@ -202,7 +209,25 @@ impl ProcessTree {
         } else {
             status
         };
-        if let Err(error) = self.stop() {
+        let stopped = self.stop();
+        #[cfg(target_os = "macos")]
+        let stopped = match (stopped, self.group) {
+            (Err(error), Some(group))
+                if error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32)
+                    && matches!(status, ProcessStatus::Completed(_)) =>
+            {
+                // Darwin can retain an exiting group after wait. Only probe with signal
+                // zero: never send a delayed kill to a potentially reused group number.
+                self.armed = false;
+                let gone = group_disappeared(|| {
+                    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), None)
+                })
+                .await;
+                if gone { Ok(()) } else { Err(error) }
+            }
+            (result, _) => result,
+        };
+        if let Err(error) = stopped {
             return failure("Не удалось остановить процессы действия", &error);
         }
         match tokio::time::timeout(CLEANUP_TIMEOUT, self.process.inner_mut().wait()).await {
@@ -239,6 +264,30 @@ impl ProcessTree {
         tokio::time::sleep(GRACE_TIMEOUT).await;
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+async fn group_disappeared(mut probe: impl FnMut() -> nix::Result<()>) -> bool {
+    for delay in [1, 2, 4, 8, 16, 32, 64] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        match probe() {
+            Err(nix::errno::Errno::ESRCH) => return true,
+            Err(nix::errno::Errno::EPERM) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn only_a_confirmed_missing_group_resolves_a_denied_signal() {
+    use nix::errno::Errno::{EIO, EPERM, ESRCH};
+    let mut replies = [Err(EPERM), Err(ESRCH)].into_iter();
+    assert!(group_disappeared(|| replies.next().unwrap_or(Ok(()))).await);
+    assert!(!group_disappeared(|| Err(EPERM)).await);
+    assert!(!group_disappeared(|| Ok(())).await);
+    assert!(!group_disappeared(|| Err(EIO)).await);
 }
 
 #[cfg(unix)]
