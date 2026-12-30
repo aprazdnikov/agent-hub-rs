@@ -32,12 +32,39 @@ def validate(env, publish=True):
     require(re.fullmatch("[0-9a-f]{64}", pin) and pin != "0" * 64, "invalid pin")
 
 
-def approved(history, actor):
-    reviews = [review for review in history
-               if any(item["name"] == "hub-release" for item in review["environments"])]
-    require(len(reviews) == 1 and reviews[0]["state"] == "approved"
-            and reviews[0]["user"]["login"].lower() not in ("", actor.lower()),
-            "independent hub-release approval required")
+def approved(env, api):
+    validate(env)
+    owner = "aprazdnikov"
+    owner_id = 31470767
+    run = env["GITHUB_RUN_ID"]
+    require(re.fullmatch("[1-9][0-9]*", run)
+            and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"] == owner
+            and env["GITHUB_ACTOR_ID"] == env["GITHUB_REPOSITORY_OWNER_ID"] == str(owner_id),
+            "owner dispatch required")
+    endpoint = f"repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run}"
+    data = json.loads(api(endpoint))
+    require(isinstance(data, dict) and data.get("id") == int(run)
+            and data.get("run_attempt") == 1 and data.get("event") == "workflow_dispatch"
+            and data.get("path") == ".github/workflows/release.yml"
+            and data.get("head_branch") == "main" and data.get("head_sha") == env["REVISION"],
+            "wrong release run")
+    for field in ("repository", "head_repository"):
+        repo = data.get(field)
+        require(isinstance(repo, dict) and repo.get("full_name") == env["GITHUB_REPOSITORY"]
+                and repo.get("id") == int(env["GITHUB_REPOSITORY_ID"]), "wrong repository")
+    history = json.loads(api(endpoint + "/approvals"))
+    require(isinstance(history, list) and len(history) == 1 and isinstance(history[0], dict),
+            "one manual approval required")
+    review = history[0]
+    environments = review.get("environments")
+    require(review.get("state") == "approved" and isinstance(environments, list)
+            and len(environments) == 1 and isinstance(environments[0], dict)
+            and environments[0].get("name") == "hub-release"
+            and environments[0].get("id") == 32673244705, "hub-release approval required")
+    for user in (data.get("actor"), data.get("triggering_actor"), review.get("user")):
+        require(isinstance(user, dict) and user.get("login") == owner
+                and user.get("id") == owner_id and user.get("type") == "User",
+                "owner identity required")
 
 
 def collect(data, revision, run, repository, branch, download, destination):
@@ -84,7 +111,7 @@ def main():
         return subprocess.check_output(["gh", "api", path])
 
     if sys.argv[1] == "publish":
-        approved(json.loads(api(endpoint + "/approvals")), env["GITHUB_ACTOR"])
+        approved(env, api)
         require(env["APPROVED_PIN"] == env["AGENT_HUB_RELEASE_PUBLIC_KEY"],
                 "environment pin mismatch")
         tag = env["RELEASE_TAG"]

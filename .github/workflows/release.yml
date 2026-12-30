@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       publish:
-        description: Publish after independent environment approval
+        description: Publish after manual owner approval in hub-release
         type: boolean
         default: false
 

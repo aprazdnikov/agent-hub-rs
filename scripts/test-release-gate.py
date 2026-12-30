@@ -1,4 +1,5 @@
 """Offline publication policy checks."""
+import json
 import hashlib
 import io
 from pathlib import Path
@@ -31,11 +32,39 @@ for key, value in dict(GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="2",
                        GITHUB_REF_PROTECTED="false", REVISION="a" * 39, GITHUB_SHA="b" * 40,
                        AGENT_HUB_RELEASE_PUBLIC_KEY="0" * 64).items():
     reject("validate", env | {key: value})
-review = dict(environments=[dict(name="hub-release")], user=dict(login="reviewer"), state="approved")
-gate["approved"]([review], "owner")
-for history in ([], [review, review], [review | dict(state="rejected")],
-                [review | dict(environments=[])], [review | dict(user=dict(login="OWNER"))]):
-    reject("approved", history, "owner")
+owner = dict(login="aprazdnikov", id=31470767, type="User")
+repo = dict(full_name=env["GITHUB_REPOSITORY"], id=1401968336)
+dispatch = env | dict(GITHUB_RUN_ID="123", GITHUB_ACTOR=owner["login"],
+                      GITHUB_TRIGGERING_ACTOR=owner["login"], GITHUB_ACTOR_ID=str(owner["id"]),
+                      GITHUB_REPOSITORY_OWNER_ID=str(owner["id"]), GITHUB_REPOSITORY_ID=str(repo["id"]))
+run = dict(id=123, run_attempt=1, event="workflow_dispatch", path=".github/workflows/release.yml",
+           head_branch="main", head_sha=revision, actor=owner, triggering_actor=owner,
+           repository=repo, head_repository=repo)
+environment = dict(name="hub-release", id=32673244705)
+review = dict(environments=[environment], user=owner, state="approved")
+
+
+def fixture(metadata=run, history=[review]):
+    endpoint = "repos/aprazdnikov/agent-hub-rs/actions/runs/123"
+    responses = {endpoint: metadata, endpoint + "/approvals": history}
+    return lambda path: json.dumps(responses[path])
+
+
+gate["approved"](dispatch, fixture())
+for history in (None, {}, [], [None], [review, review], [review | dict(state="rejected")],
+                [review | dict(state="bypassed")], [review | dict(environments=[])],
+                [review | dict(environments=[environment | dict(id=1)])],
+                [review | dict(environments=[environment | dict(name="other")])],
+                [review | dict(user=owner | dict(login="other"))],
+                [review | dict(user=owner | dict(id=1))], [review | dict(user=None)]):
+    reject("approved", dispatch, fixture(history=history))
+for field, value in dict(id=124, run_attempt=2, event="push", path="other", head_branch="other",
+                         head_sha="b" * 40, actor=None, triggering_actor=owner | dict(id=1),
+                         repository={}, head_repository=repo | dict(id=1)).items():
+    reject("approved", dispatch, fixture(run | {field: value}))
+for field in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR", "GITHUB_ACTOR_ID",
+              "GITHUB_REPOSITORY_OWNER_ID", "GITHUB_RUN_ID"):
+    reject("approved", dispatch | {field: "other"}, fixture())
 gate["tag_check"]("v1", revision, revision, [[]])
 reject("tag_check", "v1", revision, "c" * 40, [])
 reject("tag_check", "v1", revision, revision, [[], [dict(tag_name="v1")]])

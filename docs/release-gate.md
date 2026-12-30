@@ -8,7 +8,10 @@ a new dispatch. No prior run ID or external ZIP can be supplied.
 
 Before publication, protect main and the version tags against modification, require
 review of workflow changes, and restrict the hub-release environment to main.
-Require independent reviewers, disable self-approval and admin bypass. Put
+Require manual approval by aprazdnikov, allow owner self-review and disable admin bypass.
+Only the owner may dispatch and approve the same first attempt. The gate checks
+the run and approval endpoints, actor IDs, SHA and environment ID 32673244705.
+Recreating the environment requires reviewing the pinned ID before use. Put
 AGENT_HUB_RELEASE_PRIVATE_PEM only in that environment. Set the repository
 variable AGENT_HUB_RELEASE_PUBLIC_KEY and the environment variable HUB_APPROVED_PIN
 to the independently verified lowercase Ed25519 public key used by Ferron.
