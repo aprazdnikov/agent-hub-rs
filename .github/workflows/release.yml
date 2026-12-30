@@ -1,20 +1,57 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact main or g17/integration commit
+        required: true
+        type: string
+      publish:
+        description: Publish after independent environment approval
+        type: boolean
+        default: false
+
+concurrency: hub-release
 
 permissions:
   contents: read
 
 env:
+  REVISION: ${{ inputs.revision }}
+  CARGO_PROFILE_RELEASE_LTO: "off"
   MACOSX_DEPLOYMENT_TARGET: "12.0"
   AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
   CARGO_TERM_COLOR: always
-  SCCACHE_GHA_ENABLED: "true"
+  RUSTC_WRAPPER: ""
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  candidate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - id: version
+        run: |
+          python3 - <<'PYTHON'
+          import os, re, runpy, tomllib
+          from pathlib import Path
+          runpy.run_path("scripts/release-gate.py")["validate"](os.environ, "${{ inputs.publish }}" == "true")
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not Path(f"docs/releases/v{version}.md").read_text().strip():
+              raise SystemExit("invalid version or notes")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag=v{version}", file=output)
+          PYTHON
+
   build:
+    needs: candidate
+    env:
+      RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
     name: ${{ matrix.target }}
     strategy:
       fail-fast: true
@@ -29,24 +66,15 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - name: Tag matches the crate version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          test "v${version}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
-          test -s "docs/releases/${GITHUB_REF_NAME}.md" || { echo "release notes missing for ${GITHUB_REF_NAME}"; exit 1; }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Toolchain
         run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p hub-app
       - run: cargo test --locked --target ${{ matrix.target }} -p hub-local
       - name: Check compiled release pin, redirected streams and IPC availability
-        run: python3 scripts/test-release-modes.py "target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}" "${GITHUB_REF_NAME#v}"
+        run: python3 scripts/test-release-modes.py "target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}" "${RELEASE_TAG#v}"
       - name: Install NSIS
         if: runner.os == 'Windows'
         shell: pwsh
@@ -60,13 +88,9 @@ jobs:
       - name: Test Windows installation
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: ./scripts/test-windows-installer.ps1 "target/${{ matrix.target }}/release/agent-hub.exe" ($env:RELEASE_TAG.Substring(1))
       - name: Test macOS bundle packaging
         if: runner.os == 'macOS'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           built="target/${{ matrix.target }}/release/agent-hub"
           case "${{ matrix.target }}" in
@@ -76,12 +100,8 @@ jobs:
           bash scripts/test-macos-package.sh "$built" "${RELEASE_TAG#v}"
       - name: Test Debian packaging
         if: runner.os == 'Linux'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: bash scripts/test-deb-package.sh "target/${{ matrix.target }}/release/agent-hub" "${RELEASE_TAG#v}"
       - name: Package
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           name=agent-hub-${{ matrix.target }}
           built=target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}
@@ -113,23 +133,86 @@ jobs:
             printf '%s  %s\n' "${line%% *}" "$file" > "${file}.sha256"
           done
           ls -l
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ matrix.target }}
+          if-no-files-found: error
           path: dist/*
 
-  publish:
-    needs: build
+  verify:
+    needs: [ci, candidate, build]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      actions: read
+    outputs:
+      inventory: ${{ steps.collect.outputs.inventory }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          path: dist
-          merge-multiple: true
-      - run: python3 scripts/test-release-manifest.py
+          persist-credentials: false
+      - id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-gate.py verify >> "$GITHUB_OUTPUT"
+      - name: Validate full inventory with an ephemeral key
+        env:
+          RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          openssl genpkey -algorithm ED25519 -out "$key"
+          pin=$(openssl pkey -in "$key" -pubout -outform DER | tail -c32 | xxd -p -c32)
+          python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$REVISION" "$pin" --sign "$key"
+          python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$REVISION" "$pin"
+
+      - name: Install Linux package on clean Ubuntu images
+        env:
+          RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for os in 20.04 22.04 24.04 26.04; do
+            docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/scripts:/scripts:ro" \
+              -e AGENT_HUB_RELEASE_PUBLIC_KEY "ubuntu:$os" bash -euc '
+                apt-get update
+                if [[ "$1" == 20.04 ]]; then
+                  if apt-get -s install /dist/*.deb > /tmp/apt 2>&1; then exit 1; fi
+                  grep -E "Depends: (libc6|python3)" /tmp/apt
+                  exit
+                fi
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /dist/*.deb
+                apt-get check
+                test -z "$(dpkg -C)"
+                cd /dist
+                sha256sum -c agent-hub-x86_64-unknown-linux-gnu.sha256
+                test "$(sha256sum /usr/bin/agent-hub | cut -d" " -f1)" = "$(cut -d" " -f1 agent-hub-x86_64-unknown-linux-gnu.sha256)"
+                ldd /usr/bin/agent-hub > /tmp/loader
+                if grep "not found" /tmp/loader; then exit 1; fi
+                runuser -u nobody -- python3 /scripts/test-release-modes.py /usr/bin/agent-hub "$2"
+              ' _ "$os" "${RELEASE_TAG#v}"
+          done
+
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    needs: [candidate, verify]
+    environment: hub-release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify environment approval, tag and original artifact set
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PIN: ${{ vars.HUB_APPROVED_PIN }}
+          EXPECTED: ${{ needs.verify.outputs.inventory }}
+        run: python3 scripts/release-gate.py publish
       - name: Sign exact artifact inventory and verify against the pinned key
         env:
           SIGNING_KEY: ${{ secrets.AGENT_HUB_RELEASE_PRIVATE_PEM }}
@@ -140,11 +223,13 @@ jobs:
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
-          python3 scripts/release-manifest.py dist "${GITHUB_REF_NAME#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY" --sign "$key"
+          python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY" --sign "$key"
       - name: Recheck signed inventory
-        run: python3 scripts/release-manifest.py dist "${GITHUB_REF_NAME#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY"
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          body_path: docs/releases/${{ github.ref_name }}.md
-          generate_release_notes: false
+        run: python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY"
+      - name: Publish only to the verified pre-existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)" = "$REVISION"
+          gh release create "$RELEASE_TAG" --verify-tag --notes-file "docs/releases/$RELEASE_TAG.md" dist/*

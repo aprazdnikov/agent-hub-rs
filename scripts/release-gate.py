@@ -18,12 +18,14 @@ def require(condition, reason):
         raise SystemExit(reason)
 
 
-def validate(env):
+def validate(env, publish=True):
     require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
             and env["GITHUB_RUN_ATTEMPT"] == "1"
             and env["GITHUB_REPOSITORY"] == "aprazdnikov/agent-hub-rs"
-            and env["GITHUB_REF"] == "refs/heads/main"
-            and env["GITHUB_REF_PROTECTED"] == "true", "protected main dispatch required")
+            and ((env["GITHUB_REF"] == "refs/heads/main"
+                  and env["GITHUB_REF_PROTECTED"] == "true")
+                 or (not publish and env["GITHUB_REF"] == "refs/heads/g17/integration")),
+            "protected main or integration build dispatch required")
     require(re.fullmatch("[0-9a-f]{40}", env["REVISION"])
             and env["REVISION"] == env["GITHUB_SHA"], "wrong commit")
     pin = env["AGENT_HUB_RELEASE_PUBLIC_KEY"]
@@ -38,7 +40,7 @@ def approved(history, actor):
             "independent hub-release approval required")
 
 
-def collect(data, revision, run, repository, download, destination):
+def collect(data, revision, run, repository, branch, download, destination):
     artifacts = data["artifacts"]
     require(data["total_count"] == len(artifacts) == len(targets)
             and {item["name"] for item in artifacts} == set(targets), "unexpected targets")
@@ -47,7 +49,7 @@ def collect(data, revision, run, repository, download, destination):
         origin = item["workflow_run"]
         require(origin["id"] == int(run) and origin["head_sha"] == revision
                 and origin["repository_id"] == origin["head_repository_id"] == int(repository)
-                and origin["head_branch"] == "main" and item["expired"] is False,
+                and origin["head_branch"] == branch and item["expired"] is False,
                 "wrong artifact origin")
         content = download(int(item["id"]))
         require("sha256:" + hashlib.sha256(content).hexdigest() == item["digest"],
@@ -73,7 +75,7 @@ def tag_check(tag, revision, commit, releases):
 
 def main():
     env = os.environ
-    validate(env)
+    validate(env, sys.argv[1] != "verify")
     run = env["GITHUB_RUN_ID"]
     base = "repos/" + env["GITHUB_REPOSITORY"] + "/actions/"
     endpoint = base + "runs/" + run
@@ -91,7 +93,7 @@ def main():
                                             f"repos/{env['GITHUB_REPOSITORY']}/releases"])
         tag_check(tag, env["REVISION"], commit["sha"], json.loads(releases))
     digest = collect(json.loads(api(endpoint + "/artifacts")), env["REVISION"], run,
-                     env["GITHUB_REPOSITORY_ID"],
+                     env["GITHUB_REPOSITORY_ID"], env["GITHUB_REF_NAME"],
                      lambda number: api(base + f"artifacts/{number}/zip"), Path("dist"))
     if sys.argv[1] == "publish":
         require(env["EXPECTED"] == digest, "artifact set changed after verification")

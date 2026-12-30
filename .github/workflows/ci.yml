@@ -2,15 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, g17/integration]
   pull_request:
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  SCCACHE_GHA_ENABLED: "true"
+  RUSTC_WRAPPER: ""
 
 jobs:
   check:
@@ -21,7 +23,7 @@ jobs:
         os: [ubuntu-latest, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Check Ferron v1 manifest and fixture coverage
         if: runner.os == 'Linux'
         run: python3 scripts/ferron-contract.py
@@ -34,8 +36,6 @@ jobs:
         run: bash scripts/test-install-macos.sh
       - name: Toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
       - name: Check desktop system clipboard support
         shell: bash
         run: cargo tree --locked -p hub-app -e features -i egui-winit | grep -F 'egui-winit feature "clipboard"'
@@ -43,13 +43,31 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
 
+      - name: Client SDK and offline release regressions
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for test in release-gate release-manifest ferron-manifest ferron-capture ferron-rollback; do
+            python3 "scripts/test-$test.py"
+          done
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked --target wasm32-unknown-unknown -p hub-ui-prototype
+          bash scripts/ferron-native-sdk.sh "$RUNNER_TEMP/sdk"
+          export CARGO_TARGET_DIR="$PWD/target"
+          cd "$RUNNER_TEMP/sdk"
+          sha256sum -c CLIENT.SHA256SUMS
+          cargo test --workspace --locked
+
   deny:
     env:
       RUSTC_WRAPPER: ""
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: cargo install cargo-deny --locked --version 0.20.2
+      - run: cargo deny --locked check
+      - run: cargo install cargo-shear --locked --version 1.14.1
+      - run: cargo shear
 
   packaging:
     name: Packaging (${{ matrix.os }})
@@ -59,11 +77,9 @@ jobs:
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Toolchain
         run: rustup toolchain install
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
       - run: cargo build -p hub-app --bin agent-hub --locked
       - name: Test Debian package
         if: runner.os == 'Linux'

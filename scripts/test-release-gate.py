@@ -23,6 +23,9 @@ def reject(function, *args):
 
 
 gate["validate"](env)
+integration = env | dict(GITHUB_REF="refs/heads/g17/integration", GITHUB_REF_PROTECTED="false")
+gate["validate"](integration, False)
+reject("validate", integration)
 for key, value in dict(GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="2",
                        GITHUB_REPOSITORY="fork/repo", GITHUB_REF="refs/tags/v1",
                        GITHUB_REF_PROTECTED="false", REVISION="a" * 39, GITHUB_SHA="b" * 40,
@@ -52,7 +55,7 @@ for number, target in enumerate(gate["targets"]):
                           digest="sha256:" + hashlib.sha256(archives[number]).hexdigest()))
 data = dict(total_count=4, artifacts=artifacts)
 with tempfile.TemporaryDirectory() as root:
-    args = revision, 9, 1, archives.get
+    args = revision, 9, 1, "main", archives.get
     gate["collect"](data, *args, Path(root) / "ok")
     reject("collect", data | dict(total_count=5), *args, Path(root) / "extra")
     changes = [dict(expired=True), dict(digest="wrong")]
