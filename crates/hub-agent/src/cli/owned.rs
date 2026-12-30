@@ -22,12 +22,12 @@ pub struct Child {
 /// assignment must never cause a retry as an ordinary unsupervised process.
 pub fn spawn_owned(mut command: Command) -> io::Result<Child> {
     #[cfg(any(windows, target_os = "macos"))]
-    let _pin = crate::native_pin::prepare(&mut command)?;
+    let pin = crate::native_pin::prepare(&mut command)?;
     #[cfg(windows)]
     {
         let (job, mut process) = hub_local::process_job::Job::spawn(
             command,
-            crate::native_pin::release_check(_pin.clone()),
+            crate::native_pin::release_check(pin.clone()),
         )?;
         let job = std::sync::Arc::new(job);
         let _ = MONITORS.try_with(|jobs| jobs.borrow_mut().push(job.clone()));
@@ -42,7 +42,7 @@ pub fn spawn_owned(mut command: Command) -> io::Result<Child> {
     #[cfg(target_os = "macos")]
     {
         let mut process =
-            group::Guarded::spawn_checked(command, crate::native_pin::release_check(_pin.clone()))?;
+            group::Guarded::spawn_checked(command, crate::native_pin::release_check(pin.clone()))?;
         Ok(Child {
             stdin: process.stdin.take(),
             stdout: process.stdout.take(),

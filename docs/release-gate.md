@@ -21,3 +21,13 @@ SHA and inventory before approving hub-release. Refuse unsigned or untested
 artifacts. A tag alone does nothing. Any existing release, including a draft,
 blocks creation. After verifying the published downloads, update the site and
 dispatch Pages manually.
+
+## Integration packaging
+
+A push to g17/integration runs a separate read-only package check. Its public-pin
+job checks only the availability and format of the repository variable. The four
+builds use a disposable public key whose private half is discarded immediately.
+A different one-time key exercises signing and verification of the full inventory
+in the final job. Neither the signature nor the manifest is uploaded. The test-*
+artifacts expire after one day and must never be distributed. Release always
+builds its own inventory and checks its own run and approved pin.
