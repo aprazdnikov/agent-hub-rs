@@ -49,6 +49,10 @@ def run(root, case):
         gui = sp.Popen([owner.binary], cwd=home, env=env)
         owner.until(lambda: sp.run(["xdotool", "search", "--onlyvisible", "--name", f"isolated {pid}$"],
                                    capture_output=True).returncode == 0, "desktop")
+        # After restart four cards and the interaction grant can clip the
+        # lower button edge. Keep both edges visible for owner.approve.
+        window, = owner.x("search", "--onlyvisible", "--name", f"isolated {pid}$").splitlines()
+        owner.x("windowsize", "--sync", window.decode(), 1100, 850)
         time.sleep(.6)
 
     def stop():

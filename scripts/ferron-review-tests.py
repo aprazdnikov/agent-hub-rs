@@ -28,6 +28,15 @@ def run(root, case):
     del env["AGENT_HUB_FIXTURE"]
     env["GIT_ALLOW_PROTOCOL"]="file"
     repo=home/"A/магазин"
+    isolated = case != "review"
+    task = 2 if isolated else 1
+    task_id = str(task)
+    other_id = "1" if isolated else "2"
+    if not isolated:
+        # Shared preparation requires a clean checkout. The executor stages
+        # the simulated prior edits after Git has prepared the branch.
+        (repo/"outside").unlink()
+        (repo/"note.txt").write_text("original\n")
     book=home/"data/agent-hub/topics.tasks.json"
     def test(path,ok):
         p=sp.run(["python3","-I","-B","test.py"],env=env,cwd=path,capture_output=True)
@@ -77,7 +86,7 @@ def run(root, case):
     def connect(binding=None):
         return owner.write_session(root,home,git=True,prepared=True,decisions=True,review=True,binding=binding,height=1400)
     def typed(action,run):
-        with sp.Popen([sys.argv[2],home,action,"2",str(run),uid(),uid()],env=env,stdout=sp.PIPE,text=True) as proc:
+        with sp.Popen([sys.argv[2],home,action,task_id,str(run),uid(),uid()],env=env,stdout=sp.PIPE,text=True) as proc:
             assert proc.stdout.readline().strip()=="pending"
             if action=="allow":
                 window=owner.x("search","--onlyvisible","--name",f"isolated {pid}$").splitlines()[0].decode()
@@ -97,21 +106,21 @@ def run(root, case):
         if case!="deny" and len(sys.argv)>2:
             typed("allow",1 if method=="tasks.start" else 2)
         else:
-            peer("approvals.respond",dict(**scope,task_id="2",operation_id=uid(),
+            peer("approvals.respond",dict(**scope,task_id=task_id,operation_id=uid(),
             run_token=request["run_token"],request_id=request["request_id"],
             expected_revision=request["revision"],allow=case!="deny"))
         def ready():
-            runs=json.loads(book.read_bytes())["tasks"][1]["runs"]
+            runs=json.loads(book.read_bytes())["tasks"][task-1]["runs"]
             return runs[-1]["state"]=="completed"
         owner.until(ready,"completed")
         if method=="tasks.rework":
             def event():
-                observed=peer("tasks.get",dict(**scope,task_id="2"))["attempts"]
+                observed=peer("tasks.get",dict(**scope,task_id=task_id))["attempts"]
                 if not peer.last_event or observed!=peer.last_event["results"] or observed[-1]["state"]!="completed":
                     return False
                 assert observed[-1]["operation_id"]==cmd["operation_id"]
                 assert peer("events.subscribe",scope)["results"]==observed
-                assert peer("results.get",dict(**scope,task_id="2",run=2))["history"]==observed
+                assert peer("results.get",dict(**scope,task_id=task_id,run=2))["history"]==observed
                 return True
             owner.until(event,"review origin before restart")
         print(method,"completed after disconnect")
@@ -119,11 +128,11 @@ def run(root, case):
     try:
         start()
         rpc,project=connect()
-        prep=prepare(2)
+        prep=prepare(task)
         rpc("git.prepare",prep)
         assert result(prep)["state"]=="Ready"
         time.sleep(.4)
-        args=query(2)
+        args=query(task)
         args.pop("branch")
         q=owner.confirmation_query(rpc,home,args,repo)
         text="unsaved буфер\n"
@@ -133,9 +142,10 @@ def run(root, case):
         example=json.loads(examples.read_text().splitlines()[2])["params"]["sources"][-1]
         failed=dict(example,text=failure,command="python3 -I -B test.py",sha256=hashlib.sha256(failure.encode()).hexdigest())
         q.update(sources=[source,failed],confirm_method="tasks.start")
-        q["target"].update(mode="isolated",base="prepared")
+        q["target"].update(mode="isolated" if isolated else "shared",base="prepared")
         plan=rpc("tasks.preview",q)
         cwd=Path(plan["context"]["target"]["actual_root"])
+        assert (cwd == repo) == (not isolated)
         test(cwd,False)
         cmd=owner.confirmation_body(q,plan)
         answer(cmd,"tasks.start")
@@ -149,17 +159,17 @@ def run(root, case):
         start()
         rpc,project=connect()
         def get(run):
-            return rpc("results.get",dict(project_id=project,task_id="2",run=run))
+            return rpc("results.get",dict(project_id=project,task_id=task_id,run=run))
         a=get(1)
         if case=="deny":
             assert a["run_delta"]==a["all_changes"]=="unavailable" and not a["attachments"],a
             for scope in ("run_delta","all_changes"):
-                patch=rpc("results.diff",dict(project_id=project,task_id="2",run=1,snapshot_id=a["snapshot_id"],scope=scope))
+                patch=rpc("results.diff",dict(project_id=project,task_id=task_id,run=1,snapshot_id=a["snapshot_id"],scope=scope))
                 assert patch["state"]=="unavailable" and "недоступен" in patch["text"]
             print("denied through second channel, unavailable after restart OK")
             return
         def address(summary):
-            return dict(project_id=project,task_id="2",run=summary["run"],snapshot_id=summary["snapshot_id"])
+            return dict(project_id=project,task_id=task_id,run=summary["run"],snapshot_id=summary["snapshot_id"])
         def target(summary):
             return dict(address(summary),expected_revision=summary["revision"],rules_revision=summary["rules_revision"])
         def diff(summary,scope="run_delta"):
@@ -173,7 +183,7 @@ def run(root, case):
             print("stable metadata, unavailable bytes",item["sha256"])
         unavailable(a)
         stored.write_bytes(original)
-        detail = dict(project_id=project,task_id="2",run=1)
+        detail = dict(project_id=project,task_id=task_id,run=1)
         peer,peer_project=connect(rpc.binding)
         peer("results.get",dict(detail,project_id=peer_project),expected="unavailable")
         rpc("results.get",dict(detail,project_id=uid()),expected="wrong_project")
@@ -211,6 +221,35 @@ def run(root, case):
                   dict(path="label.txt",side="old",line=1,fragment="subtotal",text="Capitalize")]
         preview=dict(target(a),comments=comments)
         before=book.read_bytes()
+        def git_state():
+            def state(path):
+                def git(*args):
+                    return sp.check_output(["git","--no-optional-locks",*args],cwd=path,env=env)
+                return (git("rev-parse","HEAD"),git("worktree","list","--porcelain"),
+                        (path/git("rev-parse","--git-path","index").decode().strip()).read_bytes(),
+                        git("diff","--binary"),git("status","--porcelain"))
+            return state(repo),state(cwd)
+        def accept_preserves_git(summary):
+            state=git_state()
+            accept=dict(target(summary),operation_id=uid())
+            assert rpc("tasks.accept",accept)==rpc("tasks.accept",accept)
+            assert state==git_state()
+            print("accept_preserves_git OK")
+        if isolated:
+            assert "review.preview" not in a["allowed_actions"]
+            assert "tasks.accept" in a["allowed_actions"]
+            rpc("review.preview",preview,expected="unavailable")
+            rpc("tasks.rework",dict(preview,operation_id=uid(),preview_id=uid()),expected="stale_result")
+            assert book.read_bytes()==before
+            accept_preserves_git(a)
+            sp.run(["git","worktree","remove","--force",cwd],cwd=repo,env=env,check=True)
+            assert not cwd.exists() and diff(get(1))==delta
+            assert rpc("results.checks",address(a))["checks"][-1]["passed"]
+            assert output(get(1))==report
+            test(repo,False)
+            print("isolated rework refused, review_after_worktree_removed OK")
+            return
+        assert "review.preview" in a["allowed_actions"]
         for change in (dict(fragment="sum"),dict(line=2)):
             bad=dict(preview,comments=[comments[0],dict(comments[1],**change)])
             rpc("review.preview",bad,expected="stale_result")
@@ -254,29 +293,9 @@ def run(root, case):
         assert b["attempt"]["rework_of"]==1 and len(b["history"])==2 and diff(a)==delta
         assert len(list((home/"review").glob("*/*")))==2
         test(cwd,True)
-        test(repo,False)
-        def git_state():
-            def state(path):
-                def git(*args):
-                    return sp.check_output(["git","--no-optional-locks",*args],cwd=path,env=env)
-                return (git("rev-parse","HEAD"),git("worktree","list","--porcelain"),
-                        (path/git("rev-parse","--git-path","index").decode().strip()).read_bytes(),
-                        git("diff","--binary"),git("status","--porcelain"))
-            return state(repo),state(cwd)
-        def accept_preserves_git():
-            state=git_state()
-            accept=dict(target(b),operation_id=uid())
-            assert rpc("tasks.accept",accept)==rpc("tasks.accept",accept)
-            assert state==git_state()
-            print("accept_preserves_git OK")
-        accept_preserves_git()
-        def review_after_worktree_removed():
-            sp.run(["git","worktree","remove","--force",cwd],cwd=repo,env=env,check=True)
-            assert diff(get(1))==delta and diff(get(2))==diff(b)
-            assert rpc("results.checks",address(a))["checks"][-1]["passed"]
-            assert output(get(1))==report
-            print("review_after_worktree_removed OK")
-        review_after_worktree_removed()
+        test(repo,True)
+        accept_preserves_git(b)
+        assert diff(get(1))==delta and diff(get(2))==diff(b)
         rpc("access.revoke",dict(project_id=project,operation_id=uid(),binding_id=rpc.binding))
         rpc("results.get",dict(detail,project_id=project),expected="access_denied")
         rpc("operations.get",lookup(cmd),expected="access_denied")
@@ -299,7 +318,7 @@ def run(root, case):
         assert not apply(price).returncode
         test(transfer,True)
         assert (transfer/"label.txt").read_text()=="subtotal\n"
-        test(repo,False)
+        test(repo,True)
         assert (home/"B/магазин/marker").read_text()=="B-private-marker\n"
         print("selected block and conflict OK")
         for version,git,review in (("1.5",False,False),("1.5",True,False),("1.6",True,False),("1.6",False,True),("1.6",True,True)):
@@ -309,7 +328,7 @@ def run(root, case):
                 review_version=version,review_grant=review,height=1400,grant_git=git)
             scope=dict(project_id=project)
             view=rpc("events.subscribe",scope)
-            attempts=rpc("tasks.get",dict(**scope,task_id="2"))["attempts"]
+            attempts=rpc("tasks.get",dict(**scope,task_id=task_id))["attempts"]
             assert view["results"]==attempts
             assert attempts[-1].get("operation_id")== (cmd["operation_id"] if git and review else None)
             assert bool(attempts[0].get("operation_id"))==git
@@ -319,12 +338,12 @@ def run(root, case):
                 rpc("operations.get",lookup(cmd),expected="access_denied")
             else:
                 assert rpc("operations.get",lookup(cmd))==dict(receipt,project_id=project)
-            shared=rpc("tasks.get",dict(**scope,task_id="1"))["task"]
+            other=rpc("tasks.get",dict(**scope,task_id=other_id))["task"]
             rpc.last_event=None
-            rpc("tasks.archive",dict(**scope,task_id="1",expected_revision=shared["revision"],
-                archived=not shared["archived"],operation_id=uid()))
+            rpc("tasks.archive",dict(**scope,task_id=other_id,expected_revision=other["revision"],
+                archived=not other["archived"],operation_id=uid()))
             def changed():
-                rpc("tasks.get",dict(**scope,task_id="2"))
+                rpc("tasks.get",dict(**scope,task_id=task_id))
                 return rpc.last_event and rpc.last_event["results"]==attempts
             owner.until(changed,"scoped event")
             print("origin matrix OK",version,git,review)
@@ -384,4 +403,5 @@ def preserve_edits(root,case):
 patch_cases()
 owner.isolated("preserve",preserve_edits)
 owner.isolated("deny",run,1400)
+owner.isolated("isolated",run,1400)
 owner.isolated("review", run, 1400)
