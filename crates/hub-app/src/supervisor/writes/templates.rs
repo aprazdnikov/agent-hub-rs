@@ -37,8 +37,8 @@ impl Store {
         let mut f = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut f, self)?;
         f.as_file().sync_all()?;
-        f.persist(path)?;
-        fs::File::open(dir)?.sync_all()
+        let saved = f.persist(path)?;
+        super::review_files::sync_saved(dir, &saved)
     }
     fn revision(&self, id: &str, expected: u64) -> Result<()> {
         if !valid(id) {

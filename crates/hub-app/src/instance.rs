@@ -32,6 +32,15 @@ impl InstanceLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
         }
+        #[cfg(windows)]
+        let file = match hub_local::create_private_lock(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                hub_local::check_private(path).map_err(failed)?;
+                options.write(true).open(path).map_err(failed)?
+            }
+            result => result.map_err(failed)?,
+        };
+        #[cfg(unix)]
         let file = options.create(true).write(true).truncate(false).open(path).map_err(failed)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),
