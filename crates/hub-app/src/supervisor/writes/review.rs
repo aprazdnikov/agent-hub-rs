@@ -921,7 +921,7 @@ impl DesktopDiff {
         .await
         .map(Self)
     }
-    pub(crate) async fn finish(self, cwd: &Path) -> Option<(String, String)> {
+    pub(crate) async fn comparison(&self, cwd: &Path) -> Option<(String, String)> {
         let data = self.0.compare(cwd).await?;
         let all = data.pointer("/all_changes/text")?.as_str()?;
         let delta = data.pointer("/run_delta/text")?.as_str()?;
@@ -1112,7 +1112,11 @@ mod tests {
         .await
         .unwrap();
         fs::write(&file, b"new").unwrap();
-        let (all, delta) = desktop.finish(&repo).await.unwrap();
+        let baseline = crate::task_diff::TaskBaseline::Desktop(Box::new(desktop));
+        let review = crate::task_diff::capture_for_task(&repo, &baseline).await;
+        let saved = crate::task_diff::capture_for_task(&repo, &baseline).await;
+        assert_eq!(review.attempt, saved.attempt);
+        let (all, delta) = (saved.all, saved.attempt);
         assert!(all.contains("+new") && delta.contains("-old"));
         let output = capture(&repo, "after", &before).await.unwrap();
         let value: Value = serde_json::from_slice(&output).unwrap();

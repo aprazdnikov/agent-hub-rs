@@ -1071,15 +1071,15 @@ impl Worker {
         };
         attempt.check_workspace()?;
         #[cfg(target_os = "macos")]
-        let desktop = if !IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+        if !IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
             && self.executor.capture_changes()
             && self.channel.worktree_workspace.get().is_none()
             && hub_agent::cli::OPINION.try_with(|_| ()).is_err()
+            && let Some(diff) =
+                crate::supervisor::writes::review::DesktopDiff::begin(cwd, &attempt.workspace).await
         {
-            crate::supervisor::writes::review::DesktopDiff::begin(cwd, &attempt.workspace).await
-        } else {
-            None
-        };
+            baseline = crate::task_diff::TaskBaseline::Desktop(Box::new(diff));
+        }
         let (capture, requires_capture) = attempt.begin_capture(cwd).await?;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;
@@ -1126,8 +1126,8 @@ impl Worker {
         }
         attempt.check_workspace()?;
         #[cfg(target_os = "macos")]
-        if let Some(diff) = desktop
-            && let Some((all, delta)) = diff.finish(cwd).await
+        if let crate::task_diff::TaskBaseline::Desktop(diff) = &baseline
+            && let Some((all, delta)) = diff.comparison(cwd).await
         {
             self.service.access(Access::Internal, |book, _| {
                 attempt.check_workspace()?;

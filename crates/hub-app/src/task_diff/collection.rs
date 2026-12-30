@@ -10,6 +10,8 @@ type Snapshots = BTreeMap<PathBuf, Option<Baseline>>;
 
 pub(crate) enum TaskBaseline {
     Single(Option<Baseline>),
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    Desktop(Box<crate::supervisor::writes::review::DesktopDiff>),
     Collection(Result<Snapshots, String>),
 }
 
@@ -52,6 +54,13 @@ fn message(text: String) -> Comparison {
 
 pub(crate) async fn capture_for_task(cwd: &Path, baseline: &TaskBaseline) -> Comparison {
     let snapshots = match baseline {
+        #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+        TaskBaseline::Desktop(snapshot) => {
+            return match snapshot.comparison(cwd).await {
+                Some((all, attempt)) => Comparison { all, attempt },
+                None => message("Снимок Git недоступен: не удалось подтвердить сравнение.".into()),
+            };
+        }
         TaskBaseline::Single(base) => return capture(cwd, base.as_ref(), "").await,
         TaskBaseline::Collection(Err(reason)) => {
             return message(format!("Снимок рабочей области недоступен: {reason}"));
