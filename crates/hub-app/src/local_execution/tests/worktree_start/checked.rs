@@ -28,7 +28,7 @@ impl Fixture {
             Self::publish(&seed, "initial");
         }
         git(base, &["clone", "--origin", remote, "origin.git", "work"]);
-        let work = base.join("work").canonicalize().unwrap();
+        let work = dunce::canonicalize(base.join("work")).unwrap();
         let mut book = TaskBook::default();
         let mut rules = book.rules(&work);
         rules.git = Some(GitPolicy { remote: remote.into(), base: "main".into() });
@@ -352,7 +352,18 @@ async fn identical_clone_invalidates_confirmation() {
             let other = base.join("other");
             let part = if metadata_only { ".git" } else { "" };
             let old = base.join("original");
-            fs::rename(repo.work.join(part), &old).unwrap();
+            let original = if metadata_only { repo.work.join(part) } else { repo.work.clone() };
+            let moved = fs::rename(&original, &old);
+            if cfg!(windows) {
+                // Both the checkout and its metadata must remain pinned until release.
+                assert!(matches!(moved.unwrap_err().raw_os_error(), Some(5 | 32)));
+                assert_eq!(plan.preflight(&CancellationToken::new()).await, Ok(()));
+                drop(plan);
+                fs::rename(&original, &old).unwrap();
+                fs::rename(old, original).unwrap();
+                continue;
+            }
+            moved.unwrap();
             fs::rename(other.join(part), repo.work.join(part)).unwrap();
             fs::rename(old, other.join(part)).unwrap();
             let snapshot = |path: &std::path::Path| {
@@ -367,7 +378,7 @@ async fn identical_clone_invalidates_confirmation() {
             };
             let before = (snapshot(&repo.work), snapshot(&other));
             let err = repo.prepare(&plan).await.unwrap_err();
-            assert!(err.contains("новый просмотр"), "{err}");
+            assert!(err.contains("root_changed"), "{err}");
             assert_eq!(before, (snapshot(&repo.work), snapshot(&other)));
             repo.prepare(&repo.preview().await.unwrap()).await.unwrap();
         }
@@ -378,8 +389,8 @@ async fn identical_clone_invalidates_confirmation() {
 async fn long_worktree_registry() {
     for (isolated, occupied) in [(false, false), (true, false), (false, true)] {
         let repo = Fixture::new(isolated, false);
-        for i in 0..21 {
-            let path = repo.dir.path().join(format!("a{i:02} путь {}", "x".repeat(165)));
+        for i in 0..33 {
+            let path = repo.dir.path().join(format!("a{i:02} путь {}", "x".repeat(90)));
             git(&repo.work, &["worktree", "add", "--detach", path.to_str().unwrap(), "HEAD"]);
         }
         let listing = git(&repo.work, &["worktree", "list", "--porcelain", "-z"]);
@@ -443,7 +454,11 @@ async fn late_worktree_failure_reuses_checkout_without_losing_files() {
 #[tokio::test]
 async fn bisect_reserves_base_even_with_non_utf8_worktree() {
     use std::os::unix::ffi::OsStrExt;
-    for name in [b"linked-x", b"linked-\xff"] {
+    // APFS requires UTF-8 names. Exercise decomposed Unicode there and raw
+    // invalid bytes in the registry parser on every Unix host.
+    let second: &[u8] =
+        if cfg!(target_os = "macos") { "linked-e\u{301}".as_bytes() } else { b"linked-\xff" };
+    for name in [b"linked-x".as_slice(), second] {
         let repo = Fixture::new(false, false);
         for n in 1..5 {
             Fixture::publish(&repo.seed, &format!("commit-{n}"));
@@ -518,17 +533,29 @@ async fn interrupted_add_reports_partial_branch_without_claiming_it() {
     let err = repo.prepare(&plan).await.unwrap_err();
     println!("{err}");
     assert_eq!(git(work, &["rev-parse", &plan.branch]), plan.base_sha);
-    assert!(!copy.exists());
+    // Native preparation pins a pre-created directory. Git only cleans its own files.
+    assert_eq!(copy.try_exists().unwrap(), cfg!(target_os = "macos"));
+    if cfg!(target_os = "macos") {
+        assert_eq!(fs::read_dir(&copy).unwrap().count(), 0);
+    }
     assert_eq!(git(work, &["worktree", "list", "--porcelain"]), registry);
     assert_eq!(repo.original(), before);
     assert!(
         err.contains("После ошибки")
             && err.contains("ветка — есть")
             && err.contains("регистрация — нет")
-            && err.contains("каталог — нет")
+            && err.contains(if cfg!(target_os = "macos") {
+                "каталог — есть"
+            } else {
+                "каталог — нет"
+            })
             && err.contains("новый просмотр"),
         "{err}"
     );
+    if cfg!(target_os = "macos") {
+        // Simulate explicit operator cleanup before retry. Never remove contents.
+        fs::remove_dir(&copy).unwrap();
+    }
     git(work, &["config", "filter.fixture.smudge", "cat"]);
     let conflict = repo.prepare(&repo.preview().await.unwrap()).await.unwrap_err();
     assert!(conflict.contains("уже существует"), "{conflict}");

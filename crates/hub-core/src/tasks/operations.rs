@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn old_book_and_evicted_effect_cannot_reuse_key() {
         let mut book = TaskBook::default();
-        let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+        let task = book.create(std::env::temp_dir().join("repo"), "qwen", "Test", "Draft").unwrap();
         let old = serde_json::to_value(&book).unwrap();
         assert!(old.get("operations").is_none());
         let mut book: TaskBook = serde_json::from_value(old).unwrap();
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn context_marker_is_scoped_immutable_and_survives_reply_eviction() {
         let mut book = TaskBook::default();
-        let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+        let task = book.create(std::env::temp_dir().join("repo"), "qwen", "Test", "Draft").unwrap();
         book.record_operation(key(1), task, true, None).unwrap();
         let mut origin = key(2);
         origin.digest.replace_range(..2, "p:");
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn pending_attempt_links_only_once() {
         let mut book = TaskBook::default();
-        let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+        let task = book.create(std::env::temp_dir().join("repo"), "qwen", "Test", "Draft").unwrap();
         let k = key(1);
         let token = key(2).id;
         book.record_operation(k.clone(), task, false, Some(token.clone())).unwrap();

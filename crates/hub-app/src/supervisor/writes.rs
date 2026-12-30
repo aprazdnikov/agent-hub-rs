@@ -1029,7 +1029,7 @@ impl<C: Connector> Supervisor<C> {
 #[test]
 fn archive_and_collection_receipts_keep_distinct_permissions() {
     let mut book = TaskBook::default();
-    let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+    let task = book.create(std::env::temp_dir().join("repo"), "qwen", "Test", "Draft").unwrap();
     let body = json!({"operation_id":"00000000-0000-4000-8000-000000000001","task_id":"1","expected_revision":"2","archived":false});
     let hash = operation_digest("tasks.archive", &body).unwrap();
     assert!(hash.starts_with("u:"));

@@ -176,7 +176,11 @@ mod tests {
         let root = temp.path().canonicalize()?;
         let work = root.join("workspace");
         std::fs::create_dir(&work)?;
-        let target = Target::open(&std::env::current_exe()?, &work)?;
+        #[cfg(target_os = "macos")]
+        let exe = std::path::PathBuf::from("/bin/sh");
+        #[cfg(windows)]
+        let exe = std::env::current_exe()?;
+        let target = Target::open(&exe, &work)?;
         target.check()?;
         match std::fs::rename(&work, root.join("moved")) {
             Ok(()) => {

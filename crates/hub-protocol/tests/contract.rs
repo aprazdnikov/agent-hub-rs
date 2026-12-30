@@ -396,7 +396,7 @@ fn prepared_checkout_matches_card_and_legacy_omission() {
         .split("### Reopening")
         .nth(1)
         .unwrap();
-    let mut frames = example.split("```json\n").nth(1).unwrap().lines();
+    let mut frames = example.lines().skip_while(|line| *line != "```json").skip(1);
     let q: Request<GetTask> = serde_json::from_str(frames.next().unwrap()).unwrap();
     let answer: Reply<GetTaskReply> = serde_json::from_str(frames.next().unwrap()).unwrap();
     let mut reply = answer.result;

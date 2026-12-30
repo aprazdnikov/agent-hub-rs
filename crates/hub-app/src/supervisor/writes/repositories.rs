@@ -428,7 +428,7 @@ fn repository_draft_can_be_reselected_but_never_over_existing_copies() {
 #[test]
 fn markers_follow_reported_implementers_not_draft_or_planned_group() {
     let mut book = TaskBook::default();
-    let task = book.create("/repo".into(), "qwen", "Test", "Draft").unwrap();
+    let task = book.create(std::env::temp_dir().join("repo"), "qwen", "Test", "Draft").unwrap();
     let mut task = book.get(task).unwrap().clone();
     let mut selection = Collection {
         parent: String::new(),

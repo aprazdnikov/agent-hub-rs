@@ -252,6 +252,16 @@ mod tests {
         r.feed(b"worktree /a\0\0worktree /b\0");
         assert!(r.finish().is_err());
     }
+    #[cfg(unix)]
+    #[test]
+    fn registry_preserves_non_utf8_worktrees() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut registry = Registry::default();
+        registry.feed(b"worktree /linked-\xff\0detached\0\0");
+        let entries = registry.finish().unwrap();
+        assert_eq!(entries[0].path.as_os_str().as_bytes(), b"/linked-\xff");
+        assert!(entries[0].detached);
+    }
     #[test]
     fn registration_requires_one_matching_branch_and_commit() {
         let path = Path::new("/tree");

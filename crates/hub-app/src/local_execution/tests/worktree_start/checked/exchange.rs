@@ -116,8 +116,13 @@ fn interfere(repo: &Fixture, name: &str, plan: &Preview) {
         }
         "root_changed" | "root_late" => {
             let base = repo.dir.path();
-            fs::rename(&repo.work, base.join("previous")).unwrap();
-            fs::rename(base.join("replacement"), &repo.work).unwrap();
+            if cfg!(windows) {
+                // A pinned directory cannot move. Redirect the mutable gitfile instead.
+                fs::write(repo.work.join(".git"), "gitdir: ../replacement/.git\n").unwrap();
+            } else {
+                fs::rename(&repo.work, base.join("previous")).unwrap();
+                fs::rename(base.join("replacement"), &repo.work).unwrap();
+            }
         }
         "conflict" | "branch_busy" => {
             git(&repo.work, &["branch", &plan.branch, &plan.base_sha]);
@@ -223,6 +228,13 @@ impl<'a> PreparationCase<'a> {
             git(work, &["add", "tracked"]);
             fs::write(work.join("tracked"), "local").unwrap();
             fs::write(work.join("private"), "private").unwrap();
+        }
+        if cfg!(windows) && name.starts_with("root_") {
+            let previous = repo.dir.path().join("previous");
+            fs::create_dir(&previous).unwrap();
+            fs::copy(work.join("tracked"), previous.join("tracked")).unwrap();
+            fs::rename(work.join(".git"), previous.join(".git")).unwrap();
+            fs::write(work.join(".git"), "gitdir: ../previous/.git\n").unwrap();
         }
         let before = repo.original();
         let draft = repo.task();
@@ -420,7 +432,7 @@ impl<'a> PreparationCase<'a> {
         status["primary_branch"] = json!(git(work, &["branch", "--show-current"]));
         status["primary_head"] = json!(symbolic(&git(work, &["rev-parse", "HEAD"])));
         status["local_base_sha"] = json!(symbolic(&git(work, &["rev-parse", "main"])));
-        status["execution_dir"] = json!(dest);
+        status["execution_dir"] = json!(dest.map(|p| p.to_str().unwrap().replace('\\', "/")));
         status["attempts_created"] = json!(task.runs.len() - draft.runs.len());
         status["prepared_sha"] = json!(status["prepared_sha"].as_str().map(symbolic));
         let branch_present = !git(work, &["branch", "--list", &plan.branch]).is_empty();
@@ -431,7 +443,13 @@ impl<'a> PreparationCase<'a> {
             assert_eq!(branch_present, ready || name == "conflict");
         }
         println!("{name}: {} -> {} ({reason:?})", accepted_revision, task.revision);
-        assert_eq!(status, rows.last().unwrap()["result"], "{name}");
+        let mut expected = rows.last().unwrap()["result"].clone();
+        if cfg!(any(target_os = "macos", windows)) && name == "partial_add" {
+            // Native checkout creation pins an empty directory before Git starts.
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            expected["observed"]["directory_present"] = json!(true);
+        }
+        assert_eq!(status, expected, "{name}");
     }
 }
 
