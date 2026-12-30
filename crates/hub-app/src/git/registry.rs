@@ -41,12 +41,11 @@ impl Registry {
                     PathBuf::from(std::ffi::OsStr::from_bytes(raw))
                 };
                 #[cfg(not(unix))]
-                let path = match std::str::from_utf8(raw) {
-                    Ok(path) => PathBuf::from(path),
-                    Err(_) => {
-                        self.invalid = true;
-                        PathBuf::new()
-                    }
+                let path = if let Ok(path) = std::str::from_utf8(raw) {
+                    PathBuf::from(path)
+                } else {
+                    self.invalid = true;
+                    PathBuf::new()
                 };
                 self.current =
                     Some(Entry { path, branch: None, head: None, detached: false, bare: false });

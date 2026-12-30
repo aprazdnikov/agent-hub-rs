@@ -1192,7 +1192,7 @@ impl Worker {
                     Ok(())
                 }) as LaunchGuard
             }),
-            drive,
+            Box::pin(drive),
         );
         let result =
             hub_agent::cli::with_foreground(drive).await.map_err(|error| error.to_string())?;

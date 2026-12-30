@@ -76,10 +76,7 @@ pub(crate) fn equivalent(actual: &Path, path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        return actual
-            .to_str()
-            .and_then(|p| p.strip_prefix(r"\\?\"))
-            .is_some_and(|p| Path::new(p) == path);
+        actual.to_str().and_then(|p| p.strip_prefix(r"\\?\")).is_some_and(|p| Path::new(p) == path)
     }
     #[cfg(unix)]
     false

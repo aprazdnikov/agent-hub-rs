@@ -200,8 +200,9 @@ impl Chat {
         #[cfg(not(target_os = "linux"))]
         let meta = {
             let mut verified = meta;
+            let fields = verified.as_object_mut().context("unsupported")?;
             for k in ["owner_pid", "profile"] {
-                verified[k] = hub[k].clone();
+                fields.insert(k.to_owned(), hub.get(k).cloned().unwrap_or(V::Null));
             }
             verified
         };

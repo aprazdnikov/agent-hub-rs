@@ -236,7 +236,7 @@ pub async fn start(dirs: &AppDirs, home: &Path) -> Result<i32> {
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let mut child = cmd
         .arg("--service")
         .current_dir(home)
@@ -555,7 +555,7 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
     let mut identity = source.namespace.as_bytes().to_vec();
     identity.extend(selected);
     loop {
-        let (mut client, _) = tokio::select! {
+        let mut client = tokio::select! {
             _ = updates.tick(), if !isolated => {
                 if replaced(&program)
                     && let Ok(_window) = InstanceLock::acquire(&dirs.window_lock())
@@ -567,12 +567,12 @@ async fn serve(dirs: AppDirs, home: PathBuf) -> Result<()> {
                 continue;
             }
             accepted = public.listener.accept() => {
-                let (stream, _) = accepted?;
+                let stream = accepted?.0;
                 #[cfg(not(target_os="linux"))] if pinned.validate().ok()!=Some(selected){continue}
                 spawn_public(false,stream,&slots,&registry,&source);
                 continue;
             },
-            accepted=endpoint.listener.accept()=>accepted?,
+            accepted=endpoint.listener.accept()=>accepted?.0,
             result=&mut owner.supervisor=>{result?;bail!("Сервис задач остановлен");}
         };
         #[cfg(not(target_os = "linux"))]
@@ -646,8 +646,8 @@ fn peer(stream: &UnixStream) -> Result<i32> {
 }
 #[cfg(not(target_os = "linux"))]
 mod lifetime {
-    use super::*;
-    use std::sync::{Arc, Mutex};
+    use super::Result;
+    use std::sync::{Arc, Mutex, PoisonError};
 
     enum State {
         New,
@@ -657,7 +657,7 @@ mod lifetime {
     static PROCESS: Mutex<State> = Mutex::new(State::New);
 
     pub(super) fn instance() -> Result<Arc<hub_local::Instance>> {
-        let mut state = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
         match &*state {
             State::Live(value) => return Ok(value.clone()),
             State::Closed => anyhow::bail!("Process is shutting down"),
@@ -671,7 +671,7 @@ mod lifetime {
     pub struct ProcessLifetime;
     impl Drop for ProcessLifetime {
         fn drop(&mut self) {
-            *PROCESS.lock().unwrap_or_else(|e| e.into_inner()) = State::Closed;
+            *PROCESS.lock().unwrap_or_else(PoisonError::into_inner) = State::Closed;
         }
     }
 }

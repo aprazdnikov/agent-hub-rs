@@ -20,7 +20,8 @@ impl Address {
     }
     pub fn validate(&self) -> Result<[u8; 32]> {
         let mut hash = Sha256::new();
-        hash.update(hub_local::expected_profile(&self.pins[0].0)?);
+        let [(data, _), ..] = self.pins.as_ref();
+        hash.update(hub_local::expected_profile(data)?);
         for (path, file) in self.pins.iter() {
             let id = hub_local::file_identity(file)?;
             ensure!(

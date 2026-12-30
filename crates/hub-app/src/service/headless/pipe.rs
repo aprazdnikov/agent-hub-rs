@@ -63,7 +63,11 @@ pub(super) struct Listener {
     name: String,
 }
 impl Endpoint {
-    pub async fn bind(path: PathBuf, _owner: &InstanceLock) -> Result<Self> {
+    pub fn bind(path: PathBuf, _owner: &InstanceLock) -> std::future::Ready<Result<Self>> {
+        std::future::ready(Self::listen(path))
+    }
+
+    fn listen(path: PathBuf) -> Result<Self> {
         hub_local::private_directory(
             path.parent().ok_or(io::Error::from(io::ErrorKind::InvalidInput))?,
         )?;
@@ -83,7 +87,7 @@ impl Listener {
             let old = std::mem::replace(&mut *guard, hub_local::server(&self.path, false)?);
             match result {
                 Ok(()) => return Ok((Stream::In(old), ())),
-                Err(e) if e.raw_os_error() == Some(232) => continue,
+                Err(e) if e.raw_os_error() == Some(232) => {}
                 Err(e) => return Err(e),
             }
         }

@@ -137,9 +137,9 @@ impl Selection {
             revision: state.save_revision,
             #[cfg(windows)]
             identity: {
-                let (d, i) = hub_local::identity(&path).map_err(|_| Kind::Unavailable)?;
                 use std::os::windows::fs::MetadataExt;
-                (d, i, meta.creation_time() as i64, meta.last_write_time() as i64)
+                let (d, i) = hub_local::identity(&path).map_err(|_| Kind::Unavailable)?;
+                (d, i, meta.creation_time().cast_signed(), meta.last_write_time().cast_signed())
             },
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),

@@ -322,7 +322,7 @@ pub(super) fn read(
     }
     let pin = if prepared { Some(crate::git::ready::ReadyPin::open(task)?) } else { None };
     #[cfg(not(target_os = "linux"))]
-    let target = pin_target(&selection, task, &policy)?;
+    let target = pin_target(selection.as_ref(), task, &policy)?;
     let before = if confirm { stamps(path, root, &q)? } else { vec![] };
     let mut base = rules_prefix(&policy, extra.as_ref(), configured, confirm)?;
     let prefix = base.clone();
@@ -615,6 +615,7 @@ fn open_source(base: &Path, root: &File, path: &str) -> Result<Option<File>> {
 }
 #[cfg(not(target_os = "linux"))]
 fn stamps(base: &Path, root: &File, q: &ContextPreview) -> Result<Vec<Option<Stamp>>> {
+    use sha2::{Digest, Sha256};
     q.sources
         .iter()
         .filter_map(location)
@@ -629,7 +630,6 @@ fn stamps(base: &Path, root: &File, q: &ContextPreview) -> Result<Vec<Option<Sta
                     if buf.len() > wire::MAX {
                         return Err(Kind::Unsupported);
                     }
-                    use sha2::{Digest, Sha256};
                     Ok((d, i, Sha256::digest(buf).into()))
                 })
                 .transpose()
@@ -639,11 +639,11 @@ fn stamps(base: &Path, root: &File, q: &ContextPreview) -> Result<Vec<Option<Sta
 
 #[cfg(not(target_os = "linux"))]
 fn pin_target(
-    selection: &Option<Selected>,
+    selection: Option<&Selected>,
     task: &hub_core::tasks::Task,
     policy: &ProjectRules,
 ) -> Result<std::sync::Arc<hub_agent::native_pin::Target>> {
-    let (expected, watch) = selection.as_ref().ok_or(Kind::Unsupported)?;
+    let (expected, watch) = selection.ok_or(Kind::Unsupported)?;
     hub_agent::cli::opinion::validate_cli(&expected.path).map_err(|_| Kind::Unavailable)?;
     let target = hub_agent::native_pin::Target::open(&expected.path, &task.execution_dir())
         .map_err(|_| Kind::WrongProject)?;

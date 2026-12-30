@@ -639,7 +639,9 @@ impl Connection {
         }
         Ok(false)
     }
-    fn allow_method(&self, method: &str, _params: &Value) -> Result<(), Kind> {
+    fn allow_method(&self, method: &str, params: &Value) -> Result<(), Kind> {
+        #[cfg(target_os = "linux")]
+        let _ = params;
         if self.remote
             && (method == "desktop.open"
                 || method.starts_with("acp.")
@@ -665,8 +667,8 @@ impl Connection {
         ) && (!self.confirm
             || self.subscription.is_none()
             || method == "tasks.preview"
-                && _params.get("confirm_method").and_then(Value::as_str) != Some("tasks.start")
-            || method == "tasks.start" && _params.get("snapshot_sha256").is_none()
+                && params.get("confirm_method").and_then(Value::as_str) != Some("tasks.start")
+            || method == "tasks.start" && params.get("snapshot_sha256").is_none()
             || matches!(
                 method,
                 "handoff.preview" | "tasks.second_opinion" | "opinion.preview" | "opinion.start"
