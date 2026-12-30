@@ -242,15 +242,19 @@ mod tests {
             assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::TimedOut));
             a.drain().await?;
             assert_eq!(first.try_wait()?.and_then(|status| status.code()), Some(1));
-            // The aggregate count of a nested profile can still include a terminated
-            // child. Check both jobs directly and prove the profile still owns the survivor.
+            // A Windows console helper can share the surviving job. Account for
+            // every process in that job, including any descendants.
             assert_eq!(a.active()?, 0);
             assert!(other.try_wait()?.is_none());
-            assert_eq!(b.active()?, 1);
+            let survivors = b.active()?;
+            assert!(survivors > 0);
+            assert_eq!(profile.active()?, survivors);
             profile.cancel()?;
             b.drain().await?;
             assert_eq!(other.try_wait()?.and_then(|status| status.code()), Some(1));
+            profile.drain().await?;
             assert_eq!(a.active()? + b.active()?, 0);
+            assert_eq!(profile.active()?, 0);
             Ok(())
         })
     }
