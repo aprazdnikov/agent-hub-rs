@@ -513,6 +513,8 @@ fn shared_profile_times_out_and_can_be_reopened() -> std::io::Result<()> {
         std::io::ErrorKind::TimedOut
     );
     assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    // A concurrent fork may retain the file description until exec.
+    owner.unlock()?;
     drop(owner);
     wait_for_profile(&contender, limit)
 }

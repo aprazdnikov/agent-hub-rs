@@ -159,13 +159,7 @@ async fn local_run_waits_for_approval_and_persists_result() {
     tokio::time::resume();
     std::fs::write(project.path().join("during-run.txt"), "changed").unwrap();
     runtime.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while runtime.busy() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    worktree_start::wait_for_finish(&runtime).await;
     let book = service.read().unwrap();
     let task = book.get(id).unwrap();
     assert_eq!(task.runs[0].result, "Result");
