@@ -231,10 +231,9 @@ impl<'a> PreparationCase<'a> {
         }
         if cfg!(windows) && name.starts_with("root_") {
             let previous = repo.dir.path().join("previous");
-            fs::create_dir(&previous).unwrap();
-            fs::copy(work.join("tracked"), previous.join("tracked")).unwrap();
-            fs::rename(work.join(".git"), previous.join(".git")).unwrap();
-            fs::write(work.join(".git"), "gitdir: ../previous/.git\n").unwrap();
+            fs::rename(work, &previous).unwrap();
+            git(&previous, &["switch", "-c", "fixture-primary"]);
+            git(&previous, &["worktree", "add", "../work", "main"]);
         }
         let before = repo.original();
         let draft = repo.task();
@@ -346,6 +345,8 @@ impl<'a> PreparationCase<'a> {
 
         assert_eq!(accepted.status, hub_core::tasks::TaskStatus::Planned);
         let late = name.ends_with("_late") || name == "conflict";
+        let original_link =
+            (cfg!(windows) && name == "root_late").then(|| fs::read(work.join(".git")).unwrap());
         if late {
             interfere(repo, name, plan);
         }
@@ -354,6 +355,9 @@ impl<'a> PreparationCase<'a> {
         assert!(repo.service.reserve_project(work).is_ok());
         if let Some(snapshot) = snapshot {
             assert_eq!(evidence(repo), snapshot);
+        }
+        if let Some(link) = original_link {
+            fs::write(work.join(".git"), link).unwrap();
         }
         self.finish(&scope, &latest, accepted.revision);
     }
@@ -406,7 +410,7 @@ impl<'a> PreparationCase<'a> {
         let reason = status["reason"].as_str().map(str::to_owned);
         // Never derive status for the original project from the replacement clone.
         let previous = repo.dir.path().join("previous");
-        let work = if name == "root_late" { &previous } else { work };
+        let work = if !cfg!(windows) && name == "root_late" { &previous } else { work };
         let tracking = git(work, &["rev-parse", &reference]);
         assert_eq!(tracking, latest);
         let fetched = plan.observed.lock().unwrap().as_deref().map(symbolic);
