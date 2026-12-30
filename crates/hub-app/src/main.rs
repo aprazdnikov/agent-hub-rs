@@ -98,6 +98,21 @@ fn run_opinion_worker(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCod
         Err(_) => ExitCode::FAILURE,
     }
 }
+
+fn print_build_info(command: Option<&std::ffi::OsStr>) -> Option<ExitCode> {
+    match command?.to_str()? {
+        "--release-public-key" => {
+            let Some(pin) = option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY") else {
+                return Some(ExitCode::FAILURE);
+            };
+            println!("{pin}");
+        }
+        "--capabilities-json" => print_capabilities(),
+        _ => return None,
+    }
+    Some(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     #[cfg(any(windows, target_os = "macos"))]
     let _lifetime = hub_app::service::ProcessLifetime;
@@ -143,16 +158,8 @@ fn main() -> ExitCode {
         }
         return run_service(mode);
     }
-    if command.as_deref().is_some_and(|arg| arg == "--release-public-key") {
-        let Some(pin) = option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY") else {
-            return ExitCode::FAILURE;
-        };
-        println!("{pin}");
-        return ExitCode::SUCCESS;
-    }
-    if command.as_deref().is_some_and(|arg| arg == "--capabilities-json") {
-        print_capabilities();
-        return ExitCode::SUCCESS;
+    if let Some(status) = print_build_info(command.as_deref()) {
+        return status;
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if std::env::var_os("AGENT_HUB_ISOLATED_PROFILE").is_some()
