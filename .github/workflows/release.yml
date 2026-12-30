@@ -101,6 +101,7 @@ jobs:
             ditto -c -k --sequesterRsrc --keepParent "stage-app/agent-hub.app" "dist/${name}.app.zip"
           fi
           if [ "${{ runner.os }}" = Linux ]; then
+            python3 scripts/check-linux-elf.py stage
             bash scripts/package-deb.sh "$built" "${RELEASE_TAG#v}" "dist/agent-hub-${{ matrix.target }}.deb"
           fi
           if [ "${{ runner.os }}" = Windows ]; then

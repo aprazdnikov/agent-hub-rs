@@ -14,11 +14,49 @@ bash "$root/scripts/package-deb.sh" "$binary" "$version" "$package"
 [[ $(dpkg-deb -f "$package" Version) == "$version" ]]
 [[ $(dpkg-deb -f "$package" Architecture) == amd64 ]]
 depends=$(dpkg-deb -f "$package" Depends)
-for dependency in libc6 libegl1 libgl1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1; do
+[[ "$depends" == *"python3 (>= 3.9)"* ]]
+for dependency in util-linux libgcc-s1 libc6 libegl1 libgl1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1; do
     [[ ", $depends," == *", $dependency,"* || ", $depends," == *", $dependency ("* ]] || fail "missing dependency: $dependency"
 done
 dpkg-deb -x "$package" "$work/data"
 dpkg-deb -e "$package" "$work/control"
+python3 "$root/scripts/check-linux-elf.py" "$work/data"
+# A second ELF must be checked even if it has no executable bit.
+mkdir "$work/data/zzz"
+python3 - "$binary" "$work/data/zzz/library" <<'PYTEST'
+from pathlib import Path
+import re
+import sys
+data = Path(sys.argv[1]).read_bytes()
+Path(sys.argv[2]).write_bytes(re.sub(rb"GLIBC_2\.\d\d\x00", b"GLIBC_2.99\0", data))
+PYTEST
+if python3 "$root/scripts/check-linux-elf.py" "$work/data" >"$work/abi.log" 2>&1; then
+    fail "accepted GLIBC_2.99"
+fi
+grep -F 'exceeds Ubuntu 22.04' "$work/abi.log"
+rm -r "$work/data/zzz"
+python3 - "$root/scripts/check-linux-elf.py" "$binary" <<'PYTEST'
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+audit = runpy.run_path(sys.argv[1])["audit"]
+run = subprocess.run
+for channel in ("stdout", "stderr"):
+    def fake(*args, **kwargs):
+        result = run(*args, **kwargs)
+        if "--list" in result.args:
+            setattr(result, channel, getattr(result, channel) + "version GLIBC_2.99 not found")
+        return result
+    with patch("subprocess.run", fake):
+        try:
+            audit(Path(sys.argv[2]))
+        except SystemExit as error:
+            assert "exit 0" in str(error) and "not found" in str(error)
+        else:
+            raise SystemExit(f"ignored loader diagnostic on {channel}")
+PYTEST
 base="$work/data/usr"
 cmp "$binary" "$base/bin/agent-hub"
 [[ $(stat -c %a "$base/bin/agent-hub") == 755 ]]

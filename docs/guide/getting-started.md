@@ -50,6 +50,12 @@ AGENT_HUB_APP_SHA256="$verified_digest" bash scripts/install-macos.sh v1.6.1 &&
 
 ### Linux x64
 
+Для кандидата 1.7.0 минимальная поддерживаемая система Linux — Ubuntu
+22.04 x86_64 (glibc 2.35). Ubuntu 20.04 не поддерживается. Для запуска
+нужны libgcc-s1, util-linux, Python ≥ 3.9, EGL/OpenGL и библиотеки X11
+и Wayland. Полный список даёт `dpkg-deb -f agent-hub-x86_64-unknown-linux-gnu.deb Depends`.
+Устанавливайте через apt, чтобы подтянуть зависимости.
+
 Для Ubuntu и Debian из папки с проверенным пакетом 1.6.1 выполните
 
 ```bash

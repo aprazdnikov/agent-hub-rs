@@ -17,7 +17,7 @@ done
 header=$(readelf -h "$binary" 2>/dev/null) || fail 'BINARY must be an ELF executable'
 [[ $header == *'Class:                             ELF64'* && $header == *'Machine:                           Advanced Micro Devices X86-64'* ]] || fail 'BINARY must be an x86-64 ELF executable'
 [[ $header == *'Type:                              EXEC'* || $header == *'Type:                              DYN'* ]] || fail 'BINARY must be an ELF executable'
-readelf -l "$binary" | grep -q 'Requesting program interpreter' || fail 'BINARY must be a dynamically linked executable'
+readelf -l "$binary" | grep -F 'Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]' >/dev/null || fail 'BINARY must be a dynamically linked executable'
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$(dirname "$output")"
 work=$(mktemp -d "$(dirname "$output")/.agent-hub-deb.XXXXXX")
@@ -50,12 +50,15 @@ from pathlib import Path
 Path(sys.argv[2]).write_bytes(runpy.run_path(sys.argv[1])["png"](256))
 PY
 chmod 644 "$stage/usr/share/agent-hub/install-kind" "$stage/usr/share/applications/agent-hub.desktop" "$stage/usr/share/icons/hicolor/256x256/apps/agent-hub.png"
+python3 "$root/scripts/check-linux-elf.py" "$stage"
 # dpkg-shlibdeps calculates minimum versions from the supplied executable and the
 # builder's package database. It does not discover dynamically loaded libraries.
 printf 'Source: agent-hub\nSection: utils\nPriority: optional\nMaintainer: agent-hub contributors <noreply@github.com>\n\nPackage: agent-hub\nArchitecture: amd64\nDescription: desktop task manager for AI coding agents\n' > "$work/debian/control"
 depends=$(cd "$work" && dpkg-shlibdeps -O -e debian/agent-hub/usr/bin/agent-hub)
 [[ $depends == 'shlibs:Depends='* && $depends == *libc6* ]] || fail 'could not determine shared-library dependencies'
 depends=${depends#shlibs:Depends=}
+minimum=$(sed -nE 's/.*libc6 \(>= ([0-9.]+)\).*/\1/p' <<<"$depends")
+[[ -n "$minimum" ]] && dpkg --compare-versions "$minimum" le 2.35 || fail "incompatible libc6 dependency: $depends"
 # winit, glutin and their X11/Wayland backends load these at runtime.
 for dependency in util-linux "python3 (>= 3.9)" libegl1 libgl1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1; do
     if [[ ", $depends," != *", $dependency,"* && ", $depends," != *", $dependency ("* ]]; then
