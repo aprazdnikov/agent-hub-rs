@@ -1890,7 +1890,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hub-agent"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "futures",
  "http-body-util",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "hub-app"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "hub-claude"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "hub-client"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "hub-local",
  "hub-protocol",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "hub-codex"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2031,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "hub-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "hex",
  "jiff",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "hub-hermes"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "hub-local"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "directories",
  "hex",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "hub-memory"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "directories",
  "rustix 1.1.6",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "hub-opencode"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "hub-pi"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "hub-protocol"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "hub-core",
  "jiff",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "hub-qwen"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "hub-telegram"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "dunce",
  "futures",
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "hub-ui-prototype"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "eframe",
  "kylig-icons",

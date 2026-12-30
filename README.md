@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Agent Hub
 
 Настольное приложение для задач с Claude Code, Codex, Qwen Code, Hermes, OpenCode и Pi. Работайте с одним агентом или поручите задачу нескольким командам параллельно. Telegram нужен только для управления с телефона.
