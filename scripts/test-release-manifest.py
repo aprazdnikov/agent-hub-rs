@@ -40,6 +40,9 @@ with tempfile.TemporaryDirectory() as tmp:
         cmd[-1] = bad
         check(True, True)
         assert not manifest.exists() and not sig.exists()
+    cmd[-1] = "ab" * 32
+    check(True, True)
+    assert not manifest.exists() and not sig.exists()
     cmd[-1] = public.hex()
     for item in (manifest, sig, dist / "extra.tar.gz"):
         item.touch()
@@ -61,6 +64,11 @@ with tempfile.TemporaryDirectory() as tmp:
     artifacts = json.loads(manifest.read_bytes())["artifacts"]
     assert len(artifacts) == 12
     assert all(a["ipc"] == [f"1.{i}" for i in range(10)] for a in artifacts)
+    for item in sorted(dist.iterdir()):
+        item.rename(real)
+        check(reject=True)
+        real.replace(item)
+    check()
     for item in (manifest, sig, side, dist / name):
         item.rename(real)
         item.symlink_to(real)

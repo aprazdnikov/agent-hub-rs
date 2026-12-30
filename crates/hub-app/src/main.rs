@@ -143,6 +143,13 @@ fn main() -> ExitCode {
         }
         return run_service(mode);
     }
+    if command.as_deref().is_some_and(|arg| arg == "--release-public-key") {
+        let Some(pin) = option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY") else {
+            return ExitCode::FAILURE;
+        };
+        println!("{pin}");
+        return ExitCode::SUCCESS;
+    }
     if command.as_deref().is_some_and(|arg| arg == "--capabilities-json") {
         print_capabilities();
         return ExitCode::SUCCESS;

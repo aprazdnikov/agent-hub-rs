@@ -45,7 +45,7 @@ jobs:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p hub-app
       - run: cargo test --locked --target ${{ matrix.target }} -p hub-local
-      - name: Test redirected standard streams and IPC availability
+      - name: Check compiled release pin, redirected streams and IPC availability
         run: python3 scripts/test-release-modes.py "target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}" "${GITHUB_REF_NAME#v}"
       - name: Install NSIS
         if: runner.os == 'Windows'

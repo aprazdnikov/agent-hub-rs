@@ -308,7 +308,10 @@ impl Tray {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen]
+use wasm_bindgen_futures as futures_runtime;
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(wasm_bindgen_futures = futures_runtime)]
 pub async fn start(
     canvas: eframe::web_sys::HtmlCanvasElement,
     route: String,

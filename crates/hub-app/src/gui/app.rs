@@ -1079,4 +1079,16 @@ mod tests {
         assert_eq!(app.pending_exit, Some(Exit::Restarting));
         assert_eq!(*exit.lock().unwrap(), Exit::Staying);
     }
+
+    #[test]
+    fn browser_rejects_non_web_links_even_in_dry_run() {
+        use webbrowser::{Browser, BrowserOptions, open_browser_with_options};
+        let error = open_browser_with_options(
+            Browser::Default,
+            "file:///example",
+            BrowserOptions::new().with_dry_run(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

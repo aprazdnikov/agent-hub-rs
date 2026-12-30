@@ -16,6 +16,7 @@ pub mod install_mode;
 pub mod instance;
 pub mod logging;
 pub mod notifications;
+mod release_pin;
 pub mod secrets;
 pub mod service;
 pub mod speech;

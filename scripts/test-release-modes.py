@@ -31,6 +31,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TMP", "TEMP", "TMPDIR"):
         env[key] = str(root)
     assert run("--version") == "agent-hub " + version
+    pin = os.environ["AGENT_HUB_RELEASE_PUBLIC_KEY"]
+    if len(pin) != 64 or not all(c in "0123456789abcdef" for c in pin) or pin == "0" * 64:
+        raise RuntimeError("invalid release pin")
+    if run("--release-public-key") != pin:
+        raise RuntimeError("compiled release pin mismatch")
     cap = json.loads(run("--capabilities-json"))
     assert cap["app_version"] == version
     assert cap["ipc_versions"] == [f"1.{i}" for i in range(10)]

@@ -10,16 +10,7 @@ pub(super) fn pin() -> Option<[u8; 32]> {
     parse_pin(option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY")?)
 }
 
-fn parse_pin(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
-        return None;
-    }
-    let mut key = [0; 32];
-    for (out, pair) in key.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
-        *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    (key != [0; 32]).then_some(key)
-}
+use crate::release_pin::parse_pin;
 
 #[test]
 fn strict_pin() {

@@ -178,3 +178,17 @@ async fn switched_or_rebased_worktree_reopens_in_place_and_retains_edits() {
         assert_eq!(fs::read_to_string(repo.join("progress.txt")).unwrap(), "unfinished work");
     }
 }
+
+#[tokio::test]
+async fn attach_accepts_worktree_list_larger_than_action_output_limit() {
+    let (temp, task) = fixture();
+    let cancel = CancellationToken::new();
+    let cwd = open(&task, None, &cancel).await.unwrap();
+    let client = temp.path().join("client");
+    git(&client, &["worktree", "add", "--detach", "../other"]);
+    git(&client, &["worktree", "lock", "--reason", &"x".repeat(5000), "../other"]);
+    assert!(git(&client, &["worktree", "list", "--porcelain", "-z"]).len() > 4096);
+
+    attach(&cwd, Path::new("client"), &cancel).await.unwrap();
+    validate_result(&cwd, &cancel).await.unwrap();
+}
