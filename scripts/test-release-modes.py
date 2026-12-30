@@ -44,10 +44,10 @@ with tempfile.TemporaryDirectory() as tmp:
     output = run("--memory-mcp", "--project-dir", str(root), "--store-dir",
                  str(root / "memory"), "--read-only", frames=[handshake])
     assert json.loads(output)["result"]["protocolVersion"] == "2025-11-25"
-    if linux:
-        handshake["params"] = dict(protocolVersion=1, clientCapabilities={})
-        assert json.loads(run("--acp", frames=[handshake]))["result"]["protocolVersion"] == 1
-    else:
-        for mode in ("--project-rules", "--remote-access", "--stdio-bridge", "--acp"):
+    handshake["params"] = dict(protocolVersion=1, clientCapabilities={})
+    acp = json.loads(run("--acp", frames=[handshake]))
+    assert acp["id"] == handshake["id"] and acp["result"]["protocolVersion"] == 1
+    if not linux:
+        for mode in ("--project-rules", "--remote-access", "--stdio-bridge"):
             assert not run(mode, success=False)
     print("PASS", sys.platform, version, "redirected stdio, capabilities and IPC modes")

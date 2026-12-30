@@ -218,6 +218,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_acl_change_on_a_pinned_descriptor_is_detected() -> io::Result<()> {
+        let _fork = crate::FORK_TEST.lock().unwrap();
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("cli");
         let file = File::create_new(&path)?;
@@ -266,6 +267,7 @@ mod tests {
         }
         #[cfg(unix)]
         {
+            let _fork = crate::FORK_TEST.lock().unwrap();
             let mut command = std::process::Command::new("/bin/pwd");
             pin.set_cwd(&mut command)?;
             std::fs::rename(&sub, &moved)?;
