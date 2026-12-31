@@ -25,7 +25,7 @@ jobs:
           Add-Type -AssemblyName UIAutomationClient
           foreach ($url in $urls) {
             Start-Process $edge -ArgumentList @("--user-data-dir=$profile", $url)
-            Start-Sleep -Seconds 30
+            Start-Sleep -Seconds 55
           }
           Start-Process $edge -ArgumentList @("--user-data-dir=$profile", 'edge://downloads')
           Start-Sleep -Seconds 12
@@ -41,9 +41,19 @@ jobs:
           }
           Get-ChildItem $downloads -File -ErrorAction SilentlyContinue | ForEach-Object {
             $_.Name
-            if ($_.Extension -eq '.exe') {
+            if ($_.Extension -in @('.exe','.crdownload')) {
               (Get-FileHash $_.FullName).Hash
               Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Select-String '^ZoneId='
             }
           }
+          @'
+          from pathlib import Path
+          import os, sqlite3
+          history=Path(os.environ['RUNNER_TEMP'])/'isolated-edge/Default/History'
+          if history.exists():
+              with sqlite3.connect(history.as_uri()+'?mode=ro',uri=True) as db:
+                  for row in db.execute('SELECT received_bytes,total_bytes,state,danger_type,interrupt_reason FROM downloads'):
+                      print('bytes,total,state,danger_type,interrupt_reason',row)
+          '@ | python -
+          if ($LASTEXITCODE) {throw 'Download history could not be verified'}
           'Control versions only. No installer executed, no warning dismissed.'
