@@ -108,7 +108,7 @@ jobs:
           mkdir -p dist stage
           cp "$built" "dist/${name}${{ matrix.exe }}"
           cp "$built" stage/
-          cp README.md LICENSE stage/
+          cp README.md packaging/LICENSE stage/
           if [ "${{ matrix.archive }}" = zip ]; then
             (cd stage && 7z a "../dist/${name}.zip" .)
           else

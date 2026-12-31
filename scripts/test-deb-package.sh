@@ -78,7 +78,7 @@ PY
 grep -Fxq 'Exec=/usr/bin/agent-hub' "$base/share/applications/agent-hub.desktop"
 grep -Fxq 'Icon=agent-hub' "$base/share/applications/agent-hub.desktop"
 cmp "$root/README.md" "$base/share/doc/agent-hub/README.md"
-cmp "$root/LICENSE" "$base/share/doc/agent-hub/copyright"
+cmp "$root/packaging/LICENSE" "$base/share/doc/agent-hub/copyright"
 [[ ! -e "$work/control/postinst" && ! -e "$work/control/postrm" ]]
 mkdir -p "$work/probe/usr/bin"
 program="$work/probe/usr/bin/agent-hub"

@@ -60,7 +60,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 output_dir=$(cd "$(dirname "$3")" && pwd)
 output="$output_dir/$(basename "$3")"
-license="$root/LICENSE"
+license="$root/packaging/LICENSE"
 source="$root/packaging/windows/agent-hub.nsi"
 [[ -f $source ]] || fail 'installer source is missing'
 # Git Bash paths embedded in -D arguments are not converted automatically.

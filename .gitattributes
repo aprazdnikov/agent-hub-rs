@@ -2,3 +2,4 @@
 /docs/examples/review-inbox/manifest.toml text eol=lf
 /docs/examples/review-inbox/review_inbox.py text eol=lf
 /protocol/ferron/v1/** text eol=lf
+/packaging/LICENSE text eol=lf

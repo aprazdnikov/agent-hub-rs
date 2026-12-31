@@ -464,18 +464,18 @@ async fn completed_task_snapshot_survives_next_task_start() {
             settings.clone(),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while shared.snapshot().is_none_or(|s| s.interaction.is_none()) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    // Polling snapshot() clones all lanes and repeatedly subscribes while the
+    // worker is preparing its preview. Wait for the same channel without spinning.
+    let mut interactions = shared.first_interaction_receiver();
+    tokio::time::timeout(Duration::from_secs(2), interactions.wait_for(Option::is_some))
+        .await
+        .expect("first interaction timed out")
+        .expect("worker closed before approval");
     let live = shared.snapshot().unwrap();
     shared.respond(live.token, live.interaction.unwrap().id, Answer::Allow).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while shared.busy() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await

@@ -1049,6 +1049,37 @@ impl Worker {
             })
         })
     }
+    async fn initial_preview(
+        &self,
+        cwd: &Path,
+        attempt: &Attempt,
+        legacy: bool,
+    ) -> Result<crate::task_diff::TaskBaseline, String> {
+        #[cfg(test)]
+        if cwd.join(".fixture-hold-baseline").exists() {
+            std::fs::write(cwd.join(".fixture-baseline-ready"), [])
+                .map_err(|error| error.to_string())?;
+            std::future::pending::<()>().await;
+        }
+        let baseline = if legacy {
+            self.attempt_baseline(cwd).await
+        } else {
+            crate::task_diff::TaskBaseline::Single(None)
+        };
+        attempt.check_workspace()?;
+        #[cfg(target_os = "macos")]
+        if !IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
+            && self.executor.capture_changes()
+            && self.channel.worktree_workspace.get().is_none()
+            && hub_agent::cli::OPINION.try_with(|_| ()).is_err()
+            && let Some(diff) =
+                crate::supervisor::writes::review::DesktopDiff::begin(cwd, &attempt.workspace).await
+        {
+            return Ok(crate::task_diff::TaskBaseline::Desktop(Box::new(diff)));
+        }
+        Ok(baseline)
+    }
+
     async fn execute_attempt(
         &self,
         session: &TopicSession,
@@ -1064,22 +1095,13 @@ impl Worker {
         // Never reopen an IPC checkout by name for the legacy diff. The
         // authenticated snapshot is the only result source on native IPC.
         let legacy = cfg!(target_os = "linux") || !ipc_check() && !cfg!(target_os = "macos");
-        let mut baseline = if legacy {
-            self.attempt_baseline(cwd).await
-        } else {
-            crate::task_diff::TaskBaseline::Single(None)
+        // A read-only preview can stall on an external process. Before the agent
+        // starts we can drop it safely and let Attempt persist the interruption.
+        let mut baseline = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Ok(RunState::Interrupted.label().into()),
+            result = self.initial_preview(cwd, &attempt, legacy) => result?,
         };
-        attempt.check_workspace()?;
-        #[cfg(target_os = "macos")]
-        if !IPC_PROMPT.try_with(Option::is_some).unwrap_or_default()
-            && self.executor.capture_changes()
-            && self.channel.worktree_workspace.get().is_none()
-            && hub_agent::cli::OPINION.try_with(|_| ()).is_err()
-            && let Some(diff) =
-                crate::supervisor::writes::review::DesktopDiff::begin(cwd, &attempt.workspace).await
-        {
-            baseline = crate::task_diff::TaskBaseline::Desktop(Box::new(diff));
-        }
         let (capture, requires_capture) = attempt.begin_capture(cwd).await?;
         let state = if self.team.is_some() {
             self.team_baseline(&attempt, &mut baseline)?;

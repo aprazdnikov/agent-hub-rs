@@ -162,7 +162,7 @@ fn unknown_receipt_status() {
     let input = session([grant(), line(EVENTS, 2), receipt]);
     let mut output = vec![];
     let mut c = subscribed(&input, &mut output);
-    assert!(c.call(create()).unwrap().task.allowed_actions.is_empty());
+    assert_eq!(c.call(create()).unwrap().task.allowed_actions, Vec::<String>::new());
 }
 #[test]
 fn reject_substituted_operation() {

@@ -60,6 +60,16 @@ jobs:
           fi
           cargo test --workspace --locked --no-fail-fast
 
+      - name: Repeat desktop quit during preview and execution
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          export TMPDIR=/private/tmp
+          for iteration in {1..10}; do
+            echo "Quit regression $iteration"
+            cargo test --locked -p hub-app --lib supervisor::tests::local_execution_ -- --test-threads=2
+          done
+
       - name: Client SDK and offline release regressions
         if: runner.os == 'Linux'
         run: |
@@ -73,6 +83,7 @@ jobs:
           export CARGO_TARGET_DIR="$PWD/target"
           cd "$RUNNER_TEMP/sdk"
           sha256sum -c CLIENT.SHA256SUMS
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
   deny:
@@ -82,7 +93,12 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: cargo install cargo-deny --locked --version 0.20.2
+      - run: cargo deny --locked fetch
       - run: cargo deny --locked check
+      - run: cargo deny --locked --all-features check
+      - run: python3 scripts/check-ports.py
+      - run: bash scripts/test-license-policy.sh
+      - run: python3 scripts/package-licenses.py --check
       - run: cargo install cargo-shear --locked --version 1.14.1
       - run: cargo shear
 

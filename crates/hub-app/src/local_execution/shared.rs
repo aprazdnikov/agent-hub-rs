@@ -247,6 +247,17 @@ impl SharedRuntime {
     pub(crate) fn start_errors(&self) -> Vec<super::StartError> {
         self.start_errors.borrow().clone()
     }
+    #[cfg(test)]
+    pub(super) fn first_interaction_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<super::channel::Interaction>> {
+        self.access(|lanes| {
+            lanes.first().and_then(|lane| lane.job.as_ref()).map(|job| job.channel.subscribe())
+        })
+        .expect("worker lock")
+        .expect("expected an admitted worker")
+    }
+
     fn access<T>(&self, operation: impl FnOnce(&mut Vec<Runtime>) -> T) -> Result<T, String> {
         let mut guard =
             self.lanes.lock().map_err(|_| "Исполнитель недоступен; перезапустите приложение")?;

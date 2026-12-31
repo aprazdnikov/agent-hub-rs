@@ -85,7 +85,7 @@ fn main() -> Result<(), hub_client::Error> {
             snapshot_id: snapshot_id.clone(),
             scope,
         })?;
-        assert!(!patch.text.is_empty());
+        assert_ne!(patch.text, "");
     }
     for artifact in summary.attachments {
         client.call(File {

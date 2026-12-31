@@ -20,6 +20,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/agent-hub-package.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 app="$work/agent-hub.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$root/packaging/LICENSE" "$app/Contents/Resources/LICENSE"
 cp "$binary" "$app/Contents/MacOS/agent-hub"
 chmod 755 "$app/Contents/MacOS/agent-hub"
 python3 "$root/scripts/make-icon.py" --iconset "$work/agent-hub.iconset"

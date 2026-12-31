@@ -29,7 +29,7 @@ mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/agent-hub" \
     "$stage/usr/share/doc/agent-hub" "$work/debian"
 install -m 755 "$binary" "$stage/usr/bin/agent-hub"
 install -m 644 "$root/README.md" "$stage/usr/share/doc/agent-hub/README.md"
-install -m 644 "$root/LICENSE" "$stage/usr/share/doc/agent-hub/copyright"
+install -m 644 "$root/packaging/LICENSE" "$stage/usr/share/doc/agent-hub/copyright"
 printf 'deb\n' > "$stage/usr/share/agent-hub/install-kind"
 cat > "$stage/usr/share/applications/agent-hub.desktop" <<'DESKTOP'
 [Desktop Entry]

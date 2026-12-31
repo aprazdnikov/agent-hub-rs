@@ -1590,6 +1590,7 @@ mod tests {
 
     #[derive(Default)]
     struct Probe {
+        local_started: Arc<tokio::sync::Notify>,
         tasks: StdMutex<Option<Arc<hub_core::tasks::service::TaskService>>>,
         connects: AtomicUsize,
         stops: AtomicUsize,
@@ -1602,7 +1603,7 @@ mod tests {
         forget: StdMutex<VecDeque<Result<usize, String>>>,
     }
 
-    struct BlockingLocal;
+    struct BlockingLocal(Arc<tokio::sync::Notify>);
     impl crate::local_execution::Executor for BlockingLocal {
         fn run<'a>(
             &'a self,
@@ -1612,6 +1613,7 @@ mod tests {
             _: Arc<hub_core::settings::ExecutionSettings>,
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
+                self.0.notify_one();
                 conversation.cancel.cancelled().await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
             })
@@ -1630,7 +1632,7 @@ mod tests {
         }
 
         fn local_executor(&self) -> Result<Arc<dyn crate::local_execution::Executor>, String> {
-            Ok(Arc::new(BlockingLocal))
+            Ok(Arc::new(BlockingLocal(self.probe.local_started.clone())))
         }
 
         fn diagnose(
@@ -2079,6 +2081,15 @@ mod tests {
 
     #[tokio::test]
     async fn local_execution_without_credentials_stops_on_quit_and_keeps_history() {
+        quit_local_task(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_execution_quit_cancels_stalled_preview_and_keeps_history() {
+        quit_local_task(true).await;
+    }
+
+    async fn quit_local_task(hold_preview: bool) {
         use hub_core::tasks::{RunState, service::TaskService};
         use hub_telegram::hub::tasks::Request;
         let mut harness = harness(Ok(Loaded::Missing), &[], false);
@@ -2086,6 +2097,9 @@ mod tests {
         let service = Arc::new(TaskService::new(Box::new(crate::topics::FileTopics::new(
             root.path().join("topics.json"),
         ))));
+        if hold_preview {
+            std::fs::write(root.path().join(".fixture-hold-baseline"), []).unwrap();
+        }
         let id = create_local_task(&service, root.path());
         *harness.probe.tasks.lock().unwrap() = Some(service.clone());
         let (reply, result) = oneshot::channel();
@@ -2099,13 +2113,29 @@ mod tests {
             .await;
         result.await.unwrap().unwrap();
         harness.until("local running", |s| s.local.as_ref().is_some_and(|live| live.active)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if hold_preview {
+                while !root.path().join(".fixture-baseline-ready").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } else {
+                harness.probe.local_started.notified().await;
+            }
+        })
+        .await
+        .expect("local worker did not reach the selected phase");
         assert_eq!(harness.connects(), 0);
         let (done, quit) = oneshot::channel();
         harness.send(Command::Quit(done)).await;
         tokio::time::timeout(Duration::from_secs(2), quit).await.unwrap().unwrap();
-        let book = service.read().unwrap();
-        // If quit beat the worker's durable begin there is no attempt; otherwise interrupted.
-        assert!(book.get(id).unwrap().runs.iter().all(|run| run.state == RunState::Interrupted));
+        let reopened = TaskService::new(Box::new(crate::topics::FileTopics::new(
+            root.path().join("topics.json"),
+        )));
+        for book in [service.read().unwrap(), reopened.read().unwrap()] {
+            let runs = &book.get(id).unwrap().runs;
+            assert_eq!(runs.len(), 1);
+            assert!(runs.iter().all(|run| run.state == RunState::Interrupted));
+        }
         assert_eq!(harness.connects(), 0);
     }
 
