@@ -12,8 +12,7 @@ version=$2
 work=$(mktemp -d "${TMPDIR:-/tmp}/agent-hub-package-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-# Spaces in paths are deliberate. Packaging must copy, not wrap or rewrite the binary:
-# current_exe(), self-replace and restart all need Contents/MacOS/agent-hub.
+cp "$binary" "$work/original"
 app="$work/with spaces/agent-hub.app"
 bash "$root/scripts/package-macos.sh" "$binary" "$version" "$app"
 plist="$app/Contents/Info.plist"
@@ -25,8 +24,9 @@ plist="$app/Contents/Info.plist"
 [[ $(/usr/bin/plutil -extract CFBundleVersion raw "$plist") == "$version" ]]
 [[ $(/usr/bin/plutil -extract CFBundleIconFile raw "$plist") == agent-hub.icns ]]
 [[ -x "$app/Contents/MacOS/agent-hub" && ! -L "$app/Contents/MacOS/agent-hub" ]]
-cmp "$binary" "$app/Contents/MacOS/agent-hub"
-[[ ! -e "$app/Contents/_CodeSignature" ]]
+cmp "$binary" "$work/original"
+/usr/bin/codesign --verify --strict --deep "$app"
+[[ -s "$app/Contents/_CodeSignature/CodeResources" ]]
 /usr/bin/file "$app/Contents/MacOS/agent-hub"
 /usr/bin/iconutil -c iconset "$app/Contents/Resources/agent-hub.icns" -o "$work/roundtrip.iconset"
 [[ -f "$work/roundtrip.iconset/icon_512x512@2x.png" ]]
@@ -39,9 +39,15 @@ cmp "$binary" "$app/Contents/MacOS/agent-hub"
 /usr/bin/ditto -x -k "$work/agent-hub.app.zip" "$work/unpacked"
 unpacked="$work/unpacked/agent-hub.app"
 [[ -x "$unpacked/Contents/MacOS/agent-hub" ]]
-cmp "$binary" "$unpacked/Contents/MacOS/agent-hub"
+cmp "$app/Contents/MacOS/agent-hub" "$unpacked/Contents/MacOS/agent-hub"
+/usr/bin/codesign --verify --strict --deep "$unpacked"
 cmp "$plist" "$unpacked/Contents/Info.plist"
 /usr/bin/plutil -lint "$unpacked/Contents/Info.plist"
+
+printf changed >> "$unpacked/Contents/Resources/agent-hub.icns"
+if /usr/bin/codesign --verify --strict --deep "$unpacked"; then
+    fail "modified icon accepted"
+fi
 
 # Rejected input must not overwrite an existing installation or leave a partial app.
 reject() {
@@ -50,7 +56,8 @@ reject() {
     fi
 }
 reject "$binary" "$version" "$app"
-cmp "$binary" "$app/Contents/MacOS/agent-hub"
+cmp "$binary" "$work/original"
+/usr/bin/codesign --verify --strict --deep "$app"
 cmp "$plist" "$unpacked/Contents/Info.plist"
 reject "$work/missing" "$version" "$work/missing.app"
 [[ ! -e "$work/missing.app" ]]

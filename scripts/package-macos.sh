@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a bundle around the unchanged release executable. Requires macOS and Python 3.
+# Build a bundle without changing the standalone release executable. Requires macOS and Python 3.
 set -euo pipefail
 
 fail() { printf 'package-macos: %s\n' "$*" >&2; exit 1; }
@@ -40,8 +40,14 @@ plist="$app/Contents/Info.plist"
 /usr/bin/plutil -insert NSHighResolutionCapable -bool YES "$plist"
 /usr/bin/plutil -lint "$plist"
 
-# No launcher or bundle signing: current_exe/self-replace must still target this binary.
-# The linker-provided signature (if any) is preserved byte-for-byte with the executable.
+# Bind the final plist and resources to the embedded copy. Never replace a
+# publisher identity with an ad-hoc signature.
+cmp "$binary" "$app/Contents/MacOS/agent-hub"
+if /usr/bin/codesign -dv "$binary" >"$work/signature" 2>&1; then
+  grep -q '^Signature=adhoc' "$work/signature" || fail 'publisher-signed input needs the trusted packaging path'
+fi
+/usr/bin/codesign --force --sign - --timestamp=none "$app"
+/usr/bin/codesign --verify --strict --deep "$app"
 mkdir -p "$(dirname "$output")"
 mv "$app" "$output"
 printf 'Created %s\n' "$output"
