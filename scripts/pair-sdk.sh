@@ -14,4 +14,4 @@ cp -R ferron-pin/vendor/agent-hub ipc-sdk
 cp ferron-pin/Cargo.lock ipc-sdk/
 mkdir -p ipc-sdk/crates/hub-client/examples
 cp scripts/pair-client.rs ipc-sdk/crates/hub-client/examples/paired.rs
-cargo build --manifest-path ipc-sdk/Cargo.toml -p hub-client --example paired
+RUSTC_WRAPPER="" cargo build --manifest-path ipc-sdk/Cargo.toml -p hub-client --example paired
