@@ -182,7 +182,7 @@ def approve_read():
     ui.click(round((x+a+w/2)/scale),round((bottom+b+h/2)/scale))
     time.sleep(2)
 
-def editor_state(expected):
+def editor_state(expected, required):
     if win:
         win32gui.ShowWindow(handle,win32con.SW_RESTORE)
     else:
@@ -192,13 +192,16 @@ def editor_state(expected):
     for _ in range(3):
         current=observe()
         print("Connection state",[v for v,x,y in current if "project" in v.lower() or "revok" in v.lower()])
-        if any(normalized(expected) in normalized(v) for v,x,y in current):
+        labels = [normalized(v) for v, _, _ in current]
+        # The connection banner can precede the first authorized read snapshot.
+        if all(any(normalized(label) in text for text in labels) for label in (expected, required)):
+            print("PASS",required,flush=True)
             print("PASS",expected,flush=True)
             return current
-    raise RuntimeError(expected)
+    raise RuntimeError((expected, required))
 
 approve_read()
-connected=editor_state("project connected")
+connected=editor_state("project connected", "read access")
 assert any(normalized("read access") in normalized(text) for text,x,y in connected), "Read snapshot missing"
 def click_label(items, label):
     choices=[(x,y) for text,x,y in items if normalized(text).startswith(normalized(label))]
