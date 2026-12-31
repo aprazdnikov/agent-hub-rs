@@ -30,6 +30,15 @@ run('git','init',project)
 def focus(proc):
     assert proc.poll() is None,proc.returncode
     if win:
+        import win32gui,win32process,win32con
+        def report(hwnd,unused):
+            if win32process.GetWindowThreadProcessId(hwnd)[1]==proc.pid and win32gui.IsWindowVisible(hwnd):
+                print("WINDOW",win32gui.GetClassName(hwnd),win32gui.GetWindowText(hwnd),win32gui.GetWindowRect(hwnd),flush=True)
+                def child(h,u):
+                    if win32gui.GetClassName(h)=="Static":
+                        print("Diagnostic",win32gui.SendMessage(h,win32con.WM_GETTEXTLENGTH,0,0),win32gui.GetWindowText(h),flush=True)
+                win32gui.EnumChildWindows(hwnd,child,None)
+        win32gui.EnumWindows(report,None)
         run('powershell','-NoProfile','-Command',f'$p=Get-Process -Id {proc.pid}; if ($p.MainWindowHandle -eq 0) {{exit 1}}; (New-Object -ComObject WScript.Shell).AppActivate({proc.pid})')
     else:
         import AppKit
@@ -41,6 +50,13 @@ run(hub,'--start-service')
 desktop=sp.Popen([hub])
 time.sleep(9)
 focus(desktop)
+if win:
+    run('powershell','-NoProfile','-Command',f'Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion; $p=Get-Process -Id {desktop.pid}; $p | Select-Object MainWindowTitle,Responding; if ($p.MainWindowTitle -notlike "Agent Hub*") {{Write-Output "Unexpected desktop title"}}')
+    import pyautogui as ui
+    from rapidocr_onnxruntime import RapidOCR
+    import numpy as np
+    result,_=RapidOCR()(np.array(ui.screenshot())[:,:,::-1].copy())
+    print('Hub window text', [v[:110] for _,v,_ in (result or [])][:20],flush=True)
 ide=sp.Popen([editor,project,source])
 time.sleep(14)
 focus(ide)
@@ -67,6 +83,9 @@ for attempt in range(3):
     items=observe()
     if any("open agent hub desktop" in v.lower() for v,x,y in items):
         print("Desktop heartbeat unavailable; refocus and reconnect",flush=True)
+        if win:
+            import win32gui,win32con
+            win32gui.ShowWindow(win32gui.GetForegroundWindow(),win32con.SW_MINIMIZE)
         focus(desktop)
         observe()
         focus(ide)
@@ -83,6 +102,7 @@ if win:
     assert win32process.GetWindowThreadProcessId(handle)[1]==ide.pid
     win32gui.ShowWindow(handle,win32con.SW_MINIMIZE)
 else:
+    import AppKit
     assert AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(ide.pid).hide()
 focus(desktop)
 items=observe()
