@@ -10,6 +10,7 @@ if win:
     run(next(Path.cwd().glob('*setup.exe')),'/S')
     run(next(Path.cwd().glob('Ferron-*.exe')),'/S')
     import shutil,hashlib
+    os.environ.update(GALLIUM_DRIVER="llvmpipe",LIBGL_ALWAYS_SOFTWARE="1",MESA_DEBUG="1")
     for lib in ('opengl32.dll','libgallium_wgl.dll'):
         dll,=[f for f in Path("mesa").rglob("*") if f.name.lower()==lib and f.parent.name.lower()=="x64"]
         assert not (hub.parent/lib).exists()
@@ -56,6 +57,9 @@ def focus(proc):
 run(hub,'--start-service')
 desktop=sp.Popen([hub])
 time.sleep(9)
+if win and desktop.poll() is not None:
+    print("Desktop exit",hex(desktop.returncode),flush=True)
+    run("powershell","-NoProfile","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddSeconds(-30)} -ErrorAction SilentlyContinue | Where-Object Message -match 'agent-hub.exe' | Select-Object -ExpandProperty Message; exit 0")
 focus(desktop)
 if win:
     run('powershell','-NoProfile','-Command',f'Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion; $p=Get-Process -Id {desktop.pid}; $p | Select-Object MainWindowTitle,Responding; if ($p.MainWindowTitle -notlike "Agent Hub*") {{Write-Output "Unexpected desktop title"}}')
@@ -114,6 +118,9 @@ else:
     ui.hotkey("command","h",interval=.15)
     time.sleep(2)
     assert AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(ide.pid).isHidden()
+if win and desktop.poll() is not None:
+    print("Desktop exit",hex(desktop.returncode),flush=True)
+    run("powershell","-NoProfile","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddSeconds(-30)} -ErrorAction SilentlyContinue | Where-Object Message -match 'agent-hub.exe' | Select-Object -ExpandProperty Message; exit 0")
 focus(desktop)
 items=observe()
 assert any("pairprobe" in v.lower() and (chr(92) in v or "/" in v) for v,x,y in items),"Project path not visible on Desktop"
