@@ -60,6 +60,16 @@ jobs:
           fi
           cargo test --workspace --locked --no-fail-fast
 
+      - name: Repeat desktop quit during preview and execution
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          export TMPDIR=/private/tmp
+          for iteration in {1..10}; do
+            echo "Quit regression $iteration"
+            cargo test --locked -p hub-app --lib supervisor::tests::local_execution_ -- --test-threads=2
+          done
+
       - name: Client SDK and offline release regressions
         if: runner.os == 'Linux'
         run: |
