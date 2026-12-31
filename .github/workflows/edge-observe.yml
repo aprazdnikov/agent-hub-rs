@@ -48,12 +48,12 @@ jobs:
           }
           @'
           from pathlib import Path
-          import os, sqlite3, shutil, tempfile
+          import os, sqlite3, shutil, tempfile, contextlib
           history=Path(os.environ['RUNNER_TEMP'])/'isolated-edge/Default/History'
           assert history.exists()
           with tempfile.TemporaryDirectory() as tmp:
               history=Path(shutil.copyfile(history,Path(tmp)/'snapshot'))
-              with sqlite3.connect(history.as_uri()+'?mode=ro',uri=True) as db:
+              with contextlib.closing(sqlite3.connect(history.as_uri()+'?mode=ro',uri=True)) as db:
                   for row in db.execute('SELECT received_bytes,total_bytes,state,danger_type,interrupt_reason FROM downloads'):
                       print('bytes,total,state,danger_type,interrupt_reason',row)
           '@ | python -
