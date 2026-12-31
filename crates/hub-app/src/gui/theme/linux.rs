@@ -3,7 +3,7 @@
 use eframe::egui;
 use futures::StreamExt as _;
 use std::{collections::HashMap, time::Duration};
-use zbus::{Proxy, zvariant::OwnedValue};
+use zbus::{OwnedVariant, Proxy};
 
 const APPEARANCE: &str = "org.freedesktop.appearance";
 const COLOR_SCHEME: &str = "color-scheme";
@@ -44,7 +44,7 @@ async fn watch(ctx: &egui::Context) -> anyhow::Result<()> {
         tokio::select! {
             signal = changes.next() => {
                 let signal = signal.ok_or_else(|| anyhow::anyhow!("desktop settings stream closed"))?;
-                let (namespace, key, value): (String, String, OwnedValue) = signal.body().deserialize()?;
+                let (namespace, key, value): (String, String, OwnedVariant) = signal.body().deserialize()?;
                 if namespace == APPEARANCE && key == COLOR_SCHEME {
                     apply_scheme(ctx, u32::try_from(&value)?);
                 }
@@ -59,7 +59,7 @@ async fn watch(ctx: &egui::Context) -> anyhow::Result<()> {
 
 async fn refresh(proxy: &Proxy<'_>, ctx: &egui::Context) -> anyhow::Result<()> {
     // ReadAll works with both portal v1 and v2, without Read's nested variant ambiguity.
-    let values: HashMap<String, HashMap<String, OwnedValue>> =
+    let values: HashMap<String, HashMap<String, OwnedVariant>> =
         tokio::time::timeout(DEADLINE, proxy.call("ReadAll", &([APPEARANCE].as_slice(),)))
             .await??;
     let scheme = values.get(APPEARANCE).and_then(|values| values.get(COLOR_SCHEME));

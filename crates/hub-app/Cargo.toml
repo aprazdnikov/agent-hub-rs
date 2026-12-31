@@ -42,8 +42,7 @@ keyring.workspace = true
 kylig-icons.workspace = true
 kylig-style.workspace = true
 kylig-ui.workspace = true
-# Share the zbus 5 desktop connection stack with the tray and system theme.
-notify-rust = "~4.18.2"
+notify-rust = "4.19.1"
 png = "0.18"
 pulldown-cmark.workspace = true
 process-wrap.workspace = true
@@ -71,7 +70,7 @@ tracing-subscriber.workspace = true
 nix = { version = "0.31", default-features = false, features = ["fs", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+zbus = { version = "6.11", default-features = false, features = ["default-rt"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
@@ -87,6 +86,7 @@ tray-icon.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 hub-client = { path = "../hub-client" }
 log = "0.4"
 rstest.workspace = true

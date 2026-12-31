@@ -33,6 +33,8 @@ def notices():
         lines = [f"{name} {version} — {package['license']}",
                  f"https://crates.io/crates/{name}/{version}",
                  package["repository"] or "", ", ".join(package["authors"])]
+        if root.parent == Path("ports").resolve():
+            lines.append(f"Modified by Hub (ports/{name}, see ports/README.md)")
         for filename, document in documents.items():
             text = "\n".join(line.rstrip() for line in document.strip().splitlines())
             if not text:

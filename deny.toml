@@ -4,8 +4,7 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-# Transitive crates we cannot replace (e.g. teloxide's proc-macro helpers) would fail every build.
-unmaintained = "workspace"
+unmaintained = "all"
 
 [licenses]
 version = 2

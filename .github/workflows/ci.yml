@@ -85,6 +85,8 @@ jobs:
       - run: cargo install cargo-deny --locked --version 0.20.2
       - run: cargo deny --locked fetch
       - run: cargo deny --locked check
+      - run: cargo deny --locked --all-features check
+      - run: python3 scripts/check-ports.py
       - run: bash scripts/test-license-policy.sh
       - run: python3 scripts/package-licenses.py --check
       - run: cargo install cargo-shear --locked --version 1.14.1

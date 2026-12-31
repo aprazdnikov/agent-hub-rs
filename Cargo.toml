@@ -80,3 +80,8 @@ indexing_slicing = "deny"
 
 [patch.crates-io]
 proc-macro-error2 = { path = "vendor/proc-macro-error2" }
+
+syntect = { path = "ports/syntect" }
+teloxide-core = { path = "ports/teloxide-core" }
+keyring = { path = "ports/keyring" }
+tray-icon = { path = "ports/tray-icon" }
