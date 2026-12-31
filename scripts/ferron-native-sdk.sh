@@ -7,7 +7,7 @@ mkdir "$out"
 git archive HEAD Cargo.toml Cargo.lock clippy.toml LICENSE crates/hub-local crates/hub-protocol crates/hub-client protocol/ferron 'scripts/FERRON-*.md' 'scripts/ferron-*'|tar xmf - -C "$out"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cd "$out"
-sed -i 's|^members = .*|members = ["crates/hub-client", "crates/hub-local", "crates/hub-protocol"]|;/^\[patch.crates-io\]/,$d' Cargo.toml
+sed -i 's|^members = .*|members = ["crates/hub-client", "crates/hub-local", "crates/hub-protocol"]|;/^repository = /d;/^\[patch.crates-io\]/,$d' Cargo.toml
 sed -i "/hub-core.workspace/d" crates/hub-protocol/Cargo.toml
 python3 -c 'import pathlib; p=pathlib.Path("crates/hub-protocol/tests/contract.rs"); s=p.read_text(); i=s.index("#[test]\nfn revisions_follow_task_book()"); p.write_text(s[:i]+s[s.index("#[test]",i+1):])'
 python3 - <<'PYTHON'
