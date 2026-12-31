@@ -9,6 +9,13 @@ if win:
     editor=home/'Ferron/Ferron.exe'
     run(next(Path.cwd().glob('*setup.exe')),'/S')
     run(next(Path.cwd().glob('Ferron-*.exe')),'/S')
+    import shutil,hashlib
+    for lib in ('opengl32.dll','libgallium_wgl.dll'):
+        dll,=[f for f in Path("mesa").rglob("*") if f.name.lower()==lib and f.parent.name.lower()=="x64"]
+        assert not (hub.parent/lib).exists()
+        shutil.copyfile(dll,hub.parent/lib)
+        print("Isolated Mesa",lib,hashlib.sha256(dll.read_bytes()).hexdigest())
+    assert hashlib.sha256(hub.read_bytes()).hexdigest()==json.loads(Path("scripts/verified-inputs.json").read_text())["files"]["agent-hub-x86_64-pc-windows-msvc.exe"]
     config=Path(os.environ['APPDATA'])/'Ferron'
 else:
     hub=Path.home()/'Applications/agent-hub.app/Contents/MacOS/agent-hub'
@@ -56,7 +63,8 @@ if win:
     from rapidocr_onnxruntime import RapidOCR
     import numpy as np
     result,_=RapidOCR()(np.array(ui.screenshot())[:,:,::-1].copy())
-    print('Hub window text', [v[:110] for _,v,_ in (result or [])][:20],flush=True)
+    print("Hub window rendered",len(result or []),flush=True)
+    run("powershell","-NoProfile","-Command",f'$p=Get-Process -Id {desktop.pid}; $p.Modules | Where-Object ModuleName -Match "gallium|opengl32" | Select-Object FileName; if ($p.MainWindowTitle -notlike "Agent Hub*") {{throw "No Hub UI"}}')
 ide=sp.Popen([editor,project,source])
 time.sleep(14)
 focus(ide)
@@ -103,7 +111,9 @@ if win:
     win32gui.ShowWindow(handle,win32con.SW_MINIMIZE)
 else:
     import AppKit
-    assert AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(ide.pid).hide()
+    ui.hotkey("command","h",interval=.15)
+    time.sleep(2)
+    assert AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(ide.pid).isHidden()
 focus(desktop)
 items=observe()
 assert any("pairprobe" in v.lower() and (chr(92) in v or "/" in v) for v,x,y in items),"Project path not visible on Desktop"
