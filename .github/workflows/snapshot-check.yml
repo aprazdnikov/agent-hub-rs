@@ -1,0 +1,33 @@
+name: Desktop snapshot regression
+on:
+  push:
+    branches: [ci/g18-snapshot]
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check snapshot retention and quit during active work
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          RUSTC_WRAPPER: ''
+        run: |
+          set -euo pipefail
+          export TMPDIR=/private/tmp
+          if (( $(ulimit -Sn) < 4096 )); then ulimit -Sn 4096; fi
+          cargo test --locked -p hub-app --lib
+          for i in {1..20}; do
+            echo "Repeat $i"
+            cargo test --locked -p hub-app --lib -- completed_task_snapshot_survives_next_task_start local_execution_quit_cancels_stalled_preview_and_keeps_history local_execution_without_credentials_stops_on_quit_and_keeps_history --test-threads=3 | tee result.log
+            grep -q 'test result: ok. 3 passed; 0 failed' result.log
+          done
