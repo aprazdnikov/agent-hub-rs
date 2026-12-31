@@ -1,0 +1,61 @@
+name: Verify sealed Mac applications and native inputs
+on:
+  push:
+    branches: [ci/seal-980e40e1]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-26-intel, target: x86_64-apple-darwin, label: macos-15-intel}
+          - {os: macos-26, target: aarch64-apple-darwin, label: macos-26}
+          - {os: windows-2022, target: x86_64-pc-windows-msvc, label: windows-2022}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 scripts/paired-input.py ${{ matrix.target }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+          AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          name=agent-hub-$TARGET
+          chmod +x "$name"
+          bash scripts/test-macos-package.sh "$name" 1.7.0
+          bash scripts/package-macos.sh "$name" 1.7.0 stage/agent-hub.app
+          mkdir sealed
+          ditto -c -k --sequesterRsrc --keepParent stage/agent-hub.app "sealed/$name.app.zip"
+          shasum -a 256 "sealed/$name.app.zip"
+          ditto -x -k "sealed/$name.app.zip" test
+          app=test/agent-hub.app
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app"
+          spctl --status
+          if spctl --assess -vv "$app"; then exit 1; else test "$?" = 3; fi
+          python3 scripts/test-release-modes.py "$app/Contents/MacOS/agent-hub" 1.7.0
+          "$app/Contents/MacOS/agent-hub" &
+          pid=$!
+          sleep 8
+          swift -e "import CoreGraphics; let w=CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as! [[String:Any]];guard w.contains(where: {(\$0[kCGWindowOwnerPID as String] as? Int) == $pid}) else {exit(1)}"
+          kill "$pid"
+          sleep 2
+          "$app/Contents/MacOS/agent-hub" --stop-idle-service
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-${{ matrix.target }}
+          path: sealed/*.app.zip
+          if-no-files-found: error
+      - run: python3 scripts/paired-input.py ${{ matrix.label }}
+        env:
+          GH_TOKEN: ${{ github.token }}
