@@ -1,4 +1,4 @@
-name: Native pair
+name: Native pair transport
 on:
   push:
     branches: [ci/seal-980e40e1]
@@ -26,24 +26,9 @@ jobs:
         run: |
           python3 scripts/paired-input.py ${{ matrix.target }}
           python3 scripts/paired-input.py ${{ matrix.label }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: "3.12"
       - shell: bash
         env:
           AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
         run: |
-          python -m pip install -q pyautogui==0.9.54 rapidocr-onnxruntime==1.4.4
-          python -u scripts/pair-desktop.py
-      - if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-          if (!(Test-Path $edge)) { throw "No Edge" }
-          $dir = "$env:USERPROFILE\Downloads"
-          $url = 'https://github.com/aprazdnikov/agent-hub-rs/actions/runs/52835415939/artifacts/18275088981'
-          Start-Process $edge -ArgumentList "--no-first-run",$url
-          Start-Sleep 25
-          Get-ChildItem $dir -File | Select-Object Name,Length
-          Get-ChildItem $dir -File | Get-Item -Stream *
-          if (!(Test-Path "$dir\*.zip")) { Write-Output 'BLOCKED: no anonymous Actions archive in Edge' }
+          bash scripts/pair-sdk.sh
+          python3 -u scripts/pair-transport.py
