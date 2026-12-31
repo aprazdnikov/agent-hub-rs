@@ -80,6 +80,9 @@ import pyautogui as ui
 from rapidocr_onnxruntime import RapidOCR
 import numpy as np
 ocr=RapidOCR()
+def normalized(text):
+    return "".join(text.casefold().split())
+
 def observe():
     global screen, boxes
     time.sleep(3)
@@ -88,15 +91,25 @@ def observe():
     screen=img
     boxes=[(text, min(x for x,y in pts),max(y for x,y in pts)) for pts,text,_ in items or []]
     print("UI status",[v for _,v,_ in items or [] if any(k in v.lower() for k in ("pairprobe","profile","hub","connect","trust","waiting","approv","access"))],flush=True)
-    return [(v,round((min(x for x,y in pts)+.22*(max(x for x,y in pts)-min(x for x,y in pts)))*ui.size().width/img.width),round(sum(y for x,y in pts)/4*ui.size().height/img.height)) for pts,v,_ in items or []]
+    controls=[]
+    for points,text,_ in items or []:
+        left=min(x for x,y in points)
+        width=max(x for x,y in points)-left
+        y=round(sum(y for x,y in points)/4*ui.size().height/img.height)
+        # RapidOCR can merge the two adjacent macOS buttons into one box.
+        if normalized(text)=="disconnectforgetconnection":
+            controls.append(("Forget connection",round((left+.72*width)*ui.size().width/img.width),y))
+        else:
+            controls.append((text,round((left+.22*width)*ui.size().width/img.width),y))
+    return controls
 ui.hotkey('ctrl','shift','j',interval=.15)
 items=observe()
 for attempt in range(3):
-    button=next((v for v in items if v[0].lower().strip().startswith("connect to running")),None)
+    button=next((v for v in items if normalized(v[0]).startswith(normalized("connect to running"))),None)
     assert button,"No connect button"
     ui.click(button[1],button[2])
     items=observe()
-    if any("open agent hub desktop" in v.lower() for v,x,y in items):
+    if any(normalized("open agent hub desktop") in normalized(v) for v,x,y in items):
         print("Desktop heartbeat unavailable; refocus and reconnect",flush=True)
         if win:
             import win32gui,win32con
@@ -106,7 +119,7 @@ for attempt in range(3):
         focus(ide)
         items=observe()
         continue
-    if any("disconnect" == v.lower().strip() or "waiting for approval" in v.lower() for v,x,y in items):
+    if any("disconnect" == v.lower().strip() or normalized("waiting for approval") in normalized(v) for v,x,y in items):
         break
     raise RuntimeError("Unexpected Ferron state")
 else:raise RuntimeError("No desktop response after three explicit requests")
@@ -179,34 +192,34 @@ def editor_state(expected):
     for _ in range(3):
         current=observe()
         print("Connection state",[v for v,x,y in current if "project" in v.lower() or "revok" in v.lower()])
-        if any(expected in v.lower() for v,x,y in current):
+        if any(normalized(expected) in normalized(v) for v,x,y in current):
             print("PASS",expected,flush=True)
             return current
     raise RuntimeError(expected)
 
 approve_read()
 connected=editor_state("project connected")
-assert any("read access" in text.lower() for text,x,y in connected), "Read snapshot missing"
+assert any(normalized("read access") in normalized(text) for text,x,y in connected), "Read snapshot missing"
 def click_label(items, label):
-    choices=[(x,y) for text,x,y in items if text.lower().strip().startswith(label)]
+    choices=[(x,y) for text,x,y in items if normalized(text).startswith(normalized(label))]
     assert len(choices)==1,(label,choices)
     ui.click(*choices[0])
 
 click_label(connected,"forget connection")
 for _ in range(4):
     items=observe()
-    if any(text.lower().strip()=="project access revoked" for text,x,y in items):
+    if any(normalized(text)==normalized("project access revoked") for text,x,y in items):
         break
 else:
     raise RuntimeError("No confirmation that Ferron forgot the binding")
-assert not any("read access" in text.lower() for text,x,y in items)
+assert not any(normalized("read access") in normalized(text) for text,x,y in items)
 print("PASS revoked and previous snapshot cleared",flush=True)
 click_label(items,"connect to running")
 for _ in range(3):
     next_state=observe()
-    if any("waiting for approval" in text.lower() for text,x,y in next_state):
+    if any(normalized("waiting for approval") in normalized(text) for text,x,y in next_state):
         break
-    if any("open agent hub desktop" in text.lower() for text,x,y in next_state):
+    if any(normalized("open agent hub desktop") in normalized(text) for text,x,y in next_state):
         focus(desktop)
         focus(ide)
         click_label(observe(),"connect to running")

@@ -12,6 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {os: macos-26-intel, target: x86_64-apple-darwin, label: macos-15-intel}
+          - {os: macos-26, target: aarch64-apple-darwin, label: macos-26}
           - {os: windows-2025, target: x86_64-pc-windows-msvc, label: windows-2022}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
@@ -34,7 +36,7 @@ jobs:
           Get-Item Ferron-*.exe -Stream *
       - if: runner.os == 'macOS'
         run: |
-          spctl --status | grep 'assessments enabled'
+          spctl --status 2>&1 | grep 'assessments enabled'
           pkgutil --check-signature Ferron-*.pkg && exit 1 || test "$?" -eq 1
           spctl --assess --type install -vv Ferron-*.pkg && exit 1 || test "$?" -eq 3
           xattr -l Ferron-*.pkg
