@@ -47,7 +47,7 @@ fn decimal_counters() {
 fn no_partial_write() {
     let mut out = vec![];
     assert!(write(&mut out, &serde_json::json!({"x":"x".repeat(MAX)})).is_err());
-    assert!(out.is_empty());
+    assert_eq!(out, Vec::<u8>::new());
 }
 #[test]
 fn schema_current() {
@@ -297,7 +297,7 @@ fn context_escaped_frame_limit() {
     body["stack"] = serde_json::json!("a".repeat(MAX - overhead + 1));
     let mut out = vec![];
     assert!(write(&mut out, &body).is_err());
-    assert!(out.is_empty());
+    assert_eq!(out, Vec::<u8>::new());
 }
 
 #[test]
