@@ -34,9 +34,9 @@ jobs:
           Get-Item Ferron-*.exe -Stream *
       - if: runner.os == 'macOS'
         run: |
-          spctl --status
-          if pkgutil --check-signature Ferron-*.pkg; then exit 1; else echo "pkgutil status $?"; fi
-          if spctl --assess --type install -vv Ferron-*.pkg; then exit 1; else echo "spctl status $?"; fi
+          spctl --status | grep 'assessments enabled'
+          pkgutil --check-signature Ferron-*.pkg && exit 1 || test "$?" -eq 1
+          spctl --assess --type install -vv Ferron-*.pkg && exit 1 || test "$?" -eq 3
           xattr -l Ferron-*.pkg
       - if: runner.os == 'Windows'
         shell: pwsh

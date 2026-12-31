@@ -129,7 +129,7 @@ items=observe()
 assert any("pairprobe" in v.lower() and (chr(92) in v or "/" in v) for v,x,y in items),"Project path not visible on Desktop"
 print("PASS Ferron requested project read access from Desktop via IPC",flush=True)
 
-def desktop_action(pending):
+def approve_read():
     import cv2
     roots=[(left,bottom) for text,left,bottom in boxes if "pairprobe" in text.lower() and ("/" in text or chr(92) in text)]
     assert len(roots)>=2,roots
@@ -143,16 +143,18 @@ def desktop_action(pending):
     for threshold in (4,8,12,16,24):
         mask=(np.abs(gray.astype(int)-background)>threshold).astype('uint8')
         contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
-        regions=sorted((a,b,w,h) for a,b,w,h in map(cv2.boundingRect,contours)
-                       if 42*scale<w<270*scale and 15*scale<h<58*scale and b+h<len(gray)
-                       and cv2.contourArea(next(c for c in contours if cv2.boundingRect(c)==(a,b,w,h)))>.78*w*h)
-        print("Button geometry",pending,scale,background,regions,flush=True)
-        if pending and len(regions)==2:
+        regions=[]
+        for contour in contours:
+            a,b,w,h=cv2.boundingRect(contour)
+            if (42*scale<w<270*scale and 15*scale<h<58*scale and b+h<len(gray)
+                    and cv2.contourArea(contour)>.78*w*h):
+                regions.append((a,b,w,h))
+        regions.sort()
+        print("Button geometry",scale,background,regions,flush=True)
+        if len(regions)==2:
             first,second=regions
             if abs(first[1]-second[1])<4*scale and second[2]>first[2] and first[0]<35*scale:
                 break
-        if not pending and len(regions)==1 and regions[0][0]<35*scale:
-            break
     else:
         import base64,io
         buf=io.BytesIO()
@@ -182,7 +184,7 @@ def editor_state(expected):
             return current
     raise RuntimeError(expected)
 
-desktop_action(True)
+approve_read()
 connected=editor_state("project connected")
 assert any("read access" in text.lower() for text,x,y in connected), "Read snapshot missing"
 def click_label(items, label):
@@ -193,13 +195,22 @@ def click_label(items, label):
 click_label(connected,"forget connection")
 for _ in range(4):
     items=observe()
-    if any(text.lower().strip()=="disconnected" for text,x,y in items):
+    if any(text.lower().strip()=="project access revoked" for text,x,y in items):
         break
 else:
     raise RuntimeError("No confirmation that Ferron forgot the binding")
 assert not any("read access" in text.lower() for text,x,y in items)
-print("PASS disconnected and previous snapshot cleared",flush=True)
+print("PASS revoked and previous snapshot cleared",flush=True)
 click_label(items,"connect to running")
-editor_state("waiting for approval")
+for _ in range(3):
+    next_state=observe()
+    if any("waiting for approval" in text.lower() for text,x,y in next_state):
+        break
+    if any("open agent hub desktop" in text.lower() for text,x,y in next_state):
+        focus(desktop)
+        focus(ide)
+        click_label(observe(),"connect to running")
+else:
+    raise RuntimeError("Missing new access request")
 assert source.read_text()=="PairProbe" and desktop.poll() is None and ide.poll() is None
 print("PASS fresh consent required after revocation",flush=True)
