@@ -138,14 +138,17 @@ if win and desktop.poll() is not None:
     print("Desktop exit",hex(desktop.returncode),flush=True)
     run("powershell","-NoProfile","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddSeconds(-30)} -ErrorAction SilentlyContinue | Where-Object Message -match 'agent-hub.exe' | Select-Object -ExpandProperty Message; exit 0")
 focus(desktop)
-items=observe()
-assert any("pairprobe" in v.lower() and (chr(92) in v or "/" in v) for v,x,y in items),"Project path not visible on Desktop"
-print("PASS Ferron requested project read access from Desktop via IPC",flush=True)
 
 def approve_read():
     import cv2
-    roots=[(left,bottom) for text,left,bottom in boxes if "pairprobe" in text.lower() and ("/" in text or chr(92) in text)]
-    assert len(roots)>=2,roots
+    for _ in range(3):
+        observe()
+        roots=[(left,bottom) for text,left,bottom in boxes if "pairprobe" in text.lower() and ("/" in text or chr(92) in text)]
+        if len(roots)>=2:
+            break
+    else:
+        raise RuntimeError("Project selection and permission request must both be visible")
+    print("PASS Ferron requested project read access from Desktop via IPC",flush=True)
     left,bottom=map(round,max(roots,key=lambda row:row[1]))
     scale=screen.width/ui.size().width
     x=max(0,left-round(14*scale))
@@ -182,7 +185,7 @@ def approve_read():
     ui.click(round((x+a+w/2)/scale),round((bottom+b+h/2)/scale))
     time.sleep(2)
 
-def editor_state(expected):
+def editor_state(expected, required):
     if win:
         win32gui.ShowWindow(handle,win32con.SW_RESTORE)
     else:
@@ -192,13 +195,16 @@ def editor_state(expected):
     for _ in range(3):
         current=observe()
         print("Connection state",[v for v,x,y in current if "project" in v.lower() or "revok" in v.lower()])
-        if any(normalized(expected) in normalized(v) for v,x,y in current):
+        labels = [normalized(v) for v, _, _ in current]
+        # The connection banner can precede the first authorized read snapshot.
+        if all(any(normalized(label) in text for text in labels) for label in (expected, required)):
+            print("PASS",required,flush=True)
             print("PASS",expected,flush=True)
             return current
-    raise RuntimeError(expected)
+    raise RuntimeError((expected, required))
 
 approve_read()
-connected=editor_state("project connected")
+connected=editor_state("project connected", "Hub project with read access")
 assert any(normalized("read access") in normalized(text) for text,x,y in connected), "Read snapshot missing"
 def click_label(items, label):
     choices=[(x,y) for text,x,y in items if normalized(text).startswith(normalized(label))]
