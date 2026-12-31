@@ -179,17 +179,27 @@ def editor_state(expected):
         print("Connection state",[v for v,x,y in current if "project" in v.lower() or "revok" in v.lower()])
         if any(expected in v.lower() for v,x,y in current):
             print("PASS",expected,flush=True)
-            return
+            return current
     raise RuntimeError(expected)
 
 desktop_action(True)
-editor_state("project connected")
-if win:
-    win32gui.ShowWindow(handle,win32con.SW_MINIMIZE)
+connected=editor_state("project connected")
+assert any("read access" in text.lower() for text,x,y in connected), "Read snapshot missing"
+def click_label(items, label):
+    choices=[(x,y) for text,x,y in items if text.lower().strip().startswith(label)]
+    assert len(choices)==1,(label,choices)
+    ui.click(*choices[0])
+
+click_label(connected,"forget connection")
+for _ in range(4):
+    items=observe()
+    if any(text.lower().strip()=="disconnected" for text,x,y in items):
+        break
 else:
-    ui.hotkey("command","h",interval=.15)
-focus(desktop)
-observe()
-desktop_action(False)
-editor_state("project access revoked")
+    raise RuntimeError("No confirmation that Ferron forgot the binding")
+assert not any("read access" in text.lower() for text,x,y in items)
+print("PASS disconnected and previous snapshot cleared",flush=True)
+click_label(items,"connect to running")
+editor_state("waiting for approval")
 assert source.read_text()=="PairProbe" and desktop.poll() is None and ide.poll() is None
+print("PASS fresh consent required after revocation",flush=True)
