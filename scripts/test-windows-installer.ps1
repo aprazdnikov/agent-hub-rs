@@ -54,7 +54,7 @@ function Run-NormalUninstall([string]$Path) {
 }
 try {
     New-Item -ItemType Directory -Path $root, $install | Out-Null
-    & $compiler '-V2' "-DINPUT_EXE=$binaryPath" "-DLICENSE_FILE=$repo\LICENSE" "-DOUTPUT_EXE=$installer" "-DVERSION=$Version" "-DTEST_UNINSTALL_KEY=$key" "-DTEST_SHORTCUT_DIR=$shortcuts" "-DTEST_LOCK_FILE=$lockPath" "$repo\packaging\windows\agent-hub.nsi"
+    & $compiler '-V2' "-DINPUT_EXE=$binaryPath" "-DLICENSE_FILE=$repo\packaging\LICENSE" "-DOUTPUT_EXE=$installer" "-DVERSION=$Version" "-DTEST_UNINSTALL_KEY=$key" "-DTEST_SHORTCUT_DIR=$shortcuts" "-DTEST_LOCK_FILE=$lockPath" "$repo\packaging\windows\agent-hub.nsi"
     if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
     $exe = Join-Path $install 'agent-hub.exe'
     $marker = Join-Path $install 'agent-hub.install-kind'
@@ -74,7 +74,7 @@ try {
     Require ((Run-Installer $installer $install) -eq 0) 'Fresh installation with foreign pending file failed'
     Require (([IO.File]::ReadAllText($foreignPending)) -ceq 'pending') 'Fresh install changed a user file'
     Require ((Get-FileHash -LiteralPath $exe).Hash -eq (Get-FileHash -LiteralPath $binaryPath).Hash) 'Installed executable differs'
-    Require ((Get-FileHash -LiteralPath (Join-Path $install 'LICENSE')).Hash -eq (Get-FileHash -LiteralPath "$repo\LICENSE").Hash) 'Installed license differs'
+    Require ((Get-FileHash -LiteralPath (Join-Path $install 'LICENSE')).Hash -eq (Get-FileHash -LiteralPath "$repo\packaging\LICENSE").Hash) 'Installed license differs'
     Require (([IO.File]::ReadAllText($marker)) -ceq 'nsis') 'Install marker differs'
     Require (Test-Path -LiteralPath $uninstaller) 'Missing uninstaller'
     Require (Test-Path -LiteralPath $regPath) 'Missing uninstall registry key'

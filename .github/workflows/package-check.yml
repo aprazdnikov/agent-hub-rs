@@ -2,7 +2,7 @@ name: Integration package check
 
 on:
   push:
-    branches: [g17/integration]
+    branches: [ci/g18-check]
 
 permissions:
   contents: read
@@ -14,17 +14,8 @@ env:
   RUSTC_WRAPPER: ""
 
 jobs:
-  public-pin:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check repository variable availability independently of test builds
-        env:
-          PIN: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
-        run: |
-          if [[ ! "$PIN" =~ ^[0-9a-f]{64}$ || "$PIN" =~ ^0{64}$ ]]; then
-            echo "::error::Missing or invalid AGENT_HUB_RELEASE_PUBLIC_KEY repository variable"
-            exit 1
-          fi
+  ci:
+    uses: ./.github/workflows/ci.yml
 
   fixture:
     runs-on: ubuntu-latest
@@ -102,10 +93,12 @@ jobs:
         run: |
           name=agent-hub-${{ matrix.target }}
           built=target/${{ matrix.target }}/release/agent-hub${{ matrix.exe }}
+          "$built" --licenses > notices.txt
+          cmp packaging/LICENSE notices.txt
           mkdir -p dist stage
           cp "$built" "dist/${name}${{ matrix.exe }}"
           cp "$built" stage/
-          cp README.md LICENSE stage/
+          cp README.md packaging/LICENSE stage/
           if [ "${{ matrix.archive }}" = zip ]; then
             (cd stage && 7z a "../dist/${name}.zip" .)
           else
@@ -132,13 +125,13 @@ jobs:
           ls -l
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          retention-days: 1
+          retention-days: 7
           name: test-${{ matrix.target }}
           if-no-files-found: error
           path: dist/*
 
   test-signature:
-    needs: [fixture, build]
+    needs: [ci, fixture, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -160,3 +153,11 @@ jobs:
           pin=$(openssl pkey -in "$key" -pubout -outform DER | tail -c32 | xxd -p -c32)
           python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$REVISION" "$pin" --sign "$key"
           python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$REVISION" "$pin"
+          verify=(python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$REVISION" "$pin")
+          for file in dist/agent-hub-*; do
+            cp "$file" original
+            printf x >> "$file"
+            if "${verify[@]}"; then exit 1; fi
+            mv original "$file"
+          done
+          "${verify[@]}"

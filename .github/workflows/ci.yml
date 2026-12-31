@@ -73,6 +73,7 @@ jobs:
           export CARGO_TARGET_DIR="$PWD/target"
           cd "$RUNNER_TEMP/sdk"
           sha256sum -c CLIENT.SHA256SUMS
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
   deny:
@@ -82,7 +83,10 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: cargo install cargo-deny --locked --version 0.20.2
+      - run: cargo deny --locked fetch
       - run: cargo deny --locked check
+      - run: bash scripts/test-license-policy.sh
+      - run: python3 scripts/package-licenses.py --check
       - run: cargo install cargo-shear --locked --version 1.14.1
       - run: cargo shear
 

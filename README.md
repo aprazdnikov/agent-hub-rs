@@ -24,3 +24,12 @@
 Для совместной работы включите **Настройки → Команды → Офис агентов (альфа)** и [запустите черновик из офиса](https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/guide/office.md).
 
 [Сайт и скриншоты](https://aprazdnikov.github.io/agent-hub-rs/) · [Руководство](https://github.com/aprazdnikov/agent-hub-rs/tree/main/docs) · [Другие сборки и контрольные суммы](https://github.com/aprazdnikov/agent-hub-rs/releases/latest) · [Сборка из исходников](https://github.com/aprazdnikov/agent-hub-rs/blob/main/docs/development.md)
+
+### Third-party notices
+
+Run `agent-hub --licenses` to print the same notices included in the installers
+and archives. After dependency changes, run `python3 scripts/package-licenses.py`
+and review `packaging/LICENSE`. The inventory includes all Cargo targets and
+development dependencies. For crates that omit license files, review the
+upstream terms at the revision in `.cargo_vcs_info.json` and record the
+applicable text under that revision in `packaging/upstream-licenses.json`.

@@ -101,6 +101,7 @@ fn run_opinion_worker(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCod
 
 fn print_build_info(command: Option<&std::ffi::OsStr>) -> Option<ExitCode> {
     match command?.to_str()? {
+        "--licenses" => print!("{}", include_str!("../../../packaging/LICENSE")),
         "--release-public-key" => {
             let Some(pin) = option_env!("AGENT_HUB_RELEASE_PUBLIC_KEY") else {
                 return Some(ExitCode::FAILURE);

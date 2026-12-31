@@ -15,6 +15,7 @@ trap 'rm -rf "$work"' EXIT
 cp "$binary" "$work/original"
 app="$work/with spaces/agent-hub.app"
 bash "$root/scripts/package-macos.sh" "$binary" "$version" "$app"
+cmp "$root/packaging/LICENSE" "$app/Contents/Resources/LICENSE"
 plist="$app/Contents/Info.plist"
 /usr/bin/plutil -lint "$plist"
 [[ $(/usr/bin/plutil -extract CFBundleExecutable raw "$plist") == agent-hub ]]
