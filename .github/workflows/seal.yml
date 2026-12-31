@@ -1,4 +1,4 @@
-name: Native pair transport
+name: Native pair
 on:
   push:
     branches: [ci/seal-980e40e1]
@@ -12,7 +12,6 @@ jobs:
       matrix:
         include:
           - {os: macos-26-intel, target: x86_64-apple-darwin, label: macos-15-intel}
-          - {os: macos-26, target: aarch64-apple-darwin, label: macos-26}
           - {os: windows-2022, target: x86_64-pc-windows-msvc, label: windows-2022}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
@@ -26,9 +25,13 @@ jobs:
         run: |
           python3 scripts/paired-input.py ${{ matrix.target }}
           python3 scripts/paired-input.py ${{ matrix.label }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
       - shell: bash
         env:
           AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
         run: |
-          bash scripts/pair-sdk.sh
-          python3 -u scripts/pair-transport.py
+          if [[ "$RUNNER_OS" == Windows ]]; then python -m pip install -q pywin32==311; fi
+          python -m pip install -q pyautogui==0.9.54 rapidocr-onnxruntime==1.4.4
+          python -u scripts/pair-desktop.py

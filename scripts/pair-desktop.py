@@ -56,16 +56,35 @@ def observe():
     time.sleep(3)
     img=ui.screenshot()
     items,_=ocr(np.array(img)[:,:,::-1].copy())
-    print('UI status', [v for _,v,_ in items or [] if any(k in v.lower() for k in ['agent hub','access','connect','approve','pairprobe','hub service','profile','trust'])],flush=True)
-    return [(v,round(sum(x for x,y in pts)/4*ui.size().width/img.width),round(sum(y for x,y in pts)/4*ui.size().height/img.height)) for pts,v,_ in items or []]
+    print("UI status",[v for _,v,_ in items or [] if any(k in v.lower() for k in ("pairprobe","profile","hub","connect","trust","waiting","approv","access"))],flush=True)
+    return [(v,round((min(x for x,y in pts)+.22*(max(x for x,y in pts)-min(x for x,y in pts)))*ui.size().width/img.width),round(sum(y for x,y in pts)/4*ui.size().height/img.height)) for pts,v,_ in items or []]
 ui.hotkey('ctrl','shift','j',interval=.15)
 items=observe()
-button=next((v for v in items if 'connect to running' in v[0].lower()),None)
-assert button,'Connect button not detected'
-ui.click(button[1],button[2])
-items=observe()
-assert any("waiting for approval" in v.lower() for v,x,y in items),"Ferron IPC pending not confirmed"
+for attempt in range(3):
+    button=next((v for v in items if v[0].lower().strip().startswith("connect to running")),None)
+    assert button,"No connect button"
+    ui.click(button[1],button[2])
+    items=observe()
+    if any("open agent hub desktop" in v.lower() for v,x,y in items):
+        print("Desktop heartbeat unavailable; refocus and reconnect",flush=True)
+        focus(desktop)
+        observe()
+        focus(ide)
+        items=observe()
+        continue
+    if any("disconnect" == v.lower().strip() or "waiting for approval" in v.lower() for v,x,y in items):
+        break
+    raise RuntimeError("Unexpected Ferron state")
+else:raise RuntimeError("No desktop response after three explicit requests")
+if win:
+    import ctypes
+    import win32gui,win32process,win32con
+    handle=win32gui.GetForegroundWindow()
+    assert win32process.GetWindowThreadProcessId(handle)[1]==ide.pid
+    win32gui.ShowWindow(handle,win32con.SW_MINIMIZE)
+else:
+    assert AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(ide.pid).hide()
 focus(desktop)
 items=observe()
-assert any('pairprobe' in v.lower() for v,x,y in items),"No matching project on Desktop"
+assert any("pairprobe" in v.lower() and (chr(92) in v or "/" in v) for v,x,y in items),"Project path not visible on Desktop"
 print("PASS Ferron requested project read access from Desktop via IPC",flush=True)
