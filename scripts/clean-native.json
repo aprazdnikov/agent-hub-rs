@@ -1,0 +1,39 @@
+{
+  "artifacts": {
+    "x86_64-apple-darwin": [
+      18331509301,
+      "09489a4d1890fb400b2d8dc90d2e4785d5e23b33036af9701df3eb836f5394bc"
+    ],
+    "aarch64-apple-darwin": [
+      18332070335,
+      "e72be431d8e9c6bc7adfded160bbb87a30c07c75b75dbb2c0ad4ee5e4cda32c4"
+    ],
+    "x86_64-unknown-linux-gnu": [
+      18328738203,
+      "4bf360e89647c95a0cdb6c5ffe9810848b40cdd6ea6f4d569d60402c91740df8"
+    ],
+    "x86_64-pc-windows-msvc": [
+      18328773905,
+      "2e7d0adf962ca64b31df95c567fc6a1bb5499b12da5009a5fc896a7234e57a6d"
+    ]
+  },
+  "files": {
+    "agent-hub-x86_64-unknown-linux-gnu": "e1792333898b378c38b17f860becad77c2a029424e1bf49958ef899c73c707ee",
+    "agent-hub-x86_64-pc-windows-msvc.exe": "d290414fd65f9215786af5e40eaaf930661cdd6c83f4adebb7f5d59085d6017b",
+    "agent-hub-x86_64-pc-windows-msvc.zip": "86dffa7904a7b34e6ff63fdb36499512f4514e5af4d6bc518eed4d34a5d5c8f9",
+    "agent-hub-x86_64-unknown-linux-gnu.tar.gz": "3a0f1a9eca8824451470702196d800c9ee68ce6a828a23e886d2870b7f96500e",
+    "agent-hub-x86_64-apple-darwin.app.zip": "6e1a998f69f016f6f038777076b233e4ac3daf8a50ec2acc07f8aa299164b0ae",
+    "agent-hub-x86_64-apple-darwin": "50f2bea5c88e5b6bb522e0b748882e829c2369039317a20fde0d3141511b424f",
+    "agent-hub-aarch64-apple-darwin": "abbcb14b27e271755b12bd874c8c72cea56215c897eaa580acef48eb489b6ef7",
+    "agent-hub-aarch64-apple-darwin.app.zip": "220ecb5dbdbdd2c283dffd3c288d72648a616e6e0eae415ecb7c6205a41d720b",
+    "agent-hub-x86_64-pc-windows-msvc-setup.exe": "0e675a05992248473cea3e434614526adad8924ffad88b95f3268c956da7a018",
+    "agent-hub-x86_64-apple-darwin.tar.gz": "40e115e0b83cdfcff2f8c98ddd928ef8b1aab15a784b16297608cad1ee948430",
+    "agent-hub-x86_64-unknown-linux-gnu.deb": "0070351c640c1f74563d851e5cfb8be3543045df37dec8cffc118cb6534eb54a",
+    "agent-hub-aarch64-apple-darwin.tar.gz": "8c9c481d986eab906d511e65e7a1226d179e320080aa9c19ae65d124b2e16324"
+  },
+  "old": {
+    "agent-hub-aarch64-apple-darwin.app.zip": "9d2639cdda7581f72d08ab6735fceabbf804be3a25e7a68da08f8a1beb926e76",
+    "agent-hub-x86_64-apple-darwin.app.zip": "0a16efb2439822a5ce44759d724749989eb6b9cf0a57acc4eedf09d0088dbcaf",
+    "agent-hub-x86_64-pc-windows-msvc-setup.exe": "383eb4c41a9963995c995bc8dded71e58648806bec84ff3e0e8404b6a1133f8a"
+  }
+}
