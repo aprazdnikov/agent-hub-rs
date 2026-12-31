@@ -21,7 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.fixture.outputs.tag }}
-      pin: ${{ steps.fixture.outputs.pin }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -30,13 +29,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c 'import tomllib; print("tag=v" + tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])' >> "$GITHUB_OUTPUT"
-          pin=$(openssl genpkey -algorithm ED25519 | openssl pkey -pubout -outform DER | tail -c32 | xxd -p -c32)
-          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+      - name: Validate the public verification key used by Ferron
+        env:
+          PIN: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
+        run: |
+          [[ "$PIN" =~ ^[0-9a-f]{64}$ && ! "$PIN" =~ ^0{64}$ ]]
 
   build:
     needs: fixture
     env:
-      AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ needs.fixture.outputs.pin }}
+      AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
       RELEASE_TAG: ${{ needs.fixture.outputs.tag }}
     name: ${{ matrix.target }}
     strategy:
