@@ -3841,8 +3841,8 @@ https://github.com/z-galaxy/zbus/
 Zeeshan Ali Khan <zeenix@z-gala.xyz>
 LICENSE [a0e7d0739e030804991c24558d6630ab5c4d8782f91073e5b5f8d317b03568cd]
 
-zbus-secret-service-keyring-store 2.1.0 — MIT OR Apache-2.0
-https://crates.io/crates/zbus-secret-service-keyring-store/2.1.0
+zbus-secret-service-keyring-store 2.0.0 — MIT OR Apache-2.0
+https://crates.io/crates/zbus-secret-service-keyring-store/2.0.0
 https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git
 Daniel Brotsky <dev@brotsky.com>
 LICENSE-APACHE [6205fe4502daf35e54d14308e1d9bebf8cbeeef098479664c226e92dea25b5b3]

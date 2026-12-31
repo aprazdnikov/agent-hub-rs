@@ -14,6 +14,7 @@ def verify(p,h):
     assert digest==h,(p,digest,h)
     print(p,digest,flush=True)
 expected_license = Path("packaging/LICENSE").read_text(encoding="utf-8")
+assert hashlib.sha256(expected_license.encode()).hexdigest() == '78467b9c1fe06a3d2fd65178325c9424087c875c0db16cd6fe188dcae4f783f9'
 def check_license(path):
     assert path.read_text(encoding="utf-8") == expected_license, path
     print("PASS license", path)
