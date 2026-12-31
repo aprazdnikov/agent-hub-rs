@@ -30,6 +30,9 @@ def gui(p):
     finally:
         if proc.poll() is None:proc.terminate()
         proc.wait(timeout=20)
+        time.sleep(2)
+        run(p,"--stop-idle-service")
+        time.sleep(3)
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     print(sys.platform,platform.machine(),target)
