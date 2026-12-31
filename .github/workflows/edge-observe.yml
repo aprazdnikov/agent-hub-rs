@@ -1,0 +1,49 @@
+name: Observe Edge downloads without opening installers
+on:
+  push:
+    branches: [ci/g18-consent]
+    paths: [".github/workflows/edge-observe.yml"]
+permissions: {}
+jobs:
+  download:
+    runs-on: windows-2025
+    timeout-minutes: 9
+    steps:
+      - shell: pwsh
+        run: |
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          if (!(Test-Path $edge)) {throw 'Microsoft Edge unavailable'}
+          (Get-Item $edge).VersionInfo.ProductVersion
+          Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -ErrorAction SilentlyContinue | Select-Object SmartScreenEnabled, SmartScreenPuaEnabled
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -ErrorAction SilentlyContinue | Select-Object SmartScreenEnabled
+          $downloads = "$env:USERPROFILE\Downloads"
+          $profile = "$env:RUNNER_TEMP\isolated-edge"
+          $urls = @(
+            'https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.6.1/agent-hub-x86_64-pc-windows-msvc-setup.exe',
+            'https://github.com/aprazdnikov/Ferron-IDE/releases/download/v1.33.0-2/Ferron-1.33.0-2-windows-x86_64.exe'
+          )
+          Add-Type -AssemblyName UIAutomationClient
+          foreach ($url in $urls) {
+            Start-Process $edge -ArgumentList @("--user-data-dir=$profile", $url)
+            Start-Sleep -Seconds 30
+          }
+          Start-Process $edge -ArgumentList @("--user-data-dir=$profile", 'edge://downloads')
+          Start-Sleep -Seconds 12
+          $root = [System.Windows.Automation.AutomationElement]::RootElement
+          $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'Chrome_WidgetWin_1')
+          foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $condition)) {
+              if ($window.Current.Name -notmatch 'Edge') { continue }
+              $window.Current.Name
+              foreach ($node in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+                  $label = $node.Current.Name
+                  if ($label -match 'blocked|unsafe|not commonly|uncommon|SmartScreen|virus|dangerous|Keep|Discard|first run|welcome to Microsoft Edge') { $label.Substring(0,[Math]::Min($label.Length,160)) }
+              }
+          }
+          Get-ChildItem $downloads -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $_.Name
+            if ($_.Extension -eq '.exe') {
+              (Get-FileHash $_.FullName).Hash
+              Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Select-String '^ZoneId='
+            }
+          }
+          'Control versions only. No installer executed, no warning dismissed.'
