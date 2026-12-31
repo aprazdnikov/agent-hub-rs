@@ -2,7 +2,7 @@ name: Integration package check
 
 on:
   push:
-    branches: [ci/g18-check]
+    branches: [ci/g18-check, ci/g18-complete]
 
 permissions:
   contents: read
