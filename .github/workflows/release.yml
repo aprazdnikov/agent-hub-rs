@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       publish:
-        description: Publish after manual owner approval in hub-release
+        description: Publish prerelease only after manual owner approval in hub-release
         type: boolean
         default: false
 
@@ -226,10 +226,21 @@ jobs:
           python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY" --sign "$key"
       - name: Recheck signed inventory
         run: python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY"
-      - name: Publish only to the verified pre-existing tag
+      - name: Publish a verified prerelease without changing latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)" = "$REVISION"
-          gh release create "$RELEASE_TAG" --verify-tag --notes-file "docs/releases/$RELEASE_TAG.md" dist/*
+          PYTHONPATH=scripts python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import preview
+          tag = os.environ["RELEASE_TAG"]
+          files = sorted(Path("dist").iterdir())
+          if tag != "v1.7.0" or len(files) != 26:
+              raise SystemExit("unexpected preview inventory")
+          preview.publish(os.environ["GITHUB_REPOSITORY"], tag, os.environ["REVISION"],
+                          "v1.6.1", "Agent Hub 1.7.0 — предварительный выпуск",
+                          Path(f"docs/releases/{tag}.md").read_text(), files)
+          PYTHON

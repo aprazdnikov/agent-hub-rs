@@ -74,7 +74,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          for test in release-gate release-manifest ferron-manifest ferron-capture ferron-rollback; do
+          for test in preview release-gate release-manifest ferron-manifest ferron-capture ferron-rollback; do
             python3 "scripts/test-$test.py"
           done
           rustup target add wasm32-unknown-unknown
