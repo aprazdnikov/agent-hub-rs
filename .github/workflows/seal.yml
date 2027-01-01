@@ -1,0 +1,60 @@
+name: Native pair
+on:
+  push:
+    branches: [ci/g195-live-3a6e]
+    paths: [".github/workflows/seal.yml", "scripts/pair-desktop.py", "scripts/paired-input.py", "scripts/verified-inputs.json"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-26-intel, target: x86_64-apple-darwin, label: macos-15-intel}
+          - {os: macos-26, target: aarch64-apple-darwin, label: macos-26}
+          - {os: windows-2025, target: x86_64-pc-windows-msvc, label: windows-2022}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/paired-input.py ${{ matrix.target }}
+          python3 scripts/paired-input.py ${{ matrix.label }}
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $s = Get-AuthenticodeSignature (Get-Item Ferron-*.exe).FullName
+          $s | Format-List Status,StatusMessage
+          if ($s.Status -ne 'NotSigned') { throw 'Unexpected signature' }
+          Get-Item Ferron-*.exe -Stream *
+      - if: runner.os == 'macOS'
+        run: |
+          spctl --status 2>&1 | grep 'assessments enabled'
+          pkgutil --check-signature Ferron-*.pkg && exit 1 || test "$?" -eq 1
+          spctl --assess --type install -vv Ferron-*.pkg && exit 1 || test "$?" -eq 3
+          xattr -l Ferron-*.pkg
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z -o mesa.7z
+          if ((Get-FileHash mesa.7z).Hash -ne "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c") { throw "Mesa digest" }
+          7z x mesa.7z -omesa | Out-Null
+          Get-ChildItem mesa -Recurse -Filter *.dll | Where-Object Name -Match 'opengl|gallium' | Select-Object FullName
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - shell: bash
+        env:
+          PYTHONUTF8: "1"
+          AGENT_HUB_RELEASE_PUBLIC_KEY: ${{ vars.AGENT_HUB_RELEASE_PUBLIC_KEY }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python -m pip install -q pywin32==311; fi
+          python -m pip install -q pyautogui==0.9.54 rapidocr-onnxruntime==1.4.4
+          python -u scripts/pair-desktop.py

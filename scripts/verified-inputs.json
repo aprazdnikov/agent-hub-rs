@@ -1,0 +1,59 @@
+{
+  "artifacts": {
+    "x86_64-apple-darwin": [
+      18386778030,
+      "158d5c02101155a2a167980b4dae5fc97d3d2a43020e5317e4ad8067691e2a35"
+    ],
+    "aarch64-apple-darwin": [
+      18387077779,
+      "40d31ca63f78e86d31b128dfd18fb49063c6b5e3ac19777080753ca6184c3356"
+    ],
+    "x86_64-unknown-linux-gnu": [
+      18386490880,
+      "71a7aadd84968b80e5e17f777ace0fb5faf434486724c4e888e617fea316513c"
+    ],
+    "x86_64-pc-windows-msvc": [
+      18386710909,
+      "4b145fc5ef36d7dcae7c9c20b6f7be6f43e7d3cc27f63c749a6f99fdc456a4cd"
+    ]
+  },
+  "files": {
+    "agent-hub-aarch64-apple-darwin": "fb7c088fc25dafe70c0d0cd52a0271fb7d1c08b5cc8c40bfc06d4d84c0c7ecce",
+    "agent-hub-aarch64-apple-darwin.app.zip": "77086fdb6e118e031db02190f90a44119aa9873a6f3ac953c6d332320df13191",
+    "agent-hub-aarch64-apple-darwin.tar.gz": "f9ae4e10ea2fec10348fa3a3e4ab14df8518cb08c9fd5fc97f4492dc2b8a59c3",
+    "agent-hub-x86_64-apple-darwin": "e4291ee2f4f6370e225a3b499a87e18f112310beda831793f5327d111a5f424b",
+    "agent-hub-x86_64-apple-darwin.app.zip": "5c8a9b2a02e6aead78194e18391a948da6af13d74b0b2bc3a9cc1bb10ee6a8d2",
+    "agent-hub-x86_64-apple-darwin.tar.gz": "5b78a49f48d53e9d76b71645258ec402c4a95c19c65647a5a816c4debc7994be",
+    "agent-hub-x86_64-pc-windows-msvc-setup.exe": "05d90ff988863221a2bad42c983c8046329f0b74fccb197758a829ad9c3a2e27",
+    "agent-hub-x86_64-pc-windows-msvc.exe": "575d7b03e2c217760b53df0dbded4dea6cd60f0ff546af3c0393a364c480db9b",
+    "agent-hub-x86_64-pc-windows-msvc.zip": "f59415ac0ed1f8617889e592af80412915bad001ce0301d568d4ec95a05b4d92",
+    "agent-hub-x86_64-unknown-linux-gnu": "3ba67baf69f9103f285a251f0e4a6a26df955861441c18f993723efd9de53e00",
+    "agent-hub-x86_64-unknown-linux-gnu.deb": "cf61598d43f251fa846b98bf294d34b6ae41aafc1e26492a3b1dfde5c787cbae",
+    "agent-hub-x86_64-unknown-linux-gnu.tar.gz": "1520d01403bf3bd8fe021b16b777058993ab8c71fa56e0933d10fa319bd1ba23"
+  },
+  "old": {
+    "agent-hub-aarch64-apple-darwin.app.zip": "9d2639cdda7581f72d08ab6735fceabbf804be3a25e7a68da08f8a1beb926e76",
+    "agent-hub-x86_64-apple-darwin.app.zip": "0a16efb2439822a5ce44759d724749989eb6b9cf0a57acc4eedf09d0088dbcaf",
+    "agent-hub-x86_64-pc-windows-msvc-setup.exe": "383eb4c41a9963995c995bc8dded71e58648806bec84ff3e0e8404b6a1133f8a"
+  },
+  "ferron": {
+    "macos-15-intel": [
+      18388442888,
+      "f1ff598132ecc82a5bdbe780865dd50440885f150627235891670c37f6a4fb39",
+      "Ferron-1.33.0-3-macos-x86_64.pkg",
+      "fdbc679e410792d088a7ef9ce40486fed22333f0c80e12d215046464c5b1a962"
+    ],
+    "macos-26": [
+      18386974760,
+      "01d67e5cd5fadf0ae3505303fa01fc9df3c12927ba3537c55507eb6a3d2eb662",
+      "Ferron-1.33.0-3-macos-aarch64.pkg",
+      "891a4b6143ec641e2a8f24be71ea354c2e731dff5f163b07e404d1bde0061d2f"
+    ],
+    "windows-2022": [
+      18387071928,
+      "bac041d38aa0cff9d43013ae53f43d321735eb11f0b975019e413dd0d77b6c3c",
+      "Ferron-1.33.0-3-windows-x86_64.exe",
+      "e82a9800128fbae19a1aba8e5ebc0746f688a5e6befcf3f995df73a76515d1ba"
+    ]
+  }
+}
