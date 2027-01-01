@@ -6,6 +6,7 @@ name = "render-harness"
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "MIT"
 
 [workspace]
 
@@ -13,11 +14,12 @@ publish = false
 hub-app = { path = "../../crates/hub-app" }
 hub-core = { path = "../../crates/hub-core" }
 hub-telegram = { path = "../../crates/hub-telegram" }
-eframe = { version = "=0.36.2", default-features = false, features = ["default_fonts"] }
-epaint = "=0.36.2"
+eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts"] }
+epaint = "=0.37.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["sync"] }
 anyhow = "1"
+serde_json = "1"
 uuid = "1"
 jiff = "0.2"
 
@@ -56,3 +58,11 @@ redundant_closure_for_method_calls = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 module_name_repetitions = "allow"
+
+[patch.crates-io]
+proc-macro-error2 = { path = "../../vendor/proc-macro-error2" }
+
+syntect = { path = "../../ports/syntect" }
+teloxide-core = { path = "../../ports/teloxide-core" }
+keyring = { path = "../../ports/keyring" }
+tray-icon = { path = "../../ports/tray-icon" }

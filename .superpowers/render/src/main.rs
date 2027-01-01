@@ -55,7 +55,13 @@ impl Harness {
                     let snapshot = self.demo.task_snapshot(&project);
                     let _ = reply.send(Ok(snapshot));
                 }
-                Command::Tasks { key: _key, project, backend: _backend, request: _request, reply } => {
+                Command::Tasks {
+                    key: _key,
+                    project,
+                    backend: _backend,
+                    request: _request,
+                    reply,
+                } => {
                     let snapshot = self.demo.task_snapshot(&project);
                     let _ = reply.send(Ok(snapshot));
                 }
@@ -153,6 +159,7 @@ fn main() -> anyhow::Result<()> {
         snapshot: snapshot_rx,
         logs: LogBuffer::default(),
         tray: None,
+        notification_clicks: std::sync::mpsc::channel().1,
         home: temp.clone(),
         logs_dir: temp.clone(),
         ui_settings: temp.join("ui.toml"),
@@ -166,13 +173,8 @@ fn main() -> anyhow::Result<()> {
     ctx.set_pixels_per_point(1.0);
     ctx.all_styles_mut(|style| style.animation_time = 0.0);
 
-    let mut harness = Harness {
-        app,
-        ctx,
-        frame: eframe::Frame::_new_kittest(),
-        commands: command_rx,
-        demo,
-    };
+    let mut harness =
+        Harness { app, ctx, frame: eframe::Frame::_new_kittest(), commands: command_rx, demo };
 
     // The sidebar catalog resolves on a background thread; wait for it.
     let mut ready = false;
@@ -197,7 +199,8 @@ fn main() -> anyhow::Result<()> {
     harness.click_at(egui::pos2(vitrina.left() - 22.5, vitrina.center().y));
     harness.settle(2);
     let output = harness.frame(Vec::new());
-    if Harness::text_pos(&output, "Перевод формы заказа", Some(SIDEBAR_LIMIT)).is_none() {
+    if Harness::text_pos(&output, "Перевод формы заказа", Some(SIDEBAR_LIMIT)).is_none()
+    {
         bail!("Витрина branch did not expand after the toggle click");
     }
     harness.click("В очереди", None)?;

@@ -238,9 +238,9 @@ jobs:
           import preview
           tag = os.environ["RELEASE_TAG"]
           files = sorted(Path("dist").iterdir())
-          if tag != "v1.7.0" or len(files) != 26:
+          if tag != "v1.7.1" or len(files) != 26:
               raise SystemExit("unexpected preview inventory")
           preview.publish(os.environ["GITHUB_REPOSITORY"], tag, os.environ["REVISION"],
-                          "v1.6.1", "Agent Hub 1.7.0 — предварительный выпуск",
+                          "v1.6.1", "Agent Hub 1.7.1 — предварительный выпуск",
                           Path(f"docs/releases/{tag}.md").read_text(), files)
           PYTHON
