@@ -1,7 +1,7 @@
 //! A follow-up never reuses a prompt, ticket or grant from another attempt.
 use super::{
     Answer, Call, Confirmed, Connector, Key, Kind, ProjectRules, Result, Selection, StepAction,
-    Supervisor, Task, TaskBook, chat, digest, eligible, json, parse, pending_actions, review,
+    Supervisor, Task, TaskBook, chat, digest, eligible, followup_actions, json, parse, review,
     scope_key, scoped_task, wire,
 };
 use std::sync::Arc;
@@ -116,7 +116,7 @@ impl<C: Connector> Supervisor<C> {
             if task.runs.len() >= hub_core::tasks::MAX_ATTEMPTS {
                 return Err(Kind::LimitExceeded);
             }
-        } else if !pending_actions(task, inherited, call.rights.messages)
+        } else if !followup_actions(task, inherited, call.rights.messages)
             .iter()
             .any(|a| a == method)
         {

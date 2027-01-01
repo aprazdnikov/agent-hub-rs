@@ -83,6 +83,36 @@ async fn context_queue_lost_ack_once() {
     rig.stop(owner).await;
 }
 
+fn change_rules(rig: &Rig, change_git_policy: bool) {
+    rig.source
+        .tasks
+        .access(Access::Internal, |book, _| {
+            let mut policy = book.rules(&rig.root);
+            policy.enabled = true;
+            policy.text = "new".into();
+            if change_git_policy {
+                policy.git = Some(hub_core::tasks::git::GitPolicy {
+                    remote: "origin".into(),
+                    base: "main".into(),
+                });
+            }
+            book.configure_rules(rig.root.clone(), 0, policy)
+        })
+        .unwrap();
+}
+
+async fn assert_resume_blocked(c: &mut Client, id: &Value, receipt: &Value, plan: &Value) {
+    let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
+    assert!(card["task"]["allowed_actions"].as_array().unwrap().contains(&json!("queue.dequeue")));
+    assert!(!card["task"]["allowed_actions"].as_array().unwrap().contains(&json!("queue.resume")));
+    assert!(c.rpc("tasks.preview",json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"action":"queue.resume"})).await.get("error").is_some());
+    let resume = json!({
+        "project_id":id, "task_id":"1", "expected_revision":receipt["task"]["revision"],
+        "operation_id":fresh(), "rules_revision":plan["rules_revision"], "preview_id":plan["preview_id"]
+    });
+    assert!(c.rpc("queue.resume", resume).await.get("error").is_some());
+}
+
 #[tokio::test]
 async fn context_queue_rechecks_and_never_resumes() {
     for case in ["source", "rules", "git_rules", "revoke", "restart", "cancel"] {
@@ -103,21 +133,7 @@ async fn context_queue_rechecks_and_never_resumes() {
                 "stale_result"
             }
             "rules" | "git_rules" => {
-                rig.source
-                    .tasks
-                    .access(Access::Internal, |book, _| {
-                        let mut policy = book.rules(&rig.root);
-                        policy.enabled = true;
-                        policy.text = "new".into();
-                        if case == "git_rules" {
-                            policy.git = Some(hub_core::tasks::git::GitPolicy {
-                                remote: "origin".into(),
-                                base: "main".into(),
-                            });
-                        }
-                        book.configure_rules(rig.root.clone(), 0, policy)
-                    })
-                    .unwrap();
+                change_rules(&rig, case == "git_rules");
                 "stale_rules"
             }
             "revoke" => {
@@ -162,20 +178,16 @@ async fn context_queue_rechecks_and_never_resumes() {
             assert_eq!(recovered, c.ok("queue.enqueue", command.clone()).await);
             command["operation_id"] = json!(fresh());
             c.error("queue.enqueue", command.clone(), "stale_result").await;
-            let card = c.ok("tasks.get", json!({"project_id":id,"task_id":"1"})).await;
-            assert!(
-                card["task"]["allowed_actions"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("queue.dequeue"))
-            );
-            assert!(
-                !card["task"]["allowed_actions"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("queue.resume"))
-            );
-            assert!(c.rpc("tasks.preview",json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"action":"queue.resume"})).await.get("error").is_some());
+            assert_resume_blocked(&mut c, id, &receipt, &plan).await;
+            if case == "restart" {
+                let book = rig.source.tasks.read().unwrap();
+                let task = book.get(1).unwrap();
+                assert!(
+                    crate::supervisor::writes::followup_actions(task, true, false)
+                        .iter()
+                        .any(|action| action == "queue.resume")
+                );
+            }
         }
         let remove = json!({"project_id":id,"task_id":"1","expected_revision":receipt["task"]["revision"],"operation_id":fresh()});
         let removed = c.ok("queue.dequeue", remove.clone()).await;
