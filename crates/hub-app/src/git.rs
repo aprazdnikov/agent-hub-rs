@@ -1,5 +1,5 @@
 //! Conservative Git preparation. Commands use argument arrays, never a shell.
-use crate::actions::{ProcessStatus, run_program};
+use crate::actions::{ProcessResult, ProcessStatus};
 use futures::future::BoxFuture;
 use hub_core::tasks::git::valid_sha;
 use hub_telegram::git::{GitRunner, Request};
@@ -99,13 +99,17 @@ fn git_command(cwd: &Path, args: &[&str]) -> Result<(Command, CommandPin), Strin
     Ok((command, guard))
 }
 
+async fn run_git(command: Command, cancel: CancellationToken) -> ProcessResult {
+    crate::actions::observe_stdout(command, cancel, |_| {}).await
+}
+
 async fn command(
     cwd: &Path,
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<(bool, String), String> {
     let (command, _pin) = git_command(cwd, args)?;
-    let result = run_program(command, cancel.clone()).await;
+    let result = run_git(command, cancel.clone()).await;
     match result.status {
         ProcessStatus::Completed(code) => {
             if result.stdout.starts_with("[вывод обрезан]") {
@@ -357,7 +361,7 @@ async fn local_base(
 ) -> Result<Option<String>, String> {
     let reference = format!("refs/heads/{branch}");
     let (cmd, _pin) = git_command(cwd, &["rev-parse", "--verify", "--quiet", &reference])?;
-    let result = run_program(cmd, cancel.clone()).await;
+    let result = run_git(cmd, cancel.clone()).await;
     let sha = result.stdout.trim();
     match result.status {
         ProcessStatus::Completed(Some(0)) if valid_sha(sha) => Ok(Some(sha.into())),

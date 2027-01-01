@@ -71,14 +71,29 @@ pub async fn run(command: &str, cwd: &Path, cancel: CancellationToken) -> Proces
 }
 /// Runs an argument-based command without interpreting shell syntax.
 pub async fn run_program(command: Command, cancel: CancellationToken) -> ProcessResult {
-    observe_stdout(command, cancel, |_| {}).await
+    execute(command, cancel, |_| {}, Stderr::Capture).await
 }
 
-/// Deliver every stdout chunk before tail truncation, retaining managed cancellation and drain errors.
+enum Stderr {
+    Capture,
+    Discard,
+}
+
+/// Git consumes stdout and exit status only. A writer inherited by another process
+/// must not delay completion of a command whose diagnostics are never used.
 pub(crate) async fn observe_stdout(
     command: Command,
     cancel: CancellationToken,
     observe: impl FnMut(&[u8]) + Send,
+) -> ProcessResult {
+    execute(command, cancel, observe, Stderr::Discard).await
+}
+
+async fn execute(
+    command: Command,
+    cancel: CancellationToken,
+    observe: impl FnMut(&[u8]) + Send,
+    diagnostics: Stderr,
 ) -> ProcessResult {
     if cancel.is_cancelled() {
         return ProcessResult {
@@ -88,7 +103,7 @@ pub(crate) async fn observe_stdout(
         };
     }
 
-    let process = match spawn_program(command) {
+    let process = match spawn_program(command, &diagnostics) {
         Ok(process) => process,
         Err(error) => {
             return ProcessResult {
@@ -124,7 +139,12 @@ pub(crate) async fn observe_stdout(
             status
         },
         capture(stdout, &finished, observe),
-        capture(stderr, &finished, |_| {}),
+        async {
+            match diagnostics {
+                Stderr::Capture => capture(stderr, &finished, |_| {}).await,
+                Stderr::Discard => Captured { text: String::new(), error: None },
+            }
+        },
     );
     let status = match (&stdout.error, &stderr.error) {
         (Some(error), _) => failure("Не удалось прочитать вывод действия", error),
@@ -149,8 +169,11 @@ fn shell_command(command: &str, cwd: &Path) -> io::Result<Command> {
     command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(command)
 }
-fn spawn_program(mut command: Command) -> io::Result<Box<dyn ChildWrapper>> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+fn spawn_program(mut command: Command, diagnostics: &Stderr) -> io::Result<Box<dyn ChildWrapper>> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(match diagnostics {
+        Stderr::Capture => Stdio::piped(),
+        Stderr::Discard => Stdio::null(),
+    });
     let mut command = CommandWrap::from(command);
     command.wrap(KillOnDrop);
     #[cfg(target_os = "linux")]
@@ -434,4 +457,19 @@ async fn isolated_workflow_checks_each_spawn_and_cancels() -> io::Result<()> {
             Ok(())
         })
         .await
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn stdout_only_has_no_stderr_pipe_and_preserves_exit_status() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "test /proc/self/fd/2 -ef /dev/null || exit 99; printf result; exit 7"]);
+    let mut observed = Vec::new();
+    let result = observe_stdout(command, CancellationToken::new(), |chunk| {
+        observed.extend_from_slice(chunk);
+    })
+    .await;
+    assert_eq!(result.status, ProcessStatus::Completed(Some(7)));
+    assert_eq!(observed, b"result");
+    assert_eq!(result.stdout, "result");
 }

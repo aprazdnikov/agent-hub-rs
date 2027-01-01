@@ -1,9 +1,7 @@
 //! Independent turns share a snapshot, never the task index, refs or checkout.
 //! Their worktrees belong to a disposable repository. Only one checked patch
 //! is applied to the task, with no reset, stash, staging or automatic commit.
-use super::{
-    ProcessStatus, command, no_operation, repository_command, required, root, run_program,
-};
+use super::{ProcessStatus, command, no_operation, repository_command, required, root, run_git};
 use std::{
     collections::BTreeSet,
     fs,
@@ -74,7 +72,7 @@ async fn snapshot(
             ])
             .arg(operation)
             .args(args);
-        let result = run_program(cmd, cancel.clone()).await;
+        let result = run_git(cmd, cancel.clone()).await;
         if !matches!(result.status, ProcessStatus::Completed(Some(0))) {
             return Err(format!(
                 "Не удалось собрать снимок файлов для параллельной работы (git {operation})."

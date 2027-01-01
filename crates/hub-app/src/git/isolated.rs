@@ -25,7 +25,7 @@ pub(super) async fn branch_exists(
 ) -> Result<bool, String> {
     let target = format!("refs/heads/{branch}");
     let (cmd, _pin) = super::git_command(project, &["show-ref", "--quiet", "--verify", &target])?;
-    match crate::actions::run_program(cmd, cancel.clone()).await.status {
+    match super::run_git(cmd, cancel.clone()).await.status {
         super::ProcessStatus::Completed(Some(0)) => Ok(true),
         super::ProcessStatus::Completed(Some(1)) => Ok(false),
         super::ProcessStatus::Stopped => Err("Проверка Git остановлена.".into()),
