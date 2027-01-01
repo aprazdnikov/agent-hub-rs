@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Agent Hub — задачи, команды ИИ-агентов и ревью кода</title>
-  <meta name="description" content="В Agent Hub 1.6.1 до трёх команд агентов могут выполнять независимые шаги одной задачи. Параллельно можно запустить пять одиночных задач и пять фоновых ревью.">
+  <meta name="description" content="В Agent Hub 1.7.0 до трёх команд агентов могут выполнять независимые шаги одной задачи. Параллельно можно запустить пять одиночных задач и пять фоновых ревью.">
   <link rel="canonical" href="https://aprazdnikov.github.io/agent-hub-rs/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ru_RU">
   <meta property="og:title" content="Agent Hub — задачи, команды ИИ-агентов и ревью кода">
   <meta property="og:description" content="Распределите шаги задачи между командами агентов, следите за работой в офисе и проверяйте результаты с компьютера или телефона.">
   <meta property="og:url" content="https://aprazdnikov.github.io/agent-hub-rs/">
-  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/office.png?v=1.6.1">
+  <meta property="og:image" content="https://aprazdnikov.github.io/agent-hub-rs/screenshots/office.png?v=1.7.0">
   <meta property="og:image:width" content="1160">
   <meta property="og:image:height" content="800">
   <meta property="og:image:alt" content="Офис Agent Hub. Две команды выполняют независимые шаги одной задачи">
@@ -556,7 +556,7 @@
   <header class="wrap masthead">
     <div class="identity">
       <a class="brand" href="#main"><span class="brand-mark" aria-hidden="true"></span>Agent Hub</a>
-      <a class="version" href="#release" aria-label="Что нового в версии 1.6.1">v1.6.1</a>
+      <a class="version" href="#release" aria-label="Что нового в версии 1.7.0">v1.7.0</a>
     </div>
     <nav aria-label="Основная навигация">
       <ul>
@@ -585,15 +585,15 @@
             <label for="linux">Linux</label>
           </div>
           <div class="installer macos">
-            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.6.1">Выбрать архив для macOS</a>
+            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0">Выбрать архив для macOS</a>
             <p>Выберите <code>.app.zip</code> для aarch64 (Apple Silicon) или x86_64 (Intel). После проверки распакуйте архив и перенесите <code>agent-hub.app</code> в <code>~/Applications</code>.</p>
           </div>
           <div class="installer windows">
-            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.6.1/agent-hub-x86_64-pc-windows-msvc-setup.exe">Скачать установщик для Windows</a>
+            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-x86_64-pc-windows-msvc-setup.exe">Скачать установщик для Windows</a>
             <p>Для Windows 10 и 11, x64. Запустите скачанный файл <code>.exe</code> и откройте Agent Hub из меню «Пуск».</p>
           </div>
           <div class="installer linux">
-            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.6.1/agent-hub-x86_64-unknown-linux-gnu.deb">Скачать .deb для Ubuntu и Debian</a>
+            <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-x86_64-unknown-linux-gnu.deb">Скачать .deb для Ubuntu и Debian</a>
             <p>Для Linux x64. Откройте терминал в папке загрузки.</p>
             <div class="command">
               <code>sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb</code>
@@ -602,10 +602,11 @@
           </div>
           <div class="copy-status" role="status"></div>
         </fieldset>
-        <p>Перед установкой 1.6.1 сверьте SHA-256 файла с суммой из независимого доверенного источника. У этого выпуска нет подписанного манифеста.</p>
+        <p>Ubuntu 22.04+ x86_64. Сборка заменена без изменения номера. Если у вас предварительный выпуск (4e137555), закройте приложения, сохраните копии профилей и переустановите вручную. Скачайте пакет, манифест и подпись заново в пустую папку. Автообновление пропустит равный номер. До запуска проверьте подпись доверенным ключом Hub и сверьте SHA-256. <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-manifest.json">Манифест с SHA-256</a> · <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-manifest.json.sig">Подпись Ed25519</a></p>
+        <p>Установите сначала Hub, затем Ferron. Для отката закройте оба приложения и восстановите сначала Ferron, затем Hub и резервные копии профилей. На Ubuntu 22.04 и 24.04 проверен откат только Hub с новым Ferron. Для прежнего Ferron 1.33.0-2 нужна glibc 2.43.</p>
         <div class="install-links">
           <a href="#start">Первая задача</a>
-          <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.6.1">Все сборки и SHA-256</a>
+          <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0">Все сборки и SHA-256</a>
         </div>
       </div>
       <figure class="office">
@@ -788,13 +789,13 @@
     </section>
 
     <section id="release" class="project-guide" aria-labelledby="release-title">
-      <h2 id="release-title">Что нового в&nbsp;Agent&nbsp;Hub 1.6.1</h2>
-      <p><a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0">Предварительный выпуск 1.7.0</a> · Ubuntu 22.04+ x86_64, Windows x64, macOS Intel и Apple Silicon. Установка вручную. Сначала проверьте подпись манифеста и SHA-256. Нет Authenticode и доверенной подписи Apple. Gatekeeper отклонил Agent Hub на обеих архитектурах Mac. Реакция SmartScreen на загрузку в браузере не проверена. При блокировке не отключайте защиту ОС.</p>
+      <h2 id="release-title">Что нового в&nbsp;Agent&nbsp;Hub 1.7.0</h2>
+      <p>Windows x64 без Authenticode. Реакция SmartScreen на браузерную загрузку не проверена. На macOS Intel и Apple Silicon нет доверенной подписи Apple и нотариального заверения. Gatekeeper отклонил приложение Hub и установщик Ferron. При блокировке не отключайте защиту ОС.</p>
       <div class="guide-list">
         <article>
-          <h3>Исправлено подключение репозиториев с большим числом рабочих копий</h3>
-          <p>Раньше Agent Hub мог сообщить о правках вне worktree, даже если Git уже создал рабочую копию. Теперь хаб обрабатывает списки рабочих копий размером до 1 МиБ вместо 4 КиБ.</p>
-          <p>Если подключение прервалось, обновите Agent Hub и повторите подключение в той же задаче. <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.6.1">Подробнее о выпуске</a></p>
+          <h3>Доска проекта в Ferron и доступ к задачам</h3>
+          <p>Сначала установите Agent Hub, затем Ferron. Проверьте путь проекта и дайте доступ на чтение. Для изменений нужно отдельное разрешение. После отзыва согласие нужно выдать заново.</p>
+          <p>Обновлена библиотека D-Bus в Linux. <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0">Подробнее о выпуске</a></p>
         </article>
       </div>
     </section>
