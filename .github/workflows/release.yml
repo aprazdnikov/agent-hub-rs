@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       publish:
-        description: Publish prerelease only after manual owner approval in hub-release
+        description: Publish stable/latest only after manual owner approval in hub-release
         type: boolean
         default: false
 
@@ -226,7 +226,7 @@ jobs:
           python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY" --sign "$key"
       - name: Recheck signed inventory
         run: python3 scripts/release-manifest.py dist "${RELEASE_TAG#v}" "$(git rev-parse HEAD)" "$AGENT_HUB_RELEASE_PUBLIC_KEY"
-      - name: Publish a verified prerelease without changing latest
+      - name: Publish the verified stable release as latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -239,8 +239,8 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           files = sorted(Path("dist").iterdir())
           if tag != "v1.7.0" or len(files) != 26:
-              raise SystemExit("unexpected preview inventory")
+              raise SystemExit("unexpected stable inventory")
           preview.publish(os.environ["GITHUB_REPOSITORY"], tag, os.environ["REVISION"],
-                          "v1.6.1", "Agent Hub 1.7.0 — предварительный выпуск",
+                          "v1.6.1", "Agent Hub 1.7.0",
                           Path(f"docs/releases/{tag}.md").read_text(), files)
           PYTHON
