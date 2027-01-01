@@ -70,7 +70,7 @@ tracing-subscriber.workspace = true
 nix = { version = "0.31", default-features = false, features = ["fs", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6.11", default-features = false, features = ["default-rt"] }
+zbus = { version = "6.12", default-features = false, features = ["default-rt"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

@@ -51,6 +51,8 @@ fn index_rows(atlas: &Path, vitrina: &Path) -> Vec<TaskRow> {
             backend: "claude".to_owned(),
             status: TaskStatus::Planned,
             archived: false,
+            progress: None,
+            office: None,
             reason: None,
             summary: String::new(),
             files: 0,
@@ -64,6 +66,8 @@ fn index_rows(atlas: &Path, vitrina: &Path) -> Vec<TaskRow> {
             backend: "claude".to_owned(),
             status: TaskStatus::Accepted,
             archived: false,
+            progress: None,
+            office: None,
             reason: None,
             summary: String::new(),
             files: 0,
@@ -77,6 +81,8 @@ fn index_rows(atlas: &Path, vitrina: &Path) -> Vec<TaskRow> {
             backend: "codex".to_owned(),
             status: TaskStatus::NeedsReview,
             archived: false,
+            progress: None,
+            office: None,
             reason: Some(Attention::Review),
             summary: REVIEW_SUMMARY.to_owned(),
             files: 2,
@@ -90,6 +96,8 @@ fn index_rows(atlas: &Path, vitrina: &Path) -> Vec<TaskRow> {
             backend: "codex".to_owned(),
             status: TaskStatus::Planned,
             archived: false,
+            progress: None,
+            office: None,
             reason: None,
             summary: String::new(),
             files: 0,
@@ -117,6 +125,8 @@ fn atlas_question(atlas: &Path) -> anyhow::Result<Live> {
     )
     .ok_or_else(|| anyhow!("demo question text must not be empty"))?;
     Ok(Live {
+        preparing_git: false,
+        workspace: hub_telegram::execution::Workspace::for_task(atlas, 1, false),
         token: Uuid::from_u128(0x1001),
         project: atlas.to_path_buf(),
         id: 1,
@@ -125,6 +135,9 @@ fn atlas_question(atlas: &Path) -> anyhow::Result<Live> {
         status: "Агент выполняет задачу".to_owned(),
         interaction: Some(Interaction {
             id: Uuid::from_u128(0x2001),
+            cwd: Some(atlas.to_path_buf()),
+            initiator: None,
+            deadline: Timestamp::MAX,
             kind: Kind::Questions(vec![question]),
         }),
     })
@@ -136,23 +149,15 @@ fn run(
     result: &str,
     start: &str,
     finish: &str,
-    files: Vec<ResultFile>,
+    files: &[ResultFile],
     checks: Vec<CheckResult>,
 ) -> anyhow::Result<Run> {
-    Ok(Run {
-        id,
-        step: step.to_owned(),
-        state: RunState::Completed,
-        result: result.to_owned(),
-        diff: String::new(),
-        files,
-        diagnostic: String::new(),
-        backend: Some("codex".to_owned()),
-        rules: None,
-        workflow_report: WorkflowReport { checks, review: String::new() },
-        started_at: Some(ts(start)?),
-        finished_at: Some(ts(finish)?),
-    })
+    Ok(serde_json::from_value(serde_json::json!({
+        "id": id, "step": step, "state": RunState::Completed, "result": result,
+        "diff": "", "files": files, "diagnostic": "", "backend": "codex",
+        "workflow_report": WorkflowReport { checks, review: String::new() },
+        "started_at": ts(start)?, "finished_at": ts(finish)?,
+    }))?)
 }
 
 fn search_runs() -> anyhow::Result<Vec<Run>> {
@@ -163,7 +168,7 @@ fn search_runs() -> anyhow::Result<Vec<Run>> {
             "После сброса фильтра курсор возвращается в поле поиска. Добавил тест, который вводит новый запрос с клавиатуры.",
             "2026-11-23T10:02:00Z",
             "2026-11-23T10:04:00Z",
-            Vec::new(),
+            &[],
             Vec::new(),
         )?,
         run(
@@ -172,7 +177,7 @@ fn search_runs() -> anyhow::Result<Vec<Run>> {
             REVIEW_SUMMARY,
             "2026-11-23T10:12:00Z",
             "2026-11-23T10:15:00Z",
-            vec![
+            &[
                 ResultFile {
                     key: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned(),
                     name: "search-focus-375.png".to_owned(),
@@ -187,8 +192,12 @@ fn search_runs() -> anyhow::Result<Vec<Run>> {
                 },
             ],
             vec![
-                CheckResult { passed: true, output: "375 px: фокус в поле поиска".to_owned() },
-                CheckResult { passed: true, output: "1280 px: фокус в поле поиска".to_owned() },
+                CheckResult {
+                    passed: true, output: "375 px: фокус в поле поиска".to_owned()
+                },
+                CheckResult {
+                    passed: true, output: "1280 px: фокус в поле поиска".to_owned()
+                },
             ],
         )?,
     ])
@@ -201,23 +210,12 @@ fn task(
     prompt: &str,
     backend: &str,
     status: TaskStatus,
-    runs: Vec<Run>,
-) -> Task {
-    Task {
-        id,
-        revision: 1,
-        project: project.to_path_buf(),
-        backend: backend.to_owned(),
-        title: title.to_owned(),
-        prompt: prompt.to_owned(),
-        runs,
-        status,
-        archived: false,
-        git: None,
-        queue: None,
-        isolated: false,
-        memory: None,
-    }
+    runs: &[Run],
+) -> anyhow::Result<Task> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "id": id, "revision": 1, "project": project, "backend": backend,
+        "title": title, "prompt": prompt, "runs": runs, "status": status,
+    }))?)
 }
 
 fn task_books(atlas: &Path, vitrina: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<Task>>> {
@@ -225,15 +223,47 @@ fn task_books(atlas: &Path, vitrina: &Path) -> anyhow::Result<BTreeMap<PathBuf, 
     books.insert(
         atlas.to_path_buf(),
         vec![
-            task(1, atlas, "Отчёт по очереди", "Собери отчёт по задачам очереди за неделю.", "claude", TaskStatus::Planned, Vec::new()),
-            task(2, atlas, "Инструкция для команды", "Опиши порядок работы с очередью задач.", "claude", TaskStatus::Accepted, Vec::new()),
+            task(
+                1,
+                atlas,
+                "Отчёт по очереди",
+                "Собери отчёт по задачам очереди за неделю.",
+                "claude",
+                TaskStatus::Planned,
+                &[],
+            )?,
+            task(
+                2,
+                atlas,
+                "Инструкция для команды",
+                "Опиши порядок работы с очередью задач.",
+                "claude",
+                TaskStatus::Accepted,
+                &[],
+            )?,
         ],
     );
     books.insert(
         vitrina.to_path_buf(),
         vec![
-            task(3, vitrina, "Поиск по каталогу", "Верни фокус в поле поиска после сброса фильтра.", "codex", TaskStatus::NeedsReview, search_runs()?),
-            task(4, vitrina, "Перевод формы заказа", "Переведи форму заказа на английский.", "codex", TaskStatus::Planned, Vec::new()),
+            task(
+                3,
+                vitrina,
+                "Поиск по каталогу",
+                "Верни фокус в поле поиска после сброса фильтра.",
+                "codex",
+                TaskStatus::NeedsReview,
+                &search_runs()?,
+            )?,
+            task(
+                4,
+                vitrina,
+                "Перевод формы заказа",
+                "Переведи форму заказа на английский.",
+                "codex",
+                TaskStatus::Planned,
+                &[],
+            )?,
         ],
     );
     Ok(books)
@@ -252,56 +282,14 @@ fn project(id: &str, name: &str, cwd: &str, backend: &str) -> ProjectDraft {
 }
 
 fn settings_draft(root: &Path) -> Draft {
-    let Draft {
-        memory,
-        speech,
-        progress_mode,
-        actions,
-        projects: _projects,
-        token,
-        chat,
-        users,
-        workspace_root: _workspace_root,
-        snapshots_dir,
-        default_backend: _default_backend,
-        cli,
-        model,
-        permission_mode,
-        budget,
-        codex,
-        qwen,
-        hermes,
-        opencode,
-        approval_timeout,
-        background_timeout,
-        updates,
-    } = Draft::default();
     Draft {
-        memory,
-        speech,
-        progress_mode,
-        actions,
-        token,
-        chat,
-        users,
-        snapshots_dir,
-        cli,
-        model,
-        permission_mode,
-        budget,
-        codex,
-        qwen,
-        hermes,
-        opencode,
-        approval_timeout,
-        background_timeout,
-        updates,
         workspace_root: root.display().to_string(),
         projects: vec![
             project("atlas", "Atlas", "Atlas", "claude"),
             project("vitrina", "Витрина", "Vitrina", "codex"),
         ],
         default_backend: BackendKind::Codex,
+        ..Draft::default()
     }
 }
 
@@ -312,37 +300,14 @@ pub fn build(root: &Path) -> anyhow::Result<Demo> {
     let atlas = fs::canonicalize(root.join("Atlas"))?;
     let vitrina = fs::canonicalize(root.join("Vitrina"))?;
 
-    let Snapshot {
-        local_only: _local_only,
-        task_index: _task_index,
-        bot: _bot,
-        local: _local,
-        local_jobs: _local_jobs,
-        chat_access,
-        outbox,
-        diagnostics,
-        save_status,
-        save_revision,
-        agents,
-        topics,
-        saved: _saved,
-        notice,
-    } = Snapshot::default();
     let snapshot = Snapshot {
         local_only: true,
         task_index: Ok(index_rows(&atlas, &vitrina)),
         bot: BotStatus::Stopped,
         local: None,
         local_jobs: vec![atlas_question(&atlas)?],
-        chat_access,
-        outbox,
-        diagnostics,
-        save_status,
-        save_revision,
-        agents,
-        topics,
         saved: Some(settings_draft(root)),
-        notice,
+        ..Snapshot::default()
     };
 
     Ok(Demo { snapshot, tasks: task_books(&atlas, &vitrina)? })
