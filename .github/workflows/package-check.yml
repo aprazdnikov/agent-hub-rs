@@ -2,7 +2,7 @@ name: Integration package check
 
 on:
   push:
-    branches: [g17/integration]
+    branches: [ci/g195-3a6e]
 
 permissions:
   contents: read
