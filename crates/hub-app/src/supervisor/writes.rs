@@ -63,7 +63,7 @@ mod control;
 pub(crate) mod followup;
 mod pending;
 pub(crate) use control::archivable;
-pub(crate) use pending::pending_actions;
+pub(crate) use pending::{followup_actions, pending_actions};
 pub(super) type Guard = std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type Result<T> = std::result::Result<T, Kind>;
 type Validate =

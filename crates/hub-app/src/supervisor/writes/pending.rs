@@ -23,6 +23,14 @@ fn paused(t: &Task, inherited: bool) -> bool {
 }
 
 pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<String> {
+    actions_for(t, inherited, messages, false)
+}
+
+pub(crate) fn followup_actions(t: &Task, inherited: bool, messages: bool) -> Vec<String> {
+    actions_for(t, inherited, messages, true)
+}
+
+fn actions_for(t: &Task, inherited: bool, messages: bool, followup: bool) -> Vec<String> {
     let mut actions = vec![];
     if fixture::mode().is_some()
         || (t.isolated && t.git.is_none())
@@ -39,7 +47,11 @@ pub(crate) fn pending_actions(t: &Task, inherited: bool, messages: bool) -> Vec<
     {
         if q.origin.is_none() && (!q.claimed() || inherited) {
             actions.push("queue.dequeue".into());
-            if (!q.context || !t.isolated && t.git.is_none()) && paused(t, inherited) && room {
+            // Only a fresh follow-up can replace a lost context snapshot.
+            if (!q.context || followup && !t.isolated && t.git.is_none())
+                && paused(t, inherited)
+                && room
+            {
                 actions.push("queue.resume".into());
             }
         }
