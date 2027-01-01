@@ -7,13 +7,13 @@
 
 ## Установка
 
-Текущий выпуск — [1.6.1](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.6.1). В нём нет подписанного манифеста. До запуска сверьте SHA-256 файла с суммой из независимого доверенного источника. Если подтвердить источник не удалось, остановитесь. Интеграция Ferron и подписанный манифест относятся к кандидату 1.7.0.
+Текущий выпуск — [Agent Hub 1.7.0](https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0).
 
-**macOS · Apple Silicon и Intel** — [ручная установка](docs/guide/getting-started.md#install-macos) с независимо проверенной суммой архива.
+**macOS** — [Apple Silicon](https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-aarch64-apple-darwin.app.zip) · [Intel](https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-x86_64-apple-darwin.app.zip) · [инструкция](docs/guide/getting-started.md#install-macos).
 
-**Windows 10/11 x64** — [установка проверенного пакета](docs/guide/getting-started.md#install-windows) для текущего пользователя.
+**Windows 10/11 x64** — [установщик для текущего пользователя](https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-x86_64-pc-windows-msvc-setup.exe) · [инструкция](docs/guide/getting-started.md#install-windows).
 
-**Ubuntu и Debian x64** — [установка проверенного deb](docs/guide/getting-started.md#install-linux).
+**Ubuntu 22.04+ и Debian x64** — [пакет DEB](https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-x86_64-unknown-linux-gnu.deb) · [инструкция](docs/guide/getting-started.md#install-linux).
 
 ## Первая задача
 

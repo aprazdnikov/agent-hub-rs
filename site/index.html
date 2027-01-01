@@ -594,7 +594,7 @@
           </div>
           <div class="installer linux">
             <a class="download" href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-x86_64-unknown-linux-gnu.deb">Скачать .deb для Ubuntu и Debian</a>
-            <p>Для Linux x64. Откройте терминал в папке загрузки.</p>
+            <p>Для Ubuntu 22.04+ и Debian x64. Откройте терминал в папке загрузки.</p>
             <div class="command">
               <code>sudo apt install ./agent-hub-x86_64-unknown-linux-gnu.deb</code>
               <button type="button" class="copy" aria-label="Скопировать команду для Linux" title="Скопировать команду" hidden><span class="ki ki-copy" aria-hidden="true"></span></button>
@@ -602,8 +602,6 @@
           </div>
           <div class="copy-status" role="status"></div>
         </fieldset>
-        <p>Ubuntu 22.04+ x86_64. Сборка заменена без изменения номера. Если у вас предварительный выпуск (4e137555), закройте приложения, сохраните копии профилей и переустановите вручную. Скачайте пакет, манифест и подпись заново в пустую папку. Автообновление пропустит равный номер. До запуска проверьте подпись доверенным ключом Hub и сверьте SHA-256. <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-manifest.json">Манифест с SHA-256</a> · <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/download/v1.7.0/agent-hub-manifest.json.sig">Подпись Ed25519</a></p>
-        <p>Установите сначала Hub, затем Ferron. Для отката закройте оба приложения и восстановите сначала Ferron, затем Hub и резервные копии профилей. На Ubuntu 22.04 и 24.04 проверен откат только Hub с новым Ferron. Для прежнего Ferron 1.33.0-2 нужна glibc 2.43.</p>
         <div class="install-links">
           <a href="#start">Первая задача</a>
           <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0">Все сборки и SHA-256</a>
@@ -794,7 +792,7 @@
       <div class="guide-list">
         <article>
           <h3>Доска проекта в Ferron и доступ к задачам</h3>
-          <p>Сначала установите Agent Hub, затем Ferron. Проверьте путь проекта и дайте доступ на чтение. Для изменений нужно отдельное разрешение. После отзыва согласие нужно выдать заново.</p>
+          <p>Проверьте путь проекта и дайте доступ на чтение. Для изменений нужно отдельное разрешение. После отзыва согласие нужно выдать заново.</p>
           <p>Обновлена библиотека D-Bus в Linux. <a href="https://github.com/aprazdnikov/agent-hub-rs/releases/tag/v1.7.0">Подробнее о выпуске</a></p>
         </article>
       </div>
