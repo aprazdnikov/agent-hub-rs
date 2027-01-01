@@ -60,6 +60,18 @@ jobs:
           fi
           cargo test --workspace --locked --no-fail-fast
 
+      - name: Exercise all four Git handoffs concurrently on both Macs
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR=/private/tmp
+          /usr/bin/git --version
+          for iteration in {1..12}; do
+            cargo test --locked -p hub-app --lib handoff_keeps_one_worktree_and_attributes_each_turn -- --test-threads=4 | tee "$RUNNER_TEMP/git-$iteration"
+            grep -F '4 passed; 0 failed' "$RUNNER_TEMP/git-$iteration"
+          done
+
       - name: Repeat desktop quit during preview and execution
         if: runner.os == 'macOS'
         shell: bash
