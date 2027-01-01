@@ -442,7 +442,8 @@ async fn isolated_workflow_checks_each_spawn_and_cancels() -> io::Result<()> {
                 }
                 cancel.cancel();
             };
-            let command = run("sh -c 'touch started; sleep 1; touch late'", &copy, cancel.clone());
+            let command =
+                Box::pin(run("sh -c 'touch started; sleep 1; touch late'", &copy, cancel.clone()));
             let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(command, stop)
             })
