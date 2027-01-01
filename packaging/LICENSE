@@ -3835,8 +3835,8 @@ https://github.com/unicode-org/icu4x
 Manish Goregaokar <manishsmail@gmail.com>
 LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
-zbus 6.11.1 — MIT
-https://crates.io/crates/zbus/6.11.1
+zbus 6.12.0 — MIT
+https://crates.io/crates/zbus/6.12.0
 https://github.com/z-galaxy/zbus/
 Zeeshan Ali Khan <zeenix@z-gala.xyz>
 LICENSE [a0e7d0739e030804991c24558d6630ab5c4d8782f91073e5b5f8d317b03568cd]
@@ -3848,14 +3848,14 @@ Daniel Brotsky <dev@brotsky.com>
 LICENSE-APACHE [6205fe4502daf35e54d14308e1d9bebf8cbeeef098479664c226e92dea25b5b3]
 LICENSE-MIT [b5e6923cd7c0e4a493cb1b0a26ddbad80effa363dd8dbf0ff8077117ff68f5d9]
 
-zbus_macros 6.11.1 — MIT
-https://crates.io/crates/zbus_macros/6.11.1
+zbus_macros 6.12.0 — MIT
+https://crates.io/crates/zbus_macros/6.12.0
 https://github.com/z-galaxy/zbus/
 Marc-André Lureau <marcandre.lureau@redhat.com>, Zeeshan Ali Khan <zeenix@z-gala.xyz>
 LICENSE [a0e7d0739e030804991c24558d6630ab5c4d8782f91073e5b5f8d317b03568cd]
 
-zbus_utils 6.2.2 — MIT
-https://crates.io/crates/zbus_utils/6.2.2
+zbus_utils 6.3.0 — MIT
+https://crates.io/crates/zbus_utils/6.3.0
 https://github.com/z-galaxy/zbus/
 Zeeshan Ali Khan <zeenix@z-gala.xyz>, turbocooler <turbocooler@cocaine.ninja>
 LICENSE [a0e7d0739e030804991c24558d6630ab5c4d8782f91073e5b5f8d317b03568cd]

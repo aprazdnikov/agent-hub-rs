@@ -187,17 +187,21 @@ fn draw_mesh(
     match mesh.texture_id {
         TextureId::Managed(0) => {}
         TextureId::Managed(other) => {
-            return Err(anyhow!("unexpected managed texture {other}, only the font atlas is supported"));
+            return Err(anyhow!(
+                "unexpected managed texture {other}, only the font atlas is supported"
+            ));
         }
         TextureId::User(id) => {
             return Err(anyhow!("unexpected user texture {id}, the demo GUI uses none"));
         }
     }
-    for idx in mesh.indices.chunks_exact(3) {
-        let [i0, i1, i2] = idx else { continue };
-        let v0 = mesh.vertices.get(*i0 as usize).ok_or_else(|| anyhow!("mesh index out of range"))?;
-        let v1 = mesh.vertices.get(*i1 as usize).ok_or_else(|| anyhow!("mesh index out of range"))?;
-        let v2 = mesh.vertices.get(*i2 as usize).ok_or_else(|| anyhow!("mesh index out of range"))?;
+    for [i0, i1, i2] in mesh.indices.as_chunks::<3>().0 {
+        let v0 =
+            mesh.vertices.get(*i0 as usize).ok_or_else(|| anyhow!("mesh index out of range"))?;
+        let v1 =
+            mesh.vertices.get(*i1 as usize).ok_or_else(|| anyhow!("mesh index out of range"))?;
+        let v2 =
+            mesh.vertices.get(*i2 as usize).ok_or_else(|| anyhow!("mesh index out of range"))?;
         triangle(fb, clip, atlas, [v0, v1, v2]);
     }
     Ok(())

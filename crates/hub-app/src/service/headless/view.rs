@@ -934,7 +934,7 @@ fn add_followups(
             result.allowed_actions.extend(["tasks.retry".into(), "tasks.resume".into()]);
         }
         result.allowed_actions.extend(
-            crate::supervisor::writes::pending_actions(t, inherited, messages)
+            crate::supervisor::writes::followup_actions(t, inherited, messages)
                 .into_iter()
                 .filter(|a| a.starts_with("messages.") || a == "queue.resume"),
         );
